@@ -1,7 +1,7 @@
 # Decisions
 
 ## The gate is `./gate.sh`
-The plan asks for a green gate without defining one. It is formatting, clippy with warnings as errors, and all tests, with `--locked` so a stale lockfile fails.
+The plan asks for a green gate without defining one. It is formatting, clippy with warnings as errors, all tests and a minute of simulation with fresh seeds, with `--locked` so a stale lockfile fails.
 
 ## The engine is `no_std`
 SPEC.md demands no IO, no clock, no threads and the same result for the same input. All of the forbidden APIs, and the randomly seeded `HashMap`, live in `std`, so the engine uses only `core` and `alloc`. `#![no_std]` does not stop a dependency from using `std`, so a test builds the engine for `x86_64-unknown-none`, which has none. Consequence: engine dependencies must support `no_std`; engine tests may use `std`.
@@ -12,3 +12,17 @@ SPEC.md demands no IO, no clock, no threads and the same result for the same inp
 - **Names are compared exactly.** `a` and `A`, or two Unicode forms of `é`, are different names, as on Linux. Platforms that cannot store both have to handle that in their adapter, where it can be shown to the user.
 - **Names are Unicode.** Linux allows names that are not valid UTF-8, the other platforms cannot show them. The adapter has to report such files as not synced, never rename them.
 - **`proptest` (engine tests only)** generates the operations and shrinks a failure to a short list. It saves failing seeds to `crates/engine/tests/tree.regressions`; commit that file with the fix.
+
+## Planner, so far for one direction
+- **The simulator needs an engine to run**, so `plan(synced, local)` came with it. It covers one device, where only local changes exist. The remote tree and the second direction belong to the next task.
+- **The plan is made anew after every operation** from the trees alone. Nothing else has to survive a restart, and a user who changes files in the meantime cannot make a stored plan stale.
+- **Swapped names take a detour.** If names block each other in a circle, one file moves to the root as `.cloud-<id>` and then to its place. Until the last step, others can see that name. The alternative, applying several operations as one, needs atomic batches in the server, which do not exist yet.
+- **An id keeps its kind.** If one changes between file and folder anyway, the planner deletes and creates it. The adapter should give a new id instead, because file systems reuse inode numbers.
+
+## Simulator
+- **The disk does not use the engine's tree.** It is a map from path to bytes, and the server is compared with it by path, so a mistake in the tree cannot hide itself. The server does share the tree with the engine; `tests/tree.rs` checks that one against its own model.
+- **Bytes count as written once they were on the disk while everything was synced.** What the user replaces or deletes before that was never sent, so no engine could keep it.
+- **Checks after every pause, not only at the end:** same paths and bytes on disk and server, every byte still in the tree or the history, no operation refused, no endless plan, and no deletion of a file the user still has. The last one is what makes a move done as delete plus upload fail.
+- **Every history runs in its own thread**, so a panic or a hang is reported with its seed too.
+- **`--seed N` runs one history, `--seconds N` continues with N+1, N+2 and so on.** Wrong arguments fail, so that a typo in a gate cannot turn into a run that checks nothing.
+- **`oorandom`** is a small generator with one fixed algorithm. `rand` documents that `StdRng` and `SmallRng` may change with any release, which would make old seeds worthless. **`blake3`** is the hash from SPEC.md; its `pure` feature avoids a C compiler.

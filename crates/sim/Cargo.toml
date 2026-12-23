@@ -6,3 +6,8 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
+engine = { path = "../engine" }
+oorandom = "11.1.5"

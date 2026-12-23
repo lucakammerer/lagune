@@ -3,6 +3,8 @@
 
 extern crate alloc;
 
+mod plan;
 mod tree;
 
-pub use tree::{Content, Error, FileId, Kind, Node, Tree};
+pub use plan::plan;
+pub use tree::{Content, Error, FileId, Kind, Node, Op, Tree};

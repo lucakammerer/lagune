@@ -27,6 +27,31 @@ pub struct Node {
     pub kind: Kind,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Op {
+    Create {
+        id: FileId,
+        parent: FileId,
+        name: String,
+        kind: Kind,
+    },
+    Edit {
+        id: FileId,
+        content: Content,
+    },
+    /// Moves, renames or both. A folder takes everything below it along.
+    Move {
+        id: FileId,
+        parent: FileId,
+        name: String,
+    },
+    /// Deletes a file or an empty folder. A folder's content has to be deleted first, so that
+    /// nothing disappears without being named.
+    Delete {
+        id: FileId,
+    },
+}
+
 /// Why an operation was refused. The tree is then unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -58,13 +83,30 @@ impl Tree {
         self.nodes.iter().map(|(&id, node)| (id, node))
     }
 
-    pub fn create(
-        &mut self,
-        id: FileId,
-        parent: FileId,
-        name: &str,
-        kind: Kind,
-    ) -> Result<(), Error> {
+    pub fn get(&self, id: FileId) -> Option<&Node> {
+        self.nodes.get(&id)
+    }
+
+    /// What is called `name` in `parent`.
+    pub(crate) fn at(&self, parent: FileId, name: &str) -> Option<FileId> {
+        self.places.get(&(parent, String::from(name))).copied()
+    }
+
+    pub fn apply(&mut self, op: &Op) -> Result<(), Error> {
+        match op {
+            Op::Create {
+                id,
+                parent,
+                name,
+                kind,
+            } => self.create(*id, *parent, name, *kind),
+            Op::Edit { id, content } => self.edit(*id, *content),
+            Op::Move { id, parent, name } => self.move_to(*id, *parent, name),
+            Op::Delete { id } => self.delete(*id),
+        }
+    }
+
+    fn create(&mut self, id: FileId, parent: FileId, name: &str, kind: Kind) -> Result<(), Error> {
         if id == FileId::ROOT || self.nodes.contains_key(&id) {
             return Err(Error::IdTaken);
         }
@@ -75,7 +117,7 @@ impl Tree {
         Ok(())
     }
 
-    pub fn edit(&mut self, id: FileId, content: Content) -> Result<(), Error> {
+    fn edit(&mut self, id: FileId, content: Content) -> Result<(), Error> {
         match &mut self.nodes.get_mut(&id).ok_or(Error::NotFound)?.kind {
             Kind::File(old) => *old = content,
             Kind::Folder => return Err(Error::NotAFile),
@@ -83,8 +125,7 @@ impl Tree {
         Ok(())
     }
 
-    /// Moves, renames or both. A folder takes everything below it along.
-    pub fn move_to(&mut self, id: FileId, parent: FileId, name: &str) -> Result<(), Error> {
+    fn move_to(&mut self, id: FileId, parent: FileId, name: &str) -> Result<(), Error> {
         if !self.nodes.contains_key(&id) {
             return Err(Error::NotFound);
         }
@@ -104,9 +145,7 @@ impl Tree {
         Ok(())
     }
 
-    /// Deletes a file or an empty folder. A folder's content has to be deleted first, so that
-    /// nothing disappears without being named.
-    pub fn delete(&mut self, id: FileId) -> Result<(), Error> {
+    fn delete(&mut self, id: FileId) -> Result<(), Error> {
         if !self.nodes.contains_key(&id) {
             return Err(Error::NotFound);
         }

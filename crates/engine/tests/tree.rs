@@ -3,41 +3,37 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::{Content, FileId, Kind, Node, Tree};
+use engine::{Content, FileId, Kind, Node, Op, Tree, plan};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
-
-#[derive(Clone, Debug)]
-enum Op {
-    Create(FileId, FileId, &'static str, Kind),
-    Edit(FileId, Content),
-    Move(FileId, FileId, &'static str),
-    Delete(FileId),
-}
 
 type Model = BTreeMap<FileId, Node>;
 
 /// The state after `op`, valid or not. `None` if the operation has no meaning at all.
 fn apply_blindly(model: &Model, op: &Op) -> Option<Model> {
     let mut next = model.clone();
-    match *op {
-        Op::Create(id, parent, name, kind) => {
-            let name = name.into();
+    match op.clone() {
+        Op::Create {
+            id,
+            parent,
+            name,
+            kind,
+        } => {
             let node = Node { parent, name, kind };
             if id == FileId::ROOT || next.insert(id, node).is_some() {
                 return None;
             }
         }
-        Op::Edit(id, content) => match &mut next.get_mut(&id)?.kind {
+        Op::Edit { id, content } => match &mut next.get_mut(&id)?.kind {
             Kind::File(old) => *old = content,
             Kind::Folder => return None,
         },
-        Op::Move(id, parent, name) => {
+        Op::Move { id, parent, name } => {
             let node = next.get_mut(&id)?;
             node.parent = parent;
-            node.name = name.into();
+            node.name = name;
         }
-        Op::Delete(id) => {
+        Op::Delete { id } => {
             next.remove(&id)?;
         }
     }
@@ -73,10 +69,10 @@ fn id() -> impl Strategy<Value = FileId> {
 }
 
 /// Mostly legal names. The last two legal ones look the same but differ in Unicode form.
-fn name() -> impl Strategy<Value = &'static str> {
+fn name() -> impl Strategy<Value = String> {
     let legal = prop::sample::select(vec!["a", "A", "b", "...", "\u{e9}", "e\u{301}"]);
     let illegal = prop::sample::select(vec!["", ".", "..", "a/b", "a\0"]);
-    prop_oneof![12 => legal, 1 => illegal]
+    prop_oneof![12 => legal, 1 => illegal].prop_map(String::from)
 }
 
 fn content() -> impl Strategy<Value = Content> {
@@ -86,10 +82,10 @@ fn content() -> impl Strategy<Value = Content> {
 fn op() -> impl Strategy<Value = Op> {
     let kind = prop_oneof![2 => Just(Kind::Folder), 1 => content().prop_map(Kind::File)];
     prop_oneof![
-        3 => (id(), id(), name(), kind).prop_map(|(i, p, n, k)| Op::Create(i, p, n, k)),
-        1 => (id(), content()).prop_map(|(i, c)| Op::Edit(i, c)),
-        3 => (id(), id(), name()).prop_map(|(i, p, n)| Op::Move(i, p, n)),
-        1 => id().prop_map(Op::Delete),
+        3 => (id(), id(), name(), kind).prop_map(|(id, parent, name, kind)| Op::Create { id, parent, name, kind }),
+        1 => (id(), content()).prop_map(|(id, content)| Op::Edit { id, content }),
+        3 => (id(), id(), name()).prop_map(|(id, parent, name)| Op::Move { id, parent, name }),
+        1 => id().prop_map(|id| Op::Delete { id }),
     ]
 }
 
@@ -107,17 +103,31 @@ proptest! {
         let mut tree = Tree::default();
         let mut model = Model::new();
         for op in ops {
-            let result = match op {
-                Op::Create(id, parent, name, kind) => tree.create(id, parent, name, kind),
-                Op::Edit(id, content) => tree.edit(id, content),
-                Op::Move(id, parent, name) => tree.move_to(id, parent, name),
-                Op::Delete(id) => tree.delete(id),
-            };
+            let result = tree.apply(&op);
             let next = apply_blindly(&model, &op).filter(is_tree);
             prop_assert_eq!(result.is_ok(), next.is_some(), "{:?} gave {:?}", op, result);
             model = next.unwrap_or(model);
             let nodes: Model = tree.iter().map(|(id, node)| (id, node.clone())).collect();
             prop_assert_eq!(&nodes, &model, "after {:?}", op);
         }
+    }
+    /// Any two trees, so also swapped names, swapped folders and an id that changes its kind.
+    #[test]
+    fn plan_turns_one_tree_into_the_other(
+        before in prop::collection::vec(op(), 1..80),
+        after in prop::collection::vec(op(), 1..80),
+    ) {
+        let build = |ops: &[Op]| {
+            let mut tree = Tree::default();
+            for op in ops {
+                let _ = tree.apply(op);
+            }
+            tree
+        };
+        let (mut tree, target) = (build(&before), build(&after));
+        for op in plan(&tree, &target) {
+            prop_assert_eq!(tree.apply(&op), Ok(()), "{:?}", op);
+        }
+        prop_assert_eq!(tree, target);
     }
 }

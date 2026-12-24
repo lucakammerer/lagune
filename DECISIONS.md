@@ -15,7 +15,8 @@ SPEC.md demands no IO, no clock, no threads and the same result for the same inp
 
 ## Planner, so far for one direction
 - **The simulator needs an engine to run**, so `plan(synced, local)` came with it. It covers one device, where only local changes exist. The remote tree and the second direction belong to the next task.
-- **The plan is made anew after every operation** from the trees alone. Nothing else has to survive a restart, and a user who changes files in the meantime cannot make a stored plan stale.
+- **A plan is used until the local tree changes**, then made anew from the trees alone. It is never stored, so nothing else has to survive a restart. Making it anew after every operation was simpler, but the time for a first sync grew with the square of the number of files.
+- **Whatever blocks an operation is done first.** Trying everything blocked again and again also took quadratic time. Only operations on folders nested thousands of levels deep still cost more, because every move checks all folders above.
 - **Swapped names take a detour.** If names block each other in a circle, one file moves to the root as `.cloud-<id>` and then to its place. Until the last step, others can see that name. The alternative, applying several operations as one, needs atomic batches in the server, which do not exist yet.
 - **An id keeps its kind.** If one changes between file and folder anyway, the planner deletes and creates it. The adapter should give a new id instead, because file systems reuse inode numbers.
 
@@ -23,6 +24,9 @@ SPEC.md demands no IO, no clock, no threads and the same result for the same inp
 - **The disk does not use the engine's tree.** It is a map from path to bytes, and the server is compared with it by path, so a mistake in the tree cannot hide itself. The server does share the tree with the engine; `tests/tree.rs` checks that one against its own model.
 - **Bytes count as written once the server accepted them**, whether or not there was a pause before they were replaced. What the user replaces or deletes before that was never sent, so no engine could keep it.
 - **Checks after every pause, not only at the end:** same paths and bytes on disk and server, every byte still in the tree or the history, no operation refused, no endless plan, and no deletion of a file the user still has. The last one is what makes a move done as delete plus upload fail.
+- **The device reads a file where the last scan saw it**, as a real one would, instead of searching the disk for it. If the file moved since, the bytes there are missing or wrong and it scans again.
+- **"No end" means more than three operations per file**, on the disk and the server together: an edit, a detour and the move. The fixed limit of 1,000 was looser for the small histories and too low for a first sync of 100,000 files.
+- **The speed tests use the limits for the release build in debug builds too.** Quadratic time misses them by far in both, so the gate needs no second build.
 - **Every history runs in its own thread**, so a panic or a hang is reported with its seed too.
 - **`--seed N` runs one history, `--seconds N` continues with N+1, N+2 and so on.** Wrong arguments fail, so that a typo in a gate cannot turn into a run that checks nothing.
 - **`oorandom`** is a small generator with one fixed algorithm. `rand` documents that `StdRng` and `SmallRng` may change with any release, which would make old seeds worthless. **`blake3`** is the hash from SPEC.md; its `pure` feature avoids a C compiler.

@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::{Content, FileId, Kind, Node, Op, Tree, plan};
+use engine::{Content, FileId, Kind, Node, Op, Synced, Tree, merge, plan};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 
@@ -64,6 +64,55 @@ fn reaches_root(model: &Model, node: &Node) -> bool {
     false
 }
 
+fn nodes(tree: &Tree) -> Model {
+    tree.iter().map(|(id, node)| (id, node.clone())).collect()
+}
+
+/// The legal ones of `ops`, applied to `tree`.
+fn changed(tree: &Tree, ops: &[Op]) -> Tree {
+    let mut tree = tree.clone();
+    for op in ops {
+        let _ = tree.apply(op);
+    }
+    tree
+}
+
+/// The value that one of both sides changed, or both to the same. `None` for a conflict.
+fn changed_value<T: PartialEq>(old: T, one: T, other: T) -> Option<T> {
+    match (one == old, other == old) {
+        (true, _) => Some(other),
+        (_, true) => Some(one),
+        _ => (one == other).then_some(one),
+    }
+}
+
+/// Every change of both sides, or `None` if they contradict each other. Existence, place and
+/// content are looked up one by one, and whether the outcome is a tree is asked at the end.
+fn merge_blindly(old: &Model, one: &Model, other: &Model) -> Option<Model> {
+    let mut merged = Model::new();
+    for id in (0..7).map(FileId) {
+        let [old, one, other] = [old, one, other].map(|model| model.get(&id));
+        let exists = changed_value(old.is_some(), one.is_some(), other.is_some())?;
+        let node = match (old, one, other) {
+            (Some(old), Some(one), Some(other)) => {
+                let [a, b, c] = [old, one, other].map(|node| (node.parent, node.name.clone()));
+                let (parent, name) = changed_value(a, b, c)?;
+                let kind = changed_value(old.kind, one.kind, other.kind)?;
+                Node { parent, name, kind }
+            }
+            (None, Some(one), Some(other)) if one != other => return None,
+            (_, Some(node), _) | (_, _, Some(node)) if exists => node.clone(),
+            // Deleted by one side. The other one must not have changed it.
+            (Some(old), Some(node), None) | (Some(old), None, Some(node)) if old != node => {
+                return None;
+            }
+            _ => continue,
+        };
+        merged.insert(id, node);
+    }
+    is_tree(&merged).then_some(merged)
+}
+
 fn id() -> impl Strategy<Value = FileId> {
     prop_oneof![1 => Just(FileId::ROOT), 6 => (1..7u128).prop_map(FileId)]
 }
@@ -107,8 +156,7 @@ proptest! {
             let next = apply_blindly(&model, &op).filter(is_tree);
             prop_assert_eq!(result.is_ok(), next.is_some(), "{:?} gave {:?}", op, result);
             model = next.unwrap_or(model);
-            let nodes: Model = tree.iter().map(|(id, node)| (id, node.clone())).collect();
-            prop_assert_eq!(&nodes, &model, "after {:?}", op);
+            prop_assert_eq!(&nodes(&tree), &model, "after {:?}", op);
         }
     }
     /// Any two trees, so also swapped names, swapped folders and an id that changes its kind.
@@ -117,17 +165,71 @@ proptest! {
         before in prop::collection::vec(op(), 1..80),
         after in prop::collection::vec(op(), 1..80),
     ) {
-        let build = |ops: &[Op]| {
-            let mut tree = Tree::default();
-            for op in ops {
-                let _ = tree.apply(op);
-            }
-            tree
-        };
-        let (mut tree, target) = (build(&before), build(&after));
+        let empty = Tree::default();
+        let (mut tree, target) = (changed(&empty, &before), changed(&empty, &after));
         for op in plan(&tree, &target) {
             prop_assert_eq!(tree.apply(&op), Ok(()), "{:?}", op);
         }
         prop_assert_eq!(tree, target);
+    }
+
+    /// Both sides change the same tree and exchange their changes in any order. Wherever that
+    /// stops, planning anew leads to the same outcome, so nothing that was only half done looks
+    /// like a change by the user.
+    #[test]
+    fn merge_keeps_every_change_of_both_sides(
+        before in prop::collection::vec(op(), 20..60),
+        remote_ops in prop::collection::vec(op(), 0..25),
+        local_ops in prop::collection::vec(op(), 0..25),
+        turns in prop::collection::vec(any::<bool>(), 0..40),
+        later in prop::collection::vec(op(), 0..25),
+    ) {
+        let old = changed(&Tree::default(), &before);
+        let mut synced = Synced::default();
+        plan(&Tree::default(), &old).iter().for_each(|op| synced.apply(op));
+        let (mut remote, mut local) = (changed(&old, &remote_ops), changed(&old, &local_ops));
+
+        let expected = merge_blindly(&nodes(&old), &nodes(&remote), &nodes(&local));
+        let merged = merge(&mut synced, &remote, &local);
+        prop_assert_eq!(merged.as_ref().map(nodes), expected);
+        let Some(merged) = merged else { return Ok(()) };
+
+        let mut downloads = plan(&local, &merged).into_iter();
+        let mut uploads = plan(&remote, &merged).into_iter();
+        // Long enough for both to finish. No plan needs more than three operations per node.
+        let rest = [true, false].into_iter().cycle().take(100);
+        for is_download in turns.into_iter().chain(rest) {
+            let (side, op) = if is_download {
+                (&mut local, downloads.next())
+            } else {
+                (&mut remote, uploads.next())
+            };
+            if let Some(op) = op {
+                prop_assert_eq!(side.apply(&op), Ok(()), "{:?}", op);
+                synced.apply(&op);
+            }
+            let again = merge(&mut synced.clone(), &remote, &local);
+            prop_assert_eq!(again.as_ref(), Some(&merged));
+        }
+        prop_assert_eq!((&remote, &local), (&merged, &merged));
+        // What was taken over is settled: changing it again is no conflict.
+        let local = changed(&local, &later);
+        prop_assert_eq!(merge(&mut synced, &remote, &local), Some(local));
+    }
+
+    /// What both sides did alike is settled, so a later change of one side is no conflict.
+    #[test]
+    fn merge_remembers_what_both_sides_agree_on(
+        before in prop::collection::vec(op(), 20..60),
+        both in prop::collection::vec(op(), 0..25),
+        later in prop::collection::vec(op(), 0..25),
+    ) {
+        let old = changed(&Tree::default(), &before);
+        let mut synced = Synced::default();
+        plan(&Tree::default(), &old).iter().for_each(|op| synced.apply(op));
+        let remote = changed(&old, &both);
+        prop_assert_eq!(merge(&mut synced, &remote, &remote), Some(remote.clone()));
+        let local = changed(&remote, &later);
+        prop_assert_eq!(merge(&mut synced, &remote, &local), Some(local));
     }
 }

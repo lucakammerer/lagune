@@ -33,16 +33,17 @@ The first one to sync wins, because others may have that version already. The ve
 | deletes a folder | moves it, or a folder in it, elsewhere | What was moved stays, with everything in it |
 
 - **Room is made on the local disk first.** Before anything is synced, `merge` returns the copies and new names that are needed, and gives a tree only when they are done. They count as changes by the user, so a restart in between finds nothing special. When the new name was part of the merged tree instead, a sync that stopped halfway forgot why the file had it.
-- **The id of a copy comes from the file's id and the content.** So a copy is found again instead of made twice, and two devices with the same version make the same copy. If the user changed the copy meanwhile, the next free id is used.
+- **The id of a copy comes from the file's id and the content.** So a copy is found again instead of made twice, and two devices with the same version make the same copy. If the user changed the copy meanwhile, the next free id is used. If the changed copy is then deleted, the one after it is still found, because every id shortly after the first is looked at.
 - **A download replaces a file only if its old content is on the server or in another file on the disk.** The user may delete the fresh copy while the original still looks untouched. The simulator found this.
 - **A deletion that loses is forgotten**, so the file counts as new on the side that deleted it. Otherwise the content of a moved folder would look deleted again as soon as the folder is back.
+- **A move that is undone is forgotten too.** Its local place counts as the old one from then on. Otherwise, when two moves were undone and only one was back when the sync stopped, the other one counted again and the outcome was another one.
 - **Two new folders with the same name are not combined**, and neither are two new files with the same content. Both stay, one with a new name. Nothing is lost, but devices that start with the same files get everything twice.
 - **Conflict names can be longer than a file system allows.** The adapter has to report such a file as not synced.
 
 ## Planner
 - **A plan is used until one of the trees changes**, then made anew from the trees alone. It is never stored, so nothing else has to survive a restart. Making it anew after every operation was simpler, but the time for a first sync grew with the square of the number of files.
 - **Whatever blocks an operation is done first.** Trying everything blocked again and again also took quadratic time. Only operations on folders nested thousands of levels deep still cost more, because every move checks all folders above.
-- **Swapped names take a detour.** If names block each other in a circle, one file moves to the root as `.cloud-<id>` and then to its place. Until the last step, others can see that name. The alternative, applying several operations as one, needs atomic batches in the server, which do not exist yet.
+- **Swapped names take a detour.** If names block each other in a circle, one file moves to the root as `.cloud-<id>` and then to its place. Until the last step, others can see that name, and if one of them changes the file while it is deleted here, it keeps that name (see the plan). The alternative, applying several operations as one, needs atomic batches in the server, which do not exist yet.
 - **An id keeps its kind.** If one changes between file and folder anyway, the planner deletes and creates it, and what is still in a folder that became a file moves to the root. The adapter should give a new id instead, because file systems reuse inode numbers.
 
 ## Simulator

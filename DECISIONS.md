@@ -32,7 +32,7 @@ The first one to sync wins, because others may have that version already. The ve
 | deletes a folder | creates or edits something in it | The folder comes back with only that in it |
 | deletes a folder | moves it, or a folder in it, elsewhere | What was moved stays, with everything in it |
 
-- **Room is made on the local disk first.** Before anything is synced, `merge` returns the copies and new names that are needed, and gives a tree only when they are done. They count as changes by the user, so a restart in between finds nothing special. When the new name was part of the merged tree instead, a sync that stopped halfway forgot why the file had it.
+- **Room is made on the local disk first.** Before anything is synced, `merge` returns the copies and new names that are needed, and gives a tree only when they are done, except for copies that do not fit on the disk, see below. They count as changes by the user, so a restart in between finds nothing special. When the new name was part of the merged tree instead, a sync that stopped halfway forgot why the file had it.
 - **The id of a copy comes from the file's id and the content.** So a copy is found again instead of made twice, and two devices with the same version make the same copy. If the user changed the copy meanwhile, the next free id is used. If the changed copy is then deleted, the one after it is still found, because every id shortly after the first is looked at.
 - **A download replaces a file only if its old content is on the server or in another file on the disk.** The user may delete the fresh copy while the original still looks untouched. The simulator found this.
 - **A deletion that loses is forgotten**, so the file counts as new on the side that deleted it. Otherwise the content of a moved folder would look deleted again as soon as the folder is back.
@@ -59,7 +59,7 @@ The simulated device and server do this already. The real ones have to do the sa
 - **After a restart, scan and merge before anything else.** Without the scan everything looks deleted. Without the merge, an edit by the user would look like a conflict with the download that was not recorded.
 - **If the user changes just that file while the device is down, it counts as a conflict.** The device cannot know that the user had seen the new version. Both versions are kept, a deleted file comes back.
 - **A full disk leaves out only what needs space**, and what relies on it. Moves, deletions and uploads go on, because a deletion further back in the plan may be what makes room. What was left out is in the next plan again.
-- **Not solved: a conflict on a full disk holds up the whole device**, because `merge` gives no tree before there is a copy. Nothing is lost, and it goes on as soon as there is space. The plan has a task for it.
+- **A conflict copy that does not fit holds up only its own file.** The device tells `merge` which files these are and gets a tree without the copies. Until there is a copy, it may move such a file but not replace or delete it, even if there is space again a moment later or another file has the same bytes. A list, not a switch: `merge` never passes over a conflict that the device does not know about. With every new plan the copy is tried again.
 
 ## Simulator
 - **The disk does not use the engine's tree.** It is a map from path to bytes, and the server is compared with it by path, so a mistake in the tree cannot hide itself. The server does share the tree with the engine, and disks share its ids; `tests/tree.rs` checks that one against its own model.

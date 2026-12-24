@@ -3,6 +3,8 @@ use std::collections::BTreeMap;
 use engine::FileId;
 use oorandom::Rand64;
 
+use crate::DETOUR;
+
 /// Few names, so that they collide often. The last two look the same but differ in Unicode form.
 const NAMES: [&str; 6] = ["a", "A", "b", "c", "\u{e9}", "e\u{301}"];
 
@@ -156,7 +158,15 @@ impl Disk {
         }
     }
 
-    fn swap(&mut self, one: &str, other: &str) {
+    /// Not with something on a detour, because no user gives another file that name.
+    pub fn swap(&mut self, one: &str, other: &str) {
+        let is_on_detour = |path: &str| {
+            let name = path.rsplit('/').next();
+            name.is_some_and(|name| name.starts_with(DETOUR))
+        };
+        if [one, other].into_iter().any(is_on_detour) {
+            return;
+        }
         if !is_within(one, other) && !is_within(other, one) {
             self.relocate(one, "swap");
             self.relocate(other, one);

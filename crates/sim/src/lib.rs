@@ -45,6 +45,8 @@ impl Default for Engine {
 const HANG: Duration = Duration::from_secs(10);
 /// The most that one file can need: an edit, a detour and the move to its place.
 const OPERATIONS_PER_FILE: usize = 3;
+/// What the name starts with that the engine gives a file for a moment to make room.
+const DETOUR: &str = ".cloud-";
 
 /// Runs the history of `seed` and describes the first violation. The history has its own thread,
 /// so that a panic or an endless loop in the engine is reported with its seed as well.
@@ -158,6 +160,11 @@ impl World {
             if rounds > 2 {
                 return Err(format!("no end, {operations} operations in round {rounds}"));
             }
+        }
+        // Before anything else, because after a conflict all devices can agree on such a name.
+        let mut entries = self.disks.iter().flat_map(Disk::iter);
+        if let Some((path, _)) = entries.find(|(path, _)| path.contains(DETOUR)) {
+            return Err(format!("{path:?} has the name of a detour"));
         }
         let first = self.disks[0].items();
         let on_disk: BTreeSet<_> = first.values().flat_map(|item| &item.bytes).collect();
@@ -476,6 +483,112 @@ mod tests {
             assert!(world.disks[1].iter().eq(before.iter()));
             world.catch_up(1).unwrap();
             assert!(world.disks[1].has(b"first") && world.disks[1].has(b"second"));
+        }
+    }
+
+    /// All devices agree on it and no byte is lost, so no other check notices.
+    #[test]
+    fn catches_the_name_of_a_detour() {
+        let mut world = World::new(Engine::default(), 2, Rand64::new(0));
+        change(&mut world, |disk, rng| {
+            disk.create("a".into(), None, rng);
+            disk.create(format!("a/{DETOUR}1"), None, rng);
+        });
+        let result = world.settle();
+        assert!(result.is_err_and(|violation| violation.contains("detour")));
+    }
+
+    /// The first user swaps the names of two files. The first one has to make room for the other.
+    fn world_with_swapped_files(seed: u32) -> World {
+        let mut world = World::new(Engine::default(), 2, Rand64::new(seed.into()));
+        change(&mut world, |disk, rng| {
+            for (id, path) in [(1, "a"), (2, "b")] {
+                let (id, bytes) = (FileId(id), Some(path.into()));
+                disk.put(path.into(), Entry { id, bytes });
+            }
+            disk.create("d".into(), None, rng);
+        });
+        world.settle().unwrap();
+        change(&mut world, |disk, _| disk.swap("a", "b"));
+        world
+    }
+
+    /// Otherwise others could meet a file there, for as long as this device is offline.
+    #[test]
+    fn the_server_never_shows_a_detour() {
+        let mut world = world_with_swapped_files(0);
+        world.devices[0].scan(&world.disks[0]).unwrap();
+        while world.sync_one(0).unwrap() {
+            let paths = world.server.paths();
+            assert!(paths.keys().eq(["a", "b", "d"]), "{paths:?}");
+        }
+    }
+
+    /// The disk has to show it, because it cannot swap names at once. If both users change something
+    /// at that moment, the file must not end up with the temporary name or lose a change.
+    #[test]
+    fn a_file_on_a_detour_does_not_lose_its_name() {
+        /// The second one gets the path of the file on the detour.
+        type Change = fn(&mut Disk, &str);
+        let delete: Change = |disk, _| drop(disk.remove("b"));
+        let edit: Change = |disk, path| {
+            let (id, bytes) = (FileId(1), Some(b"edited".into()));
+            disk.put(path.into(), Entry { id, bytes });
+        };
+        let delete_and_rename_other: Change = |disk, _| {
+            disk.remove("b");
+            disk.relocate("a", "c");
+        };
+        let swap_back: Change = |disk, _| disk.swap("a", "b");
+        let move_into_folder: Change = |disk, path| disk.relocate(path, &format!("d/{path}"));
+        fn edit_both(disk: &mut Disk, path: &str, user: &str) {
+            for (id, path) in [(1, path), (2, "a")] {
+                let bytes = Some(format!("{id} from {user}").into());
+                let id = FileId(id);
+                disk.put(path.into(), Entry { id, bytes });
+            }
+        }
+        // After one step the file is on the detour, after two the other one has its old name.
+        let cases: [(usize, Change, Change, &[&str]); 5] = [
+            (1, delete, edit, &["a", "a (conflict)", "d"]),
+            (1, delete_and_rename_other, edit, &["a", "c", "d"]),
+            (
+                2,
+                delete_and_rename_other,
+                edit,
+                &["a (conflict)", "c", "d"],
+            ),
+            (1, swap_back, move_into_folder, &["b", "d", "d/a"]),
+            // Both had the name `a` when they were edited.
+            (
+                2,
+                |disk, _| edit_both(disk, "b", "first"),
+                |disk, path| edit_both(disk, path, "second"),
+                &["a", "a (conflict 2)", "a (conflict)", "b", "d"],
+            ),
+        ];
+        // Whether the device uploads or downloads first depends on the seed.
+        for ((steps, first, second, outcome), seed) in cases
+            .into_iter()
+            .flat_map(|case| (0..8).map(move |seed| (case, seed)))
+        {
+            let mut world = world_with_swapped_files(seed);
+            world.catch_up(0).unwrap();
+            world.devices[1].pull(&world.server).unwrap();
+            for _ in 0..steps {
+                world.sync_one(1).unwrap();
+            }
+            let detour = format!("{DETOUR}{:032x}", 1);
+            assert!(world.disks[1].get(&detour).is_some());
+            for (device, change) in [first, second].into_iter().enumerate() {
+                let old = world.disks[device].items();
+                change(&mut world.disks[device], &detour);
+                world.users.record(&old, &world.disks[device].items());
+            }
+            world.users.contradicted = true;
+            assert_eq!(world.settle(), Ok(()));
+            let paths: Vec<_> = world.disks[0].iter().map(|(path, _)| path).collect();
+            assert_eq!(paths, outcome);
         }
     }
 

@@ -17,21 +17,24 @@ impl Server {
         &self.journal[seen..]
     }
 
-    /// `bytes` belong to an operation that has content. False, without any effect, if the device
-    /// has not seen the whole journal: it may be about to undo what it does not know.
-    pub fn apply(&mut self, op: &Op, bytes: Option<&[u8]>, seen: usize) -> Result<bool, String> {
+    /// Applies all operations of `batch` at once, each with the bytes that belong to its content.
+    /// False, without any effect, if the device has not seen the whole journal: it may be about to
+    /// undo what it does not know.
+    pub fn apply(&mut self, batch: &[(Op, Option<&[u8]>)], seen: usize) -> Result<bool, String> {
         if seen != self.journal.len() {
             return Ok(false);
         }
-        if content(op) != bytes.map(hash) {
-            return Err(format!("server refused {op:?}: wrong bytes"));
-        }
-        self.tree
-            .apply(op)
-            .map_err(|error| format!("server refused {op:?}: {error:?}"))?;
-        self.journal.push(op.clone());
-        if let (Some(Content(hash)), Some(bytes)) = (content(op), bytes) {
-            self.chunks.insert(hash, bytes.to_vec());
+        for (op, bytes) in batch {
+            if content(op) != bytes.map(hash) {
+                return Err(format!("server refused {op:?}: wrong bytes"));
+            }
+            self.tree
+                .apply(op)
+                .map_err(|error| format!("server refused {op:?}: {error:?}"))?;
+            self.journal.push(op.clone());
+            if let (Some(Content(hash)), Some(bytes)) = (content(op), bytes) {
+                self.chunks.insert(hash, bytes.to_vec());
+            }
         }
         Ok(true)
     }

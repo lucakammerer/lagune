@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::{Content, FileId, Kind, Node, Op, Synced, Tree, merge, plan};
+use engine::{Content, FileId, Kind, Node, Op, Synced, Tree, batch_len, merge, plan};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 
@@ -121,6 +121,9 @@ fn merge_after_asides(synced: &mut Synced, remote: &Tree, local: &mut Tree) -> T
             Ok(merged) => return merged,
             Err(asides) => asides,
         };
+        // If it stops here, nothing has changed.
+        let again = merge(&mut synced.clone(), remote, local);
+        assert_eq!(again.as_ref(), Err(&asides));
         for aside in &asides {
             assert_eq!(local.apply(&aside.op), Ok(()), "{aside:?}");
             let kind = |id| local.get(id).map(|node| node.kind);
@@ -130,6 +133,52 @@ fn merge_after_asides(synced: &mut Synced, remote: &Tree, local: &mut Tree) -> T
         }
     }
     panic!("no end");
+}
+
+/// An id that changes its kind is replaced in two steps, and in between it is missing.
+fn ids_keep_their_kind(models: [&Model; 3]) -> bool {
+    (1..7).map(FileId).all(|id| {
+        let nodes = models.into_iter().filter_map(|model| model.get(&id));
+        let mut is_folder = nodes.map(|node| node.kind == Kind::Folder);
+        let first = is_folder.next();
+        is_folder.all(|other| Some(other) == first)
+    })
+}
+
+/// Both sides become `merged`, each at its own pace. If `is_checked`, merging anew after every step
+/// has to lead there too.
+fn exchange(
+    synced: &mut Synced,
+    remote: &mut Tree,
+    local: &mut Tree,
+    merged: &Tree,
+    turns: &[bool],
+    is_checked: bool,
+) {
+    let mut downloads = plan(local, merged).into_iter();
+    let mut uploads = plan(remote, merged);
+    // Long enough for both to finish. No plan needs more than three operations per node.
+    let rest = [true, false].into_iter().cycle().take(100);
+    for is_download in turns.iter().copied().chain(rest) {
+        let (side, ops): (_, Vec<Op>) = if is_download {
+            (&mut *local, downloads.next().into_iter().collect())
+        } else {
+            // The server has the whole detour or nothing of it.
+            let len = batch_len(&uploads);
+            (&mut *remote, uploads.drain(..len).collect())
+        };
+        for op in ops {
+            assert_eq!(side.apply(&op), Ok(()), "{op:?}");
+            synced.apply(&op);
+        }
+        if is_checked {
+            assert_eq!(
+                merge(&mut synced.clone(), remote, local).as_ref(),
+                Ok(merged)
+            );
+        }
+    }
+    assert_eq!((&*remote, &*local), (merged, merged));
 }
 
 /// What must hold after a conflict, where `one` and `other` changed `old`.
@@ -254,37 +303,59 @@ proptest! {
             check_conflict(&old, &other, &one, &nodes(&merged));
         }
 
-        // An id that changes its kind is replaced in two steps, and in between it is missing.
-        let is_folder = |id| {
-            let nodes = [&old, &one, &other].into_iter().filter_map(move |model| model.get(&id));
-            nodes.map(|node| node.kind == Kind::Folder)
-        };
-        let ids_keep_their_kind =
-            (1..7).map(FileId).all(|id| is_folder(id).all(|folder| Some(folder) == is_folder(id).next()));
-
-        let mut downloads = plan(&local, &merged).into_iter();
-        let mut uploads = plan(&remote, &merged).into_iter();
-        // Long enough for both to finish. No plan needs more than three operations per node.
-        let rest = [true, false].into_iter().cycle().take(100);
-        for is_download in turns.into_iter().chain(rest) {
-            let (side, op) = if is_download {
-                (&mut local, downloads.next())
-            } else {
-                (&mut remote, uploads.next())
-            };
-            if let Some(op) = op {
-                prop_assert_eq!(side.apply(&op), Ok(()), "{:?}", op);
-                synced.apply(&op);
-            }
-            let again = merge(&mut synced.clone(), &remote, &local);
-            if ids_keep_their_kind {
-                prop_assert_eq!(again.as_ref(), Ok(&merged));
-            }
-        }
-        prop_assert_eq!((&remote, &local), (&merged, &merged));
+        exchange(&mut synced, &mut remote, &mut local, &merged, &turns, ids_keep_their_kind([&old, &one, &other]));
         // What was taken over is settled: changing it again is no conflict.
         let local = changed(&local, &later);
         prop_assert_eq!(merge(&mut synced, &remote, &local), Ok(local));
+    }
+
+    /// The local side stops while something is on a detour, and both change more. That counts as if
+    /// the file still had its old name, and the temporary one is never seen again.
+    #[test]
+    fn a_detour_leaves_no_trace(
+        before in prop::collection::vec(op(), 20..60),
+        remote_ops in prop::collection::vec(op(), 5..40),
+        stop in any::<prop::sample::Index>(),
+        remote_later in prop::collection::vec(op(), 0..10),
+        local_later in prop::collection::vec(op(), 0..10),
+        turns in prop::collection::vec(any::<bool>(), 0..40),
+    ) {
+        let mut local = changed(&Tree::default(), &before);
+        let mut synced = synced_with(&local);
+        let remote = changed(&local, &remote_ops);
+        let is_detour = |name: &str| name.starts_with(".cloud-");
+        // Everything that moves takes one, so that there are enough of them.
+        let mut downloads = Vec::new();
+        for (id, old) in nodes(&local) {
+            let is_moved = |new: &Node| (new.parent, &new.name) != (old.parent, &old.name);
+            if remote.get(id).is_some_and(is_moved) {
+                let name = format!(".cloud-{:032x}", id.0);
+                downloads.push(Op::Move { id, parent: old.parent, name });
+            }
+        }
+        downloads.extend(plan(&changed(&local, &downloads), &remote));
+        for op in &downloads[..stop.index(downloads.len() + 1)] {
+            prop_assert_eq!(local.apply(op), Ok(()), "{:?}", op);
+            synced.apply(op);
+        }
+
+        let mut remote = changed(&remote, &remote_later);
+        let mut local = changed(&local, &local_later);
+        let old: Model = (1..7).map(FileId).filter_map(|id| Some((id, synced.get(id)?.clone()))).collect();
+        let one = nodes(&remote);
+        let mut other = nodes(&local);
+        for (id, node) in other.iter_mut().filter(|(_, node)| is_detour(&node.name)) {
+            node.name = old[id].name.clone();
+        }
+        let merged = merge_after_asides(&mut synced, &remote, &mut local);
+        if let Some(expected) = merge_blindly(&old, &one, &other) {
+            prop_assert_eq!(nodes(&merged), expected);
+        } else {
+            check_conflict(&old, &one, &other, &nodes(&merged));
+            check_conflict(&old, &other, &one, &nodes(&merged));
+        }
+        prop_assert!(!merged.iter().any(|(_, node)| is_detour(&node.name)), "{:?}", merged);
+        exchange(&mut synced, &mut remote, &mut local, &merged, &turns, ids_keep_their_kind([&old, &one, &other]));
     }
 
     /// What both sides did alike is settled, so a later change of one side is no conflict.

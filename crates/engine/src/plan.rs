@@ -1,4 +1,10 @@
-use alloc::{collections::BTreeMap, format, vec, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::String,
+    vec,
+    vec::Vec,
+};
 use core::iter;
 
 use crate::{FileId, Kind, Op, Tree};
@@ -8,14 +14,17 @@ use crate::{FileId, Kind, Op, Tree};
 ///
 /// Whatever blocks an operation is changed first. Things that wait for each other in a circle
 /// include one that waits for a name, for example if two files swapped theirs. The one that has
-/// the name makes room by moving to the root under a temporary name.
+/// the name makes room with a detour: it gets a temporary name until its place is free. See
+/// [`batch_len`] for how to hide that from others.
 pub fn plan(from: &Tree, target: &Tree) -> Vec<Op> {
     let mut now = from.clone();
     let mut ops = Vec::new();
     let mut ids: Vec<FileId> = from.iter().chain(target.iter()).map(|(id, _)| id).collect();
     ids.sort_unstable();
     ids.dedup();
-    for id in ids {
+    // What is on a detour comes next, so that it is over soon.
+    ids.reverse();
+    while let Some(id) = ids.pop() {
         while next_step(&now, target, id).is_some() {
             // Each one waits for the next. A step may free the one before, so that one is tried
             // again after every step. This way the work grows with the steps only.
@@ -36,8 +45,8 @@ pub fn plan(from: &Tree, target: &Tree) -> Vec<Op> {
                     };
                     let position = start + name_in_circle(&now, target, &waiting[start..]);
                     let op = make_room(&now, target, waiting[position]);
-                    now.apply(&op)
-                        .expect("a free name in the root is always possible");
+                    now.apply(&op).expect("a free name is always possible");
+                    ids.push(waiting[position]);
                     (op, position)
                 };
                 ops.push(op);
@@ -121,18 +130,48 @@ fn next_step(now: &Tree, target: &Tree, id: FileId) -> Option<Op> {
     })
 }
 
-/// Moves `id` out of the way, to a name that nothing has or wants.
+/// Gives `id` a name in its folder that nothing has or wants.
 fn make_room(now: &Tree, target: &Tree, id: FileId) -> Op {
-    let mut name = format!(".cloud-{:032x}", id.0);
+    let parent = now.get(id).expect("it has the name").parent;
+    let mut name = detour_name(id);
     while [now, target]
         .iter()
-        .any(|tree| tree.at(FileId::ROOT, &name).is_some())
+        .any(|tree| tree.at(parent, &name).is_some())
     {
         name.push('~');
     }
-    Op::Move {
-        id,
-        parent: FileId::ROOT,
-        name,
+    Op::Move { id, parent, name }
+}
+
+fn detour_name(id: FileId) -> String {
+    format!(".cloud-{:032x}", id.0)
+}
+
+/// Whether `name` is the temporary one of `id`. No user chose it, so it says nothing about the
+/// name that `id` should have.
+pub(crate) fn is_detour(id: FileId, name: &str) -> bool {
+    name.starts_with(".cloud-") && name.trim_end_matches('~') == detour_name(id)
+}
+
+/// How many of the first `ops` of a plan the server has to apply at once, with all or none of
+/// them in its journal. More than one only for a detour, which ends with the last of them.
+pub fn batch_len<'a>(ops: impl IntoIterator<Item = &'a Op>) -> usize {
+    let mut on_detour = BTreeSet::new();
+    let mut len = 0;
+    for op in ops {
+        len += 1;
+        match op {
+            Op::Move { id, name, .. } if is_detour(*id, name) => {
+                on_detour.insert(*id);
+            }
+            Op::Move { id, .. } | Op::Delete { id } => {
+                on_detour.remove(id);
+            }
+            Op::Create { .. } | Op::Edit { .. } => {}
+        }
+        if on_detour.is_empty() {
+            break;
+        }
     }
+    len
 }

@@ -79,7 +79,7 @@ impl Device {
         self.uploads.clear();
     }
 
-    /// Does the next operation, on either side. False if there is none. Bytes that the server
+    /// Does the next step, on either side. False if there is none. Bytes that the server
     /// accepted go to `kept`, because from then on it must never lose them.
     pub fn sync_one(
         &mut self,
@@ -105,8 +105,8 @@ impl Device {
         let is_download = self.uploads.is_empty() || rng.rand_range(0..2) == 0;
         if is_download && let Some(op) = self.downloads.pop_front() {
             self.download(&op, disk, server, kept)?;
-        } else if let Some(op) = self.uploads.pop_front() {
-            self.upload(&op, disk, server, kept)?;
+        } else if !self.uploads.is_empty() {
+            self.upload(disk, server, kept)?;
         } else {
             return Ok(false);
         }
@@ -135,37 +135,45 @@ impl Device {
         Ok(())
     }
 
+    /// Sends the next operation, or all of a detour at once.
     fn upload(
         &mut self,
-        op: &Op,
         disk: &Disk,
         server: &mut Server,
         kept: &mut BTreeSet<Vec<u8>>,
     ) -> Result<(), String> {
-        let content = server::content(op);
-        let mut bytes = None;
-        if content.is_some() {
-            let entry = disk.get(&path(&self.local, server::id(op)));
-            bytes = entry.and_then(|entry| entry.bytes.as_deref());
-            if bytes.map(server::hash) != content {
-                // Changed, moved or gone since the scan.
-                return self.scan(disk);
+        let len = engine::batch_len(&self.uploads);
+        let ops: Vec<Op> = self.uploads.drain(..len).collect();
+        let mut batch = Vec::new();
+        for op in ops {
+            let content = server::content(&op);
+            let mut bytes = None;
+            if content.is_some() {
+                let entry = disk.get(&path(&self.local, server::id(&op)));
+                bytes = entry.and_then(|entry| entry.bytes.as_deref());
+                if bytes.map(server::hash) != content {
+                    // Changed, moved or gone since the scan.
+                    return self.scan(disk);
+                }
             }
+            if let Op::Delete { id } = op
+                && let Some(node) = self.local.get(id)
+            {
+                return Err(format!("{op:?}, but the user still has {:?}", node.name));
+            }
+            batch.push((op, bytes));
         }
-        if let Op::Delete { id } = op
-            && let Some(node) = self.local.get(*id)
-        {
-            return Err(format!("{op:?}, but the user still has {:?}", node.name));
-        }
-        if !server.apply(op, bytes, self.seen)? {
+        if !server.apply(&batch, self.seen)? {
             return self.pull(server);
         }
-        self.seen += 1;
-        kept.extend(bytes.map(<[u8]>::to_vec));
-        self.remote
-            .apply(op)
-            .map_err(|error| format!("engine refused {op:?}: {error:?}"))?;
-        self.synced.apply(op);
+        self.seen += batch.len();
+        for (op, bytes) in batch {
+            kept.extend(bytes.map(<[u8]>::to_vec));
+            self.remote
+                .apply(&op)
+                .map_err(|error| format!("engine refused {op:?}: {error:?}"))?;
+            self.synced.apply(&op);
+        }
         Ok(())
     }
 

@@ -15,22 +15,42 @@ SPEC.md demands no IO, no clock, no threads and the same result for the same inp
 
 ## Merge
 - **First the outcome, then the way there.** `merge` puts the changes of both sides since the last sync into one tree. `plan` then says how the remote tree becomes that tree, and how the local one does. So there is one planner for both directions, and neither waits for the other.
-- **Existence, place and content are merged one by one.** One user can move a file while another edits it. Folder and name together are one place: moving a file and renaming it elsewhere at the same time is a conflict.
-- **With any conflict nothing is synced at all**, so nothing gets lost. That includes changes that are fine alone but not together, such as two new files with one name. What to do instead is the next task.
+- **Existence, place and content are merged one by one.** One user can move a file while another edits it. Folder and name together are one place: moving a file and renaming it elsewhere at the same time is a conflict, see below.
 - **The last synced state is not a tree, only a list of entries.** Each finished operation is recorded in it at once, otherwise a half-finished sync would look like changes by the user. If two users moved different folders, that list can even contain a circle for a moment, which `Tree` would rightly refuse.
+
+## Conflicts
+The first one to sync wins, because others may have that version already. The version of the second one is kept beside it. The test `conflicts_keep_both_versions` has at least one case for every row.
+
+| One user | The other one | Outcome |
+|---|---|---|
+| edits a file | edits it too | The first version stays, the second becomes `name (conflict).ext` |
+| edits or moves something | deletes it | It stays, with the change |
+| moves something | moves it elsewhere | The first place |
+| moves and edits a file | edits it | Moved, and both versions as for two edits |
+| moves folder `a` into `b` | moves `b` into `a` | The first move, the second one is undone |
+| creates something, or moves it to a name | does so with the same name | The first keeps the name, the second becomes `name (conflict)` |
+| deletes a folder | creates or edits something in it | The folder comes back with only that in it |
+| deletes a folder | moves it, or a folder in it, elsewhere | What was moved stays, with everything in it |
+
+- **Room is made on the local disk first.** Before anything is synced, `merge` returns the copies and new names that are needed, and gives a tree only when they are done. They count as changes by the user, so a restart in between finds nothing special. When the new name was part of the merged tree instead, a sync that stopped halfway forgot why the file had it.
+- **The id of a copy comes from the file's id and the content.** So a copy is found again instead of made twice, and two devices with the same version make the same copy. If the user changed the copy meanwhile, the next free id is used.
+- **A download replaces a file only if its old content is on the server or in another file on the disk.** The user may delete the fresh copy while the original still looks untouched. The simulator found this.
+- **A deletion that loses is forgotten**, so the file counts as new on the side that deleted it. Otherwise the content of a moved folder would look deleted again as soon as the folder is back.
+- **Two new folders with the same name are not combined**, and neither are two new files with the same content. Both stay, one with a new name. Nothing is lost, but devices that start with the same files get everything twice.
+- **Conflict names can be longer than a file system allows.** The adapter has to report such a file as not synced.
 
 ## Planner
 - **A plan is used until one of the trees changes**, then made anew from the trees alone. It is never stored, so nothing else has to survive a restart. Making it anew after every operation was simpler, but the time for a first sync grew with the square of the number of files.
 - **Whatever blocks an operation is done first.** Trying everything blocked again and again also took quadratic time. Only operations on folders nested thousands of levels deep still cost more, because every move checks all folders above.
 - **Swapped names take a detour.** If names block each other in a circle, one file moves to the root as `.cloud-<id>` and then to its place. Until the last step, others can see that name. The alternative, applying several operations as one, needs atomic batches in the server, which do not exist yet.
-- **An id keeps its kind.** If one changes between file and folder anyway, the planner deletes and creates it. The adapter should give a new id instead, because file systems reuse inode numbers.
+- **An id keeps its kind.** If one changes between file and folder anyway, the planner deletes and creates it, and what is still in a folder that became a file moves to the root. The adapter should give a new id instead, because file systems reuse inode numbers.
 
 ## Simulator
 - **The disk does not use the engine's tree.** It is a map from path to bytes, and the server is compared with it by path, so a mistake in the tree cannot hide itself. The server does share the tree with the engine, and disks share its ids; `tests/tree.rs` checks that one against its own model.
 - **Bytes count as written once the server accepted them**, whether or not there was a pause before they were replaced. What the user replaces or deletes before that was never sent, so no engine could keep it.
 - **Checks after every pause, not only at the end:** every disk has what the users want, the server has the same paths and bytes, every byte is still in the tree or the history, no operation refused, no endless plan, and no deletion on one side of a file the other side still has. The last one is what makes a move done as delete plus upload fail.
-- **One to three devices, whose users never contradict each other.** The simulator notes what each change writes and relies on, and drops a change that would clash with one that has not arrived yet. About one in eight is dropped. An engine that reports a conflict is therefore wrong.
-- **The users' changes alone say how everything must end.** Comparing only the devices with each other would let an engine pass that brings deleted files back everywhere.
+- **One to three devices, whose users contradict each other in half of the histories.** The simulator notes what each change writes and relies on. In the other half it drops a change that would clash with one that has not arrived yet, about one in eight. An engine that sees a conflict there is wrong.
+- **The users' changes alone say how everything must end.** Comparing only the devices with each other would let an engine pass that brings deleted files back everywhere. After a conflict there are many good outcomes. Then all devices must have the same one, and every version that no user replaced or deleted must be in a file, not only in the history. From the next pause on, the strict check holds again.
 - **A download checks the disk first.** If the user changed the file or took the place since the last scan, the device scans again. Bytes that a download replaces must have been sent before.
 - **The server refuses an operation from a device that has not seen the whole journal.** This is the simplest rule that never undoes an unknown change. The price: while several devices send at once, each plans anew after every operation of another one. The real server has to accept several operations at once, or refuse only what touches the same files.
 - **The device reads a file where the last scan saw it**, as a real one would, instead of searching the disk for it. If the file moved since, the bytes there are missing or wrong and it scans again.
@@ -39,3 +59,8 @@ SPEC.md demands no IO, no clock, no threads and the same result for the same inp
 - **Every history runs in its own thread**, so a panic or a hang is reported with its seed too.
 - **`--seed N` runs one history, `--seconds N` continues with N+1, N+2 and so on.** Wrong arguments fail, so that a typo in a gate cannot turn into a run that checks nothing.
 - **`oorandom`** is a small generator with one fixed algorithm. `rand` documents that `StdRng` and `SmallRng` may change with any release, which would make old seeds worthless. **`blake3`** is the hash from SPEC.md; its `pure` feature avoids a C compiler.
+
+## Changed tests
+- **`merge_keeps_every_change_of_both_sides`** used to stop at a conflict and now checks its outcome too. The check that planning anew halfway leads to the same outcome now leaves out ids that change their kind. It was wrong for them: between deleting the file and creating the folder, the id is on one side only, so a rename by the other side is forgotten. The version before this task fails it too, with 60,000 instead of 2,000 cases. The final outcome is still checked for them.
+- **`a_download_does_not_touch_what_is_new_on_the_disk`** expected the sync to stop when two users take the same name. Now the second file gets another name, so the test looks for it under any name, with the same id and bytes.
+- **Two engines in `tests/simulator.rs`** fail with another message. The one that does not combine a move and an edit is caught earlier, because a version is missing. The one that gives up stops with devices that differ, because `merge` can no longer say that it found no solution.

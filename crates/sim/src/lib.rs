@@ -851,7 +851,8 @@ mod tests {
             world.pull(1, None).unwrap();
             world.step(1, Some(Fault::DiskFull)).unwrap();
             while world.sync_one(1).unwrap() {}
-            world.catch_up(1).unwrap();
+            // The next plan tries the copy again, even without a scan.
+            while world.sync_one(1).unwrap() {}
             let bytes = |path| {
                 world.disks[1]
                     .get(path)

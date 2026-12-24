@@ -659,3 +659,29 @@ fn a_copy_is_found_again_after_an_earlier_one_was_deleted() {
     let merged = merge(&mut synced, &remote, &local, &NONE).unwrap();
     assert_eq!(merged.get(second), local.get(second));
 }
+
+/// The device replaces every file that is not held. If `merge` passed over the conflict of another
+/// one, that version would be gone.
+#[test]
+fn a_held_file_does_not_hide_the_conflict_of_another_one() {
+    let ids = [FileId(1 << 100), FileId(2 << 100)];
+    let content = |byte| Content([byte; 32]);
+    let create = |id: FileId| Op::Create {
+        id,
+        parent: FileId::ROOT,
+        name: id.0.to_string(),
+        kind: Kind::File(content(1)),
+    };
+    let edits = |byte| {
+        ids.map(|id| Op::Edit {
+            id,
+            content: content(byte),
+        })
+    };
+    let old = changed(&Tree::default(), &ids.map(create));
+    let (remote, local) = (changed(&old, &edits(2)), changed(&old, &edits(3)));
+    let held = BTreeSet::from([ids[0]]);
+    let asides = merge(&mut synced_with(&old), &remote, &local, &held).unwrap_err();
+    let copied: Vec<_> = asides.iter().map(|aside| aside.id).collect();
+    assert_eq!(copied, [ids[1]]);
+}

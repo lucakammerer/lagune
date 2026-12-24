@@ -1,0 +1,371 @@
+//! Real Git decides what is right: the files that `git ls-files` lists as tracked or untracked are
+//! the ones to sync.
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use engine::{IgnoreFiles, Rules, Tracked};
+use proptest::{prelude::*, test_runner::FileFailurePersistence};
+
+/// An empty folder for one test.
+fn empty_folder(name: &str) -> PathBuf {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir_all(&folder).unwrap();
+    folder
+}
+
+/// Runs Git without the settings of whoever runs the tests. Returns the paths it lists.
+fn git(folder: &Path, args: &[&str]) -> BTreeSet<String> {
+    let mut command = Command::new("git");
+    for name in ["GIT_DIR", "GIT_INDEX_FILE", "GIT_WORK_TREE"] {
+        command.env_remove(name);
+    }
+    let output = command
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("HOME", env!("CARGO_TARGET_TMPDIR"))
+        .env("XDG_CONFIG_HOME", env!("CARGO_TARGET_TMPDIR"))
+        .current_dir(folder)
+        .args(args)
+        .output()
+        .expect("git runs");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "git {args:?}: {errors}");
+    let paths = String::from_utf8(output.stdout).unwrap();
+    paths.split_terminator('\0').map(String::from).collect()
+}
+
+fn write(folder: &Path, path: &str, bytes: &str) {
+    let path = folder.join(path);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+/// All files below `folder` that are not ignored, with their paths from there.
+fn synced(folder: &Path) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    walk(folder, "", None, &mut found);
+    found
+}
+
+fn walk(folder: &Path, path: &str, above: Option<(&Rules, &str)>, found: &mut BTreeSet<String>) {
+    let read = |name| fs::read(folder.join(name)).unwrap_or_default();
+    let tracked = || match fs::read(folder.join(".git/index")) {
+        Ok(index) => Tracked::parse(&index).expect("the index is readable"),
+        Err(_) => Tracked::default(),
+    };
+    let files = IgnoreFiles {
+        gitignore: &read(".gitignore"),
+        cloudignore: &read(".cloudignore"),
+        repository: folder.join(".git").exists().then(tracked),
+    };
+    let rules = match above {
+        Some((above, name)) => above.enter(name, files),
+        None => Rules::new(files),
+    };
+    for entry in fs::read_dir(folder).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name().into_string().unwrap();
+        let is_folder = entry.file_type().unwrap().is_dir();
+        if rules.is_ignored(&name, is_folder) {
+            continue;
+        }
+        if is_folder {
+            let path = format!("{path}{name}/");
+            walk(&entry.path(), &path, Some((&rules, &name)), found);
+        } else {
+            found.insert(format!("{path}{name}"));
+        }
+    }
+}
+
+const SOURCES: [&str; 4] = ["ls-files", "-zco", "--exclude-standard", "--deduplicate"];
+
+fn paths(paths: &[&str]) -> BTreeSet<String> {
+    paths.iter().map(|path| path.to_string()).collect()
+}
+
+/// The files that somebody added although a rule matches them are part of the project, and would be
+/// missing on other devices without a word. What is new beside them is still ignored.
+#[test]
+fn a_repository_syncs_tracked_and_untracked_files_only() {
+    // Version 4 leaves out what a path shares with the one before.
+    let long = &format!("src/{}.js", "a".repeat(200));
+    let formats = [
+        ("sha1", "2"),
+        ("sha1", "4"),
+        ("sha256", "2"),
+        ("sha256", "4"),
+    ];
+    for (hash, version) in formats {
+        let folder = empty_folder("repository");
+        git(&folder, &["init", "-q", "--object-format", hash]);
+        git(&folder, &["config", "index.version", version]);
+        write(&folder, ".gitignore", "node_modules/\n*.log\n/dist\n");
+        write(&folder, "web/.gitignore", "\u{feff}!keep.log\r\n");
+        for path in [
+            "src/main.js",
+            long,
+            "node_modules/left-pad/index.js",
+            "node_modules/patched/index.js",
+            "node_modules/patched/new.js",
+            "web/node_modules/x.js",
+            "web/keep.log",
+            "web/dist/x.js",
+            "debug.log",
+            "dist/bundle.js",
+            "dist/new.js",
+        ] {
+            write(&folder, path, "");
+        }
+        git(
+            &folder,
+            &[
+                "add",
+                "-f",
+                "src",
+                "dist/bundle.js",
+                "node_modules/patched/index.js",
+            ],
+        );
+        // This one needs the longer entries of version 3.
+        write(&folder, "src/later.js", "");
+        git(&folder, &["add", "--intent-to-add", "src/later.js"]);
+        write(&folder, "src/untracked.js", "");
+        let expected = paths(&[
+            ".gitignore",
+            "dist/bundle.js",
+            "node_modules/patched/index.js",
+            long,
+            "src/later.js",
+            "src/main.js",
+            "src/untracked.js",
+            "web/.gitignore",
+            "web/dist/x.js",
+            "web/keep.log",
+        ]);
+        assert_eq!(git(&folder, &SOURCES), expected);
+        assert_eq!(synced(&folder), expected, "{hash}, version {version}");
+    }
+}
+
+/// The rules of the outer repository end where the inner one starts, even if its folder is ignored
+/// but tracked, as a submodule can be.
+#[test]
+fn a_repository_in_another_one_has_its_own_rules() {
+    let folder = empty_folder("nested");
+    let inner = folder.join("lib/inner");
+    for repository in [&folder, &inner] {
+        fs::create_dir_all(repository).unwrap();
+        git(repository, &["init", "-q"]);
+    }
+    write(&folder, ".gitignore", "*.log\nlib/\n");
+    write(&inner, ".gitignore", "*.tmp\n");
+    for name in ["a.log", "a.tmp", "a.c"] {
+        write(&folder, name, "");
+        write(&inner, name, "");
+    }
+    let identity = ["-c", "user.name=x", "-c", "user.email=x"];
+    let commit = ["commit", "-q", "--allow-empty", "-m", "x"];
+    git(&inner, &[&identity[..], &commit].concat());
+    git(&folder, &["add", "-f", "lib/inner"]);
+
+    assert_eq!(
+        git(&inner, &SOURCES),
+        paths(&[".gitignore", "a.c", "a.log"])
+    );
+    let expected = [
+        ".gitignore",
+        "a.c",
+        "a.tmp",
+        "lib/inner/.gitignore",
+        "lib/inner/a.c",
+        "lib/inner/a.log",
+    ];
+    assert_eq!(synced(&folder), paths(&expected));
+}
+
+/// Other devices get no `.git` folder. If the rules did not count there, installing the
+/// dependencies would send all of them to the server.
+#[test]
+fn gitignore_counts_without_a_repository() {
+    let folder = empty_folder("no_repository");
+    write(&folder, "project/.gitignore", "node_modules\n");
+    write(&folder, "project/node_modules/x.js", "");
+    write(&folder, "project/x.js", "");
+    let expected = paths(&["project/.gitignore", "project/x.js"]);
+    assert_eq!(synced(&folder), expected);
+}
+
+/// It is about this cloud only, so it knows better than any `.gitignore`, wherever that is, and
+/// than what Git tracks.
+#[test]
+fn cloudignore_has_the_last_word() {
+    let folder = empty_folder("cloudignore");
+    git(&folder, &["init", "-q"]);
+    write(&folder, ".cloudignore", "!.env\n*.iso\n");
+    write(&folder, ".gitignore", "*.tmp\n");
+    write(&folder, "sub/.gitignore", ".env\n!big.iso\n");
+    for path in ["sub/.env", "sub/big.iso", "sub/x.tmp", "sub/x"] {
+        write(&folder, path, "");
+    }
+    git(&folder, &["add", "-f", "sub/big.iso"]);
+    let expected = [
+        ".cloudignore",
+        ".gitignore",
+        "sub/.env",
+        "sub/.gitignore",
+        "sub/x",
+    ];
+    assert_eq!(synced(&folder), paths(&expected));
+}
+
+/// A guess would leave out tracked files without a word.
+#[test]
+fn an_index_that_cannot_be_read_is_an_error() {
+    let folder = empty_folder("index");
+    git(&folder, &["init", "-q"]);
+    write(&folder, "a", "");
+    write(&folder, "b", "");
+    git(&folder, &["add", "a", "b"]);
+    let index = fs::read(folder.join(".git/index")).unwrap();
+    assert!(Tracked::parse(&index).is_some());
+    // The last 20 bytes are a checksum.
+    for len in 0..index.len() - 20 {
+        assert!(Tracked::parse(&index[..len]).is_none(), "{len} bytes");
+    }
+    // Extensions with a small letter are not optional. This one says that the rest is elsewhere.
+    for (name, is_readable) in [("TREE", true), ("link", false)] {
+        let index = [b"DIRC\0\0\0\x02\0\0\0\0", name.as_bytes(), &[0; 4 + 20]].concat();
+        assert_eq!(Tracked::parse(&index).is_some(), is_readable, "{name}");
+    }
+    git(&folder, &["update-index", "--split-index"]);
+    let index = fs::read(folder.join(".git/index")).unwrap();
+    assert!(Tracked::parse(&index).is_none());
+}
+
+/// Matching must not take forever, however many ways there are to do it.
+#[test]
+fn many_stars_are_fast() {
+    let gitignore = format!("{}b\n{}b\n", "*a".repeat(50), "**/a*".repeat(50));
+    let rules = Rules::new(IgnoreFiles {
+        gitignore: gitignore.as_bytes(),
+        ..IgnoreFiles::default()
+    });
+    assert!(!rules.is_ignored(&"a".repeat(250), false));
+}
+
+/// Lines that hardly anybody writes, but every part of the syntax, valid or not.
+fn line() -> impl Strategy<Value = String> {
+    let part = prop::sample::select(vec![
+        "a",
+        "b",
+        "a",
+        "b",
+        "é",
+        " ",
+        "-",
+        "]",
+        "!",
+        "#",
+        "/",
+        "/",
+        "/",
+        "*",
+        "*",
+        "**",
+        "**/",
+        "/**",
+        "?",
+        "\\",
+        "\\a",
+        "\\*",
+        "\\ ",
+        "[ab]",
+        "[!a]",
+        "[^b]",
+        "[a-b]",
+        "[]a]",
+        "[a\\]]",
+        "[a-]",
+        "[b-a]",
+        "[\\a-\\b]",
+        "[[:alpha:]]",
+        "[![:alpha:]]",
+        "[[:digit:]-b]",
+        "[a[:digit:]-b]",
+        "[[:x:]]",
+        "[[:a]",
+        "[",
+        "[/]",
+        "\r",
+        "\0",
+        "\t",
+    ]);
+    let start = prop::sample::select(vec![
+        "", "", "", "!", "/", "**/", "#", "\\!", "\\#", "\u{feff}",
+    ]);
+    (start, prop::collection::vec(part, 0..5))
+        .prop_map(|(start, parts)| start.to_owned() + &parts.concat())
+}
+
+fn rules() -> impl Strategy<Value = String> {
+    (prop::collection::vec(line(), 0..4), any::<bool>())
+        .prop_map(|(lines, ends)| lines.join("\n") + if ends { "\n" } else { "" })
+}
+
+const NAMES: [&str; 12] = [
+    "a", "b", "ab", "aab", "a b", "a ", "é", "!a", "#a", "a]", "*", "-",
+];
+
+/// Folders that each have their own rules, further rules in the folder `a`, and tracked files.
+/// Many at once, because starting Git takes the most time.
+fn folders() -> impl Strategy<Value = Vec<(String, String, Vec<String>)>> {
+    let name = || prop::sample::select(NAMES.to_vec());
+    let tracked = (name(), name()).prop_map(|(folder, name)| format!("{folder}/x/{name}"));
+    let folder = (rules(), rules(), prop::collection::vec(tracked, 0..2));
+    prop::collection::vec(folder, 40)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 24,
+        max_shrink_iters: 200,
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("regressions"))),
+        ..ProptestConfig::default()
+    })]
+
+    #[test]
+    fn ignores_what_git_ignores(folders in folders()) {
+        let root = empty_folder("random");
+        git(&root, &["init", "-q"]);
+        let mut add = vec!["add".to_string(), "-f".into(), "--".into()];
+        for (index, (outer, inner, tracked)) in folders.iter().enumerate() {
+            let folder = root.join(index.to_string());
+            for name in NAMES {
+                write(&folder, &format!("{name}/x/{name}"), "");
+                write(&folder, &format!("{name}/{name}"), "");
+                write(&folder, &format!("x/{name}"), "");
+            }
+            write(&folder, ".gitignore", outer);
+            write(&folder, "a/.gitignore", inner);
+            for path in tracked {
+                write(&folder, path, "");
+                add.push(format!(":(literal){index}/{path}"));
+            }
+        }
+        if add.len() > 3 {
+            git(&root, &add.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+        let (found, expected) = (synced(&root), git(&root, &SOURCES));
+        if let Some(path) = found.symmetric_difference(&expected).next() {
+            let index: usize = path.split('/').next().unwrap().parse().unwrap();
+            let is_synced = found.contains(path);
+            prop_assert!(false, "{path:?}, synced: {is_synced}, rules: {:?}", folders[index]);
+        }
+    }
+}

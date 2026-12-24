@@ -92,6 +92,12 @@ impl Tree {
         self.places.get(&(parent, String::from(name))).copied()
     }
 
+    pub(crate) fn first_child(&self, id: FileId) -> Option<FileId> {
+        let mut from_first_child = self.places.range((id, String::new())..);
+        let ((parent, _), &child) = from_first_child.next()?;
+        (*parent == id).then_some(child)
+    }
+
     pub fn apply(&mut self, op: &Op) -> Result<(), Error> {
         match op {
             Op::Create {
@@ -149,11 +155,7 @@ impl Tree {
         if !self.nodes.contains_key(&id) {
             return Err(Error::NotFound);
         }
-        let mut from_first_child = self.places.range((id, String::new())..);
-        if from_first_child
-            .next()
-            .is_some_and(|((parent, _), _)| *parent == id)
-        {
+        if self.first_child(id).is_some() {
             return Err(Error::NotEmpty);
         }
         let node = self.nodes.remove(&id).ok_or(Error::NotFound)?;

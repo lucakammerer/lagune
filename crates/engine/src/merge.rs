@@ -22,12 +22,53 @@ pub struct Synced {
     /// The old place of everything whose local move was undone. Until it is back there, `nodes` has
     /// the local place instead.
     undone: BTreeMap<FileId, (FileId, String)>,
-    /// What is ignored or not from now on, whatever the rules say.
-    ///
-    /// Ignored is what had to get out of the way of a synced file, because its new name may match
-    /// no rule, and what lost its rules because another device deleted them, usually together with
-    /// the whole project. Not ignored is what a conflict keeps.
-    is_ignored: BTreeMap<FileId, bool>,
+    /// The new name of every deleted folder that has to stay but was in the way. That is no move by
+    /// the user, which would bring it back.
+    new_names: BTreeMap<FileId, String>,
+    /// What the rules do not decide about.
+    exceptions: BTreeMap<FileId, Exception>,
+}
+
+/// Something that is ignored or not, whatever the rules say, until its user moves it.
+///
+/// Ignored is what had to get out of the way of a synced file, because its new name may match no
+/// rule, and what lost its rules because another device deleted them, usually together with the
+/// whole project. Not ignored is what a conflict keeps.
+#[derive(Clone, Debug)]
+struct Exception {
+    parent: FileId,
+    name: String,
+    is_ignored: bool,
+    /// The files with rules that go away, if that is the reason.
+    lost: Vec<RuleFile>,
+    /// Those that take their places. When all of them are there, the rules decide again. Empty if
+    /// there are none.
+    until: Vec<RuleFile>,
+}
+
+#[derive(Clone, Debug)]
+struct RuleFile {
+    id: FileId,
+    parent: FileId,
+    name: &'static str,
+}
+
+impl RuleFile {
+    fn is_in(&self, tree: &Tree) -> bool {
+        tree.at(self.parent, self.name) == Some(self.id)
+    }
+}
+
+impl Exception {
+    fn new(parent: FileId, name: &str, is_ignored: bool) -> Self {
+        Self {
+            parent,
+            name: name.into(),
+            is_ignored,
+            lost: Vec::new(),
+            until: Vec::new(),
+        }
+    }
 }
 
 impl Synced {
@@ -35,12 +76,26 @@ impl Synced {
         self.nodes.get(&id)
     }
 
-    pub(crate) fn is_kept_ignored(&self, id: FileId) -> Option<bool> {
-        self.is_ignored.get(&id).copied()
+    /// Whether `id` in this place is ignored, if the rules do not decide that.
+    pub(crate) fn exception(&self, id: FileId, parent: FileId, name: &str) -> Option<bool> {
+        let exception = self.exceptions.get(&id)?;
+        let is_there = (exception.parent, &*exception.name) == (parent, name);
+        (is_there && !self.is_over(exception)).then_some(exception.is_ignored)
     }
 
-    pub(crate) fn places(&self) -> impl Iterator<Item = (FileId, &str)> {
-        self.nodes.values().map(|node| (node.parent, &*node.name))
+    /// Whether there are new rules instead of those that went away.
+    fn is_over(&self, exception: &Exception) -> bool {
+        let is_there = |file: &RuleFile| {
+            let node = self.get(file.id);
+            node.is_some_and(|node| (node.parent, &*node.name) == (file.parent, file.name))
+        };
+        !exception.until.is_empty() && exception.until.iter().all(is_there)
+    }
+
+    /// The places of everything, and whether it is a folder.
+    pub(crate) fn places(&self) -> impl Iterator<Item = (FileId, &str, bool)> {
+        let nodes = self.nodes.values();
+        nodes.map(|node| (node.parent, &*node.name, is_folder(node)))
     }
 
     /// Records that a folder on the local side has another id now, see [`Aside`]. Otherwise what is
@@ -48,8 +103,15 @@ impl Synced {
     pub fn change_id(&mut self, old: FileId, new: FileId) {
         let parents = self.nodes.values_mut().map(|node| &mut node.parent);
         let old_parents = self.undone.values_mut().map(|(parent, _)| parent);
-        for parent in parents.chain(old_parents).filter(|parent| **parent == old) {
-            *parent = new;
+        let exceptions = self.exceptions.values_mut().flat_map(|exception| {
+            let files = exception.lost.iter_mut().chain(&mut exception.until);
+            let parents = files.map(|file| &mut file.parent);
+            parents.chain([&mut exception.parent])
+        });
+        for parent in parents.chain(old_parents).chain(exceptions) {
+            if *parent == old {
+                *parent = new;
+            }
         }
     }
 
@@ -106,6 +168,24 @@ impl Synced {
             }
             _ => {}
         }
+    }
+
+    /// Notes which deleted folders have the names now that [`merge`] gave them.
+    fn note_new_names(&mut self, local: &Local) {
+        let nodes = &mut self.nodes;
+        self.new_names.retain(|&id, name| {
+            let Some(base) = nodes.get_mut(&id) else {
+                return false;
+            };
+            let is_there = local
+                .get(id)
+                .is_some_and(|node| (node.parent, &node.name) == (base.parent, name));
+            if is_there {
+                base.name.clone_from(name);
+                self.undone.remove(&id);
+            }
+            !is_there
+        });
     }
 
     /// If the user moved or deleted something after its move was undone, that is a new change, so
@@ -183,8 +263,9 @@ pub struct Aside {
 /// and a change wins against a deletion.
 ///
 /// `ignored` is what [`Scan`](crate::Scan) found in `local` that is not synced. It is not in the
-/// outcome, see [`with_ignored`], and its content does not matter. [`Synced`] has to be stored
-/// before anything is done on the local side.
+/// outcome, see [`with_ignored`], and its content does not matter. Nothing in `remote` may have its
+/// id: scan again, and what is still ignored then needs a new one. [`Synced`] has to be stored before
+/// anything is done on the local side.
 ///
 /// `held` are the files whose copy does not fit on the disk now. The tree does without these copies,
 /// so until there is one, nothing but moves may be done to these files on the local side.
@@ -203,6 +284,7 @@ pub fn merge(
     ids.sort_unstable();
     ids.dedup();
     let local = &Local::new(synced, local, ignored);
+    synced.note_new_names(local);
     synced.restore_old_places(local);
     let mut nodes = BTreeMap::new();
     let mut overruled = Vec::new();
@@ -212,9 +294,11 @@ pub fn merge(
             && let Some(old) = synced.nodes.get(&id)
             && let Some(new) = local.tree.at(old.parent, &old.name)
             && !ignored.contains(&new)
+            && local.tree.get(new).map(is_folder) == Some(is_folder(old))
         {
             // Saved as a new file. As soon as the old one is deleted, nothing else knows the place.
-            synced.is_ignored.insert(new, false);
+            let exception = Exception::new(old.parent, &old.name, false);
+            synced.exceptions.insert(new, exception);
         }
         synced.agree(id, remote.get(id), local.get(id));
         let node = match (synced.get(id), remote.get(id), local.get(id)) {
@@ -243,7 +327,10 @@ pub fn merge(
         // folder would look deleted again as soon as that folder is back.
         synced.nodes.remove(&id);
         synced.undone.remove(&id);
-        synced.is_ignored.insert(id, false);
+        if let Some(node) = local.get(id) {
+            let exception = Exception::new(node.parent, &node.name, false);
+            synced.exceptions.insert(id, exception);
+        }
     }
     // The names of the copies. Two files can want the same one if one of them is on a detour.
     let mut taken = BTreeSet::new();
@@ -254,16 +341,15 @@ pub fn merge(
         .collect();
     let result = if copies.is_empty() {
         build(nodes, remote, local).and_then(|merged| {
-            keep_ignored(synced, &merged, local);
             let Err(asides) = add_ignored(synced, &merged, local.tree, ignored) else {
+                keep_ignored(synced, &merged, local);
                 return Ok(merged);
             };
             for Aside { id, op } in &asides {
-                // A deleted folder that has to stay. Its new name is no move by the user, which would
-                // bring it back.
-                if let (Op::Move { name, .. }, Some(old)) = (op, synced.nodes.get_mut(id)) {
-                    old.name.clone_from(name);
-                    synced.undone.remove(id);
+                if let Op::Move { name, .. } = op
+                    && !ignored.contains(id)
+                {
+                    synced.new_names.insert(*id, name.clone());
                 }
             }
             Err(asides)
@@ -272,9 +358,16 @@ pub fn merge(
         Err(copies)
     };
     for aside in result.as_ref().err().into_iter().flatten() {
-        if let Op::Create { id, .. } | Op::Move { id, .. } = aside.op {
-            synced.is_ignored.insert(id, ignored.contains(&id));
+        let (Op::Create {
+            id, parent, name, ..
         }
+        | Op::Move { id, parent, name }) = &aside.op
+        else {
+            continue;
+        };
+        let is_ignored = *id == aside.id && ignored.contains(id);
+        let exception = Exception::new(*parent, name, is_ignored);
+        synced.exceptions.insert(*id, exception);
     }
     result
 }
@@ -293,18 +386,52 @@ pub fn with_ignored(
 /// Notes what is ignored because of a rule that goes away on this device without its user having
 /// done that. It must not count as new after that.
 fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local) {
-    let loses_rules = |&folder: &FileId| {
-        RULE_FILES.iter().any(|name| {
-            let is_here = |id| local.get(id).is_some();
-            local.tree.at(folder, name).is_some_and(is_here) && merged.at(folder, name).is_none()
+    let mut exceptions = core::mem::take(&mut synced.exceptions);
+    exceptions.retain(|_, exception| {
+        // The user changed the rules before they were gone, so that wins.
+        let is_kept = |file: &RuleFile| file.is_in(local.tree) && file.is_in(merged);
+        let is_cancelled = !exception.lost.is_empty() && exception.lost.iter().all(is_kept);
+        !is_cancelled && !synced.is_over(exception)
+    });
+    synced.exceptions = exceptions;
+    // What takes the place of the rules that go away, if anything does.
+    let is_file = |node: Option<&Node>| node.is_some_and(|node| node.kind != Kind::Folder);
+    let lost_rules = |parent: FileId| {
+        RULE_FILES.into_iter().filter_map(move |name| {
+            let file = |id| RuleFile { id, parent, name };
+            let old = local.tree.at(parent, name)?;
+            let new = merged.at(parent, name);
+            let new = new.filter(|&id| is_file(merged.get(id)));
+            let is_lost = is_file(local.get(old)) && new != Some(old);
+            is_lost.then(|| (file(old), new.map(file)))
         })
     };
     for &id in local.ignored {
-        let parent = |id| Some(local.tree.get(id)?.parent);
-        if iter::successors(parent(id), |&id| parent(id)).any(|folder| loses_rules(&folder)) {
-            synced.is_ignored.insert(id, true);
+        let Some(node) = local.tree.get(id) else {
+            continue;
+        };
+        let above = |id: &FileId| Some(local.tree.get(*id)?.parent);
+        let folders = iter::successors(Some(node.parent), above);
+        let (lost, new): (Vec<_>, Vec<_>) = folders.flat_map(lost_rules).unzip();
+        let stays_anyway = synced.exceptions.get(&id).is_some_and(|exception| {
+            let is_there = (exception.parent, &exception.name) == (node.parent, &node.name);
+            is_there && exception.until.is_empty()
+        });
+        if !lost.is_empty() && !stays_anyway {
+            // If some come back and others do not, nobody knows what the new ones do not say.
+            let until: Option<Vec<_>> = new.into_iter().collect();
+            let exception = Exception {
+                lost,
+                until: until.unwrap_or_default(),
+                ..Exception::new(node.parent, &node.name, true)
+            };
+            synced.exceptions.insert(id, exception);
         }
     }
+}
+
+fn is_folder(node: &Node) -> bool {
+    node.kind == Kind::Folder
 }
 
 /// See [`with_ignored`]. Fails with what has to be done first if something ignored is in the way.
@@ -346,7 +473,7 @@ fn add_ignored(
             let is_same_folder = is_new_folder
                 && node == *old
                 && node.kind == Kind::Folder
-                && synced.is_kept_ignored(id) != Some(true);
+                && synced.exception(id, node.parent, &node.name) != Some(true);
             let name = conflict_name(&node, |name| {
                 tree.at(node.parent, name).is_some() || local.at(old.parent, name).is_some()
             });

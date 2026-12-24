@@ -10,7 +10,7 @@ pub struct Scan<'a> {
     synced: &'a Synced,
     remote: &'a Tree,
     /// Many programs save by replacing a file with a new one, which has another id.
-    places: BTreeSet<(FileId, &'a str)>,
+    places: BTreeSet<(FileId, &'a str, bool)>,
 }
 
 impl<'a> Scan<'a> {
@@ -40,8 +40,9 @@ impl<'a> Scan<'a> {
         if self.synced.get(id).is_some() || self.remote.get(id).is_some() {
             return false;
         }
-        self.synced.is_kept_ignored(id).unwrap_or_else(|| {
-            rules.is_ignored(name, is_folder) && !self.places.contains(&(parent, name))
+        let exception = self.synced.exception(id, parent, name);
+        exception.unwrap_or_else(|| {
+            rules.is_ignored(name, is_folder) && !self.places.contains(&(parent, name, is_folder))
         })
     }
 }

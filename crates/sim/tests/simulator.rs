@@ -49,6 +49,14 @@ fn the_engine_passes() {
     }
 }
 
+/// Two files with rules went away one after the other, and only one came back. Too rare for `SEEDS`.
+#[test]
+fn rules_that_go_away_one_by_one_are_all_missed() {
+    for seed in [200031194, 200033659, 200072151, 200086603, 200133302] {
+        assert_eq!(check(seed, Engine::default()), Ok(()));
+    }
+}
+
 #[test]
 fn catches_an_engine_that_forgets_edits() {
     let failure =

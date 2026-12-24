@@ -294,7 +294,7 @@ pub struct Aside {
     ///
     /// Or creates a folder where the folder `id` is, which is ignored or has to stay because of what
     /// is ignored in it. Then that one gets the new id instead, which has to be stored together with
-    /// [`Synced::change_id`], and a new scan is needed.
+    /// [`Synced::change_id`] and [`Synced::apply`], and a new scan is needed.
     pub op: Op,
 }
 

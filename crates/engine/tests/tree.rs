@@ -460,6 +460,7 @@ proptest! {
             prop_assert!(rounds < 10, "no end: {:?}", asides);
             for Aside { id, op } in asides {
                 if let Op::Create { id: new, kind: Kind::Folder, .. } = op {
+                    synced.apply(&op);
                     // Or a deleted folder that has to stay because something in it is ignored.
                     ignored.remove(&id);
                     prop_assert_eq!(remote.get(new).map(|node| node.kind), Some(Kind::Folder));

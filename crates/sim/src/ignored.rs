@@ -789,3 +789,32 @@ fn rules_that_are_back_in_an_earlier_place_are_not_all_back() {
         assert!(!world.disks[0].has(b"mine") && world.disks[1].has(b"mine"));
     }
 }
+
+/// The folder that was left becomes the same as a new one. Before the device syncs again, the first
+/// user deletes that one too, and it must not look new on the second device.
+#[test]
+fn a_folder_that_became_a_new_one_can_be_deleted_at_once() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=*.log", "p/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["p/a.log=1"]);
+        world.catch_up(1).unwrap();
+        remove(&mut world.disks[0], "p");
+        sync(&mut world);
+        add(&mut world, 0, &["p/"]);
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.sync_one(1).unwrap();
+        let id = |world: &World, device: usize| world.disks[device].get("p").unwrap().id;
+        assert_eq!(id(&world, 0), id(&world, 1));
+        world.disks[0].remove("p");
+        world.catch_up(0).unwrap();
+        sync(&mut world);
+        let mut expected = paths(&[".gitignore=*.log"]);
+        assert_eq!(on_server(&world), expected);
+        expected.extend(paths(&["p/", "p/a.log=1"]));
+        assert_eq!(on_disk(&world, 1), expected);
+    }
+}

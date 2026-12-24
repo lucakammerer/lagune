@@ -463,6 +463,7 @@ impl Device {
             if is_current {
                 self.create(old_path, Entry { id, bytes: None }, disk);
                 self.synced.change_id(aside.id, id);
+                self.synced.apply(&aside.op);
                 self.new_ids.push((aside.id, id));
                 let stays = self.stays.values_mut();
                 let places = stays.flat_map(|stay| stay.rules.iter_mut().chain([&mut stay.place]));

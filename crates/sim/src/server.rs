@@ -30,20 +30,16 @@ impl Server {
         Ok(())
     }
 
-    pub fn has(&self, bytes: &Vec<u8>) -> bool {
-        self.history.contains(bytes) || self.files.values().any(|file| file == bytes)
+    /// Every version it still has, current ones included.
+    pub fn versions(&self) -> BTreeSet<&Vec<u8>> {
+        self.history.iter().chain(self.files.values()).collect()
     }
 
     /// Everything by path. A folder has no bytes.
     pub fn paths(&self) -> BTreeMap<String, Option<&[u8]>> {
-        let entries = self.tree.iter().map(|(id, node)| {
-            let mut path = node.name.clone();
-            let mut parent = node.parent;
-            while let Some(node) = self.tree.get(parent) {
-                path = format!("{}/{path}", node.name);
-                parent = node.parent;
-            }
-            (path, self.files.get(&id).map(Vec::as_slice))
+        let entries = self.tree.iter().map(|(id, _)| {
+            let bytes = self.files.get(&id).map(Vec::as_slice);
+            (crate::path(&self.tree, id), bytes)
         });
         entries.collect()
     }

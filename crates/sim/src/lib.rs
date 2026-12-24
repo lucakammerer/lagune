@@ -6,6 +6,7 @@ mod server;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
+    iter,
     sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::Duration,
@@ -13,7 +14,7 @@ use std::{
 
 use device::Device;
 use disk::Disk;
-use engine::{Op, Tree};
+use engine::{FileId, Op, Tree};
 use oorandom::Rand64;
 use server::Server;
 
@@ -22,8 +23,8 @@ pub type Plan = fn(&Tree, &Tree) -> Vec<Op>;
 
 /// A history takes milliseconds at most, so this is a hang even on a busy machine.
 const HANG: Duration = Duration::from_secs(10);
-/// Far more operations than the few files of a history can need.
-const NO_END: u32 = 1000;
+/// The most that one file can need: an edit, a detour and the move to its place.
+const OPERATIONS_PER_FILE: usize = 3;
 
 /// Runs the history of `seed` and describes the first violation. The history has its own thread,
 /// so that a panic or an endless loop in the engine is reported with its seed as well.
@@ -67,11 +68,12 @@ fn settle(
     rng: &mut Rand64,
 ) -> Result<(), String> {
     device.scan(disk, rng)?;
+    let most = OPERATIONS_PER_FILE * (disk.iter().count() + server.paths().len());
     let mut operations = 0;
     while device.sync_one(disk, server, kept, rng)? {
         operations += 1;
-        if operations == NO_END {
-            return Err(format!("no end after {NO_END} operations"));
+        if operations > most {
+            return Err(format!("no end after {operations} operations"));
         }
     }
     let on_disk: BTreeMap<_, _> = disk
@@ -82,14 +84,26 @@ fn settle(
     if on_disk != on_server {
         return Err(format!("differ: disk {on_disk:?}, server {on_server:?}"));
     }
-    match kept.iter().find(|bytes| !server.has(bytes)) {
+    let versions = server.versions();
+    match kept.iter().find(|bytes| !versions.contains(bytes)) {
         Some(bytes) => Err(format!("lost {bytes:?}")),
         None => Ok(()),
     }
 }
 
+/// Where `id` is in `tree`, from the root.
+fn path(tree: &Tree, id: FileId) -> String {
+    let mut names: Vec<_> = iter::successors(tree.get(id), |node| tree.get(node.parent))
+        .map(|node| &*node.name)
+        .collect();
+    names.reverse();
+    names.join("/")
+}
+
 #[cfg(test)]
 mod tests {
+    use std::time::Instant;
+
     use super::*;
 
     /// The first version was sent, but there was no pause before the second one replaced it.
@@ -113,5 +127,27 @@ mod tests {
         let (mut device, mut server) = (Device::new(engine::plan), Server::default());
         let result = settle(&disk, &mut device, &mut server, &mut kept, rng);
         assert!(result.is_err_and(|violation| violation.contains("lost")));
+    }
+
+    /// The first sync of a large folder, with all checks. An engine or device that starts over
+    /// after every operation would need hours.
+    #[test]
+    fn first_sync_of_many_files_is_fast() {
+        const FILES: usize = 100_000;
+        let rng = &mut Rand64::new(0);
+        let (mut disk, mut server) = (Disk::default(), Server::default());
+        for file in 0..FILES {
+            let folder = (file / 100).to_string();
+            let path = format!("{folder}/{file}");
+            disk.create(folder, None);
+            disk.create(path, Some(file.to_string().into_bytes()));
+        }
+        let mut device = Device::new(engine::plan);
+        let mut kept = BTreeSet::new();
+        let start = Instant::now();
+        settle(&disk, &mut device, &mut server, &mut kept, rng).unwrap();
+        let elapsed = start.elapsed();
+        assert_eq!(kept.len(), FILES);
+        assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
     }
 }

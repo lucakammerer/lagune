@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use engine::{FileId, Kind, Op, Tree};
 use oorandom::Rand64;
@@ -12,6 +12,8 @@ pub struct Device {
     synced: Tree,
     /// The disk at the last scan. The user may have changed it since.
     local: Tree,
+    /// What is left of the plan from `synced` to `local`.
+    ops: VecDeque<Op>,
     ids: BTreeMap<u64, FileId>,
 }
 
@@ -21,12 +23,14 @@ impl Device {
             plan,
             synced: Tree::default(),
             local: Tree::default(),
+            ops: VecDeque::new(),
             ids: BTreeMap::new(),
         }
     }
 
     pub fn scan(&mut self, disk: &Disk, rng: &mut Rand64) -> Result<(), String> {
         self.local = Tree::default();
+        self.ops.clear();
         let mut folders = BTreeMap::from([("", FileId::ROOT)]);
         for (path, entry) in disk.iter() {
             let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
@@ -59,16 +63,17 @@ impl Device {
         kept: &mut BTreeSet<Vec<u8>>,
         rng: &mut Rand64,
     ) -> Result<bool, String> {
-        let Some(op) = (self.plan)(&self.synced, &self.local).into_iter().next() else {
+        if self.ops.is_empty() {
+            self.ops = (self.plan)(&self.synced, &self.local).into();
+        }
+        let Some(op) = self.ops.pop_front() else {
             return Ok(false);
         };
         let bytes = match (&op, server::content(&op)) {
             (Op::Create { id, .. } | Op::Edit { id, .. }, Some(content)) => {
-                let mut entries = disk.iter().map(|(_, entry)| entry);
-                let file = entries.find(|entry| self.ids.get(&entry.inode) == Some(id));
-                let bytes = file.and_then(|entry| entry.bytes.as_deref());
+                let bytes = disk.read(&crate::path(&self.local, *id));
                 if bytes.map(server::hash) != Some(content) {
-                    // Changed or gone since the scan.
+                    // Changed, moved or gone since the scan.
                     self.scan(disk, rng)?;
                     return Ok(true);
                 }

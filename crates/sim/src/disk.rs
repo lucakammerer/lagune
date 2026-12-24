@@ -26,6 +26,10 @@ impl Disk {
         self.entries.iter().map(|(path, entry)| (&**path, entry))
     }
 
+    pub fn read(&self, path: &str) -> Option<&[u8]> {
+        self.entries.get(path)?.bytes.as_deref()
+    }
+
     /// The user does something. What an operating system would refuse has no effect.
     pub fn change(&mut self, rng: &mut Rand64) {
         match rng.rand_range(0..8) {
@@ -76,7 +80,8 @@ impl Disk {
         format!("{parent}{name}")
     }
 
-    fn create(&mut self, path: String, bytes: Option<Vec<u8>>) {
+    /// Creates a file or, without bytes, a folder. What exists already stays as it is.
+    pub fn create(&mut self, path: String, bytes: Option<Vec<u8>>) {
         self.inodes += 1;
         let inode = self.inodes;
         self.entries.entry(path).or_insert(Entry { inode, bytes });

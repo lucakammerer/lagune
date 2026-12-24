@@ -160,10 +160,23 @@ impl World {
             is_there && server.has(id) && !ignored.contains(&id)
         };
         let now = this.ignored_on(&changed, stays_synced, |id, place| this.stays(id, place))?;
-        let left_out = &now - &ignored;
+        let switched = &now ^ &ignored;
         let is_deleted = |id: &FileId| server.had(*id) && !server.has(*id) && !ignored.contains(id);
         let deleted = old.keys().copied().filter(is_deleted).collect();
-        if self.users.change(device, &old, &new, &left_out, &deleted) {
+        if self.users.change(device, &old, &new, &switched, &deleted) {
+            // It may have been the reason why a deleted folder came back.
+            let is_same = |id, item: &Item| {
+                let now: Option<&Item> = new.get(id);
+                now.is_some_and(|now| now.place.0 == item.place.0)
+            };
+            let gone = old.iter().filter(|(id, item)| !is_same(id, item));
+            let above = |id: &FileId| Some(old.get(id)?.place.0);
+            let folders = gone.flat_map(|(id, _)| iter::successors(above(id), above));
+            let returned = folders.filter(|&id| server.has_returned(id));
+            self.users.returned.extend(returned);
+            let names = now.iter().filter_map(|id| Some(&new.get(id)?.place.1));
+            let on_detour = names.filter(|name| name.starts_with(DETOUR));
+            self.users.names.extend(on_detour.cloned());
             *disk = changed;
         }
         Ok(())
@@ -240,13 +253,15 @@ impl World {
     /// nothing connects them any more.
     fn make_ids_unique(&mut self) -> Result<(), String> {
         let mut ids = Ids::new();
-        for (device, disk) in self.devices.iter_mut().zip(&mut self.disks) {
-            let left_out = device.may_ignore(disk, &self.server)?;
-            let files = disk.iter().map(|(_, entry)| entry);
-            let files = files.filter(|entry| entry.bytes.is_some() && left_out.contains(&entry.id));
-            for id in files.map(|entry| entry.id).collect::<Vec<_>>() {
-                if !ids.insert(id) {
-                    device.give_new_id(id, disk);
+        // What stays ignored without a rule is known by its id, so it comes first and keeps that.
+        for stays in [true, false] {
+            for (device, disk) in self.devices.iter_mut().zip(&mut self.disks) {
+                let left_out = device.may_ignore(disk, &self.server)?;
+                for (id, item) in disk.items() {
+                    let is_file = item.bytes.is_some() && left_out.contains(&id);
+                    if is_file && device.stays(id, &item.place) == stays && !ids.insert(id) {
+                        device.give_new_id(id, disk);
+                    }
                 }
             }
         }
@@ -302,11 +317,19 @@ impl World {
     }
 
     /// Before anything else, because after a conflict all devices can agree on the name of a detour.
-    /// If a user puts something on a detour where it is ignored, that is its name.
+    /// If a user puts something on a detour where it is ignored, that is its name, also if it is not
+    /// ignored any more.
     fn check_names(&self) -> Result<(), String> {
         for (device, disk) in self.devices.iter().zip(&self.disks) {
             let ignored = device.may_ignore(disk, &self.server)?;
-            let mut on_detour = disk.iter().filter(|(path, _)| path.contains(DETOUR));
+            let is_chosen = |name| {
+                let mut names = self.users.names.iter();
+                names.any(|chosen| str::starts_with(name, chosen))
+            };
+            let mut on_detour = disk.iter().filter(|(path, _)| {
+                let mut names = path.split('/');
+                names.any(|name| name.contains(DETOUR) && !is_chosen(name))
+            });
             if let Some((path, _)) = on_detour.find(|(_, entry)| !ignored.contains(&entry.id)) {
                 return Err(format!("{path:?} has the name of a detour"));
             }
@@ -367,12 +390,12 @@ impl World {
         let mut wanted = self.users.wanted.clone();
         wanted.retain(|id, item| !self.is_left(*id, item));
         // A deleted folder comes back if its user put something in it that is not ignored, or if
-        // something in it is not ignored any more. Whether that is so depends on the rules.
-        let shared = wanted.iter().filter(|(id, _)| self.server.has(**id));
-        let folders = shared.flat_map(|(_, item)| {
-            let above = |id: &FileId| Some(now.get(id)?.place.0);
-            iter::successors(Some(item.place.0), above)
-        });
+        // something in it is not ignored any more, which can be a folder that was left as well.
+        // Whether that is so depends on the rules.
+        let shared = wanted.keys().chain(&self.users.returned);
+        let shared = shared.filter(|id| self.server.has(**id));
+        let above = |id: &FileId| Some(now.get(id)?.place.0);
+        let folders = shared.flat_map(|id| iter::successors(above(id), above));
         let mut returned: Ids = folders.filter(|id| !wanted.contains_key(id)).collect();
         returned.extend(&self.users.returned);
         let taken = returned.iter().filter_map(|id| Some(&now.get(id)?.place));

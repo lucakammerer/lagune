@@ -57,6 +57,19 @@ fn rules_that_go_away_one_by_one_are_all_missed() {
     }
 }
 
+/// Something ignored takes the place of a deleted folder, or one where nothing was ever synced. Or
+/// the simulator itself lost track of what is ignored and of what the users want. Too rare for
+/// `SEEDS`.
+#[test]
+fn rare_histories_with_ignored_files_pass() {
+    for seed in [
+        200134126, 300008526, 300251346, 300266463, 300282731, 300376839, 300464362, 300574358,
+        300702959, 300839487, 300883694, 300946703, 300949935,
+    ] {
+        assert_eq!(check(seed, Engine::default()), Ok(()));
+    }
+}
+
 #[test]
 fn catches_an_engine_that_forgets_edits() {
     let failure =

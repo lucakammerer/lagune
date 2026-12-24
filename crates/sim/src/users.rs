@@ -49,6 +49,8 @@ pub struct Users {
     /// What had the same place as something else on another device, where only one is ignored or
     /// was until now. If they meet, one of them has to make room.
     pub collided: Ids,
+    /// The names of what was on a detour when its user moved it to where it is ignored.
+    pub names: BTreeSet<String>,
     written: BTreeSet<Vec<u8>>,
     log: Vec<Touch>,
     /// How long the log was when a device had last sent everything.
@@ -65,6 +67,7 @@ impl Users {
             have_rules: false,
             returned: Ids::new(),
             collided: Ids::new(),
+            names: BTreeSet::new(),
             contradicted: false,
             latest: BTreeSet::new(),
             written: BTreeSet::new(),
@@ -84,19 +87,19 @@ impl Users {
     /// change that has not arrived there yet, unless they may. Otherwise it is wanted everywhere
     /// from now on.
     ///
-    /// `left_out` is what this change makes ignored. For the others it is a deletion if it was
-    /// synced. `deleted` is what the server does not have any more.
+    /// `switched` is what this change makes ignored, or not ignored any more. For the others that is
+    /// a deletion if it was synced, or a new file. `deleted` is what the server does not have any more.
     pub fn change(
         &mut self,
         device: usize,
         old: &Items,
         new: &Items,
-        left_out: &Ids,
+        switched: &Ids,
         deleted: &Ids,
     ) -> bool {
         let (mut writes, mut reads) = parts(old, new);
-        let left_out = old.iter().filter(|(id, _)| left_out.contains(id));
-        writes.extend(left_out.flat_map(|(&id, item)| all_parts(id, item)));
+        let switched = old.iter().filter(|(id, _)| switched.contains(id));
+        writes.extend(switched.flat_map(|(&id, item)| all_parts(id, item)));
         if self.have_rules {
             let (is_rule, is_moved) = rules_and_moves(old, new);
             writes.extend(is_rule.then_some(Part::Rules));
@@ -156,13 +159,17 @@ impl Users {
             }
         }
         self.returned.extend(returning);
+        self.note_collisions();
+        true
+    }
+
+    fn note_collisions(&mut self) {
         let mut places = BTreeMap::new();
         for (id, item) in &self.wanted {
             if let Some(other) = places.insert(&item.place, *id) {
                 self.collided.extend([*id, other]);
             }
         }
-        true
     }
 
     /// What is deleted elsewhere but still here, because something ignored is in it, and comes back
@@ -215,6 +222,8 @@ impl Users {
                 wanted.place.0 = item.place.0;
             }
         }
+        // Two folders may have become one.
+        self.note_collisions();
     }
 
     /// Notes which bytes are the latest ones.

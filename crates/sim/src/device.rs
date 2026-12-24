@@ -64,8 +64,8 @@ pub struct Stay {
     place: Place,
     /// Where the rules were, if there were any in a folder above.
     rules: Option<Place>,
-    /// It must not be sent. Not any more if there are new rules, but it is no mistake if it still
-    /// stays.
+    /// It must not be sent. Not any more if there are new rules or its user moved it, but it is no
+    /// mistake if it still stays.
     must_stay: bool,
 }
 
@@ -101,11 +101,10 @@ impl Device {
             let items = disk.items();
             let files = items.values().filter(|item| item.bytes.is_some());
             let files: BTreeSet<_> = files.map(|item| &item.place).collect();
-            for stay in self.stays.values_mut() {
-                stay.must_stay &= stay
-                    .rules
-                    .as_ref()
-                    .is_none_or(|rules| !files.contains(rules));
+            for (id, stay) in &mut self.stays {
+                let has_rules = stay.rules.as_ref().is_some_and(|it| files.contains(it));
+                let is_there = items.get(id).is_some_and(|item| item.place == stay.place);
+                stay.must_stay &= is_there && !has_rules;
             }
         }
         let decides = |name: &str| name == ".git" || RULE_FILES.contains(&name);
@@ -261,6 +260,13 @@ impl Device {
         let new = FileId((self.id as u128 + 1) << 64 | self.next_id);
         if disk.change_id(id, new) {
             self.new_ids.push((id, new));
+        }
+        // What gets `id` now is not what the last scan saw.
+        self.scanned.change_id(id, new);
+        if let Some(private) = &mut self.private
+            && private.remove(&id)
+        {
+            private.insert(new);
         }
     }
 

@@ -146,6 +146,12 @@ impl Server {
         ops.any(|op| self::id(op) == id)
     }
 
+    /// Whether `id` is here, but was deleted before.
+    pub fn has_returned(&self, id: FileId) -> bool {
+        let mut ops = self.journal.iter().map(|(_, op)| op);
+        self.has(id) && ops.any(|op| *op == Op::Delete { id })
+    }
+
     /// Whether `id` or something with this name in `parent` was ever here.
     pub fn has_seen(&self, id: FileId, parent: FileId, name: &str) -> bool {
         self.journal.iter().any(|(_, op)| match op {

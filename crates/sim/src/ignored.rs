@@ -648,6 +648,32 @@ fn a_new_folder_in_place_of_one_that_was_left_is_not_sent() {
     }
 }
 
+/// The second user moves a conflict copy to where it is ignored. The next conflict with the same
+/// content makes a copy with the same id, and that one has to be sent.
+#[test]
+fn a_conflict_copy_is_sent_again_after_the_first_one_was_ignored() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &["a=0"]);
+        sync(&mut world);
+        for first in ["a=1", "a=2"] {
+            add(&mut world, 0, &[first]);
+            world.catch_up(0).unwrap();
+            add(&mut world, 1, &["a=mine", ".git/"]);
+            if seed % 2 == 0 {
+                // It learns about the conflict only when it sends its own version.
+                world.devices[1].scan(&world.disks[1]).unwrap();
+                while world.sync_one(1).unwrap() {}
+            }
+            sync(&mut world);
+            let expected = paths(&[first, "a (conflict)=mine"]);
+            assert_eq!(on_server(&world), expected);
+            world.disks[1].relocate("a (conflict)", &format!(".git/{first}"));
+            sync(&mut world);
+        }
+    }
+}
+
 /// Two users move a file that a third one deletes, so both bring it back. The first one wins, but
 /// nothing was ever synced where the second one had it. What its user puts there is something new.
 #[test]

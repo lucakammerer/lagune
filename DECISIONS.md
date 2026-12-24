@@ -49,6 +49,18 @@ The first one to sync wins, because others may have that version already. The ve
 - **Only the file's own id makes a name temporary.** If a user calls something else `.cloud-…`, it is a name like any other.
 - **An id keeps its kind.** If one changes between file and folder anyway, the planner deletes and creates it, and what is still in a folder that became a file moves to the root. The adapter should give a new id instead, because file systems reuse inode numbers.
 
+## Crashes, lost messages and full disks
+The simulated device and server do this already. The real ones have to do the same.
+
+- **The journal says which device did what, and a device learns from it what the server accepted.** An upload counts as synced when its entry comes back, no matter in which answer. If the answer is lost, or the device is killed before it records it, the entry is simply in the next one. Otherwise the user's next edit would become a conflict with their own version, and a file they delete would come back.
+- **Every request has a number, and the server ignores what is older than the last one it got from that device.** A request can arrive after the device gave up on it. If the user took the change back meanwhile, others would see a file that nobody has. The number has to be stored before the request is sent.
+- **An answer counts only if it starts where the device is now.** An overtaken one would apply entries twice.
+- **First the disk, then the record.** `Synced`, the remote tree with its cursor and the request number are stored. If `Synced` were ahead of the disk, a download that never happened would look like a deletion by the user. The other way round, both sides are alike after the restart and `merge` notices that.
+- **After a restart, scan and merge before anything else.** Without the scan everything looks deleted. Without the merge, an edit by the user would look like a conflict with the download that was not recorded.
+- **If the user changes just that file while the device is down, it counts as a conflict.** The device cannot know that the user had seen the new version. Both versions are kept, a deleted file comes back.
+- **A full disk leaves out only what needs space**, and what relies on it. Moves, deletions and uploads go on, because a deletion further back in the plan may be what makes room. What was left out is in the next plan again.
+- **Not solved: a conflict on a full disk holds up the whole device**, because `merge` gives no tree before there is a copy. Nothing is lost, and it goes on as soon as there is space. The plan has a task for it.
+
 ## Simulator
 - **The disk does not use the engine's tree.** It is a map from path to bytes, and the server is compared with it by path, so a mistake in the tree cannot hide itself. The server does share the tree with the engine, and disks share its ids; `tests/tree.rs` checks that one against its own model.
 - **Bytes count as written once the server accepted them**, whether or not there was a pause before they were replaced. What the user replaces or deletes before that was never sent, so no engine could keep it.
@@ -61,6 +73,10 @@ The first one to sync wins, because others may have that version already. The ve
 - **The device reads a file where the last scan saw it**, as a real one would, instead of searching the disk for it. If the file moved since, the bytes there are missing or wrong and it scans again.
 - **"No end" means more than three operations per file** for one device, on its disk and the server together: an edit, a detour and the move. It also means that something is left to do after every device has synced twice. The fixed limit of 1,000 was looser for the small histories and too low for a first sync of 100,000 files.
 - **The speed tests use the limits for the release build in debug builds too.** Quadratic time misses them by far in both, so the gate needs no second build. For the first sync the limit is per device, because a second one now downloads everything, and it no longer includes the comparison of the whole outcome afterwards.
+- **Odd seeds have faults, even ones have none.** In half of the steps a request or answer is lost or late, the disk is full, or the process is killed between a change and its record, after which the user may go on before it starts again. The faults have their own generator, so even seeds still have the histories they had before.
+- **The checks are the same with faults.** Before each one, every device syncs without faults, and then all late messages arrive. The users' changes alone still say how everything must end, so a needless conflict after a lost answer is a failure too.
+- **Every write is whole or not there.** The adapter has to write to a temporary file and rename it, and to have it safely on the disk before the record. A server that is killed looks like a lost request or a lost answer, because it commits all or nothing. Whether the real ones do that is for their own tests in phase 2.
+- **Clock jumps are not simulated**, because neither the engine nor the protocol uses a clock.
 - **Every history runs in its own thread**, so a panic or a hang is reported with its seed too.
 - **`--seed N` runs one history, `--seconds N` continues with N+1, N+2 and so on.** Wrong arguments fail, so that a typo in a gate cannot turn into a run that checks nothing.
 - **`oorandom`** is a small generator with one fixed algorithm. `rand` documents that `StdRng` and `SmallRng` may change with any release, which would make old seeds worthless. **`blake3`** is the hash from SPEC.md; its `pure` feature avoids a C compiler.

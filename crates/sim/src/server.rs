@@ -152,8 +152,8 @@ impl Server {
         self.has(id) && ops.any(|op| *op == Op::Delete { id })
     }
 
-    /// Whether `id` or something with this name in `parent` was ever here.
-    pub fn has_seen(&self, id: FileId, parent: FileId, name: &str) -> bool {
+    /// Whether something with this name in `parent` was ever here.
+    pub fn has_seen(&self, parent: FileId, name: &str) -> bool {
         self.journal.iter().any(|(_, op)| match op {
             Op::Create {
                 parent: old_parent,
@@ -164,7 +164,7 @@ impl Server {
                 parent: old_parent,
                 name: old_name,
                 ..
-            } => self::id(op) == id || (*old_parent, &**old_name) == (parent, name),
+            } => (*old_parent, &**old_name) == (parent, name),
             Op::Edit { .. } | Op::Delete { .. } => false,
         })
     }

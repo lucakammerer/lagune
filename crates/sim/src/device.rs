@@ -28,12 +28,17 @@ pub struct Device {
     sent: u64,
     /// The disk at the last scan. The user may have changed it since.
     local: Tree,
+    /// Something in `local` counted as synced, but is not any more.
+    is_outdated: bool,
     /// What is not synced. If it is a folder, it is empty in `local`, because nobody looked into it.
     ignored: BTreeSet<FileId>,
     /// The disk at the last scan, and what of it must not be sent, once that is needed. Unlike
     /// `ignored` this does not ask the engine.
     scanned: Disk,
     private: Option<BTreeSet<FileId>>,
+    /// What is on the disk and the same file or folder as on the server. If it was moved to where it
+    /// is ignored, that ends as soon as it is deleted for the others, also if they bring it back.
+    shared: BTreeSet<FileId>,
     /// What may stay ignored without a rule, because of what this device did and not its user.
     stays: BTreeMap<FileId, Stay>,
     /// What a conflict keeps here, with a new name or as a copy, and where. No rule applies to it
@@ -82,9 +87,11 @@ impl Device {
             seen: 0,
             sent: 0,
             local: Tree::default(),
+            is_outdated: false,
             ignored: BTreeSet::new(),
             scanned: Disk::default(),
             private: None,
+            shared: BTreeSet::new(),
             stays: BTreeMap::new(),
             conflicts: BTreeMap::new(),
             new_ids: Vec::new(),
@@ -100,6 +107,7 @@ impl Device {
 
     pub fn scan(&mut self, disk: &Disk) -> Result<(), String> {
         self.local = Tree::default();
+        self.is_outdated = false;
         self.ignored.clear();
         if !self.stays.is_empty() {
             let items = disk.items();
@@ -139,7 +147,7 @@ impl Device {
                 .apply(&create)
                 .map_err(|error| format!("engine refused {path:?} from the disk: {error:?}"))?;
             let is_folder = entry.bytes.is_none();
-            if (self.engine.is_ignored)(&scan, rules, id, parent, name, is_folder) {
+            if (self.engine.is_ignored)(&scan, &self.remote, rules, id, parent, name, is_folder) {
                 self.ignored.insert(id);
             } else if is_folder {
                 let rules = rules.enter(name, ignore_files(path, disk)?);
@@ -209,9 +217,18 @@ impl Device {
             stay.is_some_and(|stay| stay.place == *place && stay.must_stay)
         };
         let is_synced = |id, place: &Place| {
-            self.conflicts.get(&id) == Some(place) || server.has_seen(id, place.0, &place.1)
+            self.conflicts.get(&id) == Some(place)
+                || self.shared.contains(&id)
+                || server.has_seen(place.0, &place.1)
         };
         self.ignored_on(&self.scanned, is_synced, stays)
+    }
+
+    fn find_private(&mut self, server: &Server) -> Result<(), String> {
+        if self.private.is_none() {
+            self.private = Some(self.must_ignore(server)?);
+        }
+        Ok(())
     }
 
     /// Notes what may stay ignored because the plan takes the rules at `rules` away. If the user
@@ -249,14 +266,6 @@ impl Device {
         Ok(())
     }
 
-    /// The user may have moved something with the same id to where it is ignored.
-    fn create(&mut self, path: String, entry: Entry, disk: &mut Disk) -> Option<Entry> {
-        if !self.ignored.is_empty() {
-            self.give_new_id(entry.id, disk);
-        }
-        disk.put(path, entry)
-    }
-
     /// The user moved something to where it is ignored, but others still have `id`, or have it back.
     /// What is here is something else from now on.
     pub fn give_new_id(&mut self, id: FileId, disk: &mut Disk) {
@@ -264,6 +273,10 @@ impl Device {
         let new = FileId((self.id as u128 + 1) << 64 | self.next_id);
         if disk.change_id(id, new) {
             self.new_ids.push((id, new));
+            self.synced.separate(id, new);
+            if let Some(stay) = self.stays.remove(&id) {
+                self.stays.insert(new, stay);
+            }
         }
         // What gets `id` now is not what the last scan saw.
         self.scanned.change_id(id, new);
@@ -290,12 +303,14 @@ impl Device {
                 .filter(|&id| this.remote.get(id).is_some())
                 .collect()
         };
-        if !shared(self).is_empty() {
-            // It was sent before there was a rule, but the answer came after the scan.
+        if self.is_outdated || !shared(self).is_empty() {
+            // It was sent before there was a rule, but the answer came after the scan. Or others
+            // brought back what its user had moved to where it is ignored. Or its user moved it on
+            // from there before the device knew that it was deleted.
             self.scan(disk)?;
             for id in shared(self) {
                 let name = self.local.get(id).map(|node| &*node.name);
-                if name != Some(".git") {
+                if name != Some(".git") && self.shared.contains(&id) {
                     return Err(format!("a rule deletes {name:?}, which is synced"));
                 }
                 self.give_new_id(id, disk);
@@ -314,6 +329,16 @@ impl Device {
             }
             Err(asides) => self.asides = asides.into(),
         }
+        let created = self.asides.iter().map(|aside| &aside.op);
+        let created = created.chain(&self.downloads);
+        let created = created.filter(|op| matches!(op, Op::Create { .. }));
+        let created: BTreeSet<_> = created.map(server::id).collect();
+        let ids = disk.iter().map(|(_, entry)| entry.id);
+        let taken: Vec<_> = ids.filter(|id| created.contains(id)).collect();
+        for id in taken {
+            self.give_new_id(id, disk);
+        }
+        self.update_shared();
         self.stays.retain(|&id, stay| {
             let node = self.local.get(id);
             node.is_none_or(|node| (node.parent, &node.name) == (stay.place.0, &stay.place.1))
@@ -328,6 +353,28 @@ impl Device {
         }
         lost_rules.iter().for_each(|rules| self.note_stays(rules));
         Ok(())
+    }
+
+    /// What was deleted on one side is new again on the other one, and only the conflict keeps it.
+    /// When both have it, it is the same again.
+    fn update_shared(&mut self) {
+        let mut forgotten = self.shared.clone();
+        forgotten.retain(|&id| self.synced.get(id).is_none());
+        for id in &forgotten - &self.ignored {
+            if let Some(node) = self.local.get(id) {
+                let place = (node.parent, node.name.clone());
+                self.conflicts.insert(id, place);
+            }
+        }
+        self.shared.retain(|id| !forgotten.contains(id));
+        for (&id, place) in &self.conflicts {
+            let node = self.local.get(id).filter(|_| self.remote.get(id).is_some());
+            let is_there =
+                node.is_some_and(|node| (node.parent, &node.name) == (place.0, &place.1));
+            if is_there && !self.ignored.contains(&id) {
+                self.shared.insert(id);
+            }
+        }
     }
 
     /// Notes which folders one side deleted without knowing what is new in them on the other side.
@@ -391,6 +438,14 @@ impl Device {
                 // Not known yet if the answer to the upload got lost. The disk has or had it, so
                 // from here on only what the user does later counts as a change.
                 self.synced.apply(op);
+                match op {
+                    Op::Create { id, .. } => drop(self.shared.insert(*id)),
+                    Op::Delete { id } => {
+                        self.shared.remove(id);
+                        self.is_outdated |= self.local.get(*id).is_some();
+                    }
+                    Op::Edit { .. } | Op::Move { .. } => {}
+                }
             }
             if is_own && self.uploads.front() == Some(op) {
                 self.uploads.pop_front();
@@ -427,7 +482,7 @@ impl Device {
         while let Some(aside) = self.asides.pop_front() {
             // If an ignored folder gets another id, that needs no space.
             if !is_full || server::content(&aside.op).is_none() {
-                self.set_aside(&aside, disk)?;
+                self.set_aside(&aside, disk, server)?;
                 return Ok(true);
             }
             self.held.insert(aside.id);
@@ -454,16 +509,17 @@ impl Device {
     }
 
     /// Copies or renames something on the disk only, as if the user had done it.
-    fn set_aside(&mut self, aside: &Aside, disk: &mut Disk) -> Result<(), String> {
+    fn set_aside(&mut self, aside: &Aside, disk: &mut Disk, server: &Server) -> Result<(), String> {
         let is_current = self.is_current(aside.id, disk);
         let old_path = path(&self.local, aside.id);
         if let Op::Create { id, kind, .. } = aside.op
             && kind == Kind::Folder
         {
             if is_current {
-                self.create(old_path, Entry { id, bytes: None }, disk);
+                disk.put(old_path, Entry { id, bytes: None });
                 self.synced.change_id(aside.id, id);
                 self.synced.apply(&aside.op);
+                self.shared.insert(id);
                 self.new_ids.push((aside.id, id));
                 let stays = self.stays.values_mut();
                 let places = stays.flat_map(|stay| stay.rules.iter_mut().chain([&mut stay.place]));
@@ -500,8 +556,13 @@ impl Device {
         if id == aside.id {
             disk.relocate(&old_path, &new_path);
         } else {
+            self.find_private(server)?;
+            let private = self.private.as_ref();
+            if private.is_some_and(|private| private.contains(&aside.id)) {
+                return Err(format!("copies {old_path:?}, which is ignored"));
+            }
             let bytes = disk.get(&old_path).and_then(|entry| entry.bytes.clone());
-            self.create(new_path, Entry { id, bytes }, disk);
+            disk.put(new_path, Entry { id, bytes });
         }
         Ok(())
     }
@@ -514,9 +575,7 @@ impl Device {
         kept: &mut BTreeSet<Vec<u8>>,
         fault: Option<Fault>,
     ) -> Result<(), String> {
-        if self.private.is_none() {
-            self.private = Some(self.must_ignore(server)?);
-        }
+        self.find_private(server)?;
         let len = engine::batch_len(&self.uploads);
         let mut batch = Vec::new();
         for op in self.uploads.iter().take(len) {
@@ -530,7 +589,7 @@ impl Device {
                     return self.scan(disk);
                 }
             }
-            if let Op::Create { id, .. } = op
+            if let Op::Create { id, .. } | Op::Edit { id, .. } = op
                 && self
                     .private
                     .as_ref()
@@ -595,7 +654,10 @@ impl Device {
         };
         let before = old_rules.map(|rules| (rules, disk.clone()));
         let replaced = match op {
-            Op::Create { .. } => self.create(new_path, Entry { id, bytes }, disk),
+            Op::Create { .. } => {
+                self.shared.insert(id);
+                disk.put(new_path, Entry { id, bytes })
+            }
             Op::Edit { .. } => disk.put(new_path, Entry { id, bytes }),
             Op::Move { .. } => {
                 disk.relocate(&old_path, &new_path);

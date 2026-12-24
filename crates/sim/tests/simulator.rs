@@ -276,7 +276,7 @@ fn catches_an_engine_that_prefers_its_own_side() {
 #[test]
 fn catches_an_engine_that_sends_ignored_files() {
     let failure = caught_engine(Engine {
-        is_ignored: |_, _, _, _, _, _| false,
+        is_ignored: |_, _, _, _, _, _, _| false,
         ..Engine::default()
     });
     assert!(failure.contains("which is ignored"), "{failure}");
@@ -296,17 +296,35 @@ fn catches_an_engine_that_deletes_ignored_files() {
 #[test]
 fn catches_an_engine_whose_new_rules_delete_synced_files() {
     let failure = caught_engine(Engine {
-        is_ignored: |_, rules, _, _, name, is_folder| rules.is_ignored(name, is_folder),
+        is_ignored: |_, _, rules, _, _, name, is_folder| rules.is_ignored(name, is_folder),
         ..Engine::default()
     });
     assert!(failure.contains("a rule deletes"), "{failure}");
+}
+
+/// A user moved a synced file to where it is ignored, so the others deleted it, but one of them brings
+/// it back. This engine takes the ignored one for it because of the id. Too rare for `SEEDS`.
+#[test]
+fn catches_an_engine_that_knows_ignored_files_only_by_their_id() {
+    let engine = Engine {
+        is_ignored: |scan, remote, rules, id, parent, name, is_folder| {
+            let is_known = name != ".git" && remote.get(id).is_some();
+            !is_known && scan.is_ignored(rules, id, parent, name, is_folder)
+        },
+        ..Engine::default()
+    };
+    for seed in [35362, 52195, 75102] {
+        let failure = check(seed, engine).expect_err("the simulator catches this engine");
+        assert!(failure.contains("copies"), "{failure}");
+        assert_eq!(check(seed, Engine::default()), Ok(()));
+    }
 }
 
 /// The user would not know why it is missing on the other devices.
 #[test]
 fn catches_an_engine_that_does_not_say_what_it_ignores() {
     let failure = caught_engine(Engine {
-        is_ignored: |scan, rules, id, parent, name, is_folder| {
+        is_ignored: |scan, _, rules, id, parent, name, is_folder| {
             name == "b" || scan.is_ignored(rules, id, parent, name, is_folder)
         },
         ..Engine::default()

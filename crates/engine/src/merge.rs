@@ -31,6 +31,9 @@ pub struct Synced {
     /// The same for what [`merge`] wants to get out of the way, and for copies. As long as it is not
     /// there, the old place still counts.
     asides: BTreeMap<FileId, Exception>,
+    /// What [`merge`] wants to create on the local side. If the device is killed before that is
+    /// recorded, it is known that the server has it too.
+    expected: BTreeSet<FileId>,
 }
 
 /// Something that is ignored or not, whatever the rules say, until its user moves it.
@@ -78,6 +81,12 @@ impl Exception {
 impl Synced {
     pub fn get(&self, id: FileId) -> Option<&Node> {
         self.nodes.get(&id)
+    }
+
+    /// Whether the server has `id` too. That it has something with this id is not enough: the local
+    /// one may be ignored since the server deleted it, and then another device brought it back.
+    pub(crate) fn is_shared(&self, id: FileId) -> bool {
+        self.nodes.contains_key(&id) || self.expected.contains(&id)
     }
 
     /// Whether `id` in this place is ignored, if the rules do not decide that.
@@ -134,6 +143,19 @@ impl Synced {
         for parent in parents.chain(old_parents).chain(exceptions) {
             if *parent == old {
                 *parent = new;
+            }
+        }
+    }
+
+    /// Records that something on the local side has the id `new` now, because `old` is something else
+    /// on the server, see [`merge`]. If it is ignored without a rule, it stays so.
+    pub fn separate(&mut self, old: FileId, new: FileId) {
+        for exceptions in [&mut self.exceptions, &mut self.asides] {
+            // The others are about what comes back or is about to be created.
+            if exceptions.get(&old).is_some_and(|it| it.is_ignored)
+                && let Some(exception) = exceptions.remove(&old)
+            {
+                exceptions.insert(new, exception);
             }
         }
     }
@@ -304,8 +326,11 @@ pub struct Aside {
 ///
 /// `ignored` is what [`Scan`](crate::Scan) found in `local` that is not synced. It is not in the
 /// outcome, see [`with_ignored`], and its content does not matter. Nothing in `remote` may have its
-/// id: scan again, and what is still ignored then needs a new one. [`Synced`] has to be stored before
-/// anything is done on the local side.
+/// id: scan again, and what is still ignored then needs a new one, see [`Synced::separate`].
+///
+/// [`Synced`] has to be stored before anything is done on the local side. Together with that,
+/// whatever has the id of something that will be created there needs a new one too. It is in an
+/// ignored folder, so it is not in `local`.
 ///
 /// `held` are the files whose copy does not fit on the disk now. The tree does without these copies,
 /// so until there is one, nothing but moves may be done to these files on the local side.
@@ -398,6 +423,8 @@ pub fn merge(
     } else {
         Err(copies)
     };
+    let merged = result.iter().flat_map(Tree::iter).map(|(id, _)| id);
+    synced.expected = merged.filter(|&id| local.get(id).is_none()).collect();
     for aside in result.as_ref().err().into_iter().flatten() {
         let (Op::Create {
             id, parent, name, ..

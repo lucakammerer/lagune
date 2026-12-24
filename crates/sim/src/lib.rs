@@ -26,8 +26,9 @@ type Ids = BTreeSet<FileId>;
 /// What the last synced, remote and local trees should become without what is ignored and the copies
 /// of some files, or what has to get out of the way first.
 pub type Merge = fn(&mut Synced, &Tree, &Tree, &Ids, &Ids) -> Result<Tree, Vec<Aside>>;
-/// Whether the scan leaves out something with this id, parent and name, which may be a folder.
-pub type IsIgnored = fn(&Scan, &Rules, FileId, FileId, &str, bool) -> bool;
+/// Whether the scan leaves out something with this id, parent and name, which may be a folder. The
+/// tree is the remote one.
+pub type IsIgnored = fn(&Scan, &Tree, &Rules, FileId, FileId, &str, bool) -> bool;
 /// The second tree together with what is ignored in the third one.
 pub type WithIgnored = fn(&Synced, &Tree, &Tree, &Ids) -> Tree;
 /// How the first tree becomes the second one.
@@ -45,7 +46,7 @@ pub struct Engine {
 impl Default for Engine {
     fn default() -> Self {
         Self {
-            is_ignored: |scan, rules, id, parent, name, is_folder| {
+            is_ignored: |scan, _, rules, id, parent, name, is_folder| {
                 scan.is_ignored(rules, id, parent, name, is_folder)
             },
             merge: engine::merge,
@@ -254,15 +255,11 @@ impl World {
     /// nothing connects them any more.
     fn make_ids_unique(&mut self) -> Result<(), String> {
         let mut ids = Ids::new();
-        // What stays ignored without a rule is known by its id, so it comes first and keeps that.
-        for stays in [true, false] {
-            for (device, disk) in self.devices.iter_mut().zip(&mut self.disks) {
-                let left_out = device.may_ignore(disk, &self.server)?;
-                for (id, item) in disk.items() {
-                    let is_file = item.bytes.is_some() && left_out.contains(&id);
-                    if is_file && device.stays(id, &item.place) == stays && !ids.insert(id) {
-                        device.give_new_id(id, disk);
-                    }
+        for (device, disk) in self.devices.iter_mut().zip(&mut self.disks) {
+            let left_out = device.may_ignore(disk, &self.server)?;
+            for (id, item) in disk.items() {
+                if item.bytes.is_some() && left_out.contains(&id) && !ids.insert(id) {
+                    device.give_new_id(id, disk);
                 }
             }
         }

@@ -8,7 +8,6 @@ use crate::{FileId, Rules, Synced, Tree};
 /// Otherwise it would look deleted.
 pub struct Scan<'a> {
     synced: &'a Synced,
-    remote: &'a Tree,
     /// Many programs save by replacing a file with a new one, which has another id.
     places: BTreeSet<(FileId, &'a str, bool)>,
 }
@@ -16,11 +15,7 @@ pub struct Scan<'a> {
 impl<'a> Scan<'a> {
     pub fn new(synced: &'a Synced, remote: &'a Tree) -> Self {
         let places = synced.places(remote).collect();
-        Self {
-            synced,
-            remote,
-            places,
-        }
+        Self { synced, places }
     }
 
     /// Whether `id`, which is called `name` in `parent`, is not synced. If it is a folder, neither
@@ -37,7 +32,7 @@ impl<'a> Scan<'a> {
         if name == ".git" {
             return true;
         }
-        if self.synced.get(id).is_some() || self.remote.get(id).is_some() {
+        if self.synced.is_shared(id) {
             return false;
         }
         let exception = self.synced.exception(id, parent, name);

@@ -652,23 +652,27 @@ fn a_new_folder_in_place_of_one_that_was_left_is_not_sent() {
 /// content makes a copy with the same id, and that one has to be sent.
 #[test]
 fn a_conflict_copy_is_sent_again_after_the_first_one_was_ignored() {
-    for seed in 0..32 {
+    for (rules, seed) in with_seeds([".gitignore=", ".gitignore=*.log"]) {
         let mut world = world(seed);
-        add(&mut world, 0, &["a=0"]);
+        add(&mut world, 0, &["a.log=0"]);
         sync(&mut world);
-        for first in ["a=1", "a=2"] {
-            add(&mut world, 0, &[first]);
+        // It matches the copy as well, but a conflict keeps that.
+        add(&mut world, 0, &[rules]);
+        sync(&mut world);
+        for first in ["1", "2"] {
+            let file = format!("a.log={first}");
+            add(&mut world, 0, &[&file]);
             world.catch_up(0).unwrap();
-            add(&mut world, 1, &["a=mine", ".git/"]);
+            add(&mut world, 1, &["a.log=mine", ".git/"]);
             if seed % 2 == 0 {
                 // It learns about the conflict only when it sends its own version.
                 world.devices[1].scan(&world.disks[1]).unwrap();
                 while world.sync_one(1).unwrap() {}
             }
             sync(&mut world);
-            let expected = paths(&[first, "a (conflict)=mine"]);
+            let expected = paths(&[&file, "a (conflict).log=mine", rules]);
             assert_eq!(on_server(&world), expected);
-            world.disks[1].relocate("a (conflict)", &format!(".git/{first}"));
+            world.disks[1].relocate("a (conflict).log", &format!(".git/{first}"));
             sync(&mut world);
         }
     }
@@ -816,5 +820,102 @@ fn a_folder_that_became_a_new_one_can_be_deleted_at_once() {
         assert_eq!(on_server(&world), expected);
         expected.extend(paths(&["p/", "p/a.log=1"]));
         assert_eq!(on_disk(&world, 1), expected);
+    }
+}
+
+/// The first user moves a synced file to where it is ignored and, when the others have deleted it, on
+/// to `.env`. The second one had edited it meanwhile, so it comes back with its id. The `.env` is
+/// something else by then, also if a third user deleted the rule for it, or if it is where the file
+/// comes back.
+#[test]
+fn an_ignored_file_is_not_sent_when_its_id_comes_back() {
+    let cases = [("a", false), ("a", true), (".env", false), (".env", true)];
+    for ((path, is_rule_deleted), seed) in with_seeds(cases) {
+        let mut world = World::new(Engine::default(), 3, Rand64::new(seed));
+        let all = |world: &mut World| {
+            for device in [0, 1, 2, 0, 1, 2] {
+                catch_up(world, device);
+            }
+        };
+        add(&mut world, 0, &[&format!("{path}=0")]);
+        all(&mut world);
+        let rules = ".gitignore=.env\nout";
+        add(&mut world, 0, &[rules, "out/"]);
+        all(&mut world);
+        world.disks[0].relocate(path, "out/a");
+        catch_up(&mut world, 0);
+        world.disks[0].relocate("out/a", ".env");
+        add(&mut world, 0, &[".env=secret"]);
+        if is_rule_deleted {
+            world.disks[2].remove(".gitignore");
+            catch_up(&mut world, 2);
+            catch_up(&mut world, 0);
+        }
+        add(&mut world, 1, &[&format!("{path}=edited")]);
+        catch_up(&mut world, 1);
+        all(&mut world);
+
+        let mut expected = paths(&[&format!("{path}=edited")]);
+        if !is_rule_deleted {
+            expected.insert(rules.into());
+        }
+        assert_eq!(on_server(&world), expected);
+        assert_eq!(on_disk(&world, 1), expected);
+        assert_eq!(on_disk(&world, 2), expected);
+        let made_room = path == ".env";
+        let left = if made_room { ".env (conflict)" } else { ".env" };
+        expected.extend(["out/".into(), format!("{left}=secret")]);
+        assert_eq!(on_disk(&world, 0), expected);
+        assert!(!world.kept.contains(&b"secret"[..]));
+    }
+}
+
+/// Two devices make the same conflict copy. Before the second one sends it, its user moves it to
+/// `.env`, and then the other one is sent.
+#[test]
+fn a_conflict_copy_that_is_ignored_is_not_sent_when_another_device_has_it_too() {
+    for seed in 0..32 {
+        let mut world = World::new(Engine::default(), 3, Rand64::new(seed));
+        add(&mut world, 0, &[".gitignore=.env", "a=0"]);
+        for device in 0..3 {
+            world.catch_up(device).unwrap();
+        }
+        add(&mut world, 0, &["a=first"]);
+        world.catch_up(0).unwrap();
+        for device in [1, 2] {
+            add(&mut world, device, &["a=mine"]);
+            world.devices[device].scan(&world.disks[device]).unwrap();
+            world.pull(device, None).unwrap();
+            world.sync_one(device).unwrap();
+        }
+        world.disks[1].relocate("a (conflict)", ".env");
+        add(&mut world, 1, &[".env=secret"]);
+        for device in [2, 1, 0, 2, 1] {
+            catch_up(&mut world, device);
+        }
+        let mut expected = paths(&[".gitignore=.env", "a=first", "a (conflict)=mine"]);
+        assert_eq!(on_server(&world), expected);
+        expected.insert(".env=secret".into());
+        assert_eq!(on_disk(&world, 1), expected);
+        assert!(!world.kept.contains(&b"secret"[..]));
+    }
+}
+
+/// The user moves a synced file to where it is ignored, and the answer to its deletion is lost. The
+/// file is at `.env` already when the device learns that the server did it.
+#[test]
+fn an_ignored_file_is_not_sent_when_its_deletion_is_confirmed_late() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env\nout", "a=0", "out/"]);
+        sync(&mut world);
+        world.disks[0].relocate("a", "out/a");
+        world.devices[0].scan(&world.disks[0]).unwrap();
+        world.step(0, Some(Fault::AnswerLost)).unwrap();
+        world.disks[0].relocate("out/a", ".env");
+        add(&mut world, 0, &[".env=secret"]);
+        sync(&mut world);
+        assert_eq!(on_server(&world), paths(&[".gitignore=.env\nout"]));
+        assert!(world.disks[0].has(b"secret"));
     }
 }

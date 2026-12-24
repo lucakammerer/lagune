@@ -61,6 +61,21 @@ The simulated device and server do this already. The real ones have to do the sa
 - **A full disk leaves out only what needs space**, and what relies on it. Moves, deletions and uploads go on, because a deletion further back in the plan may be what makes room. What was left out is in the next plan again.
 - **A conflict copy that does not fit holds up only its own file.** The device tells `merge` which files these are and gets a tree without the copies. Until there is a copy, it may move such a file but not replace or delete it, even if there is space again a moment later or another file has the same bytes. A list, not a switch: `merge` never passes over a conflict that the device does not know about. With every new plan the copy is tried again.
 
+## Ignore rules
+- **Real Git is the judge.** `crates/engine/tests/ignore.rs` compares with `git ls-files` for random rules, so the tests need Git.
+- **The rules are our own code.** `ignore` 0.4 and `gix-ignore` 0.25 need `std`, so the engine cannot use them, and `gix-ignore` and `gix-index` bring 39 and 82 crates along.
+- **What Git tracks is never left out by `.gitignore`**, even if a rule matches it. Otherwise such a file would be missing on the other devices without a word. So the index of the repository has to be read. If that is not possible (damaged, or split into two files), `Tracked::parse` says so, and the adapter has to report the repository as not synced instead of guessing.
+- **A `.git` folder is not synced at all**, nor is a `.git` file, which only has a path on this device. SPEC.md allows this or a consistent snapshot. Commits that were not pushed are therefore only on the device that made them, and the client has to say so.
+- **`.gitignore` also counts outside of repositories.** Other devices get the project without `.git`, so they could not know that it is one, and would send their `node_modules`.
+- **`.cloudignore` decides before `.gitignore` and Git do**, in both directions: `!.env` there syncs a file that Git ignores, and `*.iso` leaves out a tracked one. As in Git, nothing in an ignored folder can be brought back.
+- **`.git/info/exclude`, the user's global rules and `core.ignoreCase` do not count**, because other devices do not have them. The worst that can happen is that more is synced than needed.
+
+Open, for the next task. The rules exist, but nothing uses them yet:
+
+- **A file that is on the server must not look deleted because a new rule matches it.** Like a tracked file in Git, it should stay synced as long as it stays where it is. It has to be recognised by its place, because many programs save by replacing a file with a new one, which has another id.
+- **Ignored files must stay visible to `merge`**, because their names are taken. Otherwise a conflict copy that a rule matches would be made again and again.
+- **If another device deletes a project, its `.gitignore` goes too.** What it ignored must not count as new after that.
+
 ## Simulator
 - **The disk does not use the engine's tree.** It is a map from path to bytes, and the server is compared with it by path, so a mistake in the tree cannot hide itself. The server does share the tree with the engine, and disks share its ids; `tests/tree.rs` checks that one against its own model.
 - **Bytes count as written once the server accepted them**, whether or not there was a pause before they were replaced. What the user replaces or deletes before that was never sent, so no engine could keep it.

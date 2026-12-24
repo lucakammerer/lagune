@@ -80,8 +80,9 @@ impl Rules {
         if name == ".git" {
             return Some(Source::Cloud);
         }
-        if self.0.ignored_by.is_some() {
-            return self.0.ignored_by;
+        let above = self.0.ignored_by;
+        if above == Some(Source::Cloud) {
+            return above;
         }
         let path = format!("{}{name}", self.0.path);
         let decide = |patterns: &[Pattern], folder: &Folder| {
@@ -92,8 +93,12 @@ impl Rules {
             Some(!pattern.is_negated)
         };
         let mut folders = self.folders();
-        if let Some(is_ignored) = folders.find_map(|folder| decide(&folder.cloudignore, folder)) {
-            return is_ignored.then_some(Source::Cloud);
+        let by_cloud = folders.find_map(|folder| decide(&folder.cloudignore, folder));
+        if by_cloud == Some(true) {
+            return Some(Source::Cloud);
+        }
+        if above.is_some() || by_cloud.is_some() {
+            return above;
         }
         for folder in self.folders() {
             if let Some(is_ignored) = decide(&folder.gitignore, folder) {
@@ -114,7 +119,9 @@ impl Rules {
             let path = format!("{}{name}", &self.0.path[folder.path.len()..]);
             let within = format!("{path}/").into_bytes();
             let mut from_first = paths.range(within.clone()..);
+            let mut folders = path.match_indices('/').map(|(slash, _)| &path[..=slash]);
             paths.contains(path.as_bytes())
+                || folders.any(|folder| paths.contains(folder.as_bytes()))
                 || is_folder && from_first.next().is_some_and(|it| it.starts_with(&within))
         })
     }
@@ -125,7 +132,9 @@ impl Rules {
     }
 }
 
-/// The paths that a Git repository tracks, whether a rule matches them or not.
+/// The paths that a Git repository tracks, whether a rule matches them or not. One with a slash at
+/// the end is a folder that a sparse checkout leaves out. Nobody knows what is tracked in it, so
+/// everything counts.
 #[derive(Clone, Debug, Default)]
 pub struct Tracked(BTreeSet<Vec<u8>>);
 
@@ -188,7 +197,7 @@ fn parse_index(index: &[u8], hash_len: usize) -> Option<Tracked> {
         let len = number(&mut rest)?;
         rest.split_off(..usize::try_from(len).ok()?)?;
         // Only an extension with a small first letter changes what the entries mean. `sdir` allows
-        // whole folders as entries, which are not on the disk.
+        // whole folders as entries.
         if name[0].is_ascii_lowercase() && name != b"sdir" {
             return None;
         }

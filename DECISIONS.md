@@ -67,7 +67,8 @@ The simulated device and server do this already. The real ones have to do the sa
 - **What Git tracks is never left out by `.gitignore`**, even if a rule matches it. Otherwise such a file would be missing on the other devices without a word. So the index of the repository has to be read. If that is not possible (damaged, or split into two files), `Tracked::parse` says so, and the adapter has to report the repository as not synced instead of guessing.
 - **A `.git` folder is not synced at all**, nor is a `.git` file, which only has a path on this device. SPEC.md allows this or a consistent snapshot. Commits that were not pushed are therefore only on the device that made them, and the client has to say so.
 - **`.gitignore` also counts outside of repositories.** Other devices get the project without `.git`, so they could not know that it is one, and would send their `node_modules`.
-- **`.cloudignore` decides before `.gitignore` and Git do**, in both directions: `!.env` there syncs a file that Git ignores, and `*.iso` leaves out a tracked one. As in Git, nothing in an ignored folder can be brought back.
+- **`.cloudignore` decides before `.gitignore` and Git do**, in both directions: `!.env` there syncs a file that Git ignores, and `*.iso` leaves out a tracked one. As in Git, nothing in an ignored folder can be brought back. If Git tracks something in one, `.cloudignore` can still leave that out.
+- **In a folder that a sparse checkout leaves out, everything counts as tracked.** The index may name only the folder, so if a file in it is on the disk anyway, nobody knows whether Git tracks it.
 - **`.git/info/exclude`, the user's global rules and `core.ignoreCase` do not count**, because other devices do not have them. The worst that can happen is that more is synced than needed.
 
 Open, for the next task. The rules exist, but nothing uses them yet:

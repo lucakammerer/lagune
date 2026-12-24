@@ -224,6 +224,28 @@ fn cloudignore_has_the_last_word() {
     assert_eq!(synced(&folder), paths(&expected));
 }
 
+/// The folder is only entered for the files in it that Git tracks. `.cloudignore` decides about these
+/// too, but cannot bring back the others.
+#[test]
+fn cloudignore_counts_in_a_folder_that_git_ignores() {
+    let folder = empty_folder("cloudignore_in_ignored");
+    git(&folder, &["init", "-q"]);
+    write(&folder, ".cloudignore", "*.iso\n!keep.iso\n!new.js\n");
+    write(&folder, ".gitignore", "dist/\n");
+    let tracked = ["dist/big.iso", "dist/bundle.js", "dist/keep.iso"];
+    for path in tracked.into_iter().chain(["dist/new.js"]) {
+        write(&folder, path, "");
+    }
+    git(&folder, &[&["add", "-f"], &tracked[..]].concat());
+    let expected = [
+        ".cloudignore",
+        ".gitignore",
+        "dist/bundle.js",
+        "dist/keep.iso",
+    ];
+    assert_eq!(synced(&folder), paths(&expected));
+}
+
 /// A guess would leave out tracked files without a word.
 #[test]
 fn an_index_that_cannot_be_read_is_an_error() {
@@ -246,6 +268,35 @@ fn an_index_that_cannot_be_read_is_an_error() {
     git(&folder, &["update-index", "--split-index"]);
     let index = fs::read(folder.join(".git/index")).unwrap();
     assert!(Tracked::parse(&index).is_none());
+}
+
+/// The index of a sparse checkout names only the folders that are left out. If something in one of
+/// them is on the disk anyway, it may be tracked, so no rule may leave it out.
+#[test]
+fn files_in_a_folder_left_out_of_a_sparse_checkout_count_as_tracked() {
+    let folder = empty_folder("sparse");
+    git(&folder, &["init", "-q"]);
+    write(&folder, ".gitignore", "*.log\n");
+    for path in ["in/a", "out/a.log", "out/deep/b.log"] {
+        write(&folder, path, "");
+    }
+    git(&folder, &["add", "-f", "."]);
+    let identity = ["-c", "user.name=x", "-c", "user.email=x"];
+    git(&folder, &[&identity[..], &["commit", "-qm", "x"]].concat());
+    let sparse = ["sparse-checkout", "set", "--cone", "--sparse-index", "in"];
+    git(&folder, &sparse);
+    let index = fs::read(folder.join(".git/index")).unwrap();
+    assert!(index.windows(4).any(|name| name == b"sdir"));
+    assert_eq!(synced(&folder), paths(&[".gitignore", "in/a"]));
+
+    write(&folder, "in/new.log", "");
+    write(&folder, "out/a.log", "changed");
+    write(&folder, "out/deep/b.log", "changed");
+    // First ours, because Git may write the index anew.
+    let found = synced(&folder);
+    let expected = paths(&[".gitignore", "in/a", "out/a.log", "out/deep/b.log"]);
+    assert_eq!(found, expected);
+    assert_eq!(git(&folder, &SOURCES), expected);
 }
 
 /// Matching must not take forever, however many ways there are to do it.

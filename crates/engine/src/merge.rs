@@ -119,7 +119,7 @@ pub fn merge(synced: &mut Synced, remote: &Tree, local: &Tree) -> Result<Tree, V
         };
         nodes.insert(id, node);
     }
-    overruled.extend(connect(&mut nodes, remote, local));
+    overruled.extend(connect(synced, &mut nodes, remote, local));
     for id in overruled {
         // From now on it is new on the side that deleted it. Otherwise what is below a moved
         // folder would look deleted again as soon as that folder is back.
@@ -178,7 +178,12 @@ fn outlives_deletion(synced: &Synced, remote: &Tree, local: &Tree, id: FileId) -
 /// Makes sure that every node can be reached from the root. A deleted folder comes back if
 /// something is in it, and if both sides moved folders into each other, a local move is undone.
 /// Returns the folders that came back.
-fn connect(nodes: &mut BTreeMap<FileId, Node>, remote: &Tree, local: &Tree) -> Vec<FileId> {
+fn connect(
+    synced: &mut Synced,
+    nodes: &mut BTreeMap<FileId, Node>,
+    remote: &Tree,
+    local: &Tree,
+) -> Vec<FileId> {
     let mut restored = Vec::new();
     let mut connected = BTreeSet::from([FileId::ROOT]);
     let ids: Vec<FileId> = nodes.keys().copied().collect();
@@ -194,7 +199,11 @@ fn connect(nodes: &mut BTreeMap<FileId, Node>, remote: &Tree, local: &Tree) -> V
                         (old.parent != nodes.get(&id)?.parent).then_some((id, old))
                     })
                     .expect("one side alone has no circle");
-                if let Some(node) = nodes.get_mut(&moved) {
+                if let (Some(node), Some(base)) = (nodes.get_mut(&moved), synced.0.get_mut(&moved))
+                {
+                    // From now on the local place is the old one. Otherwise the move would count
+                    // again as soon as another one that was undone too no longer closes a circle.
+                    (base.parent, base.name) = (node.parent, node.name.clone());
                     (node.parent, node.name) = (old.parent, old.name.clone());
                 }
                 way.clear();
@@ -241,17 +250,21 @@ fn copy(
     let [half, _] = *hash.as_chunks::<16>().0 else {
         return None;
     };
-    let mut copy = id.0.wrapping_add(u128::from_le_bytes(half));
-    loop {
-        let id = FileId(copy);
-        if nodes.get(&id).is_some_and(|other| other.kind == node.kind) {
-            return None;
-        }
-        let trees = [remote.get(id), local.get(id), synced.get(id)];
-        if id != FileId::ROOT && trees.iter().all(Option::is_none) {
-            break;
-        }
-        copy = copy.wrapping_add(1);
+    let first = id.0.wrapping_add(u128::from_le_bytes(half));
+    // A copy may be gone again, so a free id does not mean that no later one has the version. Ids
+    // are random, so nothing else is this close.
+    let is_made = nodes
+        .range(FileId(first)..)
+        .take_while(|(other, _)| other.0 - first < 1 << 32)
+        .any(|(_, other)| other.kind == node.kind);
+    if is_made {
+        return None;
+    }
+    let mut copy = FileId(first);
+    let is_taken =
+        |id| id == FileId::ROOT || [remote.get(id), local.get(id), synced.get(id)] != [None; 3];
+    while is_taken(copy) {
+        copy = FileId(copy.0.wrapping_add(1));
     }
     let name = conflict_name(node, |name| {
         [remote, local]
@@ -259,7 +272,7 @@ fn copy(
             .any(|tree| tree.at(node.parent, name).is_some())
     });
     let op = Op::Create {
-        id: FileId(copy),
+        id: copy,
         parent: node.parent,
         name,
         kind: node.kind,

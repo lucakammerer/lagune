@@ -303,3 +303,96 @@ proptest! {
         prop_assert_eq!(merge(&mut synced, &remote, &local), Ok(local));
     }
 }
+
+fn folder(id: u128, parent: u128, name: &str) -> Op {
+    let (id, parent, name) = (FileId(id), FileId(parent), name.into());
+    let kind = Kind::Folder;
+    Op::Create {
+        id,
+        parent,
+        name,
+        kind,
+    }
+}
+
+fn synced_with(tree: &Tree) -> Synced {
+    let mut synced = Synced::default();
+    let ops = plan(&Tree::default(), tree);
+    ops.iter().for_each(|op| synced.apply(op));
+    synced
+}
+
+/// Two local moves are undone because they close a circle with a remote one. If only one of them is
+/// back in its old place when the sync stops, the other one must not count again.
+#[test]
+fn moves_that_were_undone_stay_undone() {
+    let start = [folder(6, 0, "6"), folder(5, 0, "5"), folder(1, 6, "1")];
+    let old = changed(&Tree::default(), &start);
+    let move_into = |id, parent, name: &str| Op::Move {
+        id: FileId(id),
+        parent: FileId(parent),
+        name: name.into(),
+    };
+    let remote = changed(&old, &[move_into(5, 6, "5")]);
+    let mut local = changed(&old, &[move_into(1, 5, "1"), move_into(6, 1, "6")]);
+    let mut synced = synced_with(&old);
+    let merged = merge(&mut synced, &remote, &local).unwrap();
+    for op in plan(&local, &merged) {
+        assert_eq!(local.apply(&op), Ok(()), "{op:?}");
+        synced.apply(&op);
+        assert_eq!(merge(&mut synced, &remote, &local).as_ref(), Ok(&merged));
+    }
+    assert_eq!(local, merged);
+}
+
+/// The user changes the copy of a conflict, so there is a second one, and then deletes the first.
+/// The version is still in the second copy, so it does not need a third.
+#[test]
+fn a_copy_is_found_again_after_an_earlier_one_was_deleted() {
+    let id = FileId(1 << 100);
+    let content = |byte| Content([byte; 32]);
+    let create = Op::Create {
+        id,
+        parent: FileId::ROOT,
+        name: "a".into(),
+        kind: Kind::File(content(1)),
+    };
+    let old = changed(&Tree::default(), &[create]);
+    let edit = |id, byte| Op::Edit {
+        id,
+        content: content(byte),
+    };
+    let mut remote = changed(&old, &[edit(id, 2)]);
+    let mut local = changed(&old, &[edit(id, 3)]);
+    let mut synced = synced_with(&old);
+    let make_copy = |synced: &mut Synced, remote: &Tree, local: &mut Tree| {
+        let asides = merge(synced, remote, local).unwrap_err();
+        let [aside] = &asides[..] else {
+            panic!("{asides:?}")
+        };
+        assert_eq!(local.apply(&aside.op), Ok(()));
+        match aside.op {
+            Op::Create { id, .. } => id,
+            _ => panic!("{aside:?}"),
+        }
+    };
+    let first = make_copy(&mut synced, &remote, &mut local);
+    // It is sent, changed, and deleted on both sides after the second one was made.
+    let kind = local.get(first).unwrap().kind;
+    let sent = Op::Create {
+        id: first,
+        parent: FileId::ROOT,
+        name: "a (conflict)".into(),
+        kind,
+    };
+    assert_eq!(remote.apply(&sent), Ok(()));
+    synced.apply(&sent);
+    assert_eq!(local.apply(&edit(first, 4)), Ok(()));
+    let second = make_copy(&mut synced, &remote, &mut local);
+    assert_ne!(first, second);
+    for side in [&mut remote, &mut local] {
+        assert_eq!(side.apply(&Op::Delete { id: first }), Ok(()));
+    }
+    let merged = merge(&mut synced, &remote, &local).unwrap();
+    assert_eq!(merged.get(second), local.get(second));
+}

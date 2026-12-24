@@ -71,11 +71,21 @@ The simulated device and server do this already. The real ones have to do the sa
 - **In a folder that a sparse checkout leaves out, everything counts as tracked.** The index may name only the folder, so if a file in it is on the disk anyway, nobody knows whether Git tracks it.
 - **`.git/info/exclude`, the user's global rules and `core.ignoreCase` do not count**, because other devices do not have them. The worst that can happen is that more is synced than needed.
 
-Open, for the next task. The rules exist, but nothing uses them yet:
+## Ignored files in the sync
+- **What is synced stays synced, whatever new rules say**, as with tracked files in Git. Otherwise it would look deleted. It is recognised by its id, so it can be renamed, and by its place, because many programs save by replacing a file with a new one. When that happens, `Synced` notes the new id, because the old place is forgotten as soon as the deletion is recorded.
+- **To stop syncing a file, move it into an ignored folder or delete it.** Nobody looks into ignored folders, so on the other devices it is then deleted. The same goes for a folder that gets the name `.git`.
+- **Ignored files are in the local tree, but marked.** So their names are taken, for example for conflict copies, and they never count as a change. `merge` gives the tree for the server, and `with_ignored` adds what stays on this disk.
+- **A deleted folder stays on a disk as long as something ignored is in it.** The server does not have it any more. If the user puts a new file in it, the folder comes back with only that file.
+- **What loses its rules because of another device stays ignored.** Operations arrive one by one, so a device can see that `.gitignore` is gone before it sees that the whole project is. It would send all of `node_modules`. The price: if somebody deletes only the `.gitignore`, what others had ignored until then is still not synced there. The client has to show this. Editing the rules, or deleting them on the device itself, works as expected. A folder that is moved to where no rule matches it is not covered: what was ignored in it is sent.
+- **An ignored folder and a new one from the server with the same name become one**, unlike two new folders. It gets the id of the new one, and nothing on the disk changes. Otherwise a single tracked file in `node_modules` would move all packages of the others out of their place, and their projects would no longer run.
+- **Any other ignored file in the way gets a conflict name and stays ignored**, although no rule may match that name. Otherwise a `.env` with passwords would be sent.
+- **What a conflict keeps is synced, even if a rule matches it.** Otherwise the copy would be on one device only, and would be made again and again.
+- **A new rule counts at once.** After a download that changes a `.gitignore` or `.cloudignore`, the device scans again before it sends anything else. What it sent before that stays synced.
 
-- **A file that is on the server must not look deleted because a new rule matches it.** Like a tracked file in Git, it should stay synced as long as it stays where it is. It has to be recognised by its place, because many programs save by replacing a file with a new one, which has another id.
-- **Ignored files must stay visible to `merge`**, because their names are taken. Otherwise a conflict copy that a rule matches would be made again and again.
-- **If another device deletes a project, its `.gitignore` goes too.** What it ignored must not count as new after that.
+Open, for the task with random histories. The scenarios in `crates/sim/src/ignored.rs` do not reach these:
+
+- **An id can be on the disk twice.** If the user moves a synced file into an ignored folder while another one edits it, it comes back beside it with the same id. As soon as both are visible, the scan fails. One of them needs a new id.
+- **A `.gitignore` can be on a detour itself.** A scan at that moment finds no rules.
 
 ## Simulator
 - **The disk does not use the engine's tree.** It is a map from path to bytes, and the server is compared with it by path, so a mistake in the tree cannot hide itself. The server does share the tree with the engine, and disks share its ids; `tests/tree.rs` checks that one against its own model.

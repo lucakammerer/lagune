@@ -19,6 +19,9 @@ pub struct Synced {
     /// The name from before of everything that is on a detour on the disk. It is still needed when
     /// `nodes` has forgotten the file, because the other side deleted it.
     names: BTreeMap<FileId, String>,
+    /// The old place of everything whose local move was undone. Until it is back there, `nodes` has
+    /// the local place instead.
+    undone: BTreeMap<FileId, (FileId, String)>,
 }
 
 impl Synced {
@@ -45,6 +48,7 @@ impl Synced {
             }
             Op::Move { id, name, .. } if is_detour(id, &name) => {}
             Op::Move { id, parent, name } => {
+                self.undone.remove(&id);
                 if let Some(node) = self.nodes.get_mut(&id) {
                     (node.parent, node.name) = (parent, name);
                 }
@@ -69,6 +73,7 @@ impl Synced {
                     ..local.clone()
                 });
                 if (remote.parent, &remote.name) == (local.parent, &local.name) {
+                    self.undone.remove(&id);
                     (node.parent, node.name) = (remote.parent, remote.name.clone());
                 }
                 if remote.kind == local.kind {
@@ -77,6 +82,24 @@ impl Synced {
             }
             _ => {}
         }
+    }
+
+    /// If the user moved or deleted something after its move was undone, that is a new change, so
+    /// its old place counts again.
+    fn restore_old_places(&mut self, local: &Local) {
+        let nodes = &mut self.nodes;
+        self.undone.retain(|&id, place| {
+            let Some(base) = nodes.get_mut(&id) else {
+                return false;
+            };
+            let is_there = local
+                .get(id)
+                .is_some_and(|node| (node.parent, &node.name) == (base.parent, &base.name));
+            if !is_there {
+                (base.parent, base.name) = place.clone();
+            }
+            is_there
+        });
     }
 }
 
@@ -130,6 +153,7 @@ pub fn merge(synced: &mut Synced, remote: &Tree, local: &Tree) -> Result<Tree, V
     ids.sort_unstable();
     ids.dedup();
     let local = &Local::new(synced, local);
+    synced.restore_old_places(local);
     let mut nodes = BTreeMap::new();
     let mut overruled = Vec::new();
     let mut conflicts = Vec::new();
@@ -160,6 +184,7 @@ pub fn merge(synced: &mut Synced, remote: &Tree, local: &Tree) -> Result<Tree, V
         // From now on it is new on the side that deleted it. Otherwise what is below a moved
         // folder would look deleted again as soon as that folder is back.
         synced.nodes.remove(&id);
+        synced.undone.remove(&id);
     }
     // The names of the copies. Two files can want the same one if one of them is on a detour.
     let mut taken = BTreeSet::new();
@@ -245,7 +270,9 @@ fn connect(
                 {
                     // From now on the local place is the old one. Otherwise the move would count
                     // again as soon as another one that was undone too no longer closes a circle.
-                    (base.parent, base.name) = (node.parent, node.name.clone());
+                    let old_name = core::mem::replace(&mut base.name, node.name.clone());
+                    let old_parent = core::mem::replace(&mut base.parent, node.parent);
+                    synced.undone.insert(moved, (old_parent, old_name));
                     (node.parent, node.name) = (old.parent, old.name.clone());
                 }
                 way.clear();

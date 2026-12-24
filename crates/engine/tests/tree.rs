@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use engine::{Content, FileId, Kind, Node, Op, Synced, Tree, batch_len, merge, plan};
+use engine::{Aside, Content, FileId, Kind, Node, Op, Synced, Tree, batch_len, merge, plan};
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 
@@ -414,6 +414,126 @@ fn moves_that_were_undone_stay_undone() {
         assert_eq!(merge(&mut synced, &remote, &local).as_ref(), Ok(&merged));
     }
     assert_eq!(local, merged);
+}
+
+/// Each user moved one of two folders into the other one, and the sync stopped right after the local
+/// move was undone. What the user does with that folder next contradicts nobody, so it counts.
+#[test]
+fn a_change_after_an_undone_move_counts() {
+    let file = Op::Create {
+        id: FileId(3),
+        parent: FileId(2),
+        name: "file".into(),
+        kind: Kind::File(Content([0; 32])),
+    };
+    let start = [folder(1, 0, "a"), folder(2, 0, "b"), file];
+    let old = changed(&Tree::default(), &start);
+    let move_to = |id, parent, name: &str| Op::Move {
+        id: FileId(id),
+        parent: FileId(parent),
+        name: name.into(),
+    };
+    let delete = |id| Op::Delete { id: FileId(id) };
+    let first_move = [move_to(1, 2, "a")];
+    let second_move = [move_to(2, 1, "b")];
+    // The changes of the first user before and after the sync stopped, those of the second user
+    // after that, and the outcome as changes of what both started with.
+    let cases: [[&[Op]; 4]; 6] = [
+        // The folder gets a third place.
+        [
+            &first_move,
+            &[],
+            &[move_to(2, 0, "c")],
+            &[move_to(1, 2, "a"), move_to(2, 0, "c")],
+        ],
+        // It is deleted, but the first user put something in it. Only that stays.
+        [
+            &first_move,
+            &[],
+            &[delete(3), delete(2)],
+            &[move_to(1, 2, "a"), delete(3)],
+        ],
+        // The first user moves both folders to where the second one has them. So nothing is undone
+        // any more, and the next move is an ordinary one.
+        [
+            &first_move,
+            &[move_to(1, 0, "a"), move_to(2, 1, "b")],
+            &[],
+            &second_move,
+        ],
+        // The first user moves the folder too, which comes before the move of the second user.
+        [
+            &first_move,
+            &[move_to(2, 0, "d")],
+            &[move_to(2, 0, "c")],
+            &[move_to(1, 2, "a"), move_to(2, 0, "d")],
+        ],
+        // The same, but the second user leaves it where it is.
+        [
+            &first_move,
+            &[move_to(2, 0, "d")],
+            &[],
+            &[move_to(1, 2, "a"), move_to(2, 0, "d")],
+        ],
+        // The first user deletes the folder, but the second one put something in it.
+        [
+            &first_move,
+            &[move_to(1, 0, "a"), delete(3), delete(2)],
+            &[folder(4, 2, "new")],
+            &[move_to(2, 1, "b"), delete(3), folder(4, 2, "new")],
+        ],
+    ];
+    for [first, first_later, second_later, outcome] in cases {
+        let mut synced = synced_with(&old);
+        let (remote, local) = (changed(&old, first), changed(&old, &second_move));
+        assert_eq!(merge(&mut synced, &remote, &local), Ok(remote.clone()));
+        let (remote, local) = (changed(&remote, first_later), changed(&local, second_later));
+        let merged = merge(&mut synced, &remote, &local);
+        assert_eq!(merged, Ok(changed(&old, outcome)));
+        // Only once: from the next sync on, moving it is an ordinary change again.
+        let merged = merged.unwrap();
+        plan(&local, &merged)
+            .iter()
+            .chain(&plan(&remote, &merged))
+            .for_each(|op| synced.apply(op));
+        let local = changed(&merged, &[move_to(2, 0, "e")]);
+        assert_eq!(merge(&mut synced, &merged, &local), Ok(local));
+    }
+}
+
+/// The other user deletes a file while it is on a detour, and this one edits it, so it stays. If the
+/// sync stops before it has its name back, nothing else knows that name any more.
+#[test]
+fn a_detour_is_still_known_after_a_deletion_that_lost() {
+    let id = FileId(1);
+    let content = |byte| Content([byte; 32]);
+    let create = Op::Create {
+        id,
+        parent: FileId::ROOT,
+        name: "a".into(),
+        kind: Kind::File(content(0)),
+    };
+    let move_to = |name: &str| Op::Move {
+        id,
+        parent: FileId::ROOT,
+        name: name.into(),
+    };
+    let old = changed(&Tree::default(), &[create]);
+    let edit = Op::Edit {
+        id,
+        content: content(1),
+    };
+    let detour = move_to(&format!(".cloud-{:032x}", id.0));
+    let local = changed(&old, &[detour, edit]);
+    let mut synced = synced_with(&old);
+    let back = Aside {
+        id,
+        op: move_to("a"),
+    };
+    for _ in 0..2 {
+        let result = merge(&mut synced, &Tree::default(), &local);
+        assert_eq!(result, Err(vec![back.clone()]));
+    }
 }
 
 /// The user changes the copy of a conflict, so there is a second one, and then deletes the first.

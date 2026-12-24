@@ -41,6 +41,9 @@ pub struct Device {
     conflicts: BTreeMap<FileId, Place>,
     /// Folders that got another id, the old one first.
     pub new_ids: Vec<(FileId, FileId)>,
+    /// Deleted folders that come back because of what is new in them. The reason may be gone before
+    /// they do.
+    pub returning: Vec<FileId>,
     /// How many new ids this device made.
     next_id: u128,
     /// What is left to get out of the way before anything is planned.
@@ -85,6 +88,7 @@ impl Device {
             stays: BTreeMap::new(),
             conflicts: BTreeMap::new(),
             new_ids: Vec::new(),
+            returning: Vec::new(),
             next_id: 0,
             asides: VecDeque::new(),
             held: BTreeSet::new(),
@@ -299,6 +303,7 @@ impl Device {
             self.scan(disk)?;
         }
         self.left_out = false;
+        self.note_returning();
         let mut lost_rules = Vec::new();
         let (synced, local, ignored) = (&mut self.synced, &self.local, &self.ignored);
         match (self.engine.merge)(synced, &self.remote, local, ignored, &self.held) {
@@ -323,6 +328,22 @@ impl Device {
         }
         lost_rules.iter().for_each(|rules| self.note_stays(rules));
         Ok(())
+    }
+
+    /// Notes which folders one side deleted without knowing what is new in them on the other side.
+    fn note_returning(&mut self) {
+        let was_synced = |id| self.synced.get(id).is_some();
+        let on_disk = self.local.iter();
+        let on_disk = on_disk.filter(|(id, _)| !self.ignored.contains(id));
+        let both = self.remote.iter().chain(on_disk);
+        let new = both.filter(|&(id, _)| !was_synced(id));
+        let is_deleted = |&id: &FileId| {
+            let is_gone = self.local.get(id).is_none() || self.ignored.contains(&id);
+            was_synced(id) && (is_gone || self.remote.get(id).is_none())
+        };
+        let folders = new.map(|(_, new)| new.parent);
+        let returning: Vec<_> = folders.filter(is_deleted).collect();
+        self.returning.extend(returning);
     }
 
     /// Asks the server what changed.

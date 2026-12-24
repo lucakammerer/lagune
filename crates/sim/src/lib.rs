@@ -215,13 +215,14 @@ impl World {
         if !new_ids.is_empty() {
             let items = self.disks[device].items();
             // The rest is where the others have it, or about to be deleted here.
-            let device = &self.devices[device];
-            let is_only_here =
-                |(id, item): &(&FileId, &Item)| !device.has_synced(**id, &item.place);
+            let this = &self.devices[device];
+            let is_only_here = |(id, item): &(&FileId, &Item)| !this.has_synced(**id, &item.place);
             let only_here = items.iter().filter(is_only_here);
             let only_here = only_here.map(|(id, _)| *id).collect();
             self.users.change_ids(&new_ids, &items, &only_here);
         }
+        let returning = std::mem::take(&mut self.devices[device].returning);
+        self.users.returned.extend(returning);
         Ok(())
     }
 

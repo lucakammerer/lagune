@@ -2,6 +2,8 @@
 
 mod device;
 mod disk;
+#[cfg(test)]
+mod ignored;
 mod server;
 mod users;
 
@@ -20,9 +22,10 @@ use oorandom::Rand64;
 use server::{Fault, Server};
 use users::Users;
 
-/// What the last synced, remote and local trees should become without the copies of some files, or
-/// what has to get out of the way first.
-pub type Merge = fn(&mut Synced, &Tree, &Tree, &BTreeSet<FileId>) -> Result<Tree, Vec<Aside>>;
+type Ids = BTreeSet<FileId>;
+/// What the last synced, remote and local trees should become without what is ignored and the copies
+/// of some files, or what has to get out of the way first.
+pub type Merge = fn(&mut Synced, &Tree, &Tree, &Ids, &Ids) -> Result<Tree, Vec<Aside>>;
 /// How the first tree becomes the second one.
 pub type Plan = fn(&Tree, &Tree) -> Vec<Op>;
 

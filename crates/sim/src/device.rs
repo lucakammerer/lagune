@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use engine::{Aside, FileId, Node, Op, Synced, Tree};
+use engine::{
+    Aside, FileId, IgnoreFiles, Kind, Node, Op, RULE_FILES, Rules, Scan, Synced, Tracked, Tree,
+};
 use oorandom::Rand64;
 
 use crate::{
@@ -23,6 +25,8 @@ pub struct Device {
     sent: u64,
     /// The disk at the last scan. The user may have changed it since.
     local: Tree,
+    /// What is not synced. If it is a folder, it is empty in `local`, because nobody looked into it.
+    ignored: BTreeSet<FileId>,
     /// What is left to get out of the way before anything is planned.
     asides: VecDeque<Aside>,
     /// The files whose copy did not fit on the disk. The plan does without it, but must not replace
@@ -46,6 +50,7 @@ impl Device {
             seen: 0,
             sent: 0,
             local: Tree::default(),
+            ignored: BTreeSet::new(),
             asides: VecDeque::new(),
             held: BTreeSet::new(),
             downloads: VecDeque::new(),
@@ -56,20 +61,33 @@ impl Device {
 
     pub fn scan(&mut self, disk: &Disk) -> Result<(), String> {
         self.local = Tree::default();
+        self.ignored.clear();
         self.forget_plans();
-        let mut folders = BTreeMap::from([("", FileId::ROOT)]);
+        let scan = Scan::new(&self.synced, &self.remote);
+        let rules = Rules::new(ignore_files("", disk)?);
+        let mut folders = BTreeMap::from([("", (FileId::ROOT, rules))]);
         for (path, entry) in disk.iter() {
             let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-            folders.insert(path, entry.id);
+            let Some((parent, rules)) = folders.get(parent) else {
+                continue; // It is in an ignored folder.
+            };
+            let (id, parent) = (entry.id, *parent);
             let create = Op::Create {
-                id: entry.id,
-                parent: folders[parent],
+                id,
+                parent,
                 name: name.into(),
                 kind: server::kind(entry.bytes.as_deref()),
             };
             self.local
                 .apply(&create)
                 .map_err(|error| format!("engine refused {path:?} from the disk: {error:?}"))?;
+            let is_folder = entry.bytes.is_none();
+            if scan.is_ignored(rules, id, parent, name, is_folder) {
+                self.ignored.insert(id);
+            } else if is_folder {
+                let rules = rules.enter(name, ignore_files(path, disk)?);
+                folders.insert(path, (id, rules));
+            }
         }
         Ok(())
     }
@@ -86,9 +104,11 @@ impl Device {
 
     fn plan(&mut self) {
         self.left_out = false;
-        match (self.engine.merge)(&mut self.synced, &self.remote, &self.local, &self.held) {
+        let (synced, local, ignored) = (&mut self.synced, &self.local, &self.ignored);
+        match (self.engine.merge)(synced, &self.remote, local, ignored, &self.held) {
             Ok(merged) => {
-                self.downloads = (self.engine.plan)(&self.local, &merged).into();
+                let on_disk = engine::with_ignored(synced, &merged, local, ignored);
+                self.downloads = (self.engine.plan)(local, &on_disk).into();
                 self.uploads = (self.engine.plan)(&self.remote, &merged).into();
             }
             Err(asides) => self.asides = asides.into(),
@@ -171,12 +191,11 @@ impl Device {
             self.forget_plans();
             self.plan();
         }
-        let fits = |op: &Op| {
-            let needs_space = matches!(op, Op::Create { .. } | Op::Edit { .. });
-            fault != Some(Fault::DiskFull) || !needs_space
-        };
+        let is_full = fault == Some(Fault::DiskFull);
+        let fits = |op: &Op| !is_full || !matches!(op, Op::Create { .. } | Op::Edit { .. });
         while let Some(aside) = self.asides.pop_front() {
-            if fits(&aside.op) {
+            // If an ignored folder gets another id, that needs no space.
+            if !is_full || server::content(&aside.op).is_none() {
                 self.set_aside(&aside, disk)?;
                 return Ok(true);
             }
@@ -207,6 +226,15 @@ impl Device {
     fn set_aside(&mut self, aside: &Aside, disk: &mut Disk) -> Result<(), String> {
         let is_current = self.is_current(aside.id, disk);
         let old_path = path(&self.local, aside.id);
+        if let Op::Create { id, kind, .. } = aside.op
+            && kind == Kind::Folder
+        {
+            if is_current {
+                disk.put(old_path, Entry { id, bytes: None });
+                self.synced.change_id(aside.id, id);
+            }
+            return self.scan(disk);
+        }
         self.local
             .apply(&aside.op)
             .map_err(|error| format!("engine refused {aside:?}: {error:?}"))?;
@@ -248,6 +276,7 @@ impl Device {
             }
             if let Op::Delete { id } = op
                 && let Some(node) = self.local.get(*id)
+                && !self.ignored.contains(id)
             {
                 return Err(format!("{op:?}, but the user still has {:?}", node.name));
             }
@@ -272,6 +301,7 @@ impl Device {
             return Err(format!("{op:?}, but the server still has {:?}", node.name));
         }
         let old_path = path(&self.local, id);
+        let mut changes_rules = self.has_rules(id);
         let mut is_current = match op {
             Op::Create { .. } => true,
             Op::Edit { .. } => self.is_current(id, disk) && self.is_kept(id, disk),
@@ -283,6 +313,7 @@ impl Device {
             Err(error) => return Err(format!("engine refused {op:?}: {error:?}")),
         }
         let new_path = path(&self.local, id);
+        changes_rules |= self.has_rules(id);
         is_current &= match op {
             Op::Create { parent, .. } | Op::Move { parent, .. } => {
                 self.is_current(*parent, disk) && disk.get(&new_path).is_none()
@@ -309,12 +340,21 @@ impl Device {
         if fault != Some(Fault::Killed) {
             self.synced.apply(op);
         }
+        if changes_rules {
+            self.scan(disk)?;
+        }
         match replaced.and_then(|entry| entry.bytes) {
             Some(bytes) if !kept.contains(&bytes) && !disk.has(&bytes) => {
                 Err(format!("lost {bytes:?}, which was never sent, to {op:?}"))
             }
             _ => Ok(true),
         }
+    }
+
+    /// Whether `id` says what is ignored.
+    fn has_rules(&self, id: FileId) -> bool {
+        let node = self.local.get(id);
+        node.is_some_and(|node| RULE_FILES.contains(&&*node.name))
     }
 
     /// Whether the content of `id` is on the server or in another file on the disk. A conflict copy
@@ -339,4 +379,27 @@ impl Device {
                 entry.id == id && self.local.get(id).map(|node| node.kind) == Some(kind)
             })
     }
+}
+
+/// What decides in the folder at `path` about everything in it.
+fn ignore_files<'a>(path: &str, disk: &'a Disk) -> Result<IgnoreFiles<'a>, String> {
+    let within = match path {
+        "" => String::new(),
+        _ => format!("{path}/"),
+    };
+    let read = |name: &str| {
+        let entry = disk.get(&format!("{within}{name}"));
+        entry.and_then(|entry| entry.bytes.as_deref())
+    };
+    let [gitignore, cloudignore] = RULE_FILES.map(|name| read(name).unwrap_or_default());
+    let mut repository = None;
+    if disk.get(&format!("{within}.git")).is_some() {
+        let tracked = read(".git/index").map_or(Some(Tracked::default()), Tracked::parse);
+        repository = Some(tracked.ok_or_else(|| format!("damaged index in {path:?}"))?);
+    }
+    Ok(IgnoreFiles {
+        gitignore,
+        cloudignore,
+        repository,
+    })
 }

@@ -6,9 +6,11 @@ extern crate alloc;
 mod ignore;
 mod merge;
 mod plan;
+mod scan;
 mod tree;
 
-pub use ignore::{IgnoreFiles, Rules, Tracked};
-pub use merge::{Aside, Synced, merge};
+pub use ignore::{IgnoreFiles, RULE_FILES, Rules, Tracked};
+pub use merge::{Aside, Synced, merge, with_ignored};
 pub use plan::{batch_len, plan};
+pub use scan::Scan;
 pub use tree::{Content, Error, FileId, Kind, Node, Op, Tree};

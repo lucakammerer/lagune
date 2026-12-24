@@ -1,6 +1,9 @@
 use alloc::{boxed::Box, collections::BTreeSet, format, string::String, sync::Arc, vec, vec::Vec};
 use core::iter;
 
+/// The files with rules. When one of them changes on the disk, a new scan is needed.
+pub const RULE_FILES: [&str; 2] = [".gitignore", ".cloudignore"];
+
 /// What decides in one folder about everything in it and below.
 #[derive(Default)]
 pub struct IgnoreFiles<'a> {

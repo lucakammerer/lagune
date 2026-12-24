@@ -7,7 +7,7 @@ use alloc::{
 };
 use core::iter;
 
-use crate::{Content, FileId, Kind, Node, Op, Tree, plan::is_detour};
+use crate::{Content, FileId, Kind, Node, Op, RULE_FILES, Tree, plan::is_detour};
 
 /// What this device and the server last agreed on, for every file and folder on its own.
 ///
@@ -22,11 +22,35 @@ pub struct Synced {
     /// The old place of everything whose local move was undone. Until it is back there, `nodes` has
     /// the local place instead.
     undone: BTreeMap<FileId, (FileId, String)>,
+    /// What is ignored or not from now on, whatever the rules say.
+    ///
+    /// Ignored is what had to get out of the way of a synced file, because its new name may match
+    /// no rule, and what lost its rules because another device deleted them, usually together with
+    /// the whole project. Not ignored is what a conflict keeps.
+    is_ignored: BTreeMap<FileId, bool>,
 }
 
 impl Synced {
     pub fn get(&self, id: FileId) -> Option<&Node> {
         self.nodes.get(&id)
+    }
+
+    pub(crate) fn is_kept_ignored(&self, id: FileId) -> Option<bool> {
+        self.is_ignored.get(&id).copied()
+    }
+
+    pub(crate) fn places(&self) -> impl Iterator<Item = (FileId, &str)> {
+        self.nodes.values().map(|node| (node.parent, &*node.name))
+    }
+
+    /// Records that a folder on the local side has another id now, see [`Aside`]. Otherwise what is
+    /// in it would look moved.
+    pub fn change_id(&mut self, old: FileId, new: FileId) {
+        let parents = self.nodes.values_mut().map(|node| &mut node.parent);
+        let old_parents = self.undone.values_mut().map(|(parent, _)| parent);
+        for parent in parents.chain(old_parents).filter(|parent| **parent == old) {
+            *parent = new;
+        }
     }
 
     /// Records an operation that one side took over from the other. A detour is none, because no
@@ -107,10 +131,11 @@ impl Synced {
 struct Local<'a> {
     tree: &'a Tree,
     on_detour: BTreeMap<FileId, Node>,
+    ignored: &'a BTreeSet<FileId>,
 }
 
 impl<'a> Local<'a> {
-    fn new(synced: &mut Synced, tree: &'a Tree) -> Self {
+    fn new(synced: &mut Synced, tree: &'a Tree, ignored: &'a BTreeSet<FileId>) -> Self {
         let on_detour: BTreeMap<_, _> = tree
             .iter()
             .filter(|(id, node)| is_detour(*id, &node.name))
@@ -122,10 +147,18 @@ impl<'a> Local<'a> {
             .collect();
         let names = on_detour.iter().map(|(&id, node)| (id, node.name.clone()));
         synced.names = names.collect();
-        Self { tree, on_detour }
+        Self {
+            tree,
+            on_detour,
+            ignored,
+        }
     }
 
+    /// `None` for what is ignored, because it is not part of the sync.
     fn get(&self, id: FileId) -> Option<&Node> {
+        if self.ignored.contains(&id) {
+            return None;
+        }
         self.on_detour.get(&id).or_else(|| self.tree.get(id))
     }
 }
@@ -138,12 +171,20 @@ pub struct Aside {
     pub id: FileId,
     /// Either renames `id`, or creates a copy beside it with the same bytes. Legal in the local
     /// tree. It counts as a change by the user, so it is not recorded in [`Synced`].
+    ///
+    /// Or creates a folder where the folder `id` is, which is ignored or has to stay because of what
+    /// is ignored in it. Then that one gets the new id instead, which has to be stored together with
+    /// [`Synced::change_id`], and a new scan is needed.
     pub op: Op,
 }
 
 /// The tree with the changes of both sides, which both should become. If they contradict each
 /// other, the remote side keeps its place, name and content, because others may have them already,
 /// and a change wins against a deletion.
+///
+/// `ignored` is what [`Scan`](crate::Scan) found in `local` that is not synced. It is not in the
+/// outcome, see [`with_ignored`], and its content does not matter. [`Synced`] has to be stored
+/// before anything is done on the local side.
 ///
 /// `held` are the files whose copy does not fit on the disk now. The tree does without these copies,
 /// so until there is one, nothing but moves may be done to these files on the local side.
@@ -154,18 +195,27 @@ pub fn merge(
     synced: &mut Synced,
     remote: &Tree,
     local: &Tree,
+    ignored: &BTreeSet<FileId>,
     held: &BTreeSet<FileId>,
 ) -> Result<Tree, Vec<Aside>> {
     let mut ids: Vec<FileId> = synced.nodes.keys().copied().collect();
     ids.extend(remote.iter().chain(local.iter()).map(|(id, _)| id));
     ids.sort_unstable();
     ids.dedup();
-    let local = &Local::new(synced, local);
+    let local = &Local::new(synced, local, ignored);
     synced.restore_old_places(local);
     let mut nodes = BTreeMap::new();
     let mut overruled = Vec::new();
     let mut conflicts = Vec::new();
     for id in ids {
+        if local.get(id).is_none()
+            && let Some(old) = synced.nodes.get(&id)
+            && let Some(new) = local.tree.at(old.parent, &old.name)
+            && !ignored.contains(&new)
+        {
+            // Saved as a new file. As soon as the old one is deleted, nothing else knows the place.
+            synced.is_ignored.insert(new, false);
+        }
         synced.agree(id, remote.get(id), local.get(id));
         let node = match (synced.get(id), remote.get(id), local.get(id)) {
             (_, None, None) => continue,
@@ -193,6 +243,7 @@ pub fn merge(
         // folder would look deleted again as soon as that folder is back.
         synced.nodes.remove(&id);
         synced.undone.remove(&id);
+        synced.is_ignored.insert(id, false);
     }
     // The names of the copies. Two files can want the same one if one of them is on a detour.
     let mut taken = BTreeSet::new();
@@ -201,10 +252,125 @@ pub fn merge(
         .filter(|(id, _)| !held.contains(id))
         .filter_map(|(id, node)| copy(synced, &nodes, remote, local, &mut taken, id, node))
         .collect();
-    if copies.is_empty() {
-        build(nodes, remote, local)
+    let result = if copies.is_empty() {
+        build(nodes, remote, local).and_then(|merged| {
+            keep_ignored(synced, &merged, local);
+            let Err(asides) = add_ignored(synced, &merged, local.tree, ignored) else {
+                return Ok(merged);
+            };
+            for Aside { id, op } in &asides {
+                // A deleted folder that has to stay. Its new name is no move by the user, which would
+                // bring it back.
+                if let (Op::Move { name, .. }, Some(old)) = (op, synced.nodes.get_mut(id)) {
+                    old.name.clone_from(name);
+                    synced.undone.remove(id);
+                }
+            }
+            Err(asides)
+        })
     } else {
         Err(copies)
+    };
+    for aside in result.as_ref().err().into_iter().flatten() {
+        if let Op::Create { id, .. } | Op::Move { id, .. } = aside.op {
+            synced.is_ignored.insert(id, ignored.contains(&id));
+        }
+    }
+    result
+}
+
+/// What the local side should become: `merged`, together with everything that is ignored there and
+/// the folders it is in, even if they are deleted everywhere else.
+pub fn with_ignored(
+    synced: &Synced,
+    merged: &Tree,
+    local: &Tree,
+    ignored: &BTreeSet<FileId>,
+) -> Tree {
+    add_ignored(synced, merged, local, ignored).expect("`merge` made room")
+}
+
+/// Notes what is ignored because of a rule that goes away on this device without its user having
+/// done that. It must not count as new after that.
+fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local) {
+    let loses_rules = |&folder: &FileId| {
+        RULE_FILES.iter().any(|name| {
+            let is_here = |id| local.get(id).is_some();
+            local.tree.at(folder, name).is_some_and(is_here) && merged.at(folder, name).is_none()
+        })
+    };
+    for &id in local.ignored {
+        let parent = |id| Some(local.tree.get(id)?.parent);
+        if iter::successors(parent(id), |&id| parent(id)).any(|folder| loses_rules(&folder)) {
+            synced.is_ignored.insert(id, true);
+        }
+    }
+}
+
+/// See [`with_ignored`]. Fails with what has to be done first if something ignored is in the way.
+fn add_ignored(
+    synced: &Synced,
+    merged: &Tree,
+    local: &Tree,
+    ignored: &BTreeSet<FileId>,
+) -> Result<Tree, Vec<Aside>> {
+    let mut tree = merged.clone();
+    let mut asides = Vec::new();
+    for &id in ignored {
+        let mut missing = vec![];
+        let mut above = id;
+        while let Some(node) = local.get(above)
+            && tree.get(above).is_none()
+        {
+            missing.push((above, node));
+            above = node.parent;
+        }
+        while let Some((id, old)) = missing.pop() {
+            let mut node = old.clone();
+            if is_detour(id, &node.name)
+                && let Some(name) = synced.names.get(&id)
+            {
+                node.name = name.clone();
+            }
+            if (tree.get(node.parent)).is_some_and(|parent| parent.kind != Kind::Folder) {
+                // The folder became a file with the same id, which should not happen.
+                node.parent = FileId::ROOT;
+            }
+            let Some(other) = tree.at(node.parent, &node.name) else {
+                tree.create(id, node.parent, &node.name, node.kind)
+                    .expect("the name is free and the parent is a folder");
+                continue;
+            };
+            let is_new_folder = local.get(other).is_none()
+                && merged.get(other).map(|node| node.kind) == Some(Kind::Folder);
+            let is_same_folder = is_new_folder
+                && node == *old
+                && node.kind == Kind::Folder
+                && synced.is_kept_ignored(id) != Some(true);
+            let name = conflict_name(&node, |name| {
+                tree.at(node.parent, name).is_some() || local.at(old.parent, name).is_some()
+            });
+            tree.create(id, node.parent, &name, node.kind)
+                .expect("the name is free and the parent is a folder");
+            let parent = old.parent;
+            let op = if is_same_folder {
+                let (id, name, kind) = (other, node.name, node.kind);
+                Op::Create {
+                    id,
+                    parent,
+                    name,
+                    kind,
+                }
+            } else {
+                Op::Move { id, parent, name }
+            };
+            asides.push(Aside { id, op });
+        }
+    }
+    if asides.is_empty() {
+        Ok(tree)
+    } else {
+        Err(asides)
     }
 }
 
@@ -340,8 +506,9 @@ fn copy(
         return None;
     }
     let mut copy = FileId(first);
-    let is_taken =
-        |id| id == FileId::ROOT || [remote.get(id), local.get(id), synced.get(id)] != [None; 3];
+    let is_taken = |id| {
+        id == FileId::ROOT || [remote.get(id), local.tree.get(id), synced.get(id)] != [None; 3]
+    };
     while is_taken(copy) {
         copy = FileId(copy.0.wrapping_add(1));
     }

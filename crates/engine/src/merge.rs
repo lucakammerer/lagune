@@ -412,21 +412,33 @@ fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local) {
         };
         let above = |id: &FileId| Some(local.tree.get(*id)?.parent);
         let folders = iter::successors(Some(node.parent), above);
-        let (lost, new): (Vec<_>, Vec<_>) = folders.flat_map(lost_rules).unzip();
-        let stays_anyway = synced.exceptions.get(&id).is_some_and(|exception| {
-            let is_there = (exception.parent, &exception.name) == (node.parent, &node.name);
-            is_there && exception.until.is_empty()
-        });
-        if !lost.is_empty() && !stays_anyway {
-            // If some come back and others do not, nobody knows what the new ones do not say.
-            let until: Option<Vec<_>> = new.into_iter().collect();
-            let exception = Exception {
-                lost,
-                until: until.unwrap_or_default(),
-                ..Exception::new(node.parent, &node.name, true)
-            };
-            synced.exceptions.insert(id, exception);
+        let (mut lost, new): (Vec<_>, Vec<_>) = folders.flat_map(lost_rules).unzip();
+        if lost.is_empty() {
+            continue;
         }
+        let old = synced
+            .exceptions
+            .get_mut(&id)
+            .filter(|exception| (exception.parent, &exception.name) == (node.parent, &node.name));
+        if let Some(old) = old {
+            // It needs all of them back, not only those that went away first.
+            lost.retain(|file| old.lost.iter().all(|other| other.id != file.id));
+            if old.until.is_empty() {
+                if !old.lost.is_empty() {
+                    old.lost.append(&mut lost);
+                }
+                continue;
+            }
+            lost.append(&mut old.lost);
+        }
+        // If some come back and others do not, nobody knows what the new ones do not say.
+        let until: Option<Vec<_>> = new.into_iter().collect();
+        let exception = Exception {
+            lost,
+            until: until.unwrap_or_default(),
+            ..Exception::new(node.parent, &node.name, true)
+        };
+        synced.exceptions.insert(id, exception);
     }
 }
 

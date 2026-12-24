@@ -1,8 +1,14 @@
-use std::{collections::BTreeSet, iter};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    iter,
+};
 
-use engine::FileId;
+use engine::{FileId, RULE_FILES};
 
-use crate::disk::{Item, Items};
+use crate::{
+    Ids,
+    disk::{Item, Items},
+};
 
 /// A part of the synced folder that a change writes or relies on. Moving a file and editing it
 /// touch different parts, so two users can do both at once.
@@ -13,6 +19,8 @@ enum Part {
     Content(FileId),
     /// A name in a folder, taken or free.
     Name(FileId, String),
+    /// What decides whether something is ignored after a move.
+    Rules,
 }
 
 struct Touch {
@@ -28,11 +36,19 @@ pub struct Users {
     pub wanted: Items,
     /// Otherwise a change that contradicts another one is dropped.
     pub may_contradict: bool,
+    /// What one of them moves can be ignored because of a rule of another one.
+    pub have_rules: bool,
     /// They did since the last pause, so `wanted` is only one of many good outcomes.
     pub contradicted: bool,
     /// The bytes that no user replaced or deleted after seeing them. Bytes that were written
     /// twice are left out, because it is not known which of the two a user meant.
     pub latest: BTreeSet<Vec<u8>>,
+    /// Folders that are deleted, but had to stay on a disk. If its user puts something in one, or
+    /// what is in it is not ignored any more, it comes back.
+    pub returned: Ids,
+    /// What had the same place as something else on another device, where only one is ignored or
+    /// was until now. If they meet, one of them has to make room.
+    pub collided: Ids,
     written: BTreeSet<Vec<u8>>,
     log: Vec<Touch>,
     /// How long the log was when a device had last sent everything.
@@ -46,6 +62,9 @@ impl Users {
         Self {
             wanted: Items::new(),
             may_contradict: false,
+            have_rules: false,
+            returned: Ids::new(),
+            collided: Ids::new(),
             contradicted: false,
             latest: BTreeSet::new(),
             written: BTreeSet::new(),
@@ -64,8 +83,39 @@ impl Users {
     /// The user of `device` wants to change `old` to `new`. False if that would contradict a
     /// change that has not arrived there yet, unless they may. Otherwise it is wanted everywhere
     /// from now on.
-    pub fn change(&mut self, device: usize, old: &Items, new: &Items) -> bool {
-        let touches = touches(device, old, new);
+    ///
+    /// `left_out` is what this change makes ignored. For the others it is a deletion if it was
+    /// synced. `deleted` is what the server does not have any more.
+    pub fn change(
+        &mut self,
+        device: usize,
+        old: &Items,
+        new: &Items,
+        left_out: &Ids,
+        deleted: &Ids,
+    ) -> bool {
+        let (mut writes, mut reads) = parts(old, new);
+        let left_out = old.iter().filter(|(id, _)| left_out.contains(id));
+        writes.extend(left_out.flat_map(|(&id, item)| all_parts(id, item)));
+        if self.have_rules {
+            let (is_rule, is_moved) = rules_and_moves(old, new);
+            writes.extend(is_rule.then_some(Part::Rules));
+            reads.extend(is_moved.then_some(Part::Rules));
+        }
+        let returning = self.returning(old, new, deleted);
+        for (&id, item) in old.iter().filter(|(id, _)| returning.contains(id)) {
+            writes.extend(all_parts(id, item));
+            reads.push(Part::Existence(item.place.0));
+        }
+        let touch = |is_write| {
+            move |part| Touch {
+                device,
+                part,
+                is_write,
+            }
+        };
+        let writes = writes.into_iter().map(touch(true));
+        let touches: Vec<_> = writes.chain(reads.into_iter().map(touch(false))).collect();
         let contradicts = |(index, earlier): (usize, &Touch)| {
             index >= self.arrived[device][earlier.device]
                 && earlier.device != device
@@ -84,12 +134,18 @@ impl Users {
         self.wanted
             .retain(|id, _| !old.contains_key(id) || new.contains_key(id));
         for (id, new) in new {
-            let Some(old) = old.get(id) else {
+            let old = old
+                .get(id)
+                .filter(|old| *old == new || !returning.contains(id));
+            let Some(old) = old else {
                 self.wanted.insert(*id, new.clone());
                 continue;
             };
             // Only what changed here. The rest may have changed elsewhere, or be gone.
             let Some(wanted) = self.wanted.get_mut(id) else {
+                if returning.contains(id) {
+                    self.wanted.insert(*id, new.clone());
+                }
                 continue;
             };
             if old.place != new.place {
@@ -99,7 +155,66 @@ impl Users {
                 wanted.bytes = new.bytes.clone();
             }
         }
+        self.returned.extend(returning);
+        let mut places = BTreeMap::new();
+        for (id, item) in &self.wanted {
+            if let Some(other) = places.insert(&item.place, *id) {
+                self.collided.extend([*id, other]);
+            }
+        }
         true
+    }
+
+    /// What is deleted elsewhere but still here, because something ignored is in it, and comes back
+    /// if this change is synced: its user moves it or puts something in it.
+    fn returning(&self, old: &Items, new: &Items, deleted: &Ids) -> Ids {
+        let above = |id| iter::successors(Some(id), |id| Some(new.get(id)?.place.0));
+        let is_changed = |id: &FileId| new.get(id) != old.get(id);
+        let changed = new.keys().filter(|id| is_changed(id));
+        let within_changed = new
+            .keys()
+            .filter(|&&id| above(id).any(|id| is_changed(&id)));
+        let returning = changed
+            .flat_map(|&id| above(id))
+            .chain(within_changed.copied());
+        returning
+            .filter(|id| old.contains_key(id))
+            .filter(|id| !self.wanted.contains_key(id) || deleted.contains(id))
+            .collect()
+    }
+
+    /// Some of what is ignored on one device, or has to stay because of that, got new ids there.
+    /// `on_disk` is what it has now, and `only_here` what of that the others do not have.
+    pub fn change_ids(&mut self, new_ids: &[(FileId, FileId)], on_disk: &Items, only_here: &Ids) {
+        let old_id = |id| {
+            new_ids
+                .iter()
+                .find(|(_, new)| *new == id)
+                .map_or(id, |ids| ids.0)
+        };
+        for (old, new) in new_ids {
+            let Some(item) = on_disk.get(new) else {
+                continue;
+            };
+            // Others can have `old` as well, somewhere else.
+            let place = (old_id(item.place.0), item.place.1.clone());
+            if self
+                .wanted
+                .get(old)
+                .is_some_and(|wanted| wanted.place == place)
+            {
+                self.wanted.remove(old);
+            }
+            // If it was combined with a new folder of the server, that one is in there already.
+            self.wanted.entry(*new).or_insert_with(|| item.clone());
+        }
+        for (&id, item) in on_disk.iter().filter(|(id, _)| only_here.contains(id)) {
+            let old_parent = old_id(item.place.0);
+            let wanted = self.wanted.get_mut(&id);
+            if let Some(wanted) = wanted.filter(|wanted| wanted.place.0 == old_parent) {
+                wanted.place.0 = item.place.0;
+            }
+        }
     }
 
     /// Notes which bytes are the latest ones.
@@ -124,7 +239,37 @@ impl Users {
     }
 }
 
-fn touches(device: usize, old: &Items, new: &Items) -> Vec<Touch> {
+/// Everything about `item`, as if it was deleted.
+fn all_parts(id: FileId, item: &Item) -> [Part; 4] {
+    let (parent, name) = item.place.clone();
+    [
+        Part::Existence(id),
+        Part::Place(id),
+        Part::Content(id),
+        Part::Name(parent, name),
+    ]
+}
+
+/// Whether a change can have an effect on what is ignored, and whether such a change can have an
+/// effect on this one, because it moves something or deletes a folder.
+fn rules_and_moves(old: &Items, new: &Items) -> (bool, bool) {
+    let is_moved =
+        |(id, item): (&FileId, &Item)| old.get(id).is_some_and(|before| before.place != item.place);
+    let mut moved = new.iter().filter(|&(id, item)| is_moved((id, item)));
+    let is_moved = moved.clone().next().is_some();
+    let is_folder_moved = moved.any(|(_, item)| item.bytes.is_none());
+    let has_rule_name =
+        |item: &Item| item.place.1 == ".git" || RULE_FILES.contains(&&*item.place.1);
+    let removed = old.iter().filter(|&(id, item)| new.get(id) != Some(item));
+    let added = new.iter().filter(|&(id, item)| old.get(id) != Some(item));
+    let is_rule = removed.chain(added).any(|(_, item)| has_rule_name(item));
+    let mut deleted = old.iter().filter(|(id, _)| !new.contains_key(id));
+    let is_folder_deleted = deleted.any(|(_, item)| item.bytes.is_none());
+    (is_rule || is_folder_moved, is_moved || is_folder_deleted)
+}
+
+/// What a change writes, and what it relies on.
+fn parts(old: &Items, new: &Items) -> (Vec<Part>, Vec<Part>) {
     let mut writes = Vec::new();
     let mut reads = Vec::new();
     let name = |item: &Item| Part::Name(item.place.0, item.place.1.clone());
@@ -148,17 +293,7 @@ fn touches(device: usize, old: &Items, new: &Items) -> Vec<Touch> {
             }
         }
     }
-    for (&id, item) in old.iter().filter(|(id, _)| !new.contains_key(id)) {
-        writes.extend([Part::Existence(id), Part::Place(id), Part::Content(id)]);
-        writes.push(name(item));
-    }
-    let touch = |is_write| {
-        move |part| Touch {
-            device,
-            part,
-            is_write,
-        }
-    };
-    let writes = writes.into_iter().map(touch(true));
-    writes.chain(reads.into_iter().map(touch(false))).collect()
+    let deleted = old.iter().filter(|(id, _)| !new.contains_key(id));
+    writes.extend(deleted.flat_map(|(&id, item)| all_parts(id, item)));
+    (writes, reads)
 }

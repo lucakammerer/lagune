@@ -1,12 +1,24 @@
 use std::collections::BTreeMap;
 
-use engine::FileId;
+use engine::{FileId, RULE_FILES};
 use oorandom::Rand64;
 
 use crate::DETOUR;
 
 /// Few names, so that they collide often. The last two look the same but differ in Unicode form.
-const NAMES: [&str; 6] = ["a", "A", "b", "c", "\u{e9}", "e\u{301}"];
+pub const NAMES: [&str; 6] = ["a", "A", "b", "c", "\u{e9}", "e\u{301}"];
+/// The same for users who also have rules and repositories.
+pub const NAMES_WITH_RULES: [&str; 9] = [
+    "a",
+    "A",
+    "b",
+    "c",
+    "\u{e9}",
+    "e\u{301}",
+    RULE_FILES[0],
+    RULE_FILES[1],
+    ".git",
+];
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
@@ -79,14 +91,14 @@ impl Disk {
     }
 
     /// The user does something. What an operating system would refuse has no effect.
-    pub fn change(&mut self, rng: &mut Rand64) {
+    pub fn change(&mut self, names: &[&str], rng: &mut Rand64) {
         match rng.rand_range(0..8) {
             0 | 1 => {
-                let path = self.any_place(rng);
+                let path = self.any_place(names, rng);
                 self.create(path, None, rng);
             }
             2 | 3 => {
-                let path = self.any_place(rng);
+                let path = self.any_place(names, rng);
                 self.write(path, rng);
             }
             4 => {
@@ -96,7 +108,7 @@ impl Disk {
             }
             5 => {
                 if let Some(from) = self.any_entry(rng) {
-                    let to = self.any_place(rng);
+                    let to = self.any_place(names, rng);
                     self.rename(&from, &to);
                 }
             }
@@ -119,12 +131,12 @@ impl Disk {
     }
 
     /// A path in an existing folder, free or taken.
-    fn any_place(&self, rng: &mut Rand64) -> String {
+    fn any_place(&self, names: &[&str], rng: &mut Rand64) -> String {
         let folders = self.iter().filter(|(_, entry)| entry.bytes.is_none());
         let mut parents = vec![String::new()];
         parents.extend(folders.map(|(path, _)| format!("{path}/")));
         let parent = pick(&parents, rng).map_or("", |parent| parent);
-        let name = pick(&NAMES, rng).map_or("", |name| name);
+        let name = pick(names, rng).map_or("", |name| name);
         format!("{parent}{name}")
     }
 
@@ -136,7 +148,13 @@ impl Disk {
 
     /// Creates or overwrites a file. The bytes sometimes equal those of another file or version.
     pub fn write(&mut self, path: String, rng: &mut Rand64) {
-        let bytes = rng.rand_range(0..100).to_string().into_bytes();
+        let is_rules = RULE_FILES.contains(&path.rsplit('/').next().unwrap_or_default());
+        let bytes = if is_rules {
+            rules(rng)
+        } else {
+            rng.rand_range(0..100).to_string()
+        };
+        let bytes = bytes.into_bytes();
         match self.entries.get_mut(&path) {
             Some(Entry {
                 bytes: Some(old), ..
@@ -174,6 +192,12 @@ impl Disk {
         }
     }
 
+    /// Whatever has the id `old` gets the id `new`. False if there is nothing.
+    pub fn change_id(&mut self, old: FileId, new: FileId) -> bool {
+        let entry = self.entries.values_mut().find(|entry| entry.id == old);
+        entry.map(|entry| entry.id = new).is_some()
+    }
+
     pub fn relocate(&mut self, from: &str, to: &str) {
         let moved: Vec<_> = self
             .entries
@@ -183,6 +207,17 @@ impl Disk {
             self.entries.insert(path.replacen(from, to, 1), entry);
         }
     }
+}
+
+/// A few lines for a `.gitignore` or `.cloudignore`.
+fn rules(rng: &mut Rand64) -> String {
+    let lines = (0..rng.rand_range(1..4)).map(|_| {
+        let mut maybe = |text| if rng.rand_range(0..4) == 0 { text } else { "" };
+        let (negation, start, end) = (maybe("!"), maybe("/"), maybe("/"));
+        let name = pick(&NAMES_WITH_RULES, rng).map_or("", |name| name);
+        format!("{negation}{start}{name}{end}\n")
+    });
+    lines.collect()
 }
 
 fn is_within(path: &str, folder: &str) -> bool {

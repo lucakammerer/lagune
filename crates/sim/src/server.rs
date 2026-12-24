@@ -137,6 +137,32 @@ impl Server {
         })
     }
 
+    pub fn has(&self, id: FileId) -> bool {
+        self.tree.get(id).is_some()
+    }
+
+    pub fn had(&self, id: FileId) -> bool {
+        let mut ops = self.journal.iter().map(|(_, op)| op);
+        ops.any(|op| self::id(op) == id)
+    }
+
+    /// Whether `id` or something with this name in `parent` was ever here.
+    pub fn has_seen(&self, id: FileId, parent: FileId, name: &str) -> bool {
+        self.journal.iter().any(|(_, op)| match op {
+            Op::Create {
+                parent: old_parent,
+                name: old_name,
+                ..
+            }
+            | Op::Move {
+                parent: old_parent,
+                name: old_name,
+                ..
+            } => self::id(op) == id || (*old_parent, &**old_name) == (parent, name),
+            Op::Edit { .. } | Op::Delete { .. } => false,
+        })
+    }
+
     pub fn read(&self, content: Content) -> Option<&[u8]> {
         self.chunks.get(&content.0).map(Vec::as_slice)
     }

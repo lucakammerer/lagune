@@ -245,6 +245,47 @@ fn catches_an_engine_that_prefers_its_own_side() {
 }
 
 #[test]
+fn catches_an_engine_that_sends_ignored_files() {
+    let failure = caught_engine(Engine {
+        is_ignored: |_, _, _, _, _, _| false,
+        ..Engine::default()
+    });
+    assert!(failure.contains("which is ignored"), "{failure}");
+}
+
+/// The server never had them, so they look deleted there.
+#[test]
+fn catches_an_engine_that_deletes_ignored_files() {
+    let failure = caught_engine(Engine {
+        with_ignored: |_, merged, _, _| merged.clone(),
+        ..Engine::default()
+    });
+    assert!(failure.contains("lost"), "{failure}");
+}
+
+/// What is ignored because of a new rule looks deleted, although it was synced before.
+#[test]
+fn catches_an_engine_whose_new_rules_delete_synced_files() {
+    let failure = caught_engine(Engine {
+        is_ignored: |_, rules, _, _, name, is_folder| rules.is_ignored(name, is_folder),
+        ..Engine::default()
+    });
+    assert!(failure.contains("a rule deletes"), "{failure}");
+}
+
+/// The user would not know why it is missing on the other devices.
+#[test]
+fn catches_an_engine_that_does_not_say_what_it_ignores() {
+    let failure = caught_engine(Engine {
+        is_ignored: |scan, rules, id, parent, name, is_folder| {
+            name == "b" || scan.is_ignored(rules, id, parent, name, is_folder)
+        },
+        ..Engine::default()
+    });
+    assert!(failure.contains("does not sync"), "{failure}");
+}
+
+#[test]
 fn names_the_seed_of_a_panic_and_of_a_hang() {
     assert!(caught(|_, _| panic!("on purpose")).contains("panicked"));
     let hang: Plan = |_, _| loop {

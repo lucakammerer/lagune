@@ -16,8 +16,8 @@ use std::{
 };
 
 use device::Device;
-use disk::Disk;
-use engine::{Aside, FileId, Op, Synced, Tree};
+use disk::{Disk, Item, Items, NAMES, NAMES_WITH_RULES};
+use engine::{Aside, FileId, Op, Rules, Scan, Synced, Tree};
 use oorandom::Rand64;
 use server::{Fault, Server};
 use users::Users;
@@ -26,20 +26,30 @@ type Ids = BTreeSet<FileId>;
 /// What the last synced, remote and local trees should become without what is ignored and the copies
 /// of some files, or what has to get out of the way first.
 pub type Merge = fn(&mut Synced, &Tree, &Tree, &Ids, &Ids) -> Result<Tree, Vec<Aside>>;
+/// Whether the scan leaves out something with this id, parent and name, which may be a folder.
+pub type IsIgnored = fn(&Scan, &Rules, FileId, FileId, &str, bool) -> bool;
+/// The second tree together with what is ignored in the third one.
+pub type WithIgnored = fn(&Synced, &Tree, &Tree, &Ids) -> Tree;
 /// How the first tree becomes the second one.
 pub type Plan = fn(&Tree, &Tree) -> Vec<Op>;
 
 /// The engine under test.
 #[derive(Clone, Copy)]
 pub struct Engine {
+    pub is_ignored: IsIgnored,
     pub merge: Merge,
+    pub with_ignored: WithIgnored,
     pub plan: Plan,
 }
 
 impl Default for Engine {
     fn default() -> Self {
         Self {
+            is_ignored: |scan, rules, id, parent, name, is_folder| {
+                scan.is_ignored(rules, id, parent, name, is_folder)
+            },
             merge: engine::merge,
+            with_ignored: engine::with_ignored,
             plan: engine::plan,
         }
     }
@@ -82,6 +92,8 @@ fn history(seed: u64, engine: Engine) -> Result<(), String> {
     // Odd seeds have faults. They have a generator of their own, so that the history of an even seed
     // does not depend on them.
     let may_fail = seed % 2 == 1;
+    // The same goes for rules, in half of either kind.
+    world.users.have_rules = seed / 2 % 2 == 1;
     let mut faults = Rand64::new(!u128::from(seed));
     for _ in 0..events {
         let device = world.rng.rand_range(0..devices as u64) as usize;
@@ -102,7 +114,7 @@ fn history(seed: u64, engine: Engine) -> Result<(), String> {
             5..10 => {
                 world.step(device, fault)?;
             }
-            _ => world.change(device),
+            _ => world.change(device)?,
         }
     }
     world.settle()
@@ -131,13 +143,30 @@ impl World {
         }
     }
 
-    fn change(&mut self, device: usize) {
+    fn change(&mut self, device: usize) -> Result<(), String> {
         let disk = &mut self.disks[device];
         let mut changed = disk.clone();
-        changed.change(&mut self.rng);
-        if self.users.change(device, &disk.items(), &changed.items()) {
+        let names = match self.users.have_rules {
+            true => &NAMES_WITH_RULES[..],
+            false => &NAMES,
+        };
+        changed.change(names, &mut self.rng);
+        let (old, new) = (disk.items(), changed.items());
+        let (this, server) = (&self.devices[device], &self.server);
+        let ignored = this.may_ignore(disk, server)?;
+        // What is synced stays so until it moves.
+        let stays_synced = |id, place: &_| {
+            let is_there = old.get(&id).is_some_and(|item| item.place == *place);
+            is_there && server.has(id) && !ignored.contains(&id)
+        };
+        let now = this.ignored_on(&changed, stays_synced, |id, place| this.stays(id, place))?;
+        let left_out = &now - &ignored;
+        let is_deleted = |id: &FileId| server.had(*id) && !server.has(*id) && !ignored.contains(id);
+        let deleted = old.keys().copied().filter(is_deleted).collect();
+        if self.users.change(device, &old, &new, &left_out, &deleted) {
             *disk = changed;
         }
+        Ok(())
     }
 
     fn pull(&mut self, device: usize, fault: Option<Fault>) -> Result<(), String> {
@@ -156,14 +185,31 @@ impl World {
             &mut self.rng,
             fault,
         )?;
+        self.change_ids(device)?;
         if fault == Some(Fault::Killed) {
             // The user goes on while nothing runs.
             for _ in 0..self.rng.rand_range(0..4) {
-                self.change(device);
+                self.change(device)?;
             }
-            self.devices[device].restart(&self.disks[device])?;
+            self.devices[device].restart(&mut self.disks[device])?;
+            self.change_ids(device)?;
         }
         Ok(is_done)
+    }
+
+    fn change_ids(&mut self, device: usize) -> Result<(), String> {
+        let new_ids = std::mem::take(&mut self.devices[device].new_ids);
+        if !new_ids.is_empty() {
+            let items = self.disks[device].items();
+            // The rest is where the others have it, or about to be deleted here.
+            let device = &self.devices[device];
+            let is_only_here =
+                |(id, item): &(&FileId, &Item)| !device.has_synced(**id, &item.place);
+            let only_here = items.iter().filter(is_only_here);
+            let only_here = only_here.map(|(id, _)| *id).collect();
+            self.users.change_ids(&new_ids, &items, &only_here);
+        }
+        Ok(())
     }
 
     /// A message arrives after others that were sent later.
@@ -190,11 +236,30 @@ impl World {
         Ok(operations)
     }
 
+    /// Two users can have moved the same file to where it is ignored. Then these are two files, and
+    /// nothing connects them any more.
+    fn make_ids_unique(&mut self) -> Result<(), String> {
+        let mut ids = Ids::new();
+        for (device, disk) in self.devices.iter_mut().zip(&mut self.disks) {
+            let left_out = device.may_ignore(disk, &self.server)?;
+            let files = disk.iter().map(|(_, entry)| entry);
+            let files = files.filter(|entry| entry.bytes.is_some() && left_out.contains(&entry.id));
+            for id in files.map(|entry| entry.id).collect::<Vec<_>>() {
+                if !ids.insert(id) {
+                    device.give_new_id(id, disk);
+                }
+            }
+        }
+        (0..self.devices.len()).try_for_each(|device| self.change_ids(device))
+    }
+
     /// All users pause and everything is synced. Then every disk and the server must have
     /// exactly what the users want, and the server still every byte it ever accepted. If the users
     /// contradicted each other, all must have the same, with the latest version of every user.
     fn settle(&mut self) -> Result<(), String> {
-        // In the first round everything gets to the server, in the second one to all devices.
+        // In the first round everything gets to the server, in the second one to all devices. Then
+        // something may no longer be ignored, and that can have rules again.
+        let most_rounds = if self.users.have_rules { 6 } else { 2 };
         let mut rounds = 0;
         loop {
             let mut operations = 0;
@@ -205,7 +270,7 @@ impl World {
                 break;
             }
             rounds += 1;
-            if rounds > 2 {
+            if rounds > most_rounds {
                 return Err(format!("no end, {operations} operations in round {rounds}"));
             }
         }
@@ -213,44 +278,128 @@ impl World {
         while self.server.has_late() {
             self.deliver_late()?;
         }
-        // Before anything else, because after a conflict all devices can agree on such a name.
-        let mut entries = self.disks.iter().flat_map(Disk::iter);
-        if let Some((path, _)) = entries.find(|(path, _)| path.contains(DETOUR)) {
-            return Err(format!("{path:?} has the name of a detour"));
-        }
-        let first = self.disks[0].items();
-        let on_disk: BTreeSet<_> = first.values().flat_map(|item| &item.bytes).collect();
-        if let Some(bytes) = self
-            .users
-            .latest
-            .iter()
-            .find(|bytes| !on_disk.contains(bytes))
-        {
+        self.make_ids_unique()?;
+        self.check_names()?;
+        let on_disk = self.disks.iter().flat_map(Disk::iter);
+        let on_disk: BTreeSet<_> = on_disk.flat_map(|(_, entry)| &entry.bytes).collect();
+        let mut latest = self.users.latest.iter();
+        if let Some(bytes) = latest.find(|bytes| !on_disk.contains(bytes)) {
             return Err(format!("lost {bytes:?}, which nobody replaced or deleted"));
         }
-        if std::mem::take(&mut self.users.contradicted) {
-            // How a conflict ends is up to the engine, but all devices have to agree on it.
-            self.users.wanted = first;
+        let (now, left) = self.check_devices()?;
+        // How a conflict ends is up to the engine, but all devices have to agree on it.
+        if !std::mem::take(&mut self.users.contradicted) {
+            self.check_wanted(&now)?;
         }
-        for (device, disk) in self.disks.iter().enumerate() {
-            let (items, wanted) = (disk.items(), &self.users.wanted);
-            if items != *wanted {
-                return Err(format!(
-                    "differ: disk {device} has {items:?}, users want {wanted:?}"
-                ));
-            }
-        }
-        let on_disk: BTreeMap<_, _> = self.disks[0]
-            .iter()
-            .map(|(path, entry)| (path.to_string(), entry.bytes.as_deref()))
-            .collect();
-        let on_server = self.server.paths();
-        if on_disk != on_server {
-            return Err(format!("differ: disk {on_disk:?}, server {on_server:?}"));
-        }
+        self.users.wanted = now;
+        self.users.returned = left;
+        self.users.collided.clear();
         let is_lost = |bytes: &&Vec<u8>| self.server.read(server::hash(bytes)) != Some(bytes);
         match self.kept.iter().find(is_lost) {
             Some(bytes) => Err(format!("lost {bytes:?}")),
+            None => Ok(()),
+        }
+    }
+
+    /// Before anything else, because after a conflict all devices can agree on the name of a detour.
+    /// If a user puts something on a detour where it is ignored, that is its name.
+    fn check_names(&self) -> Result<(), String> {
+        for (device, disk) in self.devices.iter().zip(&self.disks) {
+            let ignored = device.may_ignore(disk, &self.server)?;
+            let mut on_detour = disk.iter().filter(|(path, _)| path.contains(DETOUR));
+            if let Some((path, _)) = on_detour.find(|(_, entry)| !ignored.contains(&entry.id)) {
+                return Err(format!("{path:?} has the name of a detour"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Every disk must have what the server has, and nothing else except for what is ignored there
+    /// and the deleted folders that are left because of that. Returns everything without them, and them.
+    fn check_devices(&self) -> Result<(Items, Ids), String> {
+        let on_server = self.server.paths();
+        let mut all = Items::new();
+        let mut left = Ids::new();
+        for (device, disk) in self.disks.iter().enumerate() {
+            let items = disk.items();
+            if disk.iter().count() != items.len() {
+                return Err(format!("disk {device} has an id twice: {items:?}"));
+            }
+            let shared = disk.iter().filter(|(_, entry)| self.server.has(entry.id));
+            let shared = shared.map(|(path, entry)| (path.to_string(), entry.bytes.as_deref()));
+            let shared: BTreeMap<_, _> = shared.collect();
+            if shared != on_server {
+                return Err(format!(
+                    "differ: disk {device} has {shared:?}, server {on_server:?}"
+                ));
+            }
+            let ignored = self.devices[device].may_ignore(disk, &self.server)?;
+            let mut with_folders = ignored.clone();
+            for id in &ignored {
+                let above = iter::successors(items.get(id), |item| items.get(&item.place.0));
+                with_folders.extend(above.map(|item| item.place.0));
+            }
+            for (id, item) in items {
+                if self.server.has(id) || ignored.contains(&id) && !self.is_left(id, &item) {
+                    if let Some(other) = all.insert(id, item.clone())
+                        && other != item
+                    {
+                        return Err(format!("differ: {id:?} is {item:?} and {other:?}"));
+                    }
+                } else if with_folders.contains(&id) {
+                    left.insert(id);
+                } else {
+                    return Err(format!("disk {device} does not sync {item:?}"));
+                }
+            }
+        }
+        Ok((all, left))
+    }
+
+    /// Whether this is a folder that is deleted on the server. It may be left on a disk because of
+    /// what is ignored in it, and goes as soon as nothing is.
+    fn is_left(&self, id: FileId, item: &Item) -> bool {
+        item.bytes.is_none() && !self.server.has(id) && self.server.had(id)
+    }
+
+    /// `now`, which is on the disks, must be exactly what the users want.
+    fn check_wanted(&self, now: &Items) -> Result<(), String> {
+        let mut wanted = self.users.wanted.clone();
+        wanted.retain(|id, item| !self.is_left(*id, item));
+        // A deleted folder comes back if its user put something in it that is not ignored, or if
+        // something in it is not ignored any more. Whether that is so depends on the rules.
+        let shared = wanted.iter().filter(|(id, _)| self.server.has(**id));
+        let folders = shared.flat_map(|(_, item)| {
+            let above = |id: &FileId| Some(now.get(id)?.place.0);
+            iter::successors(Some(item.place.0), above)
+        });
+        let mut returned: Ids = folders.filter(|id| !wanted.contains_key(id)).collect();
+        returned.extend(&self.users.returned);
+        let taken = returned.iter().filter_map(|id| Some(&now.get(id)?.place));
+        let taken: BTreeSet<_> = taken.collect();
+        for &id in &returned {
+            match now.get(&id) {
+                Some(item) => wanted.insert(id, item.clone()),
+                None => wanted.remove(&id),
+            };
+        }
+        let is_same = |(id, item): (&FileId, &Item)| {
+            now.get(id).is_some_and(|now| {
+                // An ignored file may have to make room for one that is not, and may be synced later.
+                // A deleted folder that comes back may have been faster than a new one.
+                let may_make_room = !self.server.has(*id)
+                    || self.users.collided.contains(id)
+                    || taken.contains(&item.place);
+                let made_room = now.place.0 == item.place.0 && now.place.1.contains("(conflict");
+                (now.place == item.place || may_make_room && made_room) && now.bytes == item.bytes
+            })
+        };
+        let mut ids = wanted.keys().chain(now.keys());
+        match ids.find(|id| !wanted.get_key_value(id).is_some_and(is_same)) {
+            Some(id) => {
+                let (now, wanted) = (now.get(id), wanted.get(id));
+                Err(format!("differ: disks have {now:?}, users want {wanted:?}"))
+            }
             None => Ok(()),
         }
     }
@@ -275,7 +424,11 @@ mod tests {
     fn change(world: &mut World, change: impl Fn(&mut Disk, &mut Rand64)) {
         let old = world.disks[0].items();
         change(&mut world.disks[0], &mut world.rng);
-        assert!(world.users.change(0, &old, &world.disks[0].items()));
+        assert!(
+            world
+                .users
+                .change(0, &old, &world.disks[0].items(), &Ids::new(), &Ids::new())
+        );
     }
 
     /// The first version was sent, but there was no pause before the second one replaced it.
@@ -685,7 +838,7 @@ mod tests {
                 world.step(0, Some(Fault::AnswerLost)).unwrap();
                 assert_eq!(world.server.paths().len(), 1);
                 if is_killed {
-                    world.devices[0].restart(&world.disks[0]).unwrap();
+                    world.devices[0].restart(&mut world.disks[0]).unwrap();
                 }
                 change(&mut world, next);
                 assert_eq!(world.settle(), Ok(()));
@@ -759,7 +912,7 @@ mod tests {
                 .sync_one(&mut disks[1], server, kept, rng, killed)
                 .unwrap();
             assert!(disks[1].items() == disks[0].items());
-            devices[1].restart(&disks[1]).unwrap();
+            devices[1].restart(&mut disks[1]).unwrap();
             let old = disks[1].items();
             second(&mut disks[1], rng);
             world.users.record(&old, &world.disks[1].items());

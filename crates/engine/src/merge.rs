@@ -19,9 +19,10 @@ pub struct Synced {
     /// The name from before of everything that is on a detour on the disk. It is still needed when
     /// `nodes` has forgotten the file, because the other side deleted it.
     names: BTreeMap<FileId, String>,
-    /// The old place of everything whose local move was undone. Until it is back there, `nodes` has
-    /// the local place instead.
-    undone: BTreeMap<FileId, (FileId, String)>,
+    /// The old place of everything whose local move was undone, or `None` if it is new on both sides,
+    /// but not in the same place. Until it is where the remote side has it, `nodes` has the local
+    /// place instead.
+    undone: BTreeMap<FileId, Option<(FileId, String)>>,
     /// The new name of every deleted folder that has to stay but was in the way. That is no move by
     /// the user, which would bring it back.
     new_names: BTreeMap<FileId, String>,
@@ -92,17 +93,32 @@ impl Synced {
         !exception.until.is_empty() && exception.until.iter().all(is_there)
     }
 
-    /// The places of everything, and whether it is a folder.
-    pub(crate) fn places(&self) -> impl Iterator<Item = (FileId, &str, bool)> {
-        let nodes = self.nodes.values();
-        nodes.map(|node| (node.parent, &*node.name, is_folder(node)))
+    /// The places of everything that is synced, and whether it is a folder.
+    pub(crate) fn places(&self, remote: &Tree) -> impl Iterator<Item = (FileId, &str, bool)> {
+        let ids = self.nodes.keys();
+        ids.filter_map(|&id| self.place(id, remote))
+    }
+
+    /// Where `id` was synced last, and whether it is a folder. What takes its place is no new file,
+    /// because many programs save like that. A deleted folder has no place any more. It may only be
+    /// on the disk because of what is ignored in it.
+    fn place(&self, id: FileId, remote: &Tree) -> Option<(FileId, &str, bool)> {
+        let node = self.get(id)?;
+        if is_folder(node) && remote.get(id).is_none() {
+            return None;
+        }
+        let (parent, name) = match self.undone.get(&id) {
+            Some(old) => old.as_ref().map(|(parent, name)| (*parent, name))?,
+            None => (node.parent, &node.name),
+        };
+        Some((parent, name, is_folder(node)))
     }
 
     /// Records that a folder on the local side has another id now, see [`Aside`]. Otherwise what is
     /// in it would look moved.
     pub fn change_id(&mut self, old: FileId, new: FileId) {
         let parents = self.nodes.values_mut().map(|node| &mut node.parent);
-        let old_parents = self.undone.values_mut().map(|(parent, _)| parent);
+        let old_parents = self.undone.values_mut().flatten().map(|(parent, _)| parent);
         let exceptions = self.exceptions.values_mut().flat_map(|exception| {
             let files = exception.lost.iter_mut().chain(&mut exception.until);
             let parents = files.map(|file| &mut file.parent);
@@ -154,9 +170,12 @@ impl Synced {
             (Some(remote), Some(local)) => {
                 // Without an old version, the remote place counts as the new one. Of two contents
                 // none may pass for the old one, so there is none, as in a folder.
-                let node = self.nodes.entry(id).or_insert_with(|| Node {
-                    kind: Kind::Folder,
-                    ..local.clone()
+                let node = self.nodes.entry(id).or_insert_with(|| {
+                    self.undone.insert(id, None);
+                    Node {
+                        kind: Kind::Folder,
+                        ..local.clone()
+                    }
                 });
                 if (remote.parent, &remote.name) == (local.parent, &local.name) {
                     self.undone.remove(&id);
@@ -193,8 +212,8 @@ impl Synced {
     fn restore_old_places(&mut self, local: &Local) {
         let nodes = &mut self.nodes;
         self.undone.retain(|&id, place| {
-            let Some(base) = nodes.get_mut(&id) else {
-                return false;
+            let (Some(base), Some(place)) = (nodes.get_mut(&id), &place) else {
+                return nodes.contains_key(&id);
             };
             let is_there = local
                 .get(id)
@@ -291,13 +310,13 @@ pub fn merge(
     let mut conflicts = Vec::new();
     for id in ids {
         if local.get(id).is_none()
-            && let Some(old) = synced.nodes.get(&id)
-            && let Some(new) = local.tree.at(old.parent, &old.name)
+            && let Some((parent, name, was_folder)) = synced.place(id, remote)
+            && let Some(new) = local.tree.at(parent, name)
             && !ignored.contains(&new)
-            && local.tree.get(new).map(is_folder) == Some(is_folder(old))
+            && local.tree.get(new).map(is_folder) == Some(was_folder)
         {
             // Saved as a new file. As soon as the old one is deleted, nothing else knows the place.
-            let exception = Exception::new(old.parent, &old.name, false);
+            let exception = Exception::new(parent, name, false);
             synced.exceptions.insert(new, exception);
         }
         synced.agree(id, remote.get(id), local.get(id));
@@ -586,7 +605,7 @@ fn connect(
                     // again as soon as another one that was undone too no longer closes a circle.
                     let old_name = core::mem::replace(&mut base.name, node.name.clone());
                     let old_parent = core::mem::replace(&mut base.parent, node.parent);
-                    synced.undone.insert(moved, (old_parent, old_name));
+                    synced.undone.insert(moved, Some((old_parent, old_name)));
                     (node.parent, node.name) = (old.parent, old.name.clone());
                 }
                 way.clear();

@@ -618,3 +618,81 @@ fn a_new_rule_does_not_delete_what_was_just_sent() {
     assert_eq!(on_server(&world), expected);
     assert_eq!(on_disk(&world, 1), expected);
 }
+
+/// The first user deletes the build folder, which stays on the second device because of what is
+/// ignored in it. The next build there replaces it, and nobody else has or wants that one, also if
+/// the rule for the whole folder comes only when it is about to be sent.
+#[test]
+fn a_new_folder_in_place_of_one_that_was_left_is_not_sent() {
+    let new_rules = ".gitignore=out";
+    for (rules, seed) in with_seeds([new_rules, ".gitignore=mine"]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &["out/x=0"]);
+        sync(&mut world);
+        add(&mut world, 0, &[rules]);
+        sync(&mut world);
+        add(&mut world, 1, &["out/mine=1"]);
+        world.catch_up(1).unwrap();
+        remove(&mut world.disks[0], "out");
+        sync(&mut world);
+        assert_eq!(on_disk(&world, 1), paths(&[rules, "out/", "out/mine=1"]));
+        remove(&mut world.disks[1], "out");
+        add(&mut world, 1, &["out/mine=2"]);
+        if rules != new_rules {
+            world.devices[1].restart(&mut world.disks[1]).unwrap();
+            add(&mut world, 1, &[new_rules]);
+        }
+        sync(&mut world);
+        assert_eq!(on_server(&world), paths(&[new_rules]));
+        assert!(world.disks[1].has(b"2"));
+    }
+}
+
+/// Two users move a file that a third one deletes, so both bring it back. The first one wins, but
+/// nothing was ever synced where the second one had it. What its user puts there is something new.
+#[test]
+fn what_takes_a_place_that_was_never_synced_is_not_sent() {
+    for seed in 0..32 {
+        let mut world = World::new(Engine::default(), 3, Rand64::new(seed));
+        add(&mut world, 0, &[".gitignore=.env", "x=0"]);
+        for device in 0..3 {
+            catch_up(&mut world, device);
+        }
+        world.disks[0].remove("x");
+        world.disks[1].relocate("x", "first");
+        world.disks[2].relocate("x", ".env");
+        for device in 0..2 {
+            world.catch_up(device).unwrap();
+            // It plans, but its user is faster.
+            world.pull(2, None).unwrap();
+            world.devices[2].restart(&mut world.disks[2]).unwrap();
+        }
+        world.disks[2].relocate(".env", "second");
+        add(&mut world, 2, &[".env=secret"]);
+        for device in [2, 0, 1, 2] {
+            catch_up(&mut world, device);
+        }
+        assert!(!world.disks[0].has(b"secret") && world.disks[2].has(b"secret"));
+    }
+}
+
+/// The same for a folder whose move was undone, because the first user moved the other one into it.
+#[test]
+fn what_takes_the_place_of_an_undone_move_is_not_sent() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &["a/.gitignore=b", "b/x=0"]);
+        sync(&mut world);
+        world.disks[0].relocate("a", "b/a");
+        world.disks[1].relocate("b", "a/b");
+        world.catch_up(0).unwrap();
+        world.pull(1, None).unwrap();
+        world.devices[1].restart(&mut world.disks[1]).unwrap();
+        world.disks[1].relocate("a/b", "b");
+        add(&mut world, 1, &["a/b/mine=1"]);
+        sync(&mut world);
+        let expected = paths(&["b/", "b/a/", "b/a/.gitignore=b", "b/x=0"]);
+        assert_eq!(on_server(&world), expected);
+        assert!(world.disks[1].has(b"1"));
+    }
+}

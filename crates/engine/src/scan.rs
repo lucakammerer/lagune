@@ -15,7 +15,7 @@ pub struct Scan<'a> {
 
 impl<'a> Scan<'a> {
     pub fn new(synced: &'a Synced, remote: &'a Tree) -> Self {
-        let places = synced.places().collect();
+        let places = synced.places(remote).collect();
         Self {
             synced,
             remote,

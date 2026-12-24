@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use engine::{FileId, Kind, Op, Tree};
 use oorandom::Rand64;
@@ -50,11 +50,13 @@ impl Device {
         Ok(())
     }
 
-    /// Sends the next operation. False if there is none.
+    /// Sends the next operation. False if there is none. Bytes that the server accepted go to
+    /// `kept`, because from then on it must never lose them.
     pub fn sync_one(
         &mut self,
         disk: &Disk,
         server: &mut Server,
+        kept: &mut BTreeSet<Vec<u8>>,
         rng: &mut Rand64,
     ) -> Result<bool, String> {
         let Some(op) = (self.plan)(&self.synced, &self.local).into_iter().next() else {
@@ -80,6 +82,7 @@ impl Device {
             return Err(format!("{op:?}, but the user still has {:?}", node.name));
         }
         server.apply(&op, bytes)?;
+        kept.extend(bytes.map(<[u8]>::to_vec));
         self.synced
             .apply(&op)
             .map_err(|error| format!("engine refused {op:?}: {error:?}"))?;

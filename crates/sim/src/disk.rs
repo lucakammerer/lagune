@@ -83,7 +83,7 @@ impl Disk {
     }
 
     /// Creates or overwrites a file. The bytes sometimes equal those of another file or version.
-    fn write(&mut self, path: String, rng: &mut Rand64) {
+    pub fn write(&mut self, path: String, rng: &mut Rand64) {
         let bytes = rng.rand_range(0..100).to_string().into_bytes();
         match self.entries.get_mut(&path) {
             Some(Entry {

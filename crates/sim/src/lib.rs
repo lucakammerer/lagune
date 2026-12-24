@@ -49,7 +49,7 @@ fn history(seed: u64, plan: Plan) -> Result<(), String> {
             0 => settle(&disk, &mut device, &mut server, &mut kept, rng)?,
             1 | 2 => device.scan(&disk, rng)?,
             3..8 => {
-                device.sync_one(&disk, &mut server, rng)?;
+                device.sync_one(&disk, &mut server, &mut kept, rng)?;
             }
             _ => disk.change(rng),
         }
@@ -58,7 +58,7 @@ fn history(seed: u64, plan: Plan) -> Result<(), String> {
 }
 
 /// The user pauses and everything is synced. Then the server must have exactly what is on the
-/// disk, and still every byte it ever had to have, which are those in `kept`.
+/// disk, and still every byte it ever accepted, which are those in `kept`.
 fn settle(
     disk: &Disk,
     device: &mut Device,
@@ -68,7 +68,7 @@ fn settle(
 ) -> Result<(), String> {
     device.scan(disk, rng)?;
     let mut operations = 0;
-    while device.sync_one(disk, server, rng)? {
+    while device.sync_one(disk, server, kept, rng)? {
         operations += 1;
         if operations == NO_END {
             return Err(format!("no end after {NO_END} operations"));
@@ -82,9 +82,36 @@ fn settle(
     if on_disk != on_server {
         return Err(format!("differ: disk {on_disk:?}, server {on_server:?}"));
     }
-    kept.extend(disk.iter().filter_map(|(_, entry)| entry.bytes.clone()));
     match kept.iter().find(|bytes| !server.has(bytes)) {
         Some(bytes) => Err(format!("lost {bytes:?}")),
         None => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The first version was sent, but there was no pause before the second one replaced it.
+    #[test]
+    fn catches_the_loss_of_a_version_sent_between_two_pauses() {
+        let rng = &mut Rand64::new(0);
+        let (mut disk, mut server) = (Disk::default(), Server::default());
+        let mut device = Device::new(engine::plan);
+        let mut kept = BTreeSet::new();
+        for _ in 0..2 {
+            disk.write("a".into(), rng);
+            device.scan(&disk, rng).unwrap();
+            assert_eq!(
+                device.sync_one(&disk, &mut server, &mut kept, rng),
+                Ok(true)
+            );
+        }
+        settle(&disk, &mut device, &mut server, &mut kept, rng).unwrap();
+
+        // An empty server gets the second version again, but never had the first.
+        let (mut device, mut server) = (Device::new(engine::plan), Server::default());
+        let result = settle(&disk, &mut device, &mut server, &mut kept, rng);
+        assert!(result.is_err_and(|violation| violation.contains("lost")));
     }
 }

@@ -21,7 +21,7 @@ SPEC.md demands no IO, no clock, no threads and the same result for the same inp
 
 ## Simulator
 - **The disk does not use the engine's tree.** It is a map from path to bytes, and the server is compared with it by path, so a mistake in the tree cannot hide itself. The server does share the tree with the engine; `tests/tree.rs` checks that one against its own model.
-- **Bytes count as written once they were on the disk while everything was synced.** What the user replaces or deletes before that was never sent, so no engine could keep it.
+- **Bytes count as written once the server accepted them**, whether or not there was a pause before they were replaced. What the user replaces or deletes before that was never sent, so no engine could keep it.
 - **Checks after every pause, not only at the end:** same paths and bytes on disk and server, every byte still in the tree or the history, no operation refused, no endless plan, and no deletion of a file the user still has. The last one is what makes a move done as delete plus upload fail.
 - **Every history runs in its own thread**, so a panic or a hang is reported with its seed too.
 - **`--seed N` runs one history, `--seconds N` continues with N+1, N+2 and so on.** Wrong arguments fail, so that a typo in a gate cannot turn into a run that checks nothing.

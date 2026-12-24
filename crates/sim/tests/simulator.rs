@@ -130,13 +130,13 @@ fn catches_an_engine_that_never_finishes() {
 /// undo each other's changes forever.
 #[test]
 fn catches_an_engine_that_ignores_other_devices() {
-    let failure = caught_merge(|_, _, local| Ok(local.clone()));
+    let failure = caught_merge(|_, _, local, _| Ok(local.clone()));
     assert!(failure.contains("no end"), "{failure}");
 }
 
 #[test]
 fn catches_an_engine_that_overwrites_what_was_not_sent() {
-    let failure = caught_merge(|_, remote, _| Ok(remote.clone()));
+    let failure = caught_merge(|_, remote, _, _| Ok(remote.clone()));
     assert!(failure.contains("lost"), "{failure}");
 }
 
@@ -144,7 +144,7 @@ fn catches_an_engine_that_overwrites_what_was_not_sent() {
 /// devices agree in the end, only not on what their users did.
 #[test]
 fn catches_an_engine_that_brings_deleted_files_back() {
-    let failure = caught_merge(|_, remote, local| {
+    let failure = caught_merge(|_, remote, local, _| {
         let mut merged = local.clone();
         for (id, node) in remote.iter() {
             let _ = merged.apply(&Op::Create {
@@ -163,8 +163,8 @@ fn catches_an_engine_that_brings_deleted_files_back() {
 /// change of the other.
 #[test]
 fn catches_an_engine_that_does_not_combine_move_and_edit() {
-    let failure = caught_merge(|synced, remote, local| {
-        let mut merged = engine::merge(synced, remote, local)?;
+    let failure = caught_merge(|synced, remote, local, held| {
+        let mut merged = engine::merge(synced, remote, local, held)?;
         for (id, new) in local.iter() {
             if let Some(old) = remote.get(id)
                 && (old.parent, &old.name) != (new.parent, &new.name)
@@ -181,8 +181,8 @@ fn catches_an_engine_that_does_not_combine_move_and_edit() {
 /// It stops at every conflict, and at changes on both sides that are none.
 #[test]
 fn catches_an_engine_that_gives_up_if_both_sides_changed() {
-    let failure = caught_merge(|synced, remote, local| {
-        let merged = engine::merge(synced, remote, local)?;
+    let failure = caught_merge(|synced, remote, local, held| {
+        let merged = engine::merge(synced, remote, local, held)?;
         if merged == *remote || merged == *local {
             Ok(merged)
         } else {
@@ -195,9 +195,9 @@ fn catches_an_engine_that_gives_up_if_both_sides_changed() {
 /// The last one wins, and the other version is gone without a copy.
 #[test]
 fn catches_an_engine_that_makes_no_conflict_copies() {
-    let failure = caught_merge(|synced, remote, local| {
+    let failure = caught_merge(|synced, remote, local, held| {
         let mut local = local.clone();
-        engine::merge(synced, remote, &local).or_else(|asides| {
+        engine::merge(synced, remote, &local, held).or_else(|asides| {
             for Aside { id, op } in asides {
                 if let (Op::Create { .. }, Some(node)) = (op, remote.get(id))
                     && let Kind::File(content) = node.kind
@@ -205,7 +205,7 @@ fn catches_an_engine_that_makes_no_conflict_copies() {
                     local.apply(&Op::Edit { id, content }).unwrap();
                 }
             }
-            engine::merge(synced, remote, &local)
+            engine::merge(synced, remote, &local, held)
         })
     });
     assert!(failure.contains("nobody replaced"), "{failure}");
@@ -214,7 +214,7 @@ fn catches_an_engine_that_makes_no_conflict_copies() {
 /// The edited version is still in the history of the server, but no user would look for it there.
 #[test]
 fn catches_an_engine_that_deletes_what_another_user_edited() {
-    let failure = caught_merge(|synced, remote, local| {
+    let failure = caught_merge(|synced, remote, local, held| {
         let deleted_here =
             |(id, _): &(FileId, &Node)| local.get(*id).is_none() && synced.get(*id).is_some();
         let deleted: Vec<_> = remote
@@ -222,7 +222,7 @@ fn catches_an_engine_that_deletes_what_another_user_edited() {
             .filter(deleted_here)
             .map(|(id, _)| id)
             .collect();
-        let mut merged = engine::merge(synced, remote, local)?;
+        let mut merged = engine::merge(synced, remote, local, held)?;
         for id in deleted {
             let _ = merged.apply(&Op::Delete { id });
         }
@@ -234,8 +234,8 @@ fn catches_an_engine_that_deletes_what_another_user_edited() {
 /// Each device prefers its own changes, so both versions change places forever or never agree.
 #[test]
 fn catches_an_engine_that_prefers_its_own_side() {
-    caught_merge(|synced, remote, local| {
-        let mut merged = engine::merge(synced, remote, local)?;
+    caught_merge(|synced, remote, local, held| {
+        let mut merged = engine::merge(synced, remote, local, held)?;
         for (id, node) in local.iter() {
             let (parent, name) = (node.parent, node.name.clone());
             let _ = merged.apply(&Op::Move { id, parent, name });

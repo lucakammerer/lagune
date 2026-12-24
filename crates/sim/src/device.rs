@@ -25,6 +25,9 @@ pub struct Device {
     local: Tree,
     /// What is left to get out of the way before anything is planned.
     asides: VecDeque<Aside>,
+    /// The files whose copy did not fit on the disk. The plan does without it, but must not replace
+    /// them.
+    held: BTreeSet<FileId>,
     /// What is left of the plans for both sides.
     downloads: VecDeque<Op>,
     uploads: VecDeque<Op>,
@@ -44,6 +47,7 @@ impl Device {
             sent: 0,
             local: Tree::default(),
             asides: VecDeque::new(),
+            held: BTreeSet::new(),
             downloads: VecDeque::new(),
             uploads: VecDeque::new(),
             left_out: false,
@@ -82,7 +86,7 @@ impl Device {
 
     fn plan(&mut self) {
         self.left_out = false;
-        match (self.engine.merge)(&mut self.synced, &self.remote, &self.local) {
+        match (self.engine.merge)(&mut self.synced, &self.remote, &self.local, &self.held) {
             Ok(merged) => {
                 self.downloads = (self.engine.plan)(&self.local, &merged).into();
                 self.uploads = (self.engine.plan)(&self.remote, &merged).into();
@@ -148,6 +152,7 @@ impl Device {
 
     fn forget_plans(&mut self) {
         self.asides.clear();
+        self.held.clear();
         self.downloads.clear();
         self.uploads.clear();
     }
@@ -163,6 +168,7 @@ impl Device {
         fault: Option<Fault>,
     ) -> Result<bool, String> {
         if self.asides.is_empty() && self.downloads.is_empty() && self.uploads.is_empty() {
+            self.forget_plans();
             self.plan();
         }
         let fits = |op: &Op| {
@@ -174,12 +180,17 @@ impl Device {
                 self.set_aside(&aside, disk)?;
                 return Ok(true);
             }
+            self.held.insert(aside.id);
+            if self.asides.is_empty() {
+                self.plan();
+            }
         }
         // Neither side waits for the other.
         let is_download = self.uploads.is_empty() || rng.rand_range(0..2) == 0;
         while is_download && let Some(op) = self.downloads.pop_front() {
             // Something further back may make room.
-            if !fits(&op) {
+            let is_held = self.held.contains(&server::id(&op)) && !matches!(op, Op::Move { .. });
+            if is_held || !fits(&op) {
                 self.left_out = true;
             } else if self.download(&op, disk, server, kept, fault)? {
                 return Ok(true);

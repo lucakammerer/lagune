@@ -7,6 +7,9 @@ use engine::{Aside, Content, FileId, Kind, Node, Op, Synced, Tree, batch_len, me
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
 
+/// Every copy fits on the disk.
+const NONE: BTreeSet<FileId> = BTreeSet::new();
+
 type Model = BTreeMap<FileId, Node>;
 
 /// The state after `op`, valid or not. `None` if the operation has no meaning at all.
@@ -117,12 +120,12 @@ fn merge_blindly(old: &Model, one: &Model, other: &Model) -> Option<Model> {
 fn merge_after_asides(synced: &mut Synced, remote: &Tree, local: &mut Tree) -> Tree {
     // First the copies, then new names, which the copies can need too.
     for _ in 0..3 {
-        let asides = match merge(synced, remote, local) {
+        let asides = match merge(synced, remote, local, &NONE) {
             Ok(merged) => return merged,
             Err(asides) => asides,
         };
         // If it stops here, nothing has changed.
-        let again = merge(&mut synced.clone(), remote, local);
+        let again = merge(&mut synced.clone(), remote, local, &NONE);
         assert_eq!(again.as_ref(), Err(&asides));
         for aside in &asides {
             assert_eq!(local.apply(&aside.op), Ok(()), "{aside:?}");
@@ -173,7 +176,7 @@ fn exchange(
         }
         if is_checked {
             assert_eq!(
-                merge(&mut synced.clone(), remote, local).as_ref(),
+                merge(&mut synced.clone(), remote, local, &NONE).as_ref(),
                 Ok(merged)
             );
         }
@@ -306,7 +309,7 @@ proptest! {
         exchange(&mut synced, &mut remote, &mut local, &merged, &turns, ids_keep_their_kind([&old, &one, &other]));
         // What was taken over is settled: changing it again is no conflict.
         let local = changed(&local, &later);
-        prop_assert_eq!(merge(&mut synced, &remote, &local), Ok(local));
+        prop_assert_eq!(merge(&mut synced, &remote, &local, &NONE), Ok(local));
     }
 
     /// The local side stops while something is on a detour, and both change more. That counts as if
@@ -358,6 +361,69 @@ proptest! {
         exchange(&mut synced, &mut remote, &mut local, &merged, &turns, ids_keep_their_kind([&old, &one, &other]));
     }
 
+    /// No copy fits on the disk for a while. Everything else goes on until it stops anywhere, the
+    /// files without a copy keep their content, and later both versions are still there.
+    #[test]
+    fn a_copy_that_does_not_fit_holds_up_only_its_file(
+        before in prop::collection::vec(op(), 20..60),
+        remote_ops in prop::collection::vec(op(), 5..25),
+        local_ops in prop::collection::vec(op(), 5..25),
+        stop in any::<[prop::sample::Index; 2]>(),
+        turns in prop::collection::vec(any::<bool>(), 0..40),
+    ) {
+        let old = changed(&Tree::default(), &before);
+        let mut synced = synced_with(&old);
+        let (mut remote, mut local) = (changed(&old, &remote_ops), changed(&old, &local_ops));
+        let [old, one, other] = [&old, &remote, &local].map(nodes);
+
+        let mut held = BTreeSet::new();
+        let merged = loop {
+            let asides = match merge(&mut synced, &remote, &local, &held) {
+                Ok(merged) => break merged,
+                Err(asides) => asides,
+            };
+            for Aside { id, op } in asides {
+                if let Op::Create { .. } = op {
+                    prop_assert!(held.insert(id), "{:?} again", id);
+                } else {
+                    prop_assert_eq!(local.apply(&op), Ok(()), "{:?}", op);
+                }
+            }
+        };
+        let versions: Vec<_> = held.iter().map(|&id| (id, local.get(id).unwrap().kind)).collect();
+        let (downloads, mut uploads) = (plan(&local, &merged), plan(&remote, &merged));
+        let mut left_out = false;
+        for op in &downloads[..stop[0].index(downloads.len() + 1)] {
+            let (Op::Create { id, .. } | Op::Edit { id, .. } | Op::Move { id, .. } | Op::Delete { id }) = op;
+            if held.contains(id) && !matches!(op, Op::Move { .. }) {
+                left_out = true;
+                continue;
+            }
+            match local.apply(op) {
+                Ok(()) => synced.apply(op),
+                Err(error) => prop_assert!(left_out, "{:?} gave {:?}", op, error),
+            }
+        }
+        let stop = stop[1].index(uploads.len() + 1);
+        let mut sent = 0;
+        while sent < stop {
+            let len = batch_len(&uploads);
+            for op in uploads.drain(..len) {
+                prop_assert_eq!(remote.apply(&op), Ok(()), "{:?}", op);
+                synced.apply(&op);
+            }
+            sent += len;
+        }
+        for (id, kind) in versions {
+            prop_assert_eq!(local.get(id).map(|node| node.kind), Some(kind));
+        }
+
+        let merged = merge_after_asides(&mut synced, &remote, &mut local);
+        check_conflict(&old, &one, &other, &nodes(&merged));
+        check_conflict(&old, &other, &one, &nodes(&merged));
+        exchange(&mut synced, &mut remote, &mut local, &merged, &turns, ids_keep_their_kind([&old, &one, &other]));
+    }
+
     /// What both sides did alike is settled, so a later change of one side is no conflict.
     #[test]
     fn merge_remembers_what_both_sides_agree_on(
@@ -369,9 +435,9 @@ proptest! {
         let mut synced = Synced::default();
         plan(&Tree::default(), &old).iter().for_each(|op| synced.apply(op));
         let remote = changed(&old, &both);
-        prop_assert_eq!(merge(&mut synced, &remote, &remote), Ok(remote.clone()));
+        prop_assert_eq!(merge(&mut synced, &remote, &remote, &NONE), Ok(remote.clone()));
         let local = changed(&remote, &later);
-        prop_assert_eq!(merge(&mut synced, &remote, &local), Ok(local));
+        prop_assert_eq!(merge(&mut synced, &remote, &local, &NONE), Ok(local));
     }
 }
 
@@ -407,11 +473,14 @@ fn moves_that_were_undone_stay_undone() {
     let remote = changed(&old, &[move_into(5, 6, "5")]);
     let mut local = changed(&old, &[move_into(1, 5, "1"), move_into(6, 1, "6")]);
     let mut synced = synced_with(&old);
-    let merged = merge(&mut synced, &remote, &local).unwrap();
+    let merged = merge(&mut synced, &remote, &local, &NONE).unwrap();
     for op in plan(&local, &merged) {
         assert_eq!(local.apply(&op), Ok(()), "{op:?}");
         synced.apply(&op);
-        assert_eq!(merge(&mut synced, &remote, &local).as_ref(), Ok(&merged));
+        assert_eq!(
+            merge(&mut synced, &remote, &local, &NONE).as_ref(),
+            Ok(&merged)
+        );
     }
     assert_eq!(local, merged);
 }
@@ -486,9 +555,12 @@ fn a_change_after_an_undone_move_counts() {
     for [first, first_later, second_later, outcome] in cases {
         let mut synced = synced_with(&old);
         let (remote, local) = (changed(&old, first), changed(&old, &second_move));
-        assert_eq!(merge(&mut synced, &remote, &local), Ok(remote.clone()));
+        assert_eq!(
+            merge(&mut synced, &remote, &local, &NONE),
+            Ok(remote.clone())
+        );
         let (remote, local) = (changed(&remote, first_later), changed(&local, second_later));
-        let merged = merge(&mut synced, &remote, &local);
+        let merged = merge(&mut synced, &remote, &local, &NONE);
         assert_eq!(merged, Ok(changed(&old, outcome)));
         // Only once: from the next sync on, moving it is an ordinary change again.
         let merged = merged.unwrap();
@@ -497,7 +569,7 @@ fn a_change_after_an_undone_move_counts() {
             .chain(&plan(&remote, &merged))
             .for_each(|op| synced.apply(op));
         let local = changed(&merged, &[move_to(2, 0, "e")]);
-        assert_eq!(merge(&mut synced, &merged, &local), Ok(local));
+        assert_eq!(merge(&mut synced, &merged, &local, &NONE), Ok(local));
     }
 }
 
@@ -531,7 +603,7 @@ fn a_detour_is_still_known_after_a_deletion_that_lost() {
         op: move_to("a"),
     };
     for _ in 0..2 {
-        let result = merge(&mut synced, &Tree::default(), &local);
+        let result = merge(&mut synced, &Tree::default(), &local, &NONE);
         assert_eq!(result, Err(vec![back.clone()]));
     }
 }
@@ -557,7 +629,7 @@ fn a_copy_is_found_again_after_an_earlier_one_was_deleted() {
     let mut local = changed(&old, &[edit(id, 3)]);
     let mut synced = synced_with(&old);
     let make_copy = |synced: &mut Synced, remote: &Tree, local: &mut Tree| {
-        let asides = merge(synced, remote, local).unwrap_err();
+        let asides = merge(synced, remote, local, &NONE).unwrap_err();
         let [aside] = &asides[..] else {
             panic!("{asides:?}")
         };
@@ -584,6 +656,6 @@ fn a_copy_is_found_again_after_an_earlier_one_was_deleted() {
     for side in [&mut remote, &mut local] {
         assert_eq!(side.apply(&Op::Delete { id: first }), Ok(()));
     }
-    let merged = merge(&mut synced, &remote, &local).unwrap();
+    let merged = merge(&mut synced, &remote, &local, &NONE).unwrap();
     assert_eq!(merged.get(second), local.get(second));
 }

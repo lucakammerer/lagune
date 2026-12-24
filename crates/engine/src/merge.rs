@@ -145,9 +145,17 @@ pub struct Aside {
 /// other, the remote side keeps its place, name and content, because others may have them already,
 /// and a change wins against a deletion.
 ///
+/// `held` are the files whose copy does not fit on the disk now. The tree does without these copies,
+/// so until there is one, nothing but moves may be done to these files on the local side.
+///
 /// # Errors
 /// What has to be done on the local side first. Then merge again, until there is a tree.
-pub fn merge(synced: &mut Synced, remote: &Tree, local: &Tree) -> Result<Tree, Vec<Aside>> {
+pub fn merge(
+    synced: &mut Synced,
+    remote: &Tree,
+    local: &Tree,
+    held: &BTreeSet<FileId>,
+) -> Result<Tree, Vec<Aside>> {
     let mut ids: Vec<FileId> = synced.nodes.keys().copied().collect();
     ids.extend(remote.iter().chain(local.iter()).map(|(id, _)| id));
     ids.sort_unstable();
@@ -190,6 +198,7 @@ pub fn merge(synced: &mut Synced, remote: &Tree, local: &Tree) -> Result<Tree, V
     let mut taken = BTreeSet::new();
     let copies: Vec<Aside> = conflicts
         .into_iter()
+        .filter(|(id, _)| !held.contains(id))
         .filter_map(|(id, node)| copy(synced, &nodes, remote, local, &mut taken, id, node))
         .collect();
     if copies.is_empty() {

@@ -20,8 +20,9 @@ use oorandom::Rand64;
 use server::{Fault, Server};
 use users::Users;
 
-/// What the last synced, remote and local trees should become, or what has to get out of the way first.
-pub type Merge = fn(&mut Synced, &Tree, &Tree) -> Result<Tree, Vec<Aside>>;
+/// What the last synced, remote and local trees should become without the copies of some files, or
+/// what has to get out of the way first.
+pub type Merge = fn(&mut Synced, &Tree, &Tree, &BTreeSet<FileId>) -> Result<Tree, Vec<Aside>>;
 /// How the first tree becomes the second one.
 pub type Plan = fn(&Tree, &Tree) -> Vec<Op>;
 
@@ -770,44 +771,95 @@ mod tests {
         }
     }
 
+    fn put(disk: &mut Disk, id: u128, path: &str, bytes: Option<&str>) {
+        let (id, bytes) = (FileId(id), bytes.map(Into::into));
+        disk.put(path.into(), Entry { id, bytes });
+    }
+
     /// The first user makes room and adds a folder with a file, the second one has no space for
-    /// them. Everything else must go on, above all what makes room.
+    /// them, nor for the copy if both edited the same file. Everything else must go on, above all
+    /// what makes room.
     #[test]
     fn a_full_disk_holds_up_only_what_needs_space() {
-        let mut world = World::new(Engine::default(), 2, Rand64::new(0));
-        let put = |disk: &mut Disk, id, path: &str, bytes: Option<&str>| {
-            let (id, bytes) = (FileId(id), bytes.map(Into::into));
-            disk.put(path.into(), Entry { id, bytes });
-        };
-        change(&mut world, |disk, _| {
-            put(disk, 8, "big", Some("0"));
-            put(disk, 9, "a", Some("1"));
-        });
-        world.settle().unwrap();
-        change(&mut world, |disk, _| {
-            put(disk, 1, "new", None);
-            put(disk, 2, "new/x", Some("2"));
-            disk.remove("big");
-            disk.relocate("a", "new/a");
-        });
-        world.catch_up(0).unwrap();
-        put(&mut world.disks[1], 3, "mine", Some("3"));
-        world.devices[1].scan(&world.disks[1]).unwrap();
-        world.pull(1, None).unwrap();
-        let mut steps = 0;
-        while world.step(1, Some(Fault::DiskFull)).unwrap() {
-            steps += 1;
-            assert!(steps < 10, "no end");
+        for is_conflict in [false, true] {
+            let mut world = World::new(Engine::default(), 2, Rand64::new(0));
+            change(&mut world, |disk, _| {
+                put(disk, 7, "both", Some("0"));
+                put(disk, 8, "big", Some("0"));
+                put(disk, 9, "a", Some("1"));
+            });
+            world.settle().unwrap();
+            change(&mut world, |disk, _| {
+                put(disk, 1, "new", None);
+                put(disk, 2, "new/x", Some("2"));
+                disk.remove("big");
+                disk.relocate("a", "new/a");
+                if is_conflict {
+                    put(disk, 7, "both", Some("first"));
+                }
+            });
+            world.catch_up(0).unwrap();
+            put(&mut world.disks[1], 3, "mine", Some("3"));
+            if is_conflict {
+                put(&mut world.disks[1], 7, "both", Some("second"));
+            }
+            world.devices[1].scan(&world.disks[1]).unwrap();
+            world.pull(1, None).unwrap();
+            let mut steps = 0;
+            while world.step(1, Some(Fault::DiskFull)).unwrap() {
+                steps += 1;
+                assert!(steps < 10, "no end");
+            }
+            let paths = |world: &World| -> Vec<String> {
+                let entries = world.disks[1].iter();
+                entries.map(|(path, _)| path.to_string()).collect()
+            };
+            assert_eq!(paths(&world), ["a", "both", "mine"]);
+            assert_eq!(world.disks[1].has(b"second"), is_conflict);
+            assert!(world.server.paths().contains_key("mine"));
+            // Now there is space again.
+            world.catch_up(1).unwrap();
+            let mut expected = vec!["both", "mine", "new", "new/a", "new/x"];
+            if is_conflict {
+                expected.insert(1, "both (conflict)");
+                assert!(world.disks[1].has(b"first") && world.disks[1].has(b"second"));
+            }
+            assert_eq!(paths(&world), expected);
         }
-        let paths = |world: &World| -> Vec<String> {
-            let entries = world.disks[1].iter();
-            entries.map(|(path, _)| path.to_string()).collect()
-        };
-        assert_eq!(paths(&world), ["a", "mine"]);
-        assert!(world.server.paths().contains_key("mine"));
-        // Now there is space again.
-        world.catch_up(1).unwrap();
-        assert_eq!(paths(&world), ["mine", "new", "new/a", "new/x"]);
+    }
+
+    /// There is space again right after the copy did not fit. Another file has the same bytes, so
+    /// none would be lost without the copy, but its user may change or delete that one any time.
+    #[test]
+    fn a_file_is_not_replaced_before_its_copy_fits() {
+        // Whether the device uploads or downloads first depends on the seed.
+        for seed in 0..8 {
+            let mut world = World::new(Engine::default(), 2, Rand64::new(seed));
+            change(&mut world, |disk, _| {
+                put(disk, 1, "a", Some("0"));
+                put(disk, 2, "same", Some("second"));
+            });
+            world.settle().unwrap();
+            change(&mut world, |disk, _| put(disk, 1, "a", Some("first")));
+            world.catch_up(0).unwrap();
+            put(&mut world.disks[1], 1, "a", Some("second"));
+            for name in ["x", "y", "z"] {
+                let id = FileId(name.as_bytes()[0].into());
+                put(&mut world.disks[1], id.0, name, Some(name));
+            }
+            world.devices[1].scan(&world.disks[1]).unwrap();
+            world.pull(1, None).unwrap();
+            world.step(1, Some(Fault::DiskFull)).unwrap();
+            while world.sync_one(1).unwrap() {}
+            world.catch_up(1).unwrap();
+            let bytes = |path| {
+                world.disks[1]
+                    .get(path)
+                    .and_then(|entry| entry.bytes.clone())
+            };
+            assert_eq!(bytes("a"), Some(b"first".into()));
+            assert_eq!(bytes("a (conflict)"), Some(b"second".into()));
+        }
     }
 
     /// The first sync of a large folder, and that of a second device. An engine or device that

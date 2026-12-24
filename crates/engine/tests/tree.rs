@@ -113,6 +113,61 @@ fn merge_blindly(old: &Model, one: &Model, other: &Model) -> Option<Model> {
     is_tree(&merged).then_some(merged)
 }
 
+/// Merges, and does in `local` what this needs first.
+fn merge_after_asides(synced: &mut Synced, remote: &Tree, local: &mut Tree) -> Tree {
+    // First the copies, then new names, which the copies can need too.
+    for _ in 0..3 {
+        let asides = match merge(synced, remote, local) {
+            Ok(merged) => return merged,
+            Err(asides) => asides,
+        };
+        for aside in &asides {
+            assert_eq!(local.apply(&aside.op), Ok(()), "{aside:?}");
+            let kind = |id| local.get(id).map(|node| node.kind);
+            if let Op::Create { id, .. } = aside.op {
+                assert_eq!(kind(id), kind(aside.id), "{aside:?}");
+            }
+        }
+    }
+    panic!("no end");
+}
+
+/// What must hold after a conflict, where `one` and `other` changed `old`.
+fn check_conflict(old: &Model, one: &Model, other: &Model, merged: &Model) {
+    let changed_or_new = |id: &FileId, node: &Node| old.get(id) != Some(node);
+    for (id, node) in one.iter().filter(|(id, node)| changed_or_new(id, node)) {
+        assert!(
+            merged.contains_key(id),
+            "{id:?} is gone, but one side changed it"
+        );
+        let is_kept = |kept: &Node| kept.kind == node.kind;
+        if matches!(node.kind, Kind::File(_)) && old.get(id).map(|old| old.kind) != Some(node.kind)
+        {
+            assert!(merged.values().any(is_kept), "{node:?} is lost");
+        }
+    }
+    // Only what is still needed comes back.
+    for (id, node) in one.iter().filter(|(id, _)| !other.contains_key(id)) {
+        let is_unchanged = |id: &FileId| {
+            let place = |node: &Node| (node.parent, node.name.clone());
+            old.get(id).map(place) == one.get(id).map(place)
+        };
+        let mut above = std::iter::successors(Some(*id), |id| Some(one.get(id)?.parent));
+        // What was put into it may be elsewhere after all, if two moves formed a circle.
+        let was_put_in = |(child, node): (&FileId, &Node)| {
+            node.parent == *id && old.get(child).map(|old| old.parent) != Some(*id)
+        };
+        let has_content = merged.values().any(|child| child.parent == *id);
+        if old.get(id) == Some(node)
+            && above.all(|id| is_unchanged(&id))
+            && !has_content
+            && !one.iter().any(was_put_in)
+        {
+            assert!(!merged.contains_key(id), "{id:?} came back");
+        }
+    }
+}
+
 fn id() -> impl Strategy<Value = FileId> {
     prop_oneof![1 => Just(FileId::ROOT), 6 => (1..7u128).prop_map(FileId)]
 }
@@ -189,10 +244,23 @@ proptest! {
         plan(&Tree::default(), &old).iter().for_each(|op| synced.apply(op));
         let (mut remote, mut local) = (changed(&old, &remote_ops), changed(&old, &local_ops));
 
-        let expected = merge_blindly(&nodes(&old), &nodes(&remote), &nodes(&local));
-        let merged = merge(&mut synced, &remote, &local);
-        prop_assert_eq!(merged.as_ref().map(nodes), expected);
-        let Some(merged) = merged else { return Ok(()) };
+        let [old, one, other] = [&old, &remote, &local].map(nodes);
+        let merged = merge_after_asides(&mut synced, &remote, &mut local);
+        if let Some(expected) = merge_blindly(&old, &one, &other) {
+            prop_assert_eq!(nodes(&merged), expected);
+        } else {
+            prop_assert!(is_tree(&nodes(&merged)));
+            check_conflict(&old, &one, &other, &nodes(&merged));
+            check_conflict(&old, &other, &one, &nodes(&merged));
+        }
+
+        // An id that changes its kind is replaced in two steps, and in between it is missing.
+        let is_folder = |id| {
+            let nodes = [&old, &one, &other].into_iter().filter_map(move |model| model.get(&id));
+            nodes.map(|node| node.kind == Kind::Folder)
+        };
+        let ids_keep_their_kind =
+            (1..7).map(FileId).all(|id| is_folder(id).all(|folder| Some(folder) == is_folder(id).next()));
 
         let mut downloads = plan(&local, &merged).into_iter();
         let mut uploads = plan(&remote, &merged).into_iter();
@@ -209,12 +277,14 @@ proptest! {
                 synced.apply(&op);
             }
             let again = merge(&mut synced.clone(), &remote, &local);
-            prop_assert_eq!(again.as_ref(), Some(&merged));
+            if ids_keep_their_kind {
+                prop_assert_eq!(again.as_ref(), Ok(&merged));
+            }
         }
         prop_assert_eq!((&remote, &local), (&merged, &merged));
         // What was taken over is settled: changing it again is no conflict.
         let local = changed(&local, &later);
-        prop_assert_eq!(merge(&mut synced, &remote, &local), Some(local));
+        prop_assert_eq!(merge(&mut synced, &remote, &local), Ok(local));
     }
 
     /// What both sides did alike is settled, so a later change of one side is no conflict.
@@ -228,8 +298,8 @@ proptest! {
         let mut synced = Synced::default();
         plan(&Tree::default(), &old).iter().for_each(|op| synced.apply(op));
         let remote = changed(&old, &both);
-        prop_assert_eq!(merge(&mut synced, &remote, &remote), Some(remote.clone()));
+        prop_assert_eq!(merge(&mut synced, &remote, &remote), Ok(remote.clone()));
         let local = changed(&remote, &later);
-        prop_assert_eq!(merge(&mut synced, &remote, &local), Some(local));
+        prop_assert_eq!(merge(&mut synced, &remote, &local), Ok(local));
     }
 }

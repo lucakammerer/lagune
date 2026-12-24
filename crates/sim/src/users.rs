@@ -1,4 +1,4 @@
-use std::iter;
+use std::{collections::BTreeSet, iter};
 
 use engine::FileId;
 
@@ -21,11 +21,19 @@ struct Touch {
     is_write: bool,
 }
 
-/// One user per device. They change things before they see what the others did, but never
-/// contradict each other. So it is known what everything has to look like in the end, and an
+/// One user per device. They change things before they see what the others did. As long as they do
+/// not contradict each other, it is known what everything has to look like in the end, and an
 /// engine cannot pass just because all devices agree on something wrong.
 pub struct Users {
     pub wanted: Items,
+    /// Otherwise a change that contradicts another one is dropped.
+    pub may_contradict: bool,
+    /// They did since the last pause, so `wanted` is only one of many good outcomes.
+    pub contradicted: bool,
+    /// The bytes that no user replaced or deleted after seeing them. Bytes that were written
+    /// twice are left out, because it is not known which of the two a user meant.
+    pub latest: BTreeSet<Vec<u8>>,
+    written: BTreeSet<Vec<u8>>,
     log: Vec<Touch>,
     /// How long the log was when a device had last sent everything.
     sent: Vec<usize>,
@@ -37,6 +45,10 @@ impl Users {
     pub fn new(devices: usize) -> Self {
         Self {
             wanted: Items::new(),
+            may_contradict: false,
+            contradicted: false,
+            latest: BTreeSet::new(),
+            written: BTreeSet::new(),
             log: Vec::new(),
             sent: vec![0; devices],
             arrived: vec![vec![0; devices]; devices],
@@ -50,7 +62,8 @@ impl Users {
     }
 
     /// The user of `device` wants to change `old` to `new`. False if that would contradict a
-    /// change that has not arrived there yet. Otherwise it is wanted everywhere from now on.
+    /// change that has not arrived there yet, unless they may. Otherwise it is wanted everywhere
+    /// from now on.
     pub fn change(&mut self, device: usize, old: &Items, new: &Items) -> bool {
         let touches = touches(device, old, new);
         let contradicts = |(index, earlier): (usize, &Touch)| {
@@ -61,9 +74,13 @@ impl Users {
                     .any(|touch| touch.part == earlier.part && (touch.is_write || earlier.is_write))
         };
         if self.log.iter().enumerate().any(contradicts) {
-            return false;
+            if !self.may_contradict {
+                return false;
+            }
+            self.contradicted = true;
         }
         self.log.extend(touches);
+        self.record(old, new);
         self.wanted
             .retain(|id, _| !old.contains_key(id) || new.contains_key(id));
         for (id, new) in new {
@@ -83,6 +100,27 @@ impl Users {
             }
         }
         true
+    }
+
+    /// Notes which bytes are the latest ones.
+    pub fn record(&mut self, old: &Items, new: &Items) {
+        let differs = |id, item: &Item, other: &Items| {
+            other.get(id).is_none_or(|other| other.bytes != item.bytes)
+        };
+        for (_, item) in old.iter().filter(|(id, item)| differs(id, item, new)) {
+            if let Some(bytes) = &item.bytes {
+                self.latest.remove(bytes);
+            }
+        }
+        for (_, item) in new.iter().filter(|(id, item)| differs(id, item, old)) {
+            if let Some(bytes) = &item.bytes {
+                if self.written.insert(bytes.clone()) {
+                    self.latest.insert(bytes.clone());
+                } else {
+                    self.latest.remove(bytes);
+                }
+            }
+        }
     }
 }
 

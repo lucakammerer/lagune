@@ -15,13 +15,13 @@ use std::{
 
 use device::Device;
 use disk::Disk;
-use engine::{FileId, Op, Synced, Tree};
+use engine::{Aside, FileId, Op, Synced, Tree};
 use oorandom::Rand64;
 use server::Server;
 use users::Users;
 
-/// What the last synced, remote and local trees should become.
-pub type Merge = fn(&mut Synced, &Tree, &Tree) -> Option<Tree>;
+/// What the last synced, remote and local trees should become, or what has to get out of the way first.
+pub type Merge = fn(&mut Synced, &Tree, &Tree) -> Result<Tree, Vec<Aside>>;
 /// How the first tree becomes the second one.
 pub type Plan = fn(&Tree, &Tree) -> Vec<Op>;
 
@@ -64,6 +64,7 @@ fn history(seed: u64, engine: Engine) -> Result<(), String> {
     let devices = rng.rand_range(1..4) as usize;
     let events = rng.rand_range(1..100 * devices as u64);
     let mut world = World::new(engine, devices, rng);
+    world.users.may_contradict = world.rng.rand_range(0..2) == 0;
     for _ in 0..events {
         let device = world.rng.rand_range(0..devices as u64) as usize;
         match world.rng.rand_range(0..20) {
@@ -140,7 +141,8 @@ impl World {
     }
 
     /// All users pause and everything is synced. Then every disk and the server must have
-    /// exactly what the users want, and the server still every byte it ever accepted.
+    /// exactly what the users want, and the server still every byte it ever accepted. If the users
+    /// contradicted each other, all must have the same, with the latest version of every user.
     fn settle(&mut self) -> Result<(), String> {
         // In the first round everything gets to the server, in the second one to all devices.
         let mut rounds = 0;
@@ -156,6 +158,20 @@ impl World {
             if rounds > 2 {
                 return Err(format!("no end, {operations} operations in round {rounds}"));
             }
+        }
+        let first = self.disks[0].items();
+        let on_disk: BTreeSet<_> = first.values().flat_map(|item| &item.bytes).collect();
+        if let Some(bytes) = self
+            .users
+            .latest
+            .iter()
+            .find(|bytes| !on_disk.contains(bytes))
+        {
+            return Err(format!("lost {bytes:?}, which nobody replaced or deleted"));
+        }
+        if std::mem::take(&mut self.users.contradicted) {
+            // How a conflict ends is up to the engine, but all devices have to agree on it.
+            self.users.wanted = first;
         }
         for (device, disk) in self.disks.iter().enumerate() {
             let (items, wanted) = (disk.items(), &self.users.wanted);
@@ -194,7 +210,7 @@ fn path(tree: &Tree, id: FileId) -> String {
 mod tests {
     use std::time::Instant;
 
-    use super::*;
+    use super::{disk::Entry, *};
 
     /// Changes the disk of the first device, which its user may always do here.
     fn change(world: &mut World, change: impl Fn(&mut Disk, &mut Rand64)) {
@@ -236,9 +252,255 @@ mod tests {
             world.catch_up(0).unwrap();
             world.devices[1].pull(&world.server).unwrap();
             world.disks[1].create(new.into(), Some(b"second".into()), &mut world.rng);
-            let before = world.disks[1].get(stays).cloned();
-            while world.sync_one(1) == Ok(true) {}
-            assert_eq!(world.disks[1].get(stays).cloned(), before);
+            let before = [new, stays].map(|path| world.disks[1].get(path).cloned().unwrap());
+            while world.sync_one(1).unwrap() {}
+            for entry in before {
+                // It may have a new name, because the other user took this one first.
+                assert!(world.disks[1].iter().any(|(_, now)| *now == entry));
+            }
+        }
+    }
+
+    /// What two users do at the same time, as `path=bytes` or `path/` for a folder: what both start
+    /// with, the change of the one who syncs first, that of the other one, and the outcome. This is
+    /// the table in DECISIONS.md.
+    #[test]
+    fn conflicts_keep_both_versions() {
+        type Change = fn(&mut Disk, &mut Rand64);
+        fn put(disk: &mut Disk, path: &str, bytes: &str, rng: &mut Rand64) {
+            match disk.get(path).map(|entry| entry.id) {
+                Some(id) => {
+                    let bytes = Some(bytes.into());
+                    disk.put(path.into(), Entry { id, bytes });
+                }
+                None => disk.create(path.into(), Some(bytes.into()), rng),
+            }
+        }
+        let edit_first: Change = |disk, rng| put(disk, "a", "1", rng);
+        let edit_second: Change = |disk, rng| put(disk, "a", "2", rng);
+        let delete: Change = |disk, _| drop(disk.remove("a"));
+        let move_away: Change = |disk, _| disk.relocate("a", "b");
+        let delete_folder: Change = |disk, _| {
+            for path in ["d/s/x", "d/s", "d/y", "d"] {
+                disk.remove(path);
+            }
+        };
+        let folder = "d/ d/s/ d/s/x=0 d/y=0";
+        let cases: [(&str, &str, Change, Change, &str); 19] = [
+            (
+                "edit, edit",
+                "a=0",
+                edit_first,
+                edit_second,
+                "a=1 a_(conflict)=2",
+            ),
+            ("edit, delete", "a=0", edit_first, delete, "a=1"),
+            ("delete, edit", "a=0", delete, edit_second, "a=2"),
+            (
+                "move, move",
+                "a=0",
+                move_away,
+                |disk, _| disk.relocate("a", "c"),
+                "b=0",
+            ),
+            ("move, delete", "a=0", move_away, delete, "b=0"),
+            ("delete, move", "a=0", delete, move_away, "b=0"),
+            (
+                "move and edit, edit",
+                "a=0",
+                |disk, rng| {
+                    put(disk, "a", "1", rng);
+                    disk.relocate("a", "b");
+                },
+                edit_second,
+                "a_(conflict)=2 b=1",
+            ),
+            (
+                "edit, move and edit",
+                "a=0",
+                edit_first,
+                |disk, rng| {
+                    put(disk, "a", "2", rng);
+                    disk.relocate("a", "b");
+                },
+                "b=1 b_(conflict)=2",
+            ),
+            (
+                "the second conflict in a row",
+                "a.txt=0 a_(conflict).txt=9",
+                |disk, rng| put(disk, "a.txt", "1", rng),
+                |disk, rng| put(disk, "a.txt", "2", rng),
+                "a_(conflict_2).txt=2 a_(conflict).txt=9 a.txt=1",
+            ),
+            (
+                "each folder into the other one",
+                "a/ b/ a/x=0 b/y=0",
+                |disk, _| disk.relocate("a", "b/a"),
+                |disk, _| disk.relocate("b", "a/b"),
+                "b/ b/a/ b/a/x=0 b/y=0",
+            ),
+            (
+                "create, create",
+                "",
+                edit_first,
+                edit_second,
+                "a=1 a_(conflict)=2",
+            ),
+            (
+                "create, move there",
+                "a=0",
+                |disk, rng| put(disk, "b", "1", rng),
+                move_away,
+                "b=1 b_(conflict)=0",
+            ),
+            (
+                "create folder, create folder",
+                "",
+                |disk, rng| {
+                    disk.create("v1.2".into(), None, rng);
+                    put(disk, "v1.2/x", "1", rng);
+                },
+                |disk, rng| {
+                    disk.create("v1.2".into(), None, rng);
+                    put(disk, "v1.2/x", "2", rng);
+                },
+                "v1.2/ v1.2/x=1 v1.2_(conflict)/ v1.2_(conflict)/x=2",
+            ),
+            (
+                "delete folder, create in it",
+                folder,
+                delete_folder,
+                |disk, rng| put(disk, "d/s/new", "2", rng),
+                "d/ d/s/ d/s/new=2",
+            ),
+            (
+                "edit in folder, delete folder",
+                folder,
+                |disk, rng| put(disk, "d/s/x", "1", rng),
+                delete_folder,
+                "d/ d/s/ d/s/x=1",
+            ),
+            (
+                "move folder, delete folder",
+                folder,
+                |disk, _| disk.relocate("d", "e"),
+                delete_folder,
+                "e/ e/s/ e/s/x=0 e/y=0",
+            ),
+            (
+                "delete folder, move folder",
+                folder,
+                delete_folder,
+                |disk, _| disk.relocate("d", "e"),
+                "e/ e/s/ e/s/x=0 e/y=0",
+            ),
+            (
+                "move folder out, delete the one above",
+                folder,
+                |disk, _| disk.relocate("d/s", "s"),
+                delete_folder,
+                "s/ s/x=0",
+            ),
+            (
+                "delete folder, move the one in it out",
+                folder,
+                delete_folder,
+                |disk, _| disk.relocate("d/s", "s"),
+                "s/ s/x=0",
+            ),
+        ];
+        for (name, start, first, second, outcome) in cases {
+            let mut world = World::new(Engine::default(), 3, Rand64::new(0));
+            change(&mut world, |disk, rng| {
+                for entry in start.split_terminator(' ') {
+                    let entry = entry.replace('_', " ");
+                    match entry.split_once('=') {
+                        Some((path, bytes)) => put(disk, path, bytes, rng),
+                        None => disk.create(entry.trim_end_matches('/').into(), None, rng),
+                    }
+                }
+            });
+            world.settle().unwrap();
+            for (device, change) in [first, second].into_iter().enumerate() {
+                let old = world.disks[device].items();
+                change(&mut world.disks[device], &mut world.rng);
+                world.users.record(&old, &world.disks[device].items());
+            }
+            world.users.contradicted = true;
+            assert_eq!(world.settle(), Ok(()), "{name}");
+            let entries = world.disks[0].iter().map(|(path, entry)| {
+                let path = path.replace(' ', "_");
+                match &entry.bytes {
+                    Some(bytes) => format!("{path}={}", String::from_utf8_lossy(bytes)),
+                    None => format!("{path}/"),
+                }
+            });
+            let outcome = outcome.split(' ').map(String::from);
+            assert_eq!(
+                entries.collect::<BTreeSet<_>>(),
+                outcome.collect(),
+                "{name}"
+            );
+        }
+    }
+
+    /// Since the last scan, the user took the name that the conflict copy or the renamed file should
+    /// get, or moved the file itself away.
+    #[test]
+    fn getting_out_of_the_way_does_not_touch_what_is_new_on_the_disk() {
+        type Change = fn(&mut Disk, &mut Rand64);
+        let take_name: Change =
+            |disk, rng| disk.create("a (conflict)".into(), Some(b"new".into()), rng);
+        let move_away: Change = |disk, _| disk.relocate("a", "new");
+        for (is_same_file, new) in [
+            (true, take_name),
+            (true, move_away),
+            (false, take_name),
+            (false, move_away),
+        ] {
+            let mut world = World::new(Engine::default(), 2, Rand64::new(0));
+            let mut id = FileId(1);
+            for (device, bytes) in ["first", "second"].into_iter().enumerate() {
+                let bytes = Some(bytes.into());
+                world.disks[device].put("a".into(), Entry { id, bytes });
+                if !is_same_file {
+                    id = FileId(2);
+                }
+            }
+            world.catch_up(0).unwrap();
+            world.devices[1].scan(&world.disks[1]).unwrap();
+            world.devices[1].pull(&world.server).unwrap();
+            new(&mut world.disks[1], &mut world.rng);
+            let before = world.disks[1].clone();
+            world.sync_one(1).unwrap();
+            assert!(world.disks[1].iter().eq(before.iter()));
+            world.catch_up(1).unwrap();
+            assert!(world.disks[1].has(b"first") && world.disks[1].has(b"second"));
+        }
+    }
+
+    /// The user deletes the conflict copy while the original still has the same content. That one
+    /// must not be replaced by the version of the other user before there is a copy again.
+    #[test]
+    fn a_download_needs_the_conflict_copy_to_be_there_still() {
+        // Whether the device uploads the copy or replaces the original first depends on the seed.
+        for seed in 0..8 {
+            let mut world = World::new(Engine::default(), 2, Rand64::new(seed));
+            change(&mut world, |disk, rng| disk.write("a".into(), rng));
+            world.settle().unwrap();
+            let id = world.disks[0].get("a").unwrap().id;
+            for (device, bytes) in ["first", "second"].into_iter().enumerate() {
+                let bytes = Some(bytes.into());
+                world.disks[device].put("a".into(), Entry { id, bytes });
+            }
+            world.catch_up(0).unwrap();
+            world.devices[1].scan(&world.disks[1]).unwrap();
+            world.devices[1].pull(&world.server).unwrap();
+            world.sync_one(1).unwrap();
+            assert!(world.disks[1].remove("a (conflict)").is_some());
+            world.sync_one(1).unwrap();
+            world.catch_up(1).unwrap();
+            assert!(world.disks[1].has(b"second"));
         }
     }
 

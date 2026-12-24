@@ -1,6 +1,13 @@
-use alloc::{collections::BTreeMap, vec, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    format,
+    string::String,
+    vec,
+    vec::Vec,
+};
+use core::iter;
 
-use crate::{FileId, Kind, Node, Op, Tree};
+use crate::{Content, FileId, Kind, Node, Op, Tree};
 
 /// What this device and the server last agreed on, for every file and folder on its own.
 ///
@@ -10,6 +17,10 @@ use crate::{FileId, Kind, Node, Op, Tree};
 pub struct Synced(BTreeMap<FileId, Node>);
 
 impl Synced {
+    pub fn get(&self, id: FileId) -> Option<&Node> {
+        self.0.get(&id)
+    }
+
     /// Records an operation that one side took over from the other.
     pub fn apply(&mut self, op: &Op) {
         match op.clone() {
@@ -44,7 +55,12 @@ impl Synced {
                 self.0.remove(&id);
             }
             (Some(remote), Some(local)) => {
-                let node = self.0.entry(id).or_insert_with(|| remote.clone());
+                // Without an old version, the remote place counts as the new one. Of two contents
+                // none may pass for the old one, so there is none, as in a folder.
+                let node = self.0.entry(id).or_insert_with(|| Node {
+                    kind: Kind::Folder,
+                    ..local.clone()
+                });
                 if (remote.parent, &remote.name) == (local.parent, &local.name) {
                     (node.parent, node.name) = (remote.parent, remote.name.clone());
                 }
@@ -57,55 +73,255 @@ impl Synced {
     }
 }
 
-/// The tree with the changes of both sides, which both should become. `None` if the changes
-/// contradict each other; then nothing may be synced, because one of them would be lost.
-pub fn merge(synced: &mut Synced, remote: &Tree, local: &Tree) -> Option<Tree> {
+/// Something that has to get out of the way on the local side before anything is synced, because the
+/// server has another version of the same file, or another file with the same name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Aside {
+    pub id: FileId,
+    /// Either renames `id`, or creates a copy beside it with the same bytes. Legal in the local
+    /// tree. It counts as a change by the user, so it is not recorded in [`Synced`].
+    pub op: Op,
+}
+
+/// The tree with the changes of both sides, which both should become. If they contradict each
+/// other, the remote side keeps its place, name and content, because others may have them already,
+/// and a change wins against a deletion.
+///
+/// # Errors
+/// What has to be done on the local side first. Then merge again, until there is a tree.
+pub fn merge(synced: &mut Synced, remote: &Tree, local: &Tree) -> Result<Tree, Vec<Aside>> {
     let mut ids: Vec<FileId> = synced.0.keys().copied().collect();
     ids.extend(remote.iter().chain(local.iter()).map(|(id, _)| id));
     ids.sort_unstable();
     ids.dedup();
-    let mut children: BTreeMap<FileId, Vec<(FileId, Node)>> = BTreeMap::new();
+    let mut nodes = BTreeMap::new();
+    let mut overruled = Vec::new();
+    let mut conflicts = Vec::new();
     for id in ids {
-        let (remote, local) = (remote.get(id), local.get(id));
-        if let Some(node) = merge_node(synced.0.get(&id), remote, local)? {
-            children.entry(node.parent).or_default().push((id, node));
-        }
-        synced.agree(id, remote, local);
+        synced.agree(id, remote.get(id), local.get(id));
+        let node = match (synced.get(id), remote.get(id), local.get(id)) {
+            (_, None, None) => continue,
+            (Some(base), Some(remote), Some(local)) => {
+                let (node, is_conflict) = merge_node(base, remote, local);
+                if is_conflict {
+                    conflicts.push((id, local));
+                }
+                node
+            }
+            (None, Some(node), _) | (None, _, Some(node)) => node.clone(),
+            (_, Some(node), _) | (_, _, Some(node)) => {
+                if !outlives_deletion(synced, remote, local, id) {
+                    continue;
+                }
+                overruled.push(id);
+                node.clone()
+            }
+        };
+        nodes.insert(id, node);
     }
-    // From the root down. What is left over has no parent or is in a circle.
+    overruled.extend(connect(&mut nodes, remote, local));
+    for id in overruled {
+        // From now on it is new on the side that deleted it. Otherwise what is below a moved
+        // folder would look deleted again as soon as that folder is back.
+        synced.0.remove(&id);
+    }
+    let copies: Vec<Aside> = conflicts
+        .into_iter()
+        .filter_map(|(id, node)| copy(synced, &nodes, remote, local, id, node))
+        .collect();
+    if copies.is_empty() {
+        build(nodes, remote, local)
+    } else {
+        Err(copies)
+    }
+}
+
+/// Merges place and content one by one. Also says whether both sides changed the content.
+fn merge_node(base: &Node, remote: &Node, local: &Node) -> (Node, bool) {
+    let has_base_place = (base.parent, &base.name) == (remote.parent, &remote.name);
+    let place = if has_base_place { local } else { remote };
+    let content = if remote.kind == base.kind {
+        local
+    } else {
+        remote
+    };
+    let node = Node {
+        parent: place.parent,
+        name: place.name.clone(),
+        kind: content.kind,
+    };
+    (node, ![base.kind, content.kind].contains(&local.kind))
+}
+
+/// Whether `id`, which only one side deleted, stays because the other one edited or moved it. If
+/// that one moved a folder that was deleted too, everything in it stays.
+fn outlives_deletion(synced: &Synced, remote: &Tree, local: &Tree, id: FileId) -> bool {
+    let (here, there) = if remote.get(id).is_some() {
+        (local, remote)
+    } else {
+        (remote, local)
+    };
+    let changed = |above: FileId, is_changed: fn(&Node, &Node) -> bool| {
+        let (old, new) = (synced.get(above), there.get(above));
+        old.zip(new).is_some_and(|(old, new)| is_changed(old, new))
+    };
+    changed(id, |old, new| old.kind != new.kind)
+        || iter::successors(Some(id), |&above| Some(there.get(above)?.parent))
+            .take_while(|&above| here.get(above).is_none())
+            .any(|above| {
+                changed(above, |old, new| {
+                    (old.parent, &old.name) != (new.parent, &new.name)
+                })
+            })
+}
+
+/// Makes sure that every node can be reached from the root. A deleted folder comes back if
+/// something is in it, and if both sides moved folders into each other, a local move is undone.
+/// Returns the folders that came back.
+fn connect(nodes: &mut BTreeMap<FileId, Node>, remote: &Tree, local: &Tree) -> Vec<FileId> {
+    let mut restored = Vec::new();
+    let mut connected = BTreeSet::from([FileId::ROOT]);
+    let ids: Vec<FileId> = nodes.keys().copied().collect();
+    for id in ids {
+        let mut way = BTreeSet::new();
+        let mut above = id;
+        while !connected.contains(&above) {
+            if !way.insert(above) {
+                // The remote tree has no circle, so something in this one is elsewhere there.
+                let (moved, old) = iter::successors(Some(above), |id| Some(nodes.get(id)?.parent))
+                    .find_map(|id| {
+                        let old = remote.get(id)?;
+                        (old.parent != nodes.get(&id)?.parent).then_some((id, old))
+                    })
+                    .expect("one side alone has no circle");
+                if let Some(node) = nodes.get_mut(&moved) {
+                    (node.parent, node.name) = (old.parent, old.name.clone());
+                }
+                way.clear();
+                above = id;
+                continue;
+            }
+            let node = nodes.entry(above).or_insert_with(|| {
+                restored.push(above);
+                let folder = remote.get(above).or(local.get(above));
+                folder
+                    .expect("the side with the child has the folder")
+                    .clone()
+            });
+            let parent = node.parent;
+            if (nodes.get(&parent)).is_some_and(|node| node.kind != Kind::Folder) {
+                // One side replaced the folder by a file with the same id, which should not happen.
+                nodes
+                    .entry(above)
+                    .and_modify(|node| node.parent = FileId::ROOT);
+                break;
+            }
+            above = parent;
+        }
+        connected.append(&mut way);
+    }
+    restored
+}
+
+/// The copy that keeps the local version of `id`. `None` if there is nothing to keep, or if it was
+/// made already.
+fn copy(
+    synced: &Synced,
+    nodes: &BTreeMap<FileId, Node>,
+    remote: &Tree,
+    local: &Tree,
+    id: FileId,
+    node: &Node,
+) -> Option<Aside> {
+    let Kind::File(Content(hash)) = node.kind else {
+        return None;
+    };
+    // Made from the file and its content, so that the copy is found again after a restart, and two
+    // devices with the same version make the same copy.
+    let [half, _] = *hash.as_chunks::<16>().0 else {
+        return None;
+    };
+    let mut copy = id.0.wrapping_add(u128::from_le_bytes(half));
+    loop {
+        let id = FileId(copy);
+        if nodes.get(&id).is_some_and(|other| other.kind == node.kind) {
+            return None;
+        }
+        let trees = [remote.get(id), local.get(id), synced.get(id)];
+        if id != FileId::ROOT && trees.iter().all(Option::is_none) {
+            break;
+        }
+        copy = copy.wrapping_add(1);
+    }
+    let name = conflict_name(node, |name| {
+        [remote, local]
+            .iter()
+            .any(|tree| tree.at(node.parent, name).is_some())
+    });
+    let op = Op::Create {
+        id: FileId(copy),
+        parent: node.parent,
+        name,
+        kind: node.kind,
+    };
+    Some(Aside { id, op })
+}
+
+/// Builds the tree from the root down. If two nodes have the same place, the one that is there on
+/// the remote side keeps it, and the other one needs a new name on the local side first.
+fn build(nodes: BTreeMap<FileId, Node>, remote: &Tree, local: &Tree) -> Result<Tree, Vec<Aside>> {
+    let mut children: BTreeMap<FileId, Vec<(FileId, Node)>> = BTreeMap::new();
+    for (id, node) in nodes {
+        children.entry(node.parent).or_default().push((id, node));
+    }
     let mut merged = Tree::default();
+    let mut renames = Vec::new();
     let mut parents = vec![FileId::ROOT];
     while let Some(parent) = parents.pop() {
-        for (id, node) in children.remove(&parent).unwrap_or_default() {
-            merged.create(id, parent, &node.name, node.kind).ok()?;
-            parents.push(id);
+        let nodes = children.remove(&parent).unwrap_or_default();
+        parents.extend(nodes.iter().map(|&(id, _)| id));
+        let (first, rest): (Vec<_>, Vec<_>) = nodes
+            .into_iter()
+            .partition(|(id, node)| remote.at(parent, &node.name) == Some(*id));
+        let mut without_name = Vec::new();
+        for (id, node) in first.into_iter().chain(rest) {
+            if merged.create(id, parent, &node.name, node.kind).is_err() {
+                without_name.push((id, node));
+            }
+        }
+        for (id, node) in without_name {
+            let name = conflict_name(&node, |name| {
+                let mut trees = [&merged, remote, local].into_iter();
+                trees.any(|tree| tree.at(parent, name).is_some())
+            });
+            merged
+                .create(id, parent, &name, node.kind)
+                .expect("the name is free and the parent is a folder");
+            if local.at(parent, &node.name) == Some(id) {
+                let op = Op::Move { id, parent, name };
+                renames.push(Aside { id, op });
+            }
         }
     }
-    children.is_empty().then_some(merged)
-}
-
-/// The outer `None` is a conflict, the inner one means that there is no such node.
-fn merge_node(
-    synced: Option<&Node>,
-    remote: Option<&Node>,
-    local: Option<&Node>,
-) -> Option<Option<Node>> {
-    if let Some(node) = changed(synced, remote, local) {
-        return Some(node.cloned());
-    }
-    // Both sides changed it, which is fine if one moved and the other one edited it.
-    let (synced, remote, local) = (synced?, remote?, local?);
-    let place = |node: &Node| (node.parent, node.name.clone());
-    let (parent, name) = changed(place(synced), place(remote), place(local))?;
-    let kind = changed(synced.kind, remote.kind, local.kind)?;
-    Some(Some(Node { parent, name, kind }))
-}
-
-/// The value of the side that changed it. `None` if both did, and not to the same.
-fn changed<T: PartialEq>(synced: T, remote: T, local: T) -> Option<T> {
-    if local == synced || local == remote {
-        Some(remote)
+    if renames.is_empty() {
+        Ok(merged)
     } else {
-        (remote == synced).then_some(local)
+        Err(renames)
     }
+}
+
+/// The name of `node` with a remark that nothing else is called. The extension of a file stays, so
+/// that it still opens with the same program.
+fn conflict_name(node: &Node, is_taken: impl Fn(&str) -> bool) -> String {
+    let (stem, extension) = match node.name.rfind('.') {
+        Some(dot) if dot > 0 && node.kind != Kind::Folder => node.name.split_at(dot),
+        _ => (&*node.name, ""),
+    };
+    let mut name = format!("{stem} (conflict){extension}");
+    let mut number = 1;
+    while is_taken(&name) {
+        number += 1;
+        name = format!("{stem} (conflict {number}){extension}");
+    }
+    name
 }

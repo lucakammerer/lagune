@@ -2,7 +2,7 @@
 
 use std::{process::Command, thread};
 
-use engine::{Kind, Op, Tree};
+use engine::{Aside, FileId, Kind, Node, Op, Tree};
 use sim::{Engine, Merge, Plan, check};
 
 const SEEDS: std::ops::Range<u64> = 0..2000;
@@ -130,13 +130,13 @@ fn catches_an_engine_that_never_finishes() {
 /// undo each other's changes forever.
 #[test]
 fn catches_an_engine_that_ignores_other_devices() {
-    let failure = caught_merge(|_, _, local| Some(local.clone()));
+    let failure = caught_merge(|_, _, local| Ok(local.clone()));
     assert!(failure.contains("no end"), "{failure}");
 }
 
 #[test]
 fn catches_an_engine_that_overwrites_what_was_not_sent() {
-    let failure = caught_merge(|_, remote, _| Some(remote.clone()));
+    let failure = caught_merge(|_, remote, _| Ok(remote.clone()));
     assert!(failure.contains("lost"), "{failure}");
 }
 
@@ -154,7 +154,7 @@ fn catches_an_engine_that_brings_deleted_files_back() {
                 kind: node.kind,
             });
         }
-        Some(merged)
+        Ok(merged)
     });
     assert!(failure.contains("differ"), "{failure}");
 }
@@ -173,19 +173,75 @@ fn catches_an_engine_that_does_not_combine_move_and_edit() {
                 let _ = merged.apply(&Op::Edit { id, content });
             }
         }
-        Some(merged)
+        Ok(merged)
     });
-    assert!(failure.contains("differ"), "{failure}");
+    assert!(failure.contains("nobody replaced"), "{failure}");
 }
 
-/// The users never contradict each other, so an engine must not say they do.
+/// It stops at every conflict, and at changes on both sides that are none.
 #[test]
 fn catches_an_engine_that_gives_up_if_both_sides_changed() {
     let failure = caught_merge(|synced, remote, local| {
         let merged = engine::merge(synced, remote, local)?;
-        (merged == *remote || merged == *local).then_some(merged)
+        if merged == *remote || merged == *local {
+            Ok(merged)
+        } else {
+            Err(Vec::new())
+        }
     });
-    assert!(failure.contains("conflict"), "{failure}");
+    assert!(failure.contains("differ"), "{failure}");
+}
+
+/// The last one wins, and the other version is gone without a copy.
+#[test]
+fn catches_an_engine_that_makes_no_conflict_copies() {
+    let failure = caught_merge(|synced, remote, local| {
+        let mut local = local.clone();
+        engine::merge(synced, remote, &local).or_else(|asides| {
+            for Aside { id, op } in asides {
+                if let (Op::Create { .. }, Some(node)) = (op, remote.get(id))
+                    && let Kind::File(content) = node.kind
+                {
+                    local.apply(&Op::Edit { id, content }).unwrap();
+                }
+            }
+            engine::merge(synced, remote, &local)
+        })
+    });
+    assert!(failure.contains("nobody replaced"), "{failure}");
+}
+
+/// The edited version is still in the history of the server, but no user would look for it there.
+#[test]
+fn catches_an_engine_that_deletes_what_another_user_edited() {
+    let failure = caught_merge(|synced, remote, local| {
+        let deleted_here =
+            |(id, _): &(FileId, &Node)| local.get(*id).is_none() && synced.get(*id).is_some();
+        let deleted: Vec<_> = remote
+            .iter()
+            .filter(deleted_here)
+            .map(|(id, _)| id)
+            .collect();
+        let mut merged = engine::merge(synced, remote, local)?;
+        for id in deleted {
+            let _ = merged.apply(&Op::Delete { id });
+        }
+        Ok(merged)
+    });
+    assert!(failure.contains("nobody replaced"), "{failure}");
+}
+
+/// Each device prefers its own changes, so both versions change places forever or never agree.
+#[test]
+fn catches_an_engine_that_prefers_its_own_side() {
+    caught_merge(|synced, remote, local| {
+        let mut merged = engine::merge(synced, remote, local)?;
+        for (id, node) in local.iter() {
+            let (parent, name) = (node.parent, node.name.clone());
+            let _ = merged.apply(&Op::Move { id, parent, name });
+        }
+        Ok(merged)
+    });
 }
 
 #[test]

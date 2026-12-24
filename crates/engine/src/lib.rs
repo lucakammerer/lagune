@@ -7,6 +7,6 @@ mod merge;
 mod plan;
 mod tree;
 
-pub use merge::{Synced, merge};
+pub use merge::{Aside, Synced, merge};
 pub use plan::plan;
 pub use tree::{Content, Error, FileId, Kind, Node, Op, Tree};

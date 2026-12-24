@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use engine::{FileId, Op, Synced, Tree};
+use engine::{Aside, FileId, Node, Op, Synced, Tree};
 use oorandom::Rand64;
 
 use crate::{
@@ -20,6 +20,8 @@ pub struct Device {
     seen: usize,
     /// The disk at the last scan. The user may have changed it since.
     local: Tree,
+    /// What is left to get out of the way before anything is planned.
+    asides: VecDeque<Aside>,
     /// What is left of the plans for both sides.
     downloads: VecDeque<Op>,
     uploads: VecDeque<Op>,
@@ -33,6 +35,7 @@ impl Device {
             remote: Tree::default(),
             seen: 0,
             local: Tree::default(),
+            asides: VecDeque::new(),
             downloads: VecDeque::new(),
             uploads: VecDeque::new(),
         }
@@ -71,6 +74,7 @@ impl Device {
     }
 
     fn forget_plans(&mut self) {
+        self.asides.clear();
         self.downloads.clear();
         self.uploads.clear();
     }
@@ -84,11 +88,18 @@ impl Device {
         kept: &mut BTreeSet<Vec<u8>>,
         rng: &mut Rand64,
     ) -> Result<bool, String> {
-        if self.downloads.is_empty() && self.uploads.is_empty() {
-            let merged = (self.engine.merge)(&mut self.synced, &self.remote, &self.local)
-                .ok_or("conflict, but the users did not contradict each other")?;
-            self.downloads = (self.engine.plan)(&self.local, &merged).into();
-            self.uploads = (self.engine.plan)(&self.remote, &merged).into();
+        if self.asides.is_empty() && self.downloads.is_empty() && self.uploads.is_empty() {
+            match (self.engine.merge)(&mut self.synced, &self.remote, &self.local) {
+                Ok(merged) => {
+                    self.downloads = (self.engine.plan)(&self.local, &merged).into();
+                    self.uploads = (self.engine.plan)(&self.remote, &merged).into();
+                }
+                Err(asides) => self.asides = asides.into(),
+            }
+        }
+        if let Some(aside) = self.asides.pop_front() {
+            self.set_aside(&aside, disk)?;
+            return Ok(true);
         }
         // Neither side waits for the other.
         let is_download = self.uploads.is_empty() || rng.rand_range(0..2) == 0;
@@ -100,6 +111,28 @@ impl Device {
             return Ok(false);
         }
         Ok(true)
+    }
+
+    /// Copies or renames something on the disk only, as if the user had done it.
+    fn set_aside(&mut self, aside: &Aside, disk: &mut Disk) -> Result<(), String> {
+        let is_current = self.is_current(aside.id, disk);
+        let old_path = path(&self.local, aside.id);
+        self.local
+            .apply(&aside.op)
+            .map_err(|error| format!("engine refused {aside:?}: {error:?}"))?;
+        let id = server::id(&aside.op);
+        let new_path = path(&self.local, id);
+        if !is_current || disk.get(&new_path).is_some() {
+            // The user was faster.
+            return self.scan(disk);
+        }
+        if id == aside.id {
+            disk.relocate(&old_path, &new_path);
+        } else {
+            let bytes = disk.get(&old_path).and_then(|entry| entry.bytes.clone());
+            disk.put(new_path, Entry { id, bytes });
+        }
+        Ok(())
     }
 
     fn upload(
@@ -150,7 +183,11 @@ impl Device {
             return Err(format!("{op:?}, but the server still has {:?}", node.name));
         }
         let old_path = path(&self.local, id);
-        let mut is_current = matches!(op, Op::Create { .. }) || self.is_current(id, disk);
+        let mut is_current = match op {
+            Op::Create { .. } => true,
+            Op::Edit { .. } => self.is_current(id, disk) && self.is_kept(id, disk),
+            Op::Move { .. } | Op::Delete { .. } => self.is_current(id, disk),
+        };
         self.local
             .apply(op)
             .map_err(|error| format!("engine refused {op:?}: {error:?}"))?;
@@ -180,11 +217,24 @@ impl Device {
         };
         self.synced.apply(op);
         match replaced.and_then(|entry| entry.bytes) {
-            Some(bytes) if !kept.contains(&bytes) => {
+            Some(bytes) if !kept.contains(&bytes) && !disk.has(&bytes) => {
                 Err(format!("lost {bytes:?}, which was never sent, to {op:?}"))
             }
             _ => Ok(()),
         }
+    }
+
+    /// Whether the content of `id` is on the server or in another file on the disk. A conflict copy
+    /// was there when the plan was made, but the user may have changed it since.
+    fn is_kept(&self, id: FileId, disk: &Disk) -> bool {
+        let kind = |node: Option<&Node>| node.map(|node| node.kind);
+        let content = kind(self.local.get(id));
+        let has_content = |node| kind(Some(node)) == content;
+        kind(self.synced.get(id)) == content
+            || self.remote.iter().any(|(_, node)| has_content(node))
+            || self.local.iter().any(|(other, node)| {
+                other != id && has_content(node) && self.is_current(other, disk)
+            })
     }
 
     /// Whether the disk still has `id` where and as it was at the last scan.

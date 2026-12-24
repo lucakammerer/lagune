@@ -54,6 +54,11 @@ impl Disk {
         self.entries.get(path)
     }
 
+    pub fn has(&self, bytes: &[u8]) -> bool {
+        let mut entries = self.entries.values();
+        entries.any(|entry| entry.bytes.as_deref() == Some(bytes))
+    }
+
     pub fn is_empty_folder(&self, path: &str) -> bool {
         let within = format!("{path}/");
         let mut from_first = self.entries.range(within.clone()..);

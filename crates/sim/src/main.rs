@@ -26,7 +26,7 @@ fn main() -> ExitCode {
     let start = Instant::now();
     let mut histories = 0u64;
     loop {
-        if let Err(failure) = sim::check(seed, engine::plan) {
+        if let Err(failure) = sim::check(seed, sim::Engine::default()) {
             eprintln!("{failure}\nreplay: cargo run --release -p sim -- --seed {seed}");
             return ExitCode::FAILURE;
         }

@@ -1,51 +1,55 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use engine::{FileId, Kind, Op, Tree};
+use engine::{FileId, Op, Synced, Tree};
 use oorandom::Rand64;
 
-use crate::{Plan, disk::Disk, server};
+use crate::{
+    Engine,
+    disk::{Disk, Entry},
+    path, server,
+};
 use server::Server;
 
-/// A device that runs the engine: it scans the disk and sends what the engine plans.
+/// A device that runs the engine: it scans the disk, asks the server for changes and does what
+/// the engine plans.
 pub struct Device {
-    plan: Plan,
-    synced: Tree,
+    engine: Engine,
+    synced: Synced,
+    /// The server, up to the entry `seen` of its journal.
+    remote: Tree,
+    seen: usize,
     /// The disk at the last scan. The user may have changed it since.
     local: Tree,
-    /// What is left of the plan from `synced` to `local`.
-    ops: VecDeque<Op>,
-    ids: BTreeMap<u64, FileId>,
+    /// What is left of the plans for both sides.
+    downloads: VecDeque<Op>,
+    uploads: VecDeque<Op>,
 }
 
 impl Device {
-    pub fn new(plan: Plan) -> Self {
+    pub fn new(engine: Engine) -> Self {
         Self {
-            plan,
-            synced: Tree::default(),
+            engine,
+            synced: Synced::default(),
+            remote: Tree::default(),
+            seen: 0,
             local: Tree::default(),
-            ops: VecDeque::new(),
-            ids: BTreeMap::new(),
+            downloads: VecDeque::new(),
+            uploads: VecDeque::new(),
         }
     }
 
-    pub fn scan(&mut self, disk: &Disk, rng: &mut Rand64) -> Result<(), String> {
+    pub fn scan(&mut self, disk: &Disk) -> Result<(), String> {
         self.local = Tree::default();
-        self.ops.clear();
+        self.forget_plans();
         let mut folders = BTreeMap::from([("", FileId::ROOT)]);
         for (path, entry) in disk.iter() {
             let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
-            let id = *self.ids.entry(entry.inode).or_insert_with(|| {
-                FileId(u128::from(rng.rand_u64()) << 64 | u128::from(rng.rand_u64()))
-            });
-            folders.insert(path, id);
+            folders.insert(path, entry.id);
             let create = Op::Create {
-                id,
+                id: entry.id,
                 parent: folders[parent],
                 name: name.into(),
-                kind: match &entry.bytes {
-                    Some(bytes) => Kind::File(server::hash(bytes)),
-                    None => Kind::Folder,
-                },
+                kind: server::kind(entry.bytes.as_deref()),
             };
             self.local
                 .apply(&create)
@@ -54,43 +58,142 @@ impl Device {
         Ok(())
     }
 
-    /// Sends the next operation. False if there is none. Bytes that the server accepted go to
-    /// `kept`, because from then on it must never lose them.
+    /// Asks the server what changed.
+    pub fn pull(&mut self, server: &Server) -> Result<(), String> {
+        for op in server.changes_since(self.seen) {
+            self.remote
+                .apply(op)
+                .map_err(|error| format!("engine refused {op:?} from the server: {error:?}"))?;
+            self.seen += 1;
+            self.forget_plans();
+        }
+        Ok(())
+    }
+
+    fn forget_plans(&mut self) {
+        self.downloads.clear();
+        self.uploads.clear();
+    }
+
+    /// Does the next operation, on either side. False if there is none. Bytes that the server
+    /// accepted go to `kept`, because from then on it must never lose them.
     pub fn sync_one(
         &mut self,
-        disk: &Disk,
+        disk: &mut Disk,
         server: &mut Server,
         kept: &mut BTreeSet<Vec<u8>>,
         rng: &mut Rand64,
     ) -> Result<bool, String> {
-        if self.ops.is_empty() {
-            self.ops = (self.plan)(&self.synced, &self.local).into();
+        if self.downloads.is_empty() && self.uploads.is_empty() {
+            let merged = (self.engine.merge)(&mut self.synced, &self.remote, &self.local)
+                .ok_or("conflict, but the users did not contradict each other")?;
+            self.downloads = (self.engine.plan)(&self.local, &merged).into();
+            self.uploads = (self.engine.plan)(&self.remote, &merged).into();
         }
-        let Some(op) = self.ops.pop_front() else {
+        // Neither side waits for the other.
+        let is_download = self.uploads.is_empty() || rng.rand_range(0..2) == 0;
+        if is_download && let Some(op) = self.downloads.pop_front() {
+            self.download(&op, disk, server, kept)?;
+        } else if let Some(op) = self.uploads.pop_front() {
+            self.upload(&op, disk, server, kept)?;
+        } else {
             return Ok(false);
-        };
-        let bytes = match (&op, server::content(&op)) {
-            (Op::Create { id, .. } | Op::Edit { id, .. }, Some(content)) => {
-                let bytes = disk.read(&crate::path(&self.local, *id));
-                if bytes.map(server::hash) != Some(content) {
-                    // Changed, moved or gone since the scan.
-                    self.scan(disk, rng)?;
-                    return Ok(true);
-                }
-                bytes
+        }
+        Ok(true)
+    }
+
+    fn upload(
+        &mut self,
+        op: &Op,
+        disk: &Disk,
+        server: &mut Server,
+        kept: &mut BTreeSet<Vec<u8>>,
+    ) -> Result<(), String> {
+        let content = server::content(op);
+        let mut bytes = None;
+        if content.is_some() {
+            let entry = disk.get(&path(&self.local, server::id(op)));
+            bytes = entry.and_then(|entry| entry.bytes.as_deref());
+            if bytes.map(server::hash) != content {
+                // Changed, moved or gone since the scan.
+                return self.scan(disk);
             }
-            _ => None,
-        };
+        }
         if let Op::Delete { id } = op
-            && let Some(node) = self.local.get(id)
+            && let Some(node) = self.local.get(*id)
         {
             return Err(format!("{op:?}, but the user still has {:?}", node.name));
         }
-        server.apply(&op, bytes)?;
+        if !server.apply(op, bytes, self.seen)? {
+            return self.pull(server);
+        }
+        self.seen += 1;
         kept.extend(bytes.map(<[u8]>::to_vec));
-        self.synced
-            .apply(&op)
+        self.remote
+            .apply(op)
             .map_err(|error| format!("engine refused {op:?}: {error:?}"))?;
-        Ok(true)
+        self.synced.apply(op);
+        Ok(())
+    }
+
+    fn download(
+        &mut self,
+        op: &Op,
+        disk: &mut Disk,
+        server: &Server,
+        kept: &BTreeSet<Vec<u8>>,
+    ) -> Result<(), String> {
+        let id = server::id(op);
+        if let Op::Delete { .. } = op
+            && let Some(node) = self.remote.get(id)
+        {
+            return Err(format!("{op:?}, but the server still has {:?}", node.name));
+        }
+        let old_path = path(&self.local, id);
+        let mut is_current = matches!(op, Op::Create { .. }) || self.is_current(id, disk);
+        self.local
+            .apply(op)
+            .map_err(|error| format!("engine refused {op:?}: {error:?}"))?;
+        let new_path = path(&self.local, id);
+        is_current &= match op {
+            Op::Create { parent, .. } | Op::Move { parent, .. } => {
+                self.is_current(*parent, disk) && disk.get(&new_path).is_none()
+            }
+            Op::Edit { .. } => true,
+            Op::Delete { .. } => disk.is_empty_folder(&old_path),
+        };
+        if !is_current {
+            // The user was faster. Whatever is there now must not be touched.
+            return self.scan(disk);
+        }
+        let bytes = match server::content(op) {
+            Some(content) => Some(server.read(content).ok_or("server lost a file")?.to_vec()),
+            None => None,
+        };
+        let replaced = match op {
+            Op::Create { .. } | Op::Edit { .. } => disk.put(new_path, Entry { id, bytes }),
+            Op::Move { .. } => {
+                disk.relocate(&old_path, &new_path);
+                None
+            }
+            Op::Delete { .. } => disk.remove(&old_path),
+        };
+        self.synced.apply(op);
+        match replaced.and_then(|entry| entry.bytes) {
+            Some(bytes) if !kept.contains(&bytes) => {
+                Err(format!("lost {bytes:?}, which was never sent, to {op:?}"))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Whether the disk still has `id` where and as it was at the last scan.
+    fn is_current(&self, id: FileId, disk: &Disk) -> bool {
+        let entry = disk.get(&path(&self.local, id));
+        id == FileId::ROOT
+            || entry.is_some_and(|entry| {
+                let kind = server::kind(entry.bytes.as_deref());
+                entry.id == id && self.local.get(id).map(|node| node.kind) == Some(kind)
+            })
     }
 }

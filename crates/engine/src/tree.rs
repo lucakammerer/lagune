@@ -112,7 +112,13 @@ impl Tree {
         }
     }
 
-    fn create(&mut self, id: FileId, parent: FileId, name: &str, kind: Kind) -> Result<(), Error> {
+    pub(crate) fn create(
+        &mut self,
+        id: FileId,
+        parent: FileId,
+        name: &str,
+        kind: Kind,
+    ) -> Result<(), Error> {
         if id == FileId::ROOT || self.nodes.contains_key(&id) {
             return Err(Error::IdTaken);
         }

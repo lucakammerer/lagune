@@ -1,23 +1,36 @@
 use std::collections::BTreeMap;
 
+use engine::FileId;
 use oorandom::Rand64;
 
 /// Few names, so that they collide often. The last two look the same but differ in Unicode form.
 const NAMES: [&str; 6] = ["a", "A", "b", "c", "\u{e9}", "e\u{301}"];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
-    /// Stays the same when the entry moves, and is never used again.
-    pub inode: u64,
+    /// Stays the same when the entry moves, and is never used again. A real device has to find
+    /// it by inode number.
+    pub id: FileId,
     /// `None` for a folder.
     pub bytes: Option<Vec<u8>>,
 }
 
-/// The synced folder of one device, by path. It knows nothing of the engine, so that both cannot
-/// share a mistake.
-#[derive(Default)]
+/// A file or folder, seen without the ones above it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Item {
+    /// The folder it is in, and its name there.
+    pub place: (FileId, String),
+    /// `None` for a folder.
+    pub bytes: Option<Vec<u8>>,
+}
+
+pub type Items = BTreeMap<FileId, Item>;
+
+/// The synced folder of one device, by path. It does not use the engine's tree, so that both
+/// cannot share a mistake.
+#[derive(Clone, Default)]
 pub struct Disk {
     entries: BTreeMap<String, Entry>,
-    inodes: u64,
 }
 
 impl Disk {
@@ -26,8 +39,36 @@ impl Disk {
         self.entries.iter().map(|(path, entry)| (&**path, entry))
     }
 
-    pub fn read(&self, path: &str) -> Option<&[u8]> {
-        self.entries.get(path)?.bytes.as_deref()
+    pub fn items(&self) -> Items {
+        let entries = self.iter().map(|(path, entry)| {
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let parent = self.get(parent).map_or(FileId::ROOT, |parent| parent.id);
+            let bytes = entry.bytes.clone();
+            let place = (parent, name.to_string());
+            (entry.id, Item { place, bytes })
+        });
+        entries.collect()
+    }
+
+    pub fn get(&self, path: &str) -> Option<&Entry> {
+        self.entries.get(path)
+    }
+
+    pub fn is_empty_folder(&self, path: &str) -> bool {
+        let within = format!("{path}/");
+        let mut from_first = self.entries.range(within.clone()..);
+        from_first
+            .next()
+            .is_none_or(|(first, _)| !first.starts_with(&within))
+    }
+
+    /// What was there before is returned.
+    pub fn put(&mut self, path: String, entry: Entry) -> Option<Entry> {
+        self.entries.insert(path, entry)
+    }
+
+    pub fn remove(&mut self, path: &str) -> Option<Entry> {
+        self.entries.remove(path)
     }
 
     /// The user does something. What an operating system would refuse has no effect.
@@ -35,7 +76,7 @@ impl Disk {
         match rng.rand_range(0..8) {
             0 | 1 => {
                 let path = self.any_place(rng);
-                self.create(path, None);
+                self.create(path, None, rng);
             }
             2 | 3 => {
                 let path = self.any_place(rng);
@@ -81,10 +122,9 @@ impl Disk {
     }
 
     /// Creates a file or, without bytes, a folder. What exists already stays as it is.
-    pub fn create(&mut self, path: String, bytes: Option<Vec<u8>>) {
-        self.inodes += 1;
-        let inode = self.inodes;
-        self.entries.entry(path).or_insert(Entry { inode, bytes });
+    pub fn create(&mut self, path: String, bytes: Option<Vec<u8>>, rng: &mut Rand64) {
+        let id = FileId(u128::from(rng.rand_u64()) << 64 | u128::from(rng.rand_u64()));
+        self.entries.entry(path).or_insert(Entry { id, bytes });
     }
 
     /// Creates or overwrites a file. The bytes sometimes equal those of another file or version.
@@ -95,7 +135,7 @@ impl Disk {
                 bytes: Some(old), ..
             }) => *old = bytes,
             Some(_) => {}
-            None => self.create(path, Some(bytes)),
+            None => self.create(path, Some(bytes), rng),
         }
     }
 
@@ -119,7 +159,7 @@ impl Disk {
         }
     }
 
-    fn relocate(&mut self, from: &str, to: &str) {
+    pub fn relocate(&mut self, from: &str, to: &str) {
         let moved: Vec<_> = self
             .entries
             .extract_if(.., |path, _| is_within(path, from))

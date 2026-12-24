@@ -76,14 +76,8 @@ pub fn merge(synced: &mut Synced, remote: &Tree, local: &Tree) -> Option<Tree> {
     let mut merged = Tree::default();
     let mut parents = vec![FileId::ROOT];
     while let Some(parent) = parents.pop() {
-        for (id, Node { parent, name, kind }) in children.remove(&parent).unwrap_or_default() {
-            let create = Op::Create {
-                id,
-                parent,
-                name,
-                kind,
-            };
-            merged.apply(&create).ok()?;
+        for (id, node) in children.remove(&parent).unwrap_or_default() {
+            merged.create(id, parent, &node.name, node.kind).ok()?;
             parents.push(id);
         }
     }

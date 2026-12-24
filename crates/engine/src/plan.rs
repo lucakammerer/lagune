@@ -3,43 +3,39 @@ use core::iter;
 
 use crate::{FileId, Kind, Op, Tree};
 
-/// The operations that turn the last synced tree into the local one, in an order in which every
-/// single one is legal.
+/// The operations that turn one tree into another one, in an order in which every single one is
+/// legal.
 ///
 /// Whatever blocks an operation is changed first. Things that wait for each other in a circle
 /// include one that waits for a name, for example if two files swapped theirs. The one that has
 /// the name makes room by moving to the root under a temporary name.
-pub fn plan(synced: &Tree, local: &Tree) -> Vec<Op> {
-    let mut now = synced.clone();
+pub fn plan(from: &Tree, target: &Tree) -> Vec<Op> {
+    let mut now = from.clone();
     let mut ops = Vec::new();
-    let mut ids: Vec<FileId> = synced
-        .iter()
-        .chain(local.iter())
-        .map(|(id, _)| id)
-        .collect();
+    let mut ids: Vec<FileId> = from.iter().chain(target.iter()).map(|(id, _)| id).collect();
     ids.sort_unstable();
     ids.dedup();
     for id in ids {
-        while next_step(&now, local, id).is_some() {
+        while next_step(&now, target, id).is_some() {
             // Each one waits for the next. A step may free the one before, so that one is tried
             // again after every step. This way the work grows with the steps only.
             let mut waiting = vec![id];
             let mut positions = BTreeMap::from([(id, 0)]);
             while let Some(op) = waiting
                 .last()
-                .and_then(|&last| next_step(&now, local, last))
+                .and_then(|&last| next_step(&now, target, last))
             {
                 let (op, position) = if now.apply(&op).is_ok() {
                     (op, waiting.len() - 1)
                 } else {
-                    let blocker = blocker(&now, local, &op).expect("something blocks it");
+                    let blocker = blocker(&now, target, &op).expect("something blocks it");
                     let Some(&start) = positions.get(&blocker) else {
                         positions.insert(blocker, waiting.len());
                         waiting.push(blocker);
                         continue;
                     };
-                    let position = start + name_in_circle(&now, local, &waiting[start..]);
-                    let op = make_room(&now, local, waiting[position]);
+                    let position = start + name_in_circle(&now, target, &waiting[start..]);
+                    let op = make_room(&now, target, waiting[position]);
                     now.apply(&op)
                         .expect("a free name in the root is always possible");
                     (op, position)
@@ -55,7 +51,7 @@ pub fn plan(synced: &Tree, local: &Tree) -> Vec<Op> {
 }
 
 /// What has to change before the refused `op` is possible.
-fn blocker(now: &Tree, local: &Tree, op: &Op) -> Option<FileId> {
+fn blocker(now: &Tree, target: &Tree, op: &Op) -> Option<FileId> {
     let (id, parent, name) = match op {
         Op::Create {
             id, parent, name, ..
@@ -65,10 +61,10 @@ fn blocker(now: &Tree, local: &Tree, op: &Op) -> Option<FileId> {
         Op::Delete { id } => return now.first_child(*id),
     };
     // The parent does not exist yet or is still a file, or the way up from it leads through `id`.
-    // In the local tree it does not, so something on that way has to move.
+    // In the target tree it does not, so something on that way has to move.
     let is_different = |&above: &FileId| {
         let place = |tree: &Tree| tree.get(above).map(|node| (node.parent, node.kind));
-        place(now) != place(local)
+        place(now) != place(target)
     };
     now.at(parent, name)
         .filter(|&other| other != id)
@@ -80,12 +76,12 @@ fn blocker(now: &Tree, local: &Tree, op: &Op) -> Option<FileId> {
 /// The position of one that has the name the one before it waits for. The first comes after the
 /// last.
 ///
-/// There always is one. Without names, something waits either for a folder above its local place
+/// There always is one. Without names, something waits either for a folder above its target place
 /// or, if it is to be deleted, for something in it. The first kind of waiting alone has no circle
-/// because the local tree has none, and the second none because the current tree has none. They
-/// do not mix either, because what is to be deleted is no folder in the local tree.
-fn name_in_circle(now: &Tree, local: &Tree, circle: &[FileId]) -> usize {
-    let has_name_for = |id, waiting| match (now.get(id), local.get(waiting)) {
+/// because the target tree has none, and the second none because the current tree has none. They
+/// do not mix either, because what is to be deleted is no folder in the target tree.
+fn name_in_circle(now: &Tree, target: &Tree, circle: &[FileId]) -> usize {
+    let has_name_for = |id, waiting| match (now.get(id), target.get(waiting)) {
         (Some(old), Some(new)) => (old.parent, &old.name) == (new.parent, &new.name),
         _ => false,
     };
@@ -96,8 +92,8 @@ fn name_in_circle(now: &Tree, local: &Tree, circle: &[FileId]) -> usize {
 }
 
 /// What has to happen to `id` next, or `None` if it is as it should be.
-fn next_step(now: &Tree, local: &Tree, id: FileId) -> Option<Op> {
-    let (old, new) = match (now.get(id), local.get(id)) {
+fn next_step(now: &Tree, target: &Tree, id: FileId) -> Option<Op> {
+    let (old, new) = match (now.get(id), target.get(id)) {
         (None, None) => return None,
         (Some(_), None) => return Some(Op::Delete { id }),
         (None, Some(new)) => {
@@ -126,9 +122,9 @@ fn next_step(now: &Tree, local: &Tree, id: FileId) -> Option<Op> {
 }
 
 /// Moves `id` out of the way, to a name that nothing has or wants.
-fn make_room(now: &Tree, local: &Tree, id: FileId) -> Op {
+fn make_room(now: &Tree, target: &Tree, id: FileId) -> Op {
     let mut name = format!(".cloud-{:032x}", id.0);
-    while [now, local]
+    while [now, target]
         .iter()
         .any(|tree| tree.at(FileId::ROOT, &name).is_some())
     {

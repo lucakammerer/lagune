@@ -309,6 +309,10 @@ impl Device {
             }
             Err(asides) => self.asides = asides.into(),
         }
+        self.stays.retain(|&id, stay| {
+            let node = self.local.get(id);
+            node.is_none_or(|node| (node.parent, &node.name) == (stay.place.0, &stay.place.1))
+        });
         for op in &self.downloads {
             let node = self.local.get(server::id(op));
             if let Some(node) = node.filter(|node| has_rules(node))

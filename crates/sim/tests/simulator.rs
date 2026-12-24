@@ -64,7 +64,7 @@ fn rules_that_go_away_one_by_one_are_all_missed() {
 fn rare_histories_with_ignored_files_pass() {
     for seed in [
         200134126, 300008526, 300251346, 300266463, 300282731, 300376839, 300464362, 300574358,
-        300702959, 300839487, 300883694, 300946703, 300949935,
+        300702959, 300839487, 300883694, 300946703, 300949935, 301686442,
     ] {
         assert_eq!(check(seed, Engine::default()), Ok(()));
     }

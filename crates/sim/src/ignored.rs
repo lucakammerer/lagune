@@ -722,3 +722,25 @@ fn what_takes_the_place_of_an_undone_move_is_not_sent() {
         assert!(world.disks[1].has(b"1"));
     }
 }
+
+/// On the second device `.env` made room, so it stays ignored without a rule. Its user moves it away
+/// and later back. That is a choice, and nobody would see why the file is not synced.
+#[test]
+fn what_made_room_follows_the_rules_after_its_user_moved_it() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env\nout"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=mine"]);
+        add(&mut world, 0, &[".env=shared", ".git/index"]);
+        let (id, bytes) = (FileId(1), Some(index(&[".env"])));
+        world.disks[0].put(".git/index".into(), Entry { id, bytes });
+        sync(&mut world);
+        world.disks[1].relocate(".env (conflict)", "out");
+        sync(&mut world);
+        assert!(!world.disks[0].has(b"mine"));
+        world.disks[1].relocate("out", ".env (conflict)");
+        sync(&mut world);
+        assert!(world.disks[0].has(b"mine"));
+    }
+}

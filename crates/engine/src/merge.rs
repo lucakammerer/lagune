@@ -207,6 +207,14 @@ impl Synced {
         });
     }
 
+    /// If the user moved something, the rules decide about it, also if it comes back later.
+    fn forget_moved_exceptions(&mut self, local: &Local) {
+        self.exceptions.retain(|&id, exception| {
+            let node = local.on_detour.get(&id).or_else(|| local.tree.get(id));
+            node.is_none_or(|node| (node.parent, &node.name) == (exception.parent, &exception.name))
+        });
+    }
+
     /// If the user moved or deleted something after its move was undone, that is a new change, so
     /// its old place counts again.
     fn restore_old_places(&mut self, local: &Local) {
@@ -305,6 +313,7 @@ pub fn merge(
     let local = &Local::new(synced, local, ignored);
     synced.note_new_names(local);
     synced.restore_old_places(local);
+    synced.forget_moved_exceptions(local);
     let mut nodes = BTreeMap::new();
     let mut overruled = Vec::new();
     let mut conflicts = Vec::new();

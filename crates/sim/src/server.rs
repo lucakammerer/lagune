@@ -1,42 +1,140 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use engine::{Content, FileId, Kind, Op, Tree};
+use oorandom::Rand64;
 
-/// The server, in memory. It keeps every version of every file.
+/// What can go wrong in one step of a device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    RequestLost,
+    /// It arrives when the device has long given up on it, or never.
+    RequestLate,
+    /// The server did what it was asked to, but the device does not know.
+    AnswerLost,
+    AnswerLate,
+    DiskFull,
+    /// The process is killed after its change of the disk or its request, before it records that.
+    Killed,
+}
+
+/// Asks what happened since the device knew `seen` entries of the journal.
+pub struct Request {
+    pub device: usize,
+    /// Higher than that of every earlier request of this device.
+    pub number: u64,
+    pub seen: usize,
+    /// What the server should do before, all at once, each with the bytes that belong to its
+    /// content.
+    pub batch: Vec<(Op, Option<Vec<u8>>)>,
+}
+
+/// Everything that happened after entry `seen` of the journal, and which device did it.
+pub struct Answer {
+    pub device: usize,
+    pub seen: usize,
+    pub entries: Vec<(usize, Op)>,
+}
+
+enum Message {
+    Request(Request),
+    Answer(Answer),
+}
+
+/// The server, in memory, and the network. It keeps every version of every file.
 #[derive(Default)]
 pub struct Server {
     tree: Tree,
-    /// Everything that ever happened, in order.
-    journal: Vec<Op>,
+    /// Everything that ever happened, in order, and which device did it.
+    journal: Vec<(usize, Op)>,
     chunks: BTreeMap<[u8; 32], Vec<u8>>,
+    /// The highest number of a request from each device.
+    latest: BTreeMap<usize, u64>,
+    late: Vec<Message>,
 }
 
 impl Server {
-    /// What happened since a device knew `seen` entries of the journal.
-    pub fn changes_since(&self, seen: usize) -> &[Op] {
-        &self.journal[seen..]
+    /// Sends a request and waits for the answer. `None` if there is none in time. Bytes that the
+    /// server accepted go to `kept`, because from then on it must never lose them.
+    pub fn send(
+        &mut self,
+        request: Request,
+        kept: &mut BTreeSet<Vec<u8>>,
+        fault: Option<Fault>,
+    ) -> Result<Option<Answer>, String> {
+        match fault {
+            Some(Fault::RequestLost) => return Ok(None),
+            Some(Fault::RequestLate) => {
+                self.late.push(Message::Request(request));
+                return Ok(None);
+            }
+            _ => {}
+        }
+        let answer = self.handle(request, kept)?;
+        match fault {
+            Some(Fault::AnswerLost | Fault::Killed) => return Ok(None),
+            Some(Fault::AnswerLate) => {
+                self.late.push(Message::Answer(answer));
+                return Ok(None);
+            }
+            _ => {}
+        }
+        Ok(Some(answer))
     }
 
-    /// Applies all operations of `batch` at once, each with the bytes that belong to its content.
-    /// False, without any effect, if the device has not seen the whole journal: it may be about to
-    /// undo what it does not know.
-    pub fn apply(&mut self, batch: &[(Op, Option<&[u8]>)], seen: usize) -> Result<bool, String> {
-        if seen != self.journal.len() {
-            return Ok(false);
+    pub fn has_late(&self) -> bool {
+        !self.late.is_empty()
+    }
+
+    /// Any of the late messages arrives. Returns it if it is for a device.
+    pub fn deliver_late(
+        &mut self,
+        kept: &mut BTreeSet<Vec<u8>>,
+        rng: &mut Rand64,
+    ) -> Result<Option<Answer>, String> {
+        if self.late.is_empty() {
+            return Ok(None);
+        }
+        let index = rng.rand_range(0..self.late.len() as u64) as usize;
+        match self.late.swap_remove(index) {
+            Message::Request(request) => self.handle(request, kept).map(|_| None),
+            Message::Answer(answer) => Ok(Some(answer)),
+        }
+    }
+
+    /// Applies the batch, unless the device has not seen the whole journal: it may be about to undo
+    /// what it does not know. Nor if a later request was faster: the device gave up on this one, and
+    /// its user may have taken the change back.
+    fn handle(&mut self, request: Request, kept: &mut BTreeSet<Vec<u8>>) -> Result<Answer, String> {
+        let Request {
+            device,
+            number,
+            seen,
+            mut batch,
+        } = request;
+        let latest = self.latest.entry(device).or_default();
+        let is_overtaken = number <= *latest;
+        *latest = number.max(*latest);
+        if is_overtaken || seen != self.journal.len() {
+            batch.clear();
         }
         for (op, bytes) in batch {
-            if content(op) != bytes.map(hash) {
+            if content(&op) != bytes.as_deref().map(hash) {
                 return Err(format!("server refused {op:?}: wrong bytes"));
             }
             self.tree
-                .apply(op)
+                .apply(&op)
                 .map_err(|error| format!("server refused {op:?}: {error:?}"))?;
-            self.journal.push(op.clone());
-            if let (Some(Content(hash)), Some(bytes)) = (content(op), bytes) {
-                self.chunks.insert(hash, bytes.to_vec());
+            if let (Some(Content(hash)), Some(bytes)) = (content(&op), bytes) {
+                kept.insert(bytes.clone());
+                self.chunks.insert(hash, bytes);
             }
+            self.journal.push((device, op));
         }
-        Ok(true)
+        Ok(Answer {
+            device,
+            seen,
+            entries: self.journal[seen..].to_vec(),
+        })
     }
 
     pub fn read(&self, content: Content) -> Option<&[u8]> {

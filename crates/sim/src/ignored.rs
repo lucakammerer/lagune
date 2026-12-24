@@ -744,3 +744,29 @@ fn what_made_room_follows_the_rules_after_its_user_moved_it() {
         assert!(world.disks[0].has(b"mine"));
     }
 }
+
+/// `.env` stays ignored without a rule on the second device, and has to make room. The device is
+/// killed after it noted the new name, but before the file has it.
+#[test]
+fn what_is_about_to_make_room_is_not_sent() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=secret"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        assert_eq!(on_server(&world), Paths::new());
+        add(&mut world, 0, &[".env=shared"]);
+        world.catch_up(0).unwrap();
+        world.pull(1, None).unwrap();
+        for _ in 0..2 {
+            world.devices[1].restart(&mut world.disks[1]).unwrap();
+        }
+        sync(&mut world);
+        assert_eq!(on_server(&world), paths(&[".env=shared"]));
+        let left = paths(&[".env=shared", ".env (conflict)=secret"]);
+        assert_eq!(on_disk(&world, 1), left);
+    }
+}

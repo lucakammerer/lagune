@@ -28,6 +28,9 @@ pub struct Synced {
     new_names: BTreeMap<FileId, String>,
     /// What the rules do not decide about.
     exceptions: BTreeMap<FileId, Exception>,
+    /// The same for what [`merge`] wants to get out of the way, and for copies. As long as it is not
+    /// there, the old place still counts.
+    asides: BTreeMap<FileId, Exception>,
 }
 
 /// Something that is ignored or not, whatever the rules say, until its user moves it.
@@ -79,9 +82,12 @@ impl Synced {
 
     /// Whether `id` in this place is ignored, if the rules do not decide that.
     pub(crate) fn exception(&self, id: FileId, parent: FileId, name: &str) -> Option<bool> {
-        let exception = self.exceptions.get(&id)?;
-        let is_there = (exception.parent, &*exception.name) == (parent, name);
-        (is_there && !self.is_over(exception)).then_some(exception.is_ignored)
+        let mut exceptions = [&self.asides, &self.exceptions].into_iter();
+        let exception = exceptions.find_map(|exceptions| {
+            let exception = exceptions.get(&id)?;
+            ((exception.parent, &*exception.name) == (parent, name)).then_some(exception)
+        })?;
+        (!self.is_over(exception)).then_some(exception.is_ignored)
     }
 
     /// Whether there are new rules instead of those that went away.
@@ -119,7 +125,8 @@ impl Synced {
     pub fn change_id(&mut self, old: FileId, new: FileId) {
         let parents = self.nodes.values_mut().map(|node| &mut node.parent);
         let old_parents = self.undone.values_mut().flatten().map(|(parent, _)| parent);
-        let exceptions = self.exceptions.values_mut().flat_map(|exception| {
+        let exceptions = self.exceptions.values_mut().chain(self.asides.values_mut());
+        let exceptions = exceptions.flat_map(|exception| {
             let files = exception.lost.iter_mut().chain(&mut exception.until);
             let parents = files.map(|file| &mut file.parent);
             parents.chain([&mut exception.parent])
@@ -207,12 +214,18 @@ impl Synced {
         });
     }
 
-    /// If the user moved something, the rules decide about it, also if it comes back later.
-    fn forget_moved_exceptions(&mut self, local: &Local) {
-        self.exceptions.retain(|&id, exception| {
-            let node = local.on_detour.get(&id).or_else(|| local.tree.get(id));
-            node.is_none_or(|node| (node.parent, &node.name) == (exception.parent, &exception.name))
-        });
+    /// If the user moved something, the rules decide about it, also if it comes back later. What
+    /// got out of the way has its new place from now on.
+    fn update_exceptions(&mut self, local: &Local) {
+        let node = |id| local.on_detour.get(&id).or_else(|| local.tree.get(id));
+        let is_in = |node: &Node, exception: &Exception| {
+            (node.parent, &node.name) == (exception.parent, &exception.name)
+        };
+        let mut done = core::mem::take(&mut self.asides);
+        done.retain(|&id, exception| node(id).is_some_and(|node| is_in(node, exception)));
+        self.exceptions.append(&mut done);
+        self.exceptions
+            .retain(|&id, exception| node(id).is_none_or(|node| is_in(node, exception)));
     }
 
     /// If the user moved or deleted something after its move was undone, that is a new change, so
@@ -313,7 +326,7 @@ pub fn merge(
     let local = &Local::new(synced, local, ignored);
     synced.note_new_names(local);
     synced.restore_old_places(local);
-    synced.forget_moved_exceptions(local);
+    synced.update_exceptions(local);
     let mut nodes = BTreeMap::new();
     let mut overruled = Vec::new();
     let mut conflicts = Vec::new();
@@ -395,7 +408,7 @@ pub fn merge(
         };
         let is_ignored = *id == aside.id && ignored.contains(id);
         let exception = Exception::new(*parent, name, is_ignored);
-        synced.exceptions.insert(*id, exception);
+        synced.asides.insert(*id, exception);
     }
     result
 }

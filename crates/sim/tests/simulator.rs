@@ -57,6 +57,14 @@ fn rules_that_go_away_one_by_one_are_all_missed() {
     }
 }
 
+/// The same file with rules went away from two places, and only one of them has it back.
+#[test]
+fn rules_that_went_away_from_two_places_are_both_missed() {
+    for seed in [700074322, 700380803] {
+        assert_eq!(check(seed, Engine::default()), Ok(()));
+    }
+}
+
 /// Something ignored takes the place of a deleted folder, or one where nothing was ever synced. Or
 /// the simulator itself lost track of what is ignored and of what the users want. Too rare for
 /// `SEEDS`.

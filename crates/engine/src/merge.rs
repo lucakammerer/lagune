@@ -50,7 +50,7 @@ struct Exception {
     until: Vec<RuleFile>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct RuleFile {
     id: FileId,
     parent: FileId,
@@ -462,8 +462,9 @@ fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local) {
             .get_mut(&id)
             .filter(|exception| (exception.parent, &exception.name) == (node.parent, &node.name));
         if let Some(old) = old {
-            // It needs all of them back, not only those that went away first.
-            lost.retain(|file| old.lost.iter().all(|other| other.id != file.id));
+            // It needs all of them back, not only those that went away first. The same file in
+            // another place was other rules.
+            lost.retain(|file| !old.lost.contains(file));
             if old.until.is_empty() {
                 if !old.lost.is_empty() {
                     old.lost.append(&mut lost);

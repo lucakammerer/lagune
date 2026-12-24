@@ -770,3 +770,22 @@ fn what_is_about_to_make_room_is_not_sent() {
         assert_eq!(on_disk(&world, 1), left);
     }
 }
+
+/// The first user renames the file with the rules and later renames it back. Only the name in between
+/// applied in the repository of the second user, so those rules are lost and not back.
+#[test]
+fn rules_that_are_back_in_an_earlier_place_are_not_all_back() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=out", "p/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["p/out=mine"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].relocate(".gitignore", ".cloudignore");
+        sync(&mut world);
+        add(&mut world, 1, &["p/.git/"]);
+        world.disks[0].relocate(".cloudignore", ".gitignore");
+        sync(&mut world);
+        assert!(!world.disks[0].has(b"mine") && world.disks[1].has(b"mine"));
+    }
+}

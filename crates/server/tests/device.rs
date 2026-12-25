@@ -225,6 +225,30 @@ fn a_mounted_folder_that_is_missing_after_a_restart_is_not_deleted() {
     assert_eq!(journal.iter().find(is_deletion), None);
 }
 
+/// For example because their user has logged in twice. Each one would take what the other one
+/// downloads for new files of its user, and both write to the same place in `.cloud-unfinished`.
+#[test]
+fn two_devices_never_use_the_same_folder_at_once() {
+    let (process, folder) = start("same-folder");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("a", "a");
+    first.sync();
+    let files = first.files();
+
+    let (number, token) = client::login(&process.url(), "ada", PASSWORD, "again").unwrap();
+    let state = first.folder.join("other state");
+    let server = Remote::new(&process.url(), &token);
+    let mut second = Device::open(&state, &first.path(""), server, number);
+    for _ in 0..3 {
+        // It may also refuse to start.
+        if let Ok(second) = &mut second {
+            let _ = second.sync();
+        }
+        first.sync();
+    }
+    assert_eq!(first.files(), files);
+}
+
 /// What the user does while nothing runs is no less than what they do later.
 #[test]
 fn a_device_that_starts_again_recognises_its_files() {

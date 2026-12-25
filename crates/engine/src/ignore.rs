@@ -288,7 +288,10 @@ impl Pattern {
         let is_wildcard = |byte| b"*?[\\".contains(byte);
         let start_len = line.iter().position(is_wildcard).unwrap_or(line.len());
         let (start, rest) = line.split_at(start_len);
-        let mut middle = tokens(rest)?;
+        // Before 2.52, Git took `**` in `a**/b` for folders too, against its manual. The version that
+        // ignores more counts.
+        let at_start = !is_negated || start.is_empty() || start.ends_with(b"/");
+        let mut middle = tokens(rest, at_start)?;
         let mut end = Vec::new();
         while let Some(Token::Byte(byte)) = middle.last() {
             end.push(*byte);
@@ -334,12 +337,11 @@ fn without_spaces_at_end(line: &[u8]) -> &[u8] {
     &line[..len]
 }
 
-/// `None` if a bracket or the escape at the end is not complete.
-fn tokens(pattern: &[u8]) -> Option<Vec<Token>> {
+/// `None` if a bracket or the escape at the end is not complete. `at_start` is whether this is the
+/// start or after a slash, where `**` has its meaning.
+fn tokens(pattern: &[u8], mut at_start: bool) -> Option<Vec<Token>> {
     let mut tokens = Vec::new();
     let mut rest = pattern;
-    // At the start or after a slash, where `**` has its meaning.
-    let mut at_start = true;
     while let Some(&byte) = rest.split_off_first() {
         let token = match byte {
             b'\\' => Token::Byte(*rest.split_off_first()?),

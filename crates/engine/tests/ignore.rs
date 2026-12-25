@@ -408,6 +408,29 @@ fn both_unicode_forms_of_a_name_are_the_same() {
     assert!(rules.is_ignored("Passwo\u{308}rter.txt", false));
 }
 
+/// Git 2.52 changed what two stars mean there. Whatever version somebody has, nothing is sent that it
+/// ignores.
+#[test]
+fn two_stars_after_a_name_ignore_what_any_version_of_git_ignores() {
+    let folder = empty_folder("two_stars");
+    git(&folder, &["init", "-q"]);
+    write(&folder, "ignored/.gitignore", "a**/b\n");
+    write(&folder, "negated/.gitignore", "ab\nb\n!a**/b\n");
+    for path in ["ab", "ax/b", "ax/y/b", "c"] {
+        write(&folder, &format!("ignored/{path}"), "");
+        write(&folder, &format!("negated/{path}"), "");
+    }
+    let expected = paths(&[
+        "ignored/.gitignore",
+        "ignored/c",
+        "negated/.gitignore",
+        "negated/ax/b",
+        "negated/c",
+    ]);
+    assert_eq!(synced(&folder), expected);
+    assert!(expected.is_subset(&git(&folder, &SOURCES)));
+}
+
 /// Matching must not take forever, however many ways there are to do it.
 #[test]
 fn many_stars_are_fast() {
@@ -471,6 +494,16 @@ fn line() -> impl Strategy<Value = String> {
     ]);
     (start, prop::collection::vec(part, 0..5))
         .prop_map(|(start, parts)| start.to_owned() + &parts.concat())
+        .prop_filter("depends on the version of Git", |line| {
+            !has_two_stars_after_a_name(line)
+        })
+}
+
+/// See `two_stars_after_a_name_ignore_what_any_version_of_git_ignores`.
+fn has_two_stars_after_a_name(line: &str) -> bool {
+    let line = line.strip_prefix('!').unwrap_or(line);
+    let start = line.split(['*', '?', '[', '\\']).next().unwrap();
+    line[start.len()..].starts_with("**") && !start.is_empty() && !start.ends_with('/')
 }
 
 fn rules() -> impl Strategy<Value = String> {

@@ -484,13 +484,20 @@ fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local) {
         if lost.is_empty() {
             continue;
         }
+        // If some come back and others do not, nobody knows what the new ones do not say.
+        let mut until: Option<Vec<_>> = new.into_iter().collect();
         let old = synced
             .exceptions
             .get_mut(&id)
             .filter(|exception| (exception.parent, &exception.name) == (node.parent, &node.name));
         if let Some(old) = old {
-            // It needs all of them back, not only those that went away first. The same file in
-            // another place was other rules.
+            // It needs all of them back, not only those that went away first or last.
+            let mut missing = old.until.clone();
+            missing.retain(|file| {
+                let mut places = lost.iter().map(|lost| (lost.parent, lost.name));
+                places.all(|place| place != (file.parent, file.name))
+            });
+            // The same file in another place was other rules.
             lost.retain(|file| !old.lost.contains(file));
             if old.until.is_empty() {
                 if !old.lost.is_empty() {
@@ -499,9 +506,10 @@ fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local) {
                 continue;
             }
             lost.append(&mut old.lost);
+            if let Some(until) = &mut until {
+                until.append(&mut missing);
+            }
         }
-        // If some come back and others do not, nobody knows what the new ones do not say.
-        let until: Option<Vec<_>> = new.into_iter().collect();
         let exception = Exception {
             lost,
             until: until.unwrap_or_default(),

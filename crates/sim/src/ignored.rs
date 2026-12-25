@@ -539,6 +539,35 @@ fn what_made_room_stays_ignored_when_rules_are_replaced() {
     }
 }
 
+/// The first user replaces the rules, but deletes the new ones before the second device has them. Then
+/// the rules in the folder are replaced. These are there again, but the others are still missing.
+#[test]
+fn replaced_rules_do_not_make_up_for_others_that_are_missing() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=mine", "p/.gitignore=other"]);
+        sync(&mut world);
+        add(&mut world, 1, &["p/mine=1"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        add(&mut world, 0, &[".gitignore=mine"]);
+        world.catch_up(0).unwrap();
+        world.pull(1, None).unwrap();
+        while world.disks[1].get(".gitignore").is_some() {
+            world.sync_one(1).unwrap();
+        }
+        for path in [".gitignore", "p/.gitignore"] {
+            world.disks[0].remove(path);
+        }
+        add(&mut world, 0, &["p/.gitignore=new"]);
+        sync(&mut world);
+        let mut expected = paths(&["p/", "p/.gitignore=new"]);
+        assert_eq!(on_server(&world), expected);
+        expected.insert("p/mine=1".into());
+        assert_eq!(on_disk(&world, 1), expected);
+    }
+}
+
 /// The first user deletes the rules, and the second one edits them at the same time. That wins, so
 /// what the second one has must follow the new rules.
 #[test]

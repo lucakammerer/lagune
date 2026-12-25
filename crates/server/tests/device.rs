@@ -388,7 +388,8 @@ fn what_is_ignored_stays_so_while_its_folder_and_its_rule_move() {
     let eight = [0, 1, 2, 3, 4, 5, 6, 7];
     let [old, new] = ["web", "www"].map(|name| eight.map(|number| format!("{name}{number}")));
     first.write(".gitignore", &rules(&old));
-    old.iter().for_each(|name| fs::create_dir(first.path(name)).unwrap());
+    old.iter()
+        .for_each(|name| fs::create_dir(first.path(name)).unwrap());
     first.sync();
     second.sync();
     for (old, new) in old.iter().zip(&new) {
@@ -399,7 +400,9 @@ fn what_is_ignored_stays_so_while_its_folder_and_its_rule_move() {
     first.sync();
     second.sync();
     let files = second.files();
-    let are_there = new.iter().all(|name| files.contains_key(&format!("{name}/.env")));
+    let are_there = new
+        .iter()
+        .all(|name| files.contains_key(&format!("{name}/.env")));
     assert!(are_there, "{:?}", files.keys());
     let journal = Observer::new(&process).journal();
     let is_secret = |op: &&Op| matches!(op, Op::Create { name, .. } if name == ".env");

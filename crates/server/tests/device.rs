@@ -12,6 +12,7 @@ use std::{
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
     thread,
+    time::Instant,
 };
 
 use client::{Device, Error, Remote};
@@ -267,6 +268,34 @@ fn a_device_that_forgot_what_it_did_deletes_nothing() {
         second.sync();
         assert_eq!(second.files(), files);
     }
+}
+
+/// The same, but since the backup the device only asked for changes. The server ignores what has a lower
+/// number than the last request, and the device must not try all of these until it is heard.
+#[test]
+fn a_device_that_forgot_its_last_number_is_heard_at_once() {
+    let (process, folder) = start("forgotten-number");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.sync();
+    first.device = None;
+    let [state, backup] = ["state", "backup"].map(|name| first.folder.join(name));
+    fs::copy(&state, &backup).unwrap();
+    first.start();
+    let start = Instant::now();
+    for _ in 0..500 {
+        first.sync();
+    }
+    let many = start.elapsed();
+
+    first.device = None;
+    fs::copy(&backup, &state).unwrap();
+    first.start();
+    first.write("new", "new");
+    let start = Instant::now();
+    first.sync();
+    let one = start.elapsed();
+    assert_eq!(Observer::new(&process).journal().len(), 1);
+    assert!(one < many / 10, "{one:?} of {many:?}");
 }
 
 /// Of two versions, the one of this device is only in a copy until that is sent. The other one is

@@ -5,6 +5,7 @@ use std::{
     fs::File,
     io::{self, ErrorKind, Read, Seek},
     path::Path,
+    time::{SystemTime, UNIX_EPOCH},
     vec,
 };
 
@@ -203,7 +204,11 @@ impl Device {
 
     /// Asks the server what changed, after it did everything in `batch`.
     fn send(&mut self, batch: &Batch) -> Result<(), Error> {
-        self.sent += 1;
+        // After a restore from a backup, `sent` is lower than what the server has already had. It
+        // ignores everything up to that.
+        let now = SystemTime::now().duration_since(UNIX_EPOCH);
+        let now = now.map_or(0, |time| time.as_millis() as i64);
+        self.sent = now.max(self.sent + 1);
         self.state.set_sent(self.sent);
         if !batch.is_empty() {
             self.pending = batch.iter().map(|(op, _)| op.clone()).collect();

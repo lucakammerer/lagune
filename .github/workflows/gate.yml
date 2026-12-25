@@ -3,8 +3,10 @@ name: gate
 
 on:
   push:
-    branches: [main, "work/**"]
+    # work/ci* is for changes to this file. For other branches: gh workflow run gate --ref <branch>
+    branches: [main, "work/ci*"]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

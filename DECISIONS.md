@@ -3,6 +3,14 @@
 ## The gate is `./gate.sh`
 The plan asks for a green gate without defining one. It is formatting, clippy with warnings as errors, all tests and a minute of simulation with fresh seeds, with `--locked` so a stale lockfile fails.
 
+## The gate on GitHub
+- **`.github/workflows/gate.yml` runs `./gate.sh` and nothing else**, for every push to main and every pull request. It only prepares the computer, so there is no second list of checks.
+- **Minutes are the limit.** GitHub Free gives $12 a month, which is 2,000 minutes with two cores, for all private repositories together, and every run is rounded up. A run takes under four minutes with the cache and five to six without. So 15 pushes a day cost about 1,800 minutes, and there is nothing left for a run of every push to every branch: branches run the gate on another computer, and `gh workflow run gate --ref <branch>` starts one here. If the minutes run out, GitHub checks nothing until the next month, main included.
+- **On main a run that has started is never cancelled.** If several pushes wait, only the newest one is checked, which contains the others.
+- **The tests are built with `opt-level = 1` there**, which saves over a minute and a half. Overflow checks and debug assertions stay on. `./gate.sh` on the server still runs them without.
+- **It uses the Git of Ubuntu 24.04, 2.43, like the server.** Since 2.52, `foo**/bar` no longer matches `foobar`, but the engine still does what Git did before. The Git on GitHub's computers is newer, so `ignores_what_git_ignores` fails with it.
+- **The computer with one core costs a third, but does not work**: its file system has no file handles, which the client needs.
+
 ## The engine is `no_std`
 SPEC.md demands no IO, no clock, no threads and the same result for the same input. All of the forbidden APIs, and the randomly seeded `HashMap`, live in `std`, so the engine uses only `core` and `alloc`. `#![no_std]` does not stop a dependency from using `std`, so a test builds the engine for `x86_64-unknown-none`, which has none. Consequence: engine dependencies must support `no_std`; engine tests may use `std`.
 

@@ -3,9 +3,9 @@
 
 use std::{
     collections::{HashMap, hash_map::Entry},
-    fs::{DirBuilder, OpenOptions},
+    fs::{self, DirBuilder, OpenOptions},
     io::{self, ErrorKind},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -55,9 +55,24 @@ impl Accounts {
             Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error.into()),
             _ => {}
         }
+        // They may be from a backup that was copied back. A killed server leaves all three.
+        for name in [
+            "accounts.sqlite",
+            "accounts.sqlite-wal",
+            "accounts.sqlite-shm",
+        ] {
+            close_to_others(&folder.join(name))?;
+        }
+        let database = open_database(&database, TABLES)?;
+        for id in database
+            .prepare("SELECT id FROM accounts")?
+            .query_map((), |row| row.get::<_, String>(0))?
+        {
+            close_to_others(&folder.join(id?))?;
+        }
         Ok(Self {
             folder: folder.into(),
-            database: open_database(&database, TABLES)?.into(),
+            database: database.into(),
             servers: Mutex::default(),
         })
     }
@@ -153,6 +168,23 @@ impl Accounts {
     /// The number of the device and the id of its account.
     pub(crate) fn find(&self, token: &Token) -> Result<(i64, String), Error> {
         find(&lock(&self.database), token)
+    }
+}
+
+/// Changes nothing if it is so already, because it may belong to somebody else then. It may also not
+/// be there.
+fn close_to_others(path: &Path) -> io::Result<()> {
+    let closed = fs::metadata(path).and_then(|metadata| {
+        let mut permissions = metadata.permissions();
+        if permissions.mode() & 0o077 == 0 {
+            return Ok(());
+        }
+        permissions.set_mode(permissions.mode() & 0o700);
+        fs::set_permissions(path, permissions)
+    });
+    match closed {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
     }
 }
 

@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fs,
     io::ErrorKind,
     os::unix::fs::PermissionsExt,
@@ -265,15 +265,31 @@ fn other_users_of_the_computer_can_read_nothing() {
     accounts.create("ada", "password").unwrap();
     let token = accounts.login("ada", "password", "laptop").unwrap();
     accounts.enter(&token).unwrap();
-    let mut names = Vec::new();
-    for entry in fs::read_dir(&path).unwrap() {
-        let entry = entry.unwrap();
-        let mode = entry.metadata().unwrap().permissions().mode();
-        assert_eq!(mode & 0o077, 0, "{:?} has {mode:o}", entry.file_name());
-        names.push(entry.file_name());
-    }
+    let modes = || {
+        let entries = fs::read_dir(&path).unwrap().map(|entry| {
+            let entry = entry.unwrap();
+            let mode = entry.metadata().unwrap().permissions().mode();
+            (entry.path(), mode & 0o777)
+        });
+        entries.collect::<BTreeMap<_, _>>()
+    };
+    let private = modes();
     // The folder of the account, and the list with the two files that SQLite puts beside it.
-    assert_eq!(names.len(), 4, "{names:?}");
+    assert_eq!(private.len(), 4, "{private:?}");
+    assert!(
+        private.values().all(|mode| mode & 0o077 == 0),
+        "{private:?}"
+    );
+
+    // As after a backup was copied back, or from a version that did not care. The first server has
+    // the files still open, so all of them are there.
+    for (path, mode) in &private {
+        let open = fs::Permissions::from_mode(mode | mode >> 3 | mode >> 6);
+        fs::set_permissions(path, open).unwrap();
+    }
+    assert_ne!(modes(), private);
+    let _again = Accounts::open(&path).unwrap();
+    assert_eq!(modes(), private);
 }
 
 #[test]

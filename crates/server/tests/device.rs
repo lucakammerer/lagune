@@ -6,11 +6,15 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, ErrorKind, Write},
+    io::{self, ErrorKind, Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
 };
 
@@ -111,6 +115,30 @@ impl Observer {
     }
 }
 
+/// Passes everything on to `address` and counts what goes there. Returns its own address.
+fn start_counting(address: &str) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let sent = Arc::new(AtomicUsize::new(0));
+    let (address, counter) = (address.to_owned(), sent.clone());
+    thread::spawn(move || {
+        for device in listener.incoming() {
+            let device = device.unwrap();
+            let server = TcpStream::connect(&address).unwrap();
+            thread::scope(|scope| {
+                scope.spawn(|| io::copy(&mut &server, &mut &device));
+                let mut buffer = vec![0; 1 << 16];
+                while let Ok(len @ 1..) = (&device).read(&mut buffer) {
+                    counter.fetch_add(len, Ordering::Relaxed);
+                    (&server).write_all(&buffer[..len]).unwrap();
+                }
+                let _ = server.shutdown(Shutdown::Both);
+            });
+        }
+    });
+    (url, sent)
+}
+
 /// A server with an account for a test, and the folder for its devices.
 fn start(test: &str) -> (Process, PathBuf) {
     let folder = empty_folder(test);
@@ -118,6 +146,21 @@ fn start(test: &str) -> (Process, PathBuf) {
     fs::create_dir(&server).unwrap();
     create_account(&server, "ada");
     (Process::start(&server), folder)
+}
+
+/// Such as the image of a disk that is mostly empty.
+#[test]
+fn a_chunk_that_a_file_has_many_times_is_sent_once() {
+    let (process, folder) = start("same-chunks");
+    let mut computer = Computer::new(&process, &folder, "first");
+    let (url, sent) = start_counting(&process.address);
+    computer.url = url;
+    computer.start();
+    // The largest chunk has 4 MiB.
+    fs::write(computer.path("disk"), vec![0; 24 << 20]).unwrap();
+    computer.sync();
+    let sent = sent.load(Ordering::Relaxed);
+    assert!((4 << 20..6 << 20).contains(&sent), "{sent} bytes");
 }
 
 /// Its disk is not mounted, so there is an empty folder in its place, or an old copy of it. All files

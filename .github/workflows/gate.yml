@@ -1,0 +1,44 @@
+# Runs ./gate.sh, which alone says what is checked. Minutes are limited, see DECISIONS.md.
+name: gate
+
+on:
+  push:
+    branches: [main, "work/**"]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A new push makes the run of the last one pointless. On main a run that has started is finished,
+# and of those that wait only the newest is kept. The full name there, so that nothing else has it.
+concurrency:
+  group: gate-${{ github.ref == 'refs/heads/main' && github.ref || github.head_ref || github.ref_name }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # Only useful for building again in the same place, and large in the cache.
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Saved only when there is none for this key yet.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: gate-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml') }}
+      - name: Install strace
+        run: sudo apt-get update -qq && sudo apt-get install -qq --no-install-recommends strace
+      - name: Install the toolchain
+        run: rustup toolchain install
+      - run: nproc; free -m; date; strace -V | head -1; git --version; df -h .
+      - run: ./gate.sh
+      # Our own crates are built anew every time, so they do not belong in the cache.
+      - run: du -sh target; cargo clean --workspace; du -sh target target/*

@@ -44,7 +44,6 @@ jobs:
           sudo apt-get install -qq --no-install-recommends --allow-downgrades strace git/noble-updates
       - name: Install the toolchain
         run: rustup toolchain install
-      - run: nproc; free -m; date; strace -V | head -1; git --version; df -h .
       - run: ./gate.sh
       # Our own crates are built anew every time, so they do not belong in the cache.
-      - run: du -sh target; cargo clean --workspace; du -sh target target/*
+      - run: cargo clean --workspace

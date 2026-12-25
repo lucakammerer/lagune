@@ -193,6 +193,32 @@ fn a_device_that_starts_again_recognises_its_files() {
     assert_eq!(later.len(), 4, "{later:?}");
 }
 
+/// After a restart, only the last sync says which name of a hard link had which id. An ignored one must
+/// not get that of the synced one. It would be sent as if that had been renamed.
+#[test]
+fn after_a_restart_no_ignored_name_of_a_hard_link_is_sent() {
+    let (process, folder) = start("hard-links");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write(".gitignore", "*.secret\n");
+    first.write("config", "1");
+    for number in 0..20 {
+        let name = first.path(&format!("{number}.secret"));
+        fs::hard_link(first.path("config"), name).unwrap();
+    }
+    // Some file systems list what is new at the end.
+    fs::rename(first.path("config"), first.path("moving")).unwrap();
+    fs::rename(first.path("moving"), first.path("config")).unwrap();
+    first.sync();
+    let observer = Observer::new(&process);
+    let journal = observer.journal();
+    assert_eq!(journal.len(), 2);
+    for _ in 0..3 {
+        first.start();
+        first.sync();
+        assert_eq!(observer.journal(), journal);
+    }
+}
+
 /// A file that moves to where the first scan has already been is not deleted, although this process has
 /// never seen it before.
 #[test]

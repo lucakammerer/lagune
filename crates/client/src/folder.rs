@@ -333,7 +333,7 @@ impl Folder {
     }
 
     /// Goes through the folders until nothing of `expected` is missing only because it moved to one
-    /// that was read already.
+    /// that was read already, and until no rules changed meanwhile.
     fn look_again(
         &mut self,
         synced: &Synced,
@@ -347,7 +347,7 @@ impl Folder {
         loop {
             let is_missing = |id: &FileId| self.local().get(*id).is_none();
             let missing: BTreeSet<_> = expected.iter().copied().filter(is_missing).collect();
-            if is_complete && (missing.is_empty() || !self.receive(&missing)? && is_sure) {
+            if is_complete && !self.receive(&missing)? && (missing.is_empty() || is_sure) {
                 return Ok(());
             }
             (self.found, is_complete) = self.walk(synced, remote, new_id)?;
@@ -381,7 +381,7 @@ impl Folder {
     }
 
     /// Notes in which folders something happened. Says whether something of `missing` may have come
-    /// into one of them.
+    /// into one of them, or whether their rules may be other ones now.
     fn receive(&mut self, missing: &BTreeSet<FileId>) -> io::Result<bool> {
         let mut has_come = false;
         let Some(events) = &self.events else {
@@ -402,15 +402,19 @@ impl Folder {
                 continue;
             };
             self.found.settled.remove(&id);
+            let name = event
+                .file_name()
+                .map(|name| OsStr::from_bytes(name.to_bytes()));
+            has_come |= name.is_some_and(|name| RULE_FILES.iter().any(|file| name == *file));
             // One is enough. Otherwise this may never catch up with something that moves all the time.
             if !missing.is_empty()
                 && !has_come
                 && event
                     .events()
                     .intersects(ReadFlags::CREATE | ReadFlags::MOVED_TO)
-                && let Some(name) = event.file_name()
+                && let Some(name) = name
             {
-                has_come = self.may_have(id, OsStr::from_bytes(name.to_bytes()), missing)?;
+                has_come = self.may_have(id, name, missing)?;
             }
         }
     }
@@ -538,7 +542,8 @@ impl Folder {
                 let is_folder = file_type == FileType::Directory;
                 let may_be_twice = !is_folder && stat.st_nlink > 1;
                 let place = (parent, &*shown);
-                let Some(id) = self.identify(&now.local, key, place, may_be_twice, new_id) else {
+                let id = self.identify(&now.local, key, place, may_be_twice, synced, new_id);
+                let Some(id) = id else {
                     is_settled = false;
                     continue;
                 };
@@ -560,7 +565,7 @@ impl Folder {
                             continue;
                         }
                         // Whatever changes it from now on also changes its stamp then.
-                        if start.is_some_and(|start| stamp.changed < start) {
+                        if content.is_ok() && start.is_some_and(|start| stamp.changed < start) {
                             now.stamps.insert(id, stamp);
                         }
                         content.map_err(unreadable)
@@ -605,6 +610,11 @@ impl Folder {
                 }
             }
         }
+        if fstat(&self.root)?.st_nlink == 0 {
+            // It looks empty, but that is no reason to delete everything on the other devices.
+            let message = "the synced folder itself was deleted";
+            return Err(io::Error::new(ErrorKind::NotFound, message));
+        }
         Ok((now, is_complete))
     }
 
@@ -645,16 +655,20 @@ impl Folder {
         key: Key,
         place: (FileId, &str),
         may_be_twice: bool,
+        synced: &Synced,
         new_id: &mut dyn FnMut(&str) -> FileId,
     ) -> Option<FileId> {
         let known = self.ids.get(&key).into_iter().flatten().copied();
-        let (used, free): (Vec<_>, Vec<_>) = known.partition(|&id| now.get(id).is_some());
+        let (used, mut free): (Vec<_>, Vec<_>) = known.partition(|&id| now.get(id).is_some());
         if !used.is_empty() && !may_be_twice {
             return None;
         }
         // Each name of a hard link keeps the id that it had.
+        if may_be_twice {
+            free.retain(|&id| !self.is_elsewhere(id, &key, place, synced, now));
+        }
         let id = free.into_iter().max_by_key(|&id| {
-            let old = self.found.local.get(id);
+            let old = self.found.local.get(id).or_else(|| synced.get(id));
             let is_here = |old: &Node| (old.parent, &*old.name) == place;
             (old.is_some_and(is_here), old.is_some())
         });
@@ -670,6 +684,34 @@ impl Folder {
             self.know(id, key);
             id
         }))
+    }
+
+    /// Whether `id` is another name of the file with this key, and still where it was. After a restart
+    /// only `synced` knows where that is. If its folder has not been found yet, nobody can say, and
+    /// then it is safer not to take the one for the other.
+    fn is_elsewhere(
+        &self,
+        id: FileId,
+        key: &[u8],
+        place: (FileId, &str),
+        synced: &Synced,
+        now: &Tree,
+    ) -> bool {
+        let (tree, old) = match (self.local().get(id), synced.get(id)) {
+            (Some(old), _) => (self.local(), old),
+            (None, Some(old)) => (now, old),
+            (None, None) => return false,
+        };
+        if (old.parent, &*old.name) == place {
+            return false;
+        }
+        if old.parent != FileId::ROOT && tree.get(old.parent).is_none() {
+            return true;
+        }
+        let look = |folder: OwnedFd| self.look(&folder, old.name.as_ref());
+        let folder = self.folder(tree, old.parent);
+        let found = folder.and_then(|folder| folder.map_or(Ok(None), look));
+        found.is_ok_and(|found| found.is_some_and(|(found, _)| found == key))
     }
 
     /// What `name` in `folder` is, without following a link. `None` if there is nothing.
@@ -990,19 +1032,20 @@ impl Folder {
             unfinished => unfinished?,
         };
         clear(&unfinished)?;
-        let complete = make_folder(&unfinished, COMPLETE)?;
+        let complete = match make_folder(&unfinished, COMPLETE) {
+            // Then there is nothing in it either, and the scan may find what makes room.
+            Err(error) if is_full(&error) => return Ok(()),
+            complete => complete?,
+        };
         for name in entries(&complete)? {
-            let Some(content) = read_hash(&complete, &name)? else {
-                // Files are all that is ever here.
-                unlinkat(&complete, &*name, AtFlags::REMOVEDIR)?;
-                continue;
-            };
+            // `None` for what the user had put in the place of a file, or made unreadable.
+            let content = read_hash(&complete, &name).unwrap_or(None);
             let key = self.look(&complete, &name)?.map(|(key, _)| key);
             let ids = key.as_ref().and_then(|key| self.ids.get(key));
             let ids: Vec<_> = ids.into_iter().flatten().copied().collect();
             let old = ids.iter().filter_map(|id| synced.get(*id));
             let mut nodes = remote.iter().map(|(_, node)| node).chain(old);
-            if nodes.any(|node| node.kind == Kind::File(content)) {
+            if content.is_some_and(|content| nodes.any(|node| node.kind == Kind::File(content))) {
                 unlinkat(&complete, &*name, AtFlags::empty())?;
             } else {
                 // If a new version took its place, that one has its id.
@@ -1020,10 +1063,13 @@ impl Folder {
             Err(Errno::NOENT) => return Ok(false),
             unfinished => unfinished?,
         };
-        let complete = make_folder(&unfinished, COMPLETE)?;
+        let complete = match open_folder(&unfinished, COMPLETE) {
+            Err(Errno::NOENT) => return Ok(false),
+            complete => complete?,
+        };
         let mut is_empty = true;
         for name in entries(&complete)? {
-            let kind = read_hash(&complete, &name)?.map(Kind::File);
+            let kind = read_hash(&complete, &name).unwrap_or(None).map(Kind::File);
             let is_same = |(id, node): (FileId, &Node)| {
                 Some(node.kind) == kind && !self.ignored().contains(&id)
             };
@@ -1269,6 +1315,13 @@ fn clear(unfinished: &OwnedFd) -> Result<(), Errno> {
 /// Never replaces anything.
 fn relocate(from: &OwnedFd, old: &str, to: &OwnedFd, new: &str) -> Result<(), Errno> {
     renameat_with(from, old, to, new, RenameFlags::NOREPLACE)
+}
+
+fn is_full(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+    )
 }
 
 /// Whether `error` only says that the disk is not as it was any more.

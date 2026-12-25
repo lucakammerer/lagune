@@ -20,7 +20,7 @@ concurrency:
 jobs:
   gate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 10
     env:
       # Only useful for building again in the same place, and large in the cache.
       CARGO_INCREMENTAL: 0
@@ -38,6 +38,7 @@ jobs:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
+            ~/.rustup/toolchains/1.*
             target/debug
             target/release
           key: gate-${{ hashFiles('.github/workflows/gate.yml', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
@@ -46,6 +47,8 @@ jobs:
       - name: Install strace, the Git of Ubuntu and the toolchain
         run: |
           rustup toolchain install &
+          # Both are in main. The other lists are ten times as large.
+          sudo sed -i 's/^Components:.*/Components: main/' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get update -qq
           sudo apt-get install -qq --no-install-recommends --allow-downgrades strace git/noble-updates
           wait $!
@@ -57,6 +60,5 @@ jobs:
           mkdir -p target/tmp
           sudo mount /dev/shm/tests target/tmp
       - run: ./gate.sh
-      - run: bash probe.sh
       # Our own crates are built anew every time, so they do not belong in the cache.
-      - run: cargo clean --workspace
+      - run: cargo clean --workspace && cargo clean --workspace --release

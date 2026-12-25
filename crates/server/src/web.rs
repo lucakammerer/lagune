@@ -5,6 +5,7 @@ use std::{
     io::{self, Read},
     iter,
     sync::Arc,
+    time::Duration,
 };
 
 use axum::{
@@ -21,7 +22,7 @@ use engine::{Content, FileId, Kind, Node, Op};
 use futures_util::{StreamExt, stream};
 use protocol::{Refusal, Token};
 use serde::{Deserialize, Serialize};
-use tokio::{runtime::Handle, task::spawn_blocking};
+use tokio::{runtime::Handle, sync::Semaphore, task::spawn_blocking, time::timeout};
 
 use crate::{
     Accounts, Error,
@@ -115,13 +116,15 @@ async fn only_for_the_app(request: Request, next: Next) -> Response {
 struct Login {
     name: String,
     password: String,
+    /// What its user sees in the list of devices.
+    device: String,
 }
 
 async fn login(State(accounts): Shared, Json(login): Json<Login>) -> Result<Response, Failure> {
     let permit = ONE_AT_A_TIME.acquire().await;
     let token = aside(move || {
         let _permit = permit;
-        accounts.login(&login.name, &login.password, "Web browser")
+        accounts.login(&login.name, &login.password, &login.device)
     })
     .await?;
     let cookie = format!("{COOKIE}={}; {COOKIE_RULES}", Hash::from_bytes(token));
@@ -221,6 +224,14 @@ struct Place {
     name: String,
 }
 
+/// Each one keeps a thread until its last byte is there, also over a slow line. Everybody else needs
+/// threads too, so there must always be some left.
+static UPLOADS: Semaphore = Semaphore::const_new(64);
+
+/// Then the browser is gone, and its place is for the next one. As long as something arrives, an
+/// upload may take as long as it needs.
+const SILENCE: Duration = Duration::from_secs(30);
+
 async fn upload(
     State(accounts): Shared,
     Session(token): Session,
@@ -232,7 +243,9 @@ async fn upload(
     let Some(Place { id, parent, name }) = place else {
         return Ok(StatusCode::BAD_REQUEST.into_response());
     };
+    let permit = UPLOADS.acquire().await;
     aside(move || {
+        let _permit = permit;
         let (id, parent) = (parse(&id)?, parse(&parent)?);
         let (device, server) = accounts.enter(&token)?;
         let (mut hasher, mut chunks) = (Hasher::new(), Vec::new());
@@ -274,7 +287,8 @@ impl Upload {
 impl Read for Upload {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         while self.arrived.is_empty() {
-            match self.runtime.block_on(self.body.next()) {
+            let next = timeout(SILENCE, self.body.next());
+            match self.runtime.block_on(next)? {
                 Some(bytes) => self.arrived = bytes.map_err(io::Error::other)?,
                 None => return Ok(0),
             }

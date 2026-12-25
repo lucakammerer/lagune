@@ -136,7 +136,7 @@
       "text": ""
     },
     "ask": "POST /web/login",
-    "body": "{\"name\":\"ada\",\"password\":\"wrong\"}",
+    "body": "{\"name\":\"ada\",\"password\":\"wrong\",\"device\":\"Web browser, 2026-12-25 21:40\"}",
     "headers": {
       "content-type": "application/json",
       "sec-fetch-site": "same-origin"
@@ -157,7 +157,7 @@
       "text": ""
     },
     "ask": "POST /web/login",
-    "body": "{\"name\":\"ada\",\"password\":\"Ä password\"}",
+    "body": "{\"name\":\"ada\",\"password\":\"Ä password\",\"device\":\"Web browser, 2026-12-25 21:40\"}",
     "headers": {
       "content-type": "application/json",
       "sec-fetch-site": "same-origin"
@@ -175,7 +175,7 @@
         "x-content-type-options": "nosniff"
       },
       "status": 200,
-      "text": "{\"path\":[],\"entries\":[{\"id\":\"00000000000000000000000000000002\",\"name\":\"\\\"><img src=x onerror=\\\"document.title='attacked'\\\">\",\"folder\":true},{\"id\":\"00000000000000000000000000000005\",\"name\":\"<img src=x onerror=\\\"document.title='attacked'\\\">.txt\",\"folder\":false},{\"id\":\"00000000000000000000000000000001\",\"name\":\"Documents\",\"folder\":true},{\"id\":\"00000000000000000000000000000004\",\"name\":\"blue.png\",\"folder\":false},{\"id\":\"00000000000000000000000000000007\",\"name\":\"drawing.svg\",\"folder\":false},{\"id\":\"00000000000000000000000000000008\",\"name\":\"fake.png\",\"folder\":false},{\"id\":\"00000000000000000000000000000009\",\"name\":\"invoice‮gnp.exe\",\"folder\":false},{\"id\":\"00000000000000000000000000000006\",\"name\":\"page.html\",\"folder\":false}]}"
+      "text": "{\"path\":[],\"entries\":[{\"id\":\"00000000000000000000000000000002\",\"name\":\"\\\"><img src=x onerror=\\\"document.title='attacked'\\\">\",\"folder\":true},{\"id\":\"00000000000000000000000000000005\",\"name\":\"<img src=x onerror=\\\"document.title='attacked'\\\">.txt\",\"folder\":false},{\"id\":\"00000000000000000000000000000001\",\"name\":\"Documents\",\"folder\":true},{\"id\":\"0000000000000000000000000000000a\",\"name\":\"Names\",\"folder\":true},{\"id\":\"00000000000000000000000000000004\",\"name\":\"blue.png\",\"folder\":false},{\"id\":\"00000000000000000000000000000007\",\"name\":\"drawing.svg\",\"folder\":false},{\"id\":\"00000000000000000000000000000008\",\"name\":\"fake.png\",\"folder\":false},{\"id\":\"00000000000000000000000000000009\",\"name\":\"invoice‮gnp.exe\",\"folder\":false},{\"id\":\"00000000000000000000000000000006\",\"name\":\"page.html\",\"folder\":false}]}"
     },
     "ask": "GET /web/folder/00000000000000000000000000000000",
     "headers": {
@@ -218,6 +218,26 @@
       "text": "{\"path\":[{\"id\":\"00000000000000000000000000000002\",\"name\":\"\\\"><img src=x onerror=\\\"document.title='attacked'\\\">\",\"folder\":true}],\"entries\":[]}"
     },
     "ask": "GET /web/folder/00000000000000000000000000000002",
+    "headers": {
+      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "sec-fetch-site": "same-origin"
+    }
+  },
+  {
+    "answer": {
+      "headers": {
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+        "content-type": "application/json",
+        "cross-origin-opener-policy": "same-origin",
+        "cross-origin-resource-policy": "same-origin",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff"
+      },
+      "status": 200,
+      "text": "{\"path\":[{\"id\":\"0000000000000000000000000000000a\",\"name\":\"Names\",\"folder\":true}],\"entries\":[{\"id\":\"00000000000000000000000000000011\",\"name\":\"   \",\"folder\":false},{\"id\":\"0000000000000000000000000000000d\",\"name\":\" a.txt\",\"folder\":false},{\"id\":\"0000000000000000000000000000000c\",\"name\":\"a.txt\",\"folder\":false},{\"id\":\"0000000000000000000000000000000b\",\"name\":\"a​.txt\",\"folder\":false},{\"id\":\"0000000000000000000000000000000e\",\"name\":\"line\\nbreak.txt\",\"folder\":false},{\"id\":\"00000000000000000000000000000010\",\"name\":\"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long .exe\",\"folder\":false},{\"id\":\"0000000000000000000000000000000f\",\"name\":\"שלום.txt\",\"folder\":false},{\"id\":\"00000000000000000000000000000012\",\"name\":\"ㅤ\",\"folder\":false}]}"
+    },
+    "ask": "GET /web/folder/0000000000000000000000000000000a",
     "headers": {
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
@@ -393,6 +413,27 @@
     "answer": {
       "headers": {
         "cache-control": "no-store",
+        "content-disposition": "attachment",
+        "content-security-policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+        "content-type": "application/octet-stream",
+        "cross-origin-opener-policy": "same-origin",
+        "cross-origin-resource-policy": "same-origin",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff"
+      },
+      "status": 200,
+      "text": "harmless"
+    },
+    "ask": "GET /web/file/00000000000000000000000000000010",
+    "headers": {
+      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "sec-fetch-site": "same-origin"
+    }
+  },
+  {
+    "answer": {
+      "headers": {
+        "cache-control": "no-store",
         "content-security-policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
         "cross-origin-opener-policy": "same-origin",
         "cross-origin-resource-policy": "same-origin",
@@ -446,6 +487,27 @@
     "body": "second\n",
     "headers": {
       "cloud-file": "{\"id\":\"02020202020202020202020202020202\",\"parent\":\"00000000000000000000000000000001\",\"name\":\"neu \\\"\\u00e4\\\" \\ud83d\\ude00.txt\"}",
+      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "sec-fetch-site": "same-origin"
+    }
+  },
+  {
+    "answer": {
+      "headers": {
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+        "cross-origin-opener-policy": "same-origin",
+        "cross-origin-resource-policy": "same-origin",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff"
+      },
+      "status": 200,
+      "text": ""
+    },
+    "ask": "POST /web/upload",
+    "body": "first\n",
+    "headers": {
+      "cloud-file": "{\"id\":\"01010101010101010101010101010101\",\"parent\":\"00000000000000000000000000000001\",\"name\":\"neu \\\"\\u00e4\\\" \\ud83d\\ude00.txt\"}",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -545,6 +607,103 @@
       "text": ""
     },
     "ask": "GET /web/folder/00000000000000000000000000000001",
+    "headers": {
+      "sec-fetch-site": "same-origin"
+    }
+  },
+  {
+    "answer": {
+      "headers": {
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+        "cross-origin-opener-policy": "same-origin",
+        "cross-origin-resource-policy": "same-origin",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff"
+      },
+      "status": 401,
+      "text": ""
+    },
+    "ask": "GET /web/folder/00000000000000000000000000000001",
+    "headers": {
+      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "sec-fetch-site": "same-origin"
+    }
+  },
+  {
+    "answer": {
+      "headers": {
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+        "cross-origin-opener-policy": "same-origin",
+        "cross-origin-resource-policy": "same-origin",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff"
+      },
+      "status": 401,
+      "text": ""
+    },
+    "ask": "GET /web/file/00000000000000000000000000000003",
+    "headers": {
+      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "sec-fetch-site": "same-origin"
+    }
+  },
+  {
+    "answer": {
+      "headers": {
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+        "cross-origin-opener-policy": "same-origin",
+        "cross-origin-resource-policy": "same-origin",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff"
+      },
+      "status": 401,
+      "text": ""
+    },
+    "ask": "POST /web/logout",
+    "body": "",
+    "headers": {
+      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "sec-fetch-site": "same-origin"
+    }
+  },
+  {
+    "answer": {
+      "headers": {
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+        "cross-origin-opener-policy": "same-origin",
+        "cross-origin-resource-policy": "same-origin",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff"
+      },
+      "status": 401,
+      "text": ""
+    },
+    "ask": "POST /web/upload",
+    "body": "first\n",
+    "headers": {
+      "cloud-file": "{\"id\":\"01010101010101010101010101010101\",\"parent\":\"00000000000000000000000000000001\",\"name\":\"neu \\\"\\u00e4\\\" \\ud83d\\ude00.txt\"}",
+      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "sec-fetch-site": "same-origin"
+    }
+  },
+  {
+    "answer": {
+      "headers": {
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+        "cross-origin-opener-policy": "same-origin",
+        "cross-origin-resource-policy": "same-origin",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff"
+      },
+      "status": 401,
+      "text": ""
+    },
+    "ask": "GET /web/folder/00000000000000000000000000000063",
     "headers": {
       "sec-fetch-site": "same-origin"
     }

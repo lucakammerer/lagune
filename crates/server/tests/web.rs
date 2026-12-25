@@ -9,6 +9,9 @@ use std::{
     io::{Read, Write},
     net::TcpStream,
     path::Path,
+    sync::mpsc,
+    thread,
+    time::Duration,
 };
 
 use blake3::Hash;
@@ -68,9 +71,11 @@ fn ask(process: &Process, ask: &str, headers: &[(&str, &str)], body: &[u8]) -> A
 
 const APP: (&str, &str) = ("sec-fetch-site", "same-origin");
 
+const BROWSER: &str = "Web browser, 2026-12-25 21:40";
+
 /// The cookie of a browser that is logged in now.
 fn login(process: &Process, name: &str) -> String {
-    let login = json!({ "name": name, "password": PASSWORD }).to_string();
+    let login = json!({ "name": name, "password": PASSWORD, "device": BROWSER }).to_string();
     let headers = [APP, ("content-type", "application/json")];
     let answer = ask(process, "POST /web/login", &headers, login.as_bytes());
     let cookie = &answer.headers["set-cookie"];
@@ -114,6 +119,7 @@ fn fill(process: &Process) {
     };
     let attack =
         "<script>document.title = 'attacked'; fetch('/web/logout', { method: 'POST' })</script>";
+    let long = format!("{}.exe", "long ".repeat(200));
     let svg = "<svg xmlns='http://www.w3.org/2000/svg' onload='document.title = \"attacked\"'/>";
     let files = [
         (3, 1, "hello.txt", "Hello, wörld!\n".into()),
@@ -128,12 +134,21 @@ fn fill(process: &Process) {
         (7, 0, "drawing.svg", svg.into()),
         (8, 0, "fake.png", attack.into()),
         (9, 0, "invoice\u{202e}gnp.exe", b"MZ\0\xff".into()),
+        (11, 10, "a\u{200b}.txt", b"harmless".into()),
+        (12, 10, "a.txt", b"harmless".into()),
+        (13, 10, " a.txt", b"harmless".into()),
+        (14, 10, "line\nbreak.txt", b"harmless".into()),
+        (15, 10, "שלום.txt", b"harmless".into()),
+        (16, 10, &long, b"harmless".into()),
+        (17, 10, "   ", b"harmless".into()),
+        (18, 10, "\u{3164}", b"harmless".into()),
     ]
     .map(|(id, parent, name, bytes): (_, _, _, Vec<u8>)| (id, parent, name, bytes));
     let device = device(process, "ada");
     let mut batch = vec![
         folder(1, "Documents"),
         folder(2, "\"><img src=x onerror=\"document.title='attacked'\">"),
+        folder(10, "Names"),
     ];
     for (id, parent, name, bytes) in &files {
         device.put(bytes).unwrap();
@@ -302,6 +317,32 @@ fn an_uploaded_file_is_that_of_a_device() {
     answer.body.unwrap_err();
 }
 
+/// If the answer is lost, nobody knows that the file is there. A second try is no conflict then.
+#[test]
+fn the_same_upload_twice_is_one_file() {
+    let folder = empty_folder("twice");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let cookie = login(&process, "ada");
+    let upload = |id, bytes: &[u8]| {
+        let place = place(id, "file");
+        let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place)];
+        ask(&process, "POST /web/upload", &headers, bytes).status
+    };
+    // The browser sends the same request again, then its user chooses the file again.
+    for id in [20, 20, 21] {
+        assert_eq!(upload(id, b"bytes"), 200);
+    }
+    assert_eq!(upload(22, b"other bytes"), 409);
+    // The same id for something else is no second try.
+    let place = place(20, "other");
+    let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place)];
+    let answer = ask(&process, "POST /web/upload", &headers, b"bytes");
+    assert_eq!(answer.status, 409);
+    let journal = device(&process, "ada").sync(1, 0, &Vec::new()).unwrap();
+    assert_eq!(journal.len(), 1);
+}
+
 #[test]
 fn an_upload_that_breaks_off_is_no_file() {
     let folder = empty_folder("broken");
@@ -335,6 +376,40 @@ fn an_upload_that_breaks_off_is_no_file() {
     assert_eq!(journal.len(), 1);
 }
 
+/// The server has 512 threads for work that waits. Browsers on slow lines must not take all of them.
+#[test]
+fn others_get_answers_while_browsers_upload_slowly() {
+    let folder = empty_folder("slow-uploads");
+    create_account(&folder, "ada");
+    create_account(&folder, "bob");
+    let process = Process::start(&folder);
+    let cookie = login(&process, "ada");
+    let mut uploads: Vec<_> = (0..520)
+        .map(|id| {
+            let mut stream = TcpStream::connect(&process.address).unwrap();
+            let request = format!(
+                "POST /web/upload HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\n\
+                 Cookie: {cookie}\r\nCloud-File: {}\r\nContent-Length: 5\r\n\r\nhalf",
+                place(20 + id, &format!("file {id}"))
+            );
+            stream.write_all(request.as_bytes()).unwrap();
+            stream
+        })
+        .collect();
+    thread::sleep(Duration::from_secs(1));
+    let (sender, answer) = mpsc::channel();
+    let url = process.url();
+    thread::spawn(move || sender.send(client::login(&url, "bob", PASSWORD, "laptop").is_ok()));
+    assert_eq!(answer.recv_timeout(Duration::from_secs(10)), Ok(true));
+
+    // Nor may silent ones keep the places of others for ever.
+    let timeout = Some(Duration::from_secs(100));
+    uploads[0].set_read_timeout(timeout).unwrap();
+    let mut start = [0; 12];
+    uploads[0].read_exact(&mut start).unwrap();
+    assert_eq!(&start, b"HTTP/1.1 500");
+}
+
 /// Somebody may have locked out a stolen computer while it is still sending.
 #[test]
 fn a_revoked_browser_uploads_nothing() {
@@ -356,7 +431,7 @@ fn a_revoked_browser_uploads_nothing() {
 
     let laptop = device(&process, "ada");
     let devices = laptop.devices().unwrap();
-    let browser = devices.iter().find(|(_, name)| name == "Web browser");
+    let browser = devices.iter().find(|(_, name)| name == BROWSER);
     laptop.revoke(browser.unwrap().0).unwrap();
     stream.write_all(b"bytes").unwrap();
     let mut answer = String::new();

@@ -5,13 +5,14 @@ use std::{
     io::{self, Read},
     iter,
     sync::Arc,
+    time::Duration,
 };
 
 use axum::{
     Json, Router,
     body::{Body, BodyDataStream, Bytes},
-    extract::{FromRequestParts, Path, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
+    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, Version, header, request::Parts},
     middleware::{Next, from_fn, map_response},
     response::{IntoResponse, Response},
     routing::{MethodRouter, get, post},
@@ -21,7 +22,7 @@ use engine::{Content, FileId, Kind, Node, Op};
 use futures_util::{StreamExt, stream};
 use protocol::{Refusal, Token};
 use serde::{Deserialize, Serialize};
-use tokio::{runtime::Handle, task::spawn_blocking};
+use tokio::{runtime::Handle, task::spawn_blocking, time::timeout};
 
 use crate::{
     Accounts, Error,
@@ -42,9 +43,20 @@ const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'sel
 /// For everything else. If a browser shows a file anyway, it is not in our origin and runs nothing.
 const FILE_POLICY: &str = "default-src 'none'; frame-ancestors 'none'; sandbox";
 
+/// What the server reads from anybody, and how long that may take. Otherwise strangers could keep its
+/// memory and its connections for ever.
+const SMALL: usize = 64 * 1024;
+const PATIENCE: Duration = Duration::from_secs(30);
+
+/// In bytes. Linux allows no longer names, so a device there could never have the file.
+const LONGEST_NAME: usize = 255;
+
 pub fn routes() -> Router<Arc<Accounts>> {
     Router::new()
-        .route("/web/login", post(login))
+        .route(
+            "/web/login",
+            post(login).layer(DefaultBodyLimit::max(SMALL)),
+        )
         .route("/web/logout", post(logout))
         .route("/web/folder/{id}", get(folder))
         .route("/web/file/{id}", get(file))
@@ -117,7 +129,12 @@ struct Login {
     password: String,
 }
 
-async fn login(State(accounts): Shared, Json(login): Json<Login>) -> Result<Response, Failure> {
+async fn login(State(accounts): Shared, request: Request) -> Result<Response, Failure> {
+    let Json(login) = match timeout(PATIENCE, Json::<Login>::from_request(request, &())).await {
+        Ok(Ok(login)) => login,
+        Ok(Err(wrong)) => return Ok(wrong.into_response()),
+        Err(_) => return Ok(StatusCode::REQUEST_TIMEOUT.into_response()),
+    };
     let permit = ONE_AT_A_TIME.acquire().await;
     let token = aside(move || {
         let _permit = permit;
@@ -186,11 +203,18 @@ async fn folder(
 async fn file(
     State(accounts): Shared,
     Session(token): Session,
+    version: Version,
     Path(id): Path<String>,
 ) -> Result<Response, Failure> {
+    // In HTTP/1.0, only the end of the connection says where a file ends, so half of one looks like a
+    // whole one. Some proxies ask like this.
+    if version < Version::HTTP_11 {
+        return Ok(StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response());
+    }
+    let same = accounts.clone();
     let (server, chunks) = aside(move || {
         let id = parse(&id)?;
-        let (_, server) = accounts.enter(&token)?;
+        let (_, server) = same.enter(&token)?;
         let Some(Kind::File(content)) = server.look(|tree| Some(tree.get(id)?.kind))? else {
             return Err(not_found());
         };
@@ -200,8 +224,14 @@ async fn file(
     })
     .await?;
     let chunks = stream::iter(chunks).then(move |hash| {
-        let server = server.clone();
-        async move { spawn_blocking(move || server.store.get(&hash)).await? }
+        let (accounts, server) = (accounts.clone(), server.clone());
+        let read = move || {
+            // Somebody may have locked out the browser since the last one.
+            let denied = |error: Error| io::Error::other(format!("{error:?}"));
+            accounts.find(&token).map_err(denied)?;
+            server.store.get(&hash)
+        };
+        async move { spawn_blocking(read).await? }
     });
     // Never the real type: only the app decides what is shown, and how.
     let headers = [
@@ -229,6 +259,7 @@ async fn upload(
 ) -> Result<Response, Failure> {
     let place = headers.get("cloud-file");
     let place = place.and_then(|place| serde_json::from_slice::<Place>(place.as_bytes()).ok());
+    let place = place.filter(|place| place.name.len() <= LONGEST_NAME);
     let Some(Place { id, parent, name }) = place else {
         return Ok(StatusCode::BAD_REQUEST.into_response());
     };

@@ -152,17 +152,20 @@ impl Server {
         let batch = vec![(op, chunks)];
         self.verify(&batch)?;
         let mut journal = lock(&self.journal);
-        let seen = journal.current()?.1;
         let latest: Option<i64> = journal
             .database
             .prepare_cached("SELECT latest FROM devices WHERE device = ?1")?
             .query_row([device], |row| row.get(0))
             .optional()?;
         // There is no higher one if the device was revoked meanwhile, see `retire`.
-        let number = latest.unwrap_or(0).checked_add(1);
+        let number = latest.unwrap_or(0).checked_add(1).ok_or(Refusal::Denied)?;
+        let (tree, seen) = journal.current()?;
+        // If `answer` refused it, the tree would be made anew from the whole journal every time.
+        tree.check(&batch[0].0).map_err(Refusal::Op)?;
+        let seen = *seen;
         journal.answer(&Request {
             device,
-            number: number.ok_or(Refusal::Denied)?,
+            number,
             seen,
             batch,
         })?;

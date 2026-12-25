@@ -6,9 +6,12 @@ mod common;
 use std::{
     collections::BTreeMap,
     fs,
-    io::{Read, Write},
+    io::{self, Read, Write},
     net::TcpStream,
-    path::Path,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
+    time::{Duration, Instant},
 };
 
 use blake3::Hash;
@@ -95,6 +98,23 @@ fn file(id: u128, parent: u128, name: &str, bytes: &[u8]) -> (Op, Vec<Hash>) {
 fn device(process: &Process, name: &str) -> Remote {
     let (_, token) = client::login(&process.url(), name, PASSWORD, "laptop").unwrap();
     Remote::new(&process.url(), &token)
+}
+
+/// The folder of the only account.
+fn account(folder: &Path) -> PathBuf {
+    let mut entries = fs::read_dir(folder).unwrap();
+    let account = entries.find_map(|entry| {
+        let path = entry.unwrap().path();
+        path.is_dir().then_some(path)
+    });
+    account.unwrap()
+}
+
+fn damage(folder: &Path, chunk: &Hash) {
+    let name = chunk.to_string();
+    let chunk = account(folder).join(&name[..2]).join(&name);
+    assert!(chunk.exists());
+    fs::write(chunk, "damaged").unwrap();
 }
 
 const PNG: &str = "89504e470d0a1a0a0000000d49484452000000080000000808020000004b6d29dc00000011494441\
@@ -224,6 +244,8 @@ fn only_the_app_gets_an_answer_with_the_cookie() {
         &file,
         "POST /web/upload",
         "POST /web/logout",
+        // Or a page of somebody else could sign in as them, and get what is uploaded then.
+        "POST /web/login",
     ];
     for from in [None, Some("none"), Some("same-site"), Some("cross-site")] {
         for what in asks {
@@ -290,13 +312,7 @@ fn an_uploaded_file_is_that_of_a_device() {
     assert_eq!(journal.len(), 2);
 
     // A damaged chunk is never bytes, and half a file does not look like a whole one.
-    let account = fs::read_dir(&folder).unwrap().find_map(|entry| {
-        let path = entry.unwrap().path();
-        path.is_dir().then_some(path)
-    });
-    let name = chunks.last().unwrap().to_string();
-    let chunk = account.unwrap().join(&name[..2]).join(&name);
-    fs::write(chunk, "damaged").unwrap();
+    damage(&folder, chunks.last().unwrap());
     let what = format!("GET /web/file/{:032x}", 20);
     let answer = ask(&process, &what, &[APP, ("cookie", &cookie)], b"");
     answer.body.unwrap_err();
@@ -363,4 +379,322 @@ fn a_revoked_browser_uploads_nothing() {
     stream.read_to_string(&mut answer).unwrap();
     assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
     assert_eq!(laptop.sync(1, 0, &Vec::new()).unwrap(), []);
+}
+
+/// Only the head of an upload, so that the test decides when the bytes come.
+fn start_upload(address: &str, cookie: &str, place: &str, len: usize) -> io::Result<TcpStream> {
+    let mut stream = TcpStream::connect(address)?;
+    let head = format!(
+        "POST /web/upload HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\nCookie: {cookie}\r\n\
+         Cloud-File: {place}\r\nConnection: close\r\nContent-Length: {len}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes())?;
+    Ok(stream)
+}
+
+/// Bytes that are nowhere else, always the same for a number.
+fn some_bytes(number: u128, len: usize) -> Vec<u8> {
+    let mut bytes = vec![0; len];
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&number.to_le_bytes());
+    hasher.finalize_xof().fill(&mut bytes);
+    bytes
+}
+
+/// HTTP/1.0 has no sign for the end of an answer whose length nobody knows. nginx asks like that before
+/// 1.29.7, unless its configuration says something else.
+#[test]
+fn half_a_file_never_looks_like_a_whole_one() {
+    let folder = empty_folder("half-a-file");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let laptop = device(&process, "ada");
+    let parts = [some_bytes(1, 300_000), some_bytes(2, 300_000)];
+    let chunks: Vec<_> = parts.iter().map(|part| laptop.put(part).unwrap()).collect();
+    let (create, _) = file(20, 0, "file", &parts.concat());
+    laptop.sync(1, 0, &vec![(create, chunks.clone())]).unwrap();
+    damage(&folder, &chunks[1]);
+
+    let cookie = login(&process, "ada");
+    let mut stream = TcpStream::connect(&process.address).unwrap();
+    let request = format!(
+        "GET /web/file/{:032x} HTTP/1.0\r\nSec-Fetch-Site: same-origin\r\nCookie: {cookie}\r\n\r\n",
+        20
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut answer = Vec::new();
+    let end = stream.read_to_end(&mut answer);
+    let head = String::from_utf8_lossy(&answer[..answer.len().min(1000)]).to_lowercase();
+    let looks_whole = head.split(' ').nth(1) == Some("200") && !head.contains("content-length");
+    assert!(
+        end.is_err() || !looks_whole,
+        "{} bytes without any sign that this is not all of it",
+        answer.len()
+    );
+}
+
+/// A download can take hours, and a stolen computer must not get the rest of it.
+#[test]
+fn a_revoked_browser_gets_no_more_of_a_file() {
+    let folder = empty_folder("revoked-download");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let laptop = device(&process, "ada");
+    // Much more than the system keeps for a connection.
+    let chunk = vec![7; 4 * 1024 * 1024];
+    let whole = chunk.repeat(16);
+    let (create, _) = file(20, 0, "large", &whole);
+    let chunks = vec![laptop.put(&chunk).unwrap(); 16];
+    laptop.sync(1, 0, &vec![(create, chunks)]).unwrap();
+
+    let cookie = login(&process, "ada");
+    let mut stream = TcpStream::connect(&process.address).unwrap();
+    let request = format!(
+        "GET /web/file/{:032x} HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\n\
+         Cookie: {cookie}\r\nConnection: close\r\n\r\n",
+        20
+    );
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut start = [0; 1000];
+    stream.read_exact(&mut start).unwrap();
+    assert!(start.starts_with(b"HTTP/1.1 200"));
+
+    let devices = laptop.devices().unwrap();
+    let browser = devices.iter().find(|(_, name)| name != "laptop");
+    laptop.revoke(browser.unwrap().0).unwrap();
+    let mut rest = Vec::new();
+    let _ = stream.read_to_end(&mut rest);
+    assert!(rest.len() < whole.len(), "it got everything");
+    assert!(!rest.ends_with(b"\r\n0\r\n\r\n"), "it looks whole");
+}
+
+/// Names are taken all the time, for example if somebody uploads a folder of photos again.
+#[test]
+fn a_taken_name_takes_no_longer_than_a_free_one() {
+    let folder = empty_folder("taken");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let entries = 50_000;
+    let batch = (0..entries)
+        .map(|number| {
+            let op = Op::Create {
+                id: FileId(1000 + number),
+                parent: FileId::ROOT,
+                name: format!("folder {number}"),
+                kind: Kind::Folder,
+            };
+            (op, Vec::new())
+        })
+        .collect();
+    device(&process, "ada").sync(1, 0, &batch).unwrap();
+
+    let cookie = login(&process, "ada");
+    let time = |first_id: u128, name: &str, expected: u16| {
+        let start = Instant::now();
+        for number in 0..10 {
+            let place = place(first_id + number, &format!("{name} {number}"));
+            let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place)];
+            let answer = ask(&process, "POST /web/upload", &headers, b"bytes");
+            assert_eq!(answer.status, expected);
+        }
+        start.elapsed()
+    };
+    let free = time(20, "file", 200);
+    let taken = time(40, "folder", 409);
+    assert!(taken < free * 5, "{taken:?}, but {free:?} if it is free");
+}
+
+/// A name from macOS or Windows can have up to three times as many bytes as Linux allows.
+#[test]
+fn a_name_that_is_too_long_for_a_device_is_refused() {
+    let folder = empty_folder("long-name");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let cookie = login(&process, "ada");
+    for (id, name, expected) in [(20, "ü".repeat(128), 400), (21, "a".repeat(255), 200)] {
+        let place = json!({ "id": format!("{id:032x}"), "parent": ROOT, "name": name });
+        // Only ASCII, as the app sends it.
+        let place = place.to_string().replace('ü', "\\u00fc");
+        let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place)];
+        let answer = ask(&process, "POST /web/upload", &headers, b"bytes");
+        assert_eq!(answer.status, expected);
+    }
+}
+
+/// Everybody can send a login, on many connections at once.
+#[test]
+fn a_stranger_gets_little_memory_and_little_time() {
+    let folder = empty_folder("strangers");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let start = |len: usize| {
+        let mut stream = TcpStream::connect(&process.address).unwrap();
+        let head = format!(
+            "POST /web/login HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\n\
+             Content-Type: application/json\r\nContent-Length: {len}\r\n\r\n{{"
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        let patience = Some(Duration::from_secs(45));
+        stream.set_read_timeout(patience).unwrap();
+        stream
+    };
+    let silent = start(100);
+    let mut greedy = start(1_000_000);
+    greedy.write_all(&[b' '; 100_000]).unwrap();
+    for (mut stream, expected) in [(greedy, b"HTTP/1.1 413"), (silent, b"HTTP/1.1 408")] {
+        let mut start = [0; 12];
+        let answer = stream.read_exact(&mut start);
+        answer.expect("the server waits for the rest for ever");
+        assert_eq!(&start, expected);
+    }
+}
+
+#[test]
+fn uploads_at_the_same_time_are_one_file_for_each_name() {
+    let folder = empty_folder("at-once");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let cookie = login(&process, "ada");
+    let len = 1_000_000;
+    let upload = &|id: u128, name: &str, bytes: &[u8]| {
+        let place = place(id, name);
+        let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place)];
+        ask(&process, "POST /web/upload", &headers, bytes).status
+    };
+    let (same_name, same_bytes) = thread::scope(|scope| {
+        let same_name: Vec<_> = (20..28)
+            .map(|id| scope.spawn(move || (id, upload(id, "file", &some_bytes(id, len)))))
+            .collect();
+        let same_bytes: Vec<_> = (30..38)
+            .map(|id| scope.spawn(move || upload(id, &id.to_string(), &some_bytes(1, len))))
+            .collect();
+        let same_name = same_name.into_iter().map(|thread| thread.join().unwrap());
+        let same_name: Vec<(u128, u16)> = same_name.collect();
+        let same_bytes = same_bytes.into_iter().map(|thread| thread.join().unwrap());
+        (same_name, same_bytes.collect::<Vec<u16>>())
+    });
+    assert_eq!(same_bytes, [200; 8]);
+    let won = same_name.iter().filter(|(_, status)| *status == 200);
+    let won: Vec<u128> = won.map(|(id, _)| *id).collect();
+    assert_eq!(won.len(), 1, "{same_name:?}");
+    let lost = same_name.iter().filter(|(_, status)| *status == 409);
+    assert_eq!(lost.count(), 7, "{same_name:?}");
+    let what = format!("GET /web/file/{:032x}", won[0]);
+    let answer = ask(&process, &what, &[APP, ("cookie", &cookie)], b"");
+    assert!(answer.body.unwrap() == some_bytes(won[0], len));
+    let journal = device(&process, "ada").sync(1, 0, &Vec::new()).unwrap();
+    assert_eq!(journal.len(), 9);
+}
+
+/// `kill -9` while browsers upload: what the server confirmed is there, and nothing is there by half.
+#[test]
+fn what_a_browser_was_told_survives_a_kill() {
+    let folder = empty_folder("killed-uploads");
+    create_account(&folder, "ada");
+    let len = 600_000;
+    let mut process = Process::start(&folder);
+    let cookie = &login(&process, "ada");
+    let try_upload = &|address: &str, id: u128| -> io::Result<Vec<u8>> {
+        let place = place(id, &id.to_string());
+        let mut stream = start_upload(address, cookie, &place, len)?;
+        stream.write_all(&some_bytes(id, len))?;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer)?;
+        Ok(answer)
+    };
+    let mut confirmed = Vec::new();
+    for round in 0..12 {
+        let (address, done) = (&process.address.clone(), &AtomicUsize::new(0));
+        let new = thread::scope(|scope| {
+            // Each browser goes on until the server is gone.
+            let browsers: Vec<_> = (1..4)
+                .map(|browser| {
+                    scope.spawn(move || {
+                        let mut confirmed = Vec::new();
+                        for number in 0.. {
+                            let id = browser * 100_000_000 + round * 1_000_000 + number;
+                            match try_upload(address, id) {
+                                Ok(answer) if !answer.is_empty() => {
+                                    assert!(answer.starts_with(b"HTTP/1.1 200"));
+                                }
+                                _ => break,
+                            }
+                            confirmed.push(id);
+                            done.fetch_add(1, Ordering::Relaxed);
+                        }
+                        confirmed
+                    })
+                })
+                .collect();
+            while done.load(Ordering::Relaxed) < 2 {
+                assert!(browsers.iter().any(|browser| !browser.is_finished()));
+                thread::sleep(Duration::from_millis(1));
+            }
+            // Another moment in every round.
+            thread::sleep(Duration::from_millis(7 * round as u64));
+            drop(process);
+            let new = browsers.into_iter().flat_map(|browser| browser.join().unwrap());
+            new.collect::<Vec<u128>>()
+        });
+        confirmed.extend(new);
+
+        process = Process::start(&folder);
+        let headers = [APP, ("cookie", &**cookie)];
+        let root = ask(&process, &format!("GET /web/folder/{ROOT}"), &headers, b"");
+        let root: Value = serde_json::from_slice(&root.body.unwrap()).unwrap();
+        let entries = root["entries"].as_array().unwrap().iter();
+        let there: Vec<u128> = entries
+            .map(|entry| entry["name"].as_str().unwrap().parse().unwrap())
+            .collect();
+        for id in &confirmed {
+            assert!(there.contains(id), "{id} was confirmed and is not there");
+        }
+        for id in there.iter().filter(|id| **id / 1_000_000 % 100 == round) {
+            let answer = ask(&process, &format!("GET /web/file/{id:032x}"), &headers, b"");
+            assert!(answer.body.unwrap() == some_bytes(*id, len), "{id}");
+        }
+    }
+}
+
+fn count_chunks(account: &Path) -> usize {
+    let folders = (0..=u8::MAX).map(|start| account.join(format!("{start:02x}")));
+    let counts = folders.map(|folder| fs::read_dir(folder).map_or(0, Iterator::count));
+    counts.sum()
+}
+
+/// As if the disk got full in the middle.
+#[test]
+fn an_upload_that_cannot_be_stored_is_no_file() {
+    let folder = empty_folder("no-space");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let cookie = login(&process, "ada");
+    let bytes = some_bytes(20, 12_000_000);
+    let place = place(20, "large");
+    let stream = start_upload(&process.address, &cookie, &place, bytes.len());
+    let mut stream = stream.unwrap();
+    let (first, second) = bytes.split_at(8_000_000);
+    stream.write_all(first).unwrap();
+    // Until the first chunk has its place. Then there is none for the others.
+    let account = account(&folder);
+    while count_chunks(&account) == 0 {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let unfinished = account.join("unfinished");
+    while fs::remove_dir_all(&unfinished).is_err() {}
+    // The server may hang up before it has everything.
+    let _ = stream.write_all(second);
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    assert!(!answer.starts_with(b"HTTP/1.1 200"));
+    let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place)];
+    let what = format!("GET /web/file/{:032x}", 20);
+    assert_eq!(ask(&process, &what, &headers[..2], b"").status, 404);
+
+    // With space again, the second try is complete.
+    fs::create_dir(&unfinished).unwrap();
+    let answer = ask(&process, "POST /web/upload", &headers, &bytes);
+    assert_eq!(answer.status, 200);
+    let answer = ask(&process, &what, &headers[..2], b"");
+    assert!(answer.body.unwrap() == bytes);
 }

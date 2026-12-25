@@ -231,6 +231,32 @@ fn a_new_rule_deletes_nothing() {
     }
 }
 
+/// The second user saves a synced file that a rule matches as a new one, and does so again when the
+/// old one is deleted on the server and the new one is not there yet. Nobody deleted the file, so it
+/// must not disappear for the others.
+#[test]
+fn what_is_saved_as_a_new_file_twice_is_still_synced() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &["a.log=0"]);
+        sync(&mut world);
+        add(&mut world, 0, &[".gitignore=*.log"]);
+        sync(&mut world);
+        world.disks[1].remove("a.log");
+        add(&mut world, 1, &["a.log=1"]);
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        while on_server(&world).contains("a.log=0") {
+            world.sync_one(1).unwrap();
+        }
+        world.disks[1].remove("a.log");
+        add(&mut world, 1, &["a.log=2"]);
+        sync(&mut world);
+        let expected = paths(&[".gitignore=*.log", "a.log=2"]);
+        assert_eq!(on_server(&world), expected);
+        assert_eq!(on_disk(&world, 0), expected);
+    }
+}
+
 /// The rules are deleted with the project, one operation at a time. The second device may see any
 /// state in between, and may be killed in it. Whatever it had ignored must not count as new then.
 #[test]

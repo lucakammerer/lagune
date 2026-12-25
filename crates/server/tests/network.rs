@@ -109,6 +109,41 @@ fn only_a_device_that_is_logged_in_gets_an_answer() {
     assert_eq!(phone.get(&hash).unwrap(), b"bytes");
 }
 
+/// Verifying a file can take minutes, so a thief could have many requests under way that are answered
+/// long after that.
+#[test]
+fn a_revoked_device_does_not_learn_what_happens_later() {
+    let folder = empty_folder("later");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let url = process.url();
+    let [(_, phone), (stolen, token)] =
+        ["phone", "laptop"].map(|device| client::login(&url, "ada", PASSWORD, device).unwrap());
+    let [phone, laptop] = [phone, token].map(|token| Remote::new(&url, &token));
+
+    let chunk = vec![7; 4 * 1024 * 1024];
+    let chunks = vec![laptop.put(&chunk).unwrap(); 32];
+    let op = Op::Create {
+        id: FileId(1),
+        parent: FileId::ROOT,
+        name: "large".into(),
+        kind: Kind::File(Content(blake3::hash(&chunk.repeat(chunks.len())).into())),
+    };
+    let sending = thread::spawn(move || laptop.sync(1, 0, &vec![(op, chunks)]));
+    thread::sleep(Duration::from_millis(200));
+    phone.revoke(stolen).unwrap();
+    let secret = Op::Create {
+        id: FileId(2),
+        parent: FileId::ROOT,
+        name: "secret".into(),
+        kind: Kind::Folder,
+    };
+    let entries = phone.sync(1, 0, &vec![(secret, Vec::new())]).unwrap();
+    assert_eq!(entries.len(), 1);
+    let answer = sending.join().unwrap();
+    assert!(is_denied(answer));
+}
+
 /// Otherwise anybody could fill the memory of the server.
 #[test]
 fn a_stranger_is_denied_before_the_server_reads_what_they_send() {

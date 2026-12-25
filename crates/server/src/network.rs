@@ -61,12 +61,16 @@ async fn login(State(accounts): Shared, body: Bytes) -> Answer {
 async fn sync(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
     answer(body, move |(number, seen, batch)| {
         let (device, server) = accounts.enter(&token)?;
-        server.handle(&Request {
+        let entries = server.handle(&Request {
             device,
             number,
             seen,
             batch,
-        })
+        });
+        // It may have been revoked while its files were verified. Then what happened since is none
+        // of its business.
+        accounts.find(&token)?;
+        entries
     })
     .await
 }

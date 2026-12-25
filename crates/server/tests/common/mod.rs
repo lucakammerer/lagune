@@ -46,9 +46,14 @@ pub struct Process {
 
 impl Process {
     pub fn start(folder: &Path) -> Self {
+        Self::start_with(folder, Stdio::inherit())
+    }
+
+    /// `errors` is where the server says what went wrong.
+    pub fn start_with(folder: &Path, errors: Stdio) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
         command.arg("serve").args([folder, "127.0.0.1:0".as_ref()]);
-        let mut child = spawn(command.stdout(Stdio::piped()));
+        let mut child = spawn(command.stdout(Stdio::piped()).stderr(errors));
         let mut line = String::new();
         let stdout = child.stdout.take().unwrap();
         BufReader::new(stdout).read_line(&mut line).unwrap();

@@ -1,7 +1,7 @@
 //! Syncs a folder with the server.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashSet, VecDeque},
     fs::File,
     io::{self, ErrorKind, Read, Seek},
     path::Path,
@@ -390,15 +390,16 @@ impl Device {
             }
             batch.push((op, hashes));
         }
-        let missing = match self.send(&batch) {
-            Err(Error::Refused(Refusal::Missing(missing))) => missing,
+        let mut missing: HashSet<_> = match self.send(&batch) {
+            Err(Error::Refused(Refusal::Missing(missing))) => missing.into_iter().collect(),
             result => return result.map(|()| true),
         };
         for (_, file) in &mut files {
             file.rewind().map_err(Error::Disk)?;
             for chunk in storage::chunks(file) {
                 let chunk = chunk.map_err(Error::Disk)?;
-                if missing.contains(&blake3::hash(&chunk)) {
+                // A file can have the same one many times.
+                if missing.remove(&blake3::hash(&chunk)) {
                     self.server.put(&chunk)?;
                 }
             }

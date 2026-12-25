@@ -9,7 +9,7 @@ use std::io::{self, ErrorKind};
 
 use blake3::Hash;
 use engine::{Content, Op};
-use protocol::{Batch, Refusal, Token, decode, encode};
+use protocol::{Batch, LIMIT, Refusal, Token, decode, encode};
 use serde::{Serialize, de::DeserializeOwned};
 use ureq::Agent;
 
@@ -121,6 +121,15 @@ fn ask<T: DeserializeOwned>(
     let mut answer = request
         .header("Authorization", authorization)
         .send(encode(question))?;
-    let body = answer.body_mut().with_config().limit(u64::MAX);
+    if answer.status() != 200 {
+        let message = format!("status {}", answer.status());
+        return Err(io::Error::new(ErrorKind::InvalidData, message).into());
+    }
+    let limit = match what {
+        "login" | "put" | "get" | "revoke" => LIMIT as u64,
+        // A list.
+        _ => u64::MAX,
+    };
+    let body = answer.body_mut().with_config().limit(limit);
     decode::<Result<T, _>>(&body.read_to_vec()?)?.map_err(Error::Refused)
 }

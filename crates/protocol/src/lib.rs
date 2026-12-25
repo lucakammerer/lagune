@@ -9,6 +9,10 @@ use blake3::Hash;
 use engine::Op;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
+/// What always has about the same size is never larger. A chunk has at most 4 MiB. Lists must not have
+/// this limit: they grow with the number of files, and a list that is refused is refused for ever.
+pub const LIMIT: usize = 5 * 1024 * 1024;
+
 /// What a device shows instead of the password: `Authorization: Bearer`, then this in hexadecimal.
 pub type Token = [u8; 32];
 

@@ -1332,3 +1332,28 @@ fn what_is_synced_in_a_folder_stays_so_when_that_is_made_again() {
         assert_eq!(on_disk(&world, 0), expected);
     }
 }
+
+/// `.env` stays ignored without a rule, because another user deleted that or because it made room. Then
+/// a program saves it as a new file, as many do. Its user has moved nothing, so nothing may be sent.
+#[test]
+fn what_stays_ignored_does_so_when_it_is_saved_as_a_new_file() {
+    for (path, seed) in with_seeds([".env", ".env (conflict)"]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=old"]);
+        world.catch_up(1).unwrap();
+        if path == ".env" {
+            world.disks[0].remove(".gitignore");
+        } else {
+            add(&mut world, 0, &[".env=shared", ".git/index"]);
+            let (id, bytes) = (FileId(1), Some(index(&[".env"])));
+            world.disks[0].put(".git/index".into(), Entry { id, bytes });
+        }
+        sync(&mut world);
+        assert!(world.disks[1].remove(path).is_some());
+        add(&mut world, 1, &[&format!("{path}=secret")]);
+        sync(&mut world);
+        assert!(!world.kept.contains(&b"secret"[..]), "{path:?} was sent");
+    }
+}

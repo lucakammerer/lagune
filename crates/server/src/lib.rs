@@ -243,13 +243,19 @@ fn open_database(folder: &Path, name: &str, tables: &str) -> Result<Connection, 
 
 /// What the whole journal leads to, and its length.
 fn replay(database: &Connection) -> Result<(Tree, i64), Error> {
-    let mut entries = database
-        .prepare("SELECT device, op, id, parent, name, content FROM journal ORDER BY entry")?;
+    let mut entries = database.prepare(
+        "SELECT device, op, id, parent, name, content, entry FROM journal ORDER BY entry",
+    )?;
     let (mut tree, mut len) = (Tree::default(), 0);
-    for entry in entries.query_map((), read)? {
-        let applied = tree.apply(&entry?.1);
-        applied.map_err(|error| io::Error::other(format!("the journal is damaged: {error:?}")))?;
+    for entry in entries.query_map((), |row| Ok((row.get(6)?, read(row)?.1)))? {
+        let (entry, op): (i64, _) = entry?;
         len += 1;
+        // SQLite does not notice every damaged page, and cursors count the entries.
+        if entry != len {
+            return Err(io::Error::other(format!("the journal has no entry {len}")).into());
+        }
+        let applied = tree.apply(&op);
+        applied.map_err(|error| io::Error::other(format!("the journal is damaged: {error:?}")))?;
     }
     Ok((tree, len))
 }

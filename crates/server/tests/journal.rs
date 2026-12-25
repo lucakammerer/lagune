@@ -345,3 +345,81 @@ fn a_device_that_has_seen_more_than_there_is_gets_an_error(open: Open) {
     assert!(matches!(error, Err(Refusal::Ahead)));
     assert_eq!(server.handle(&request(1, 1, 0, &[])).unwrap(), []);
 }
+
+/// What a new device gets from a copy of the server in which one bit of the journal has changed: the
+/// lowest one that is set in the byte that `find` returns. There were 300 entries in three batches.
+fn after_damage(
+    test: &str,
+    file: &str,
+    find: impl Fn(&[u8]) -> usize,
+) -> Result<Vec<(i64, Op)>, Error> {
+    let [place, copy] = [test, &format!("{test}-copy")].map(empty_folder);
+    let server = Server::open(&place).unwrap();
+    let ops: Vec<_> = (1..=300)
+        .map(|id| folder(id, &format!("folder-{id}")))
+        .collect();
+    for (number, ops) in (0..).zip(ops.chunks(100)) {
+        let entries = server.handle(&request(1, number, number * 100, ops));
+        assert_eq!(entries.unwrap().len(), 100);
+    }
+    if file == "journal.sqlite" {
+        // Then everything is in this file. Otherwise it is as after a kill.
+        drop(server);
+    }
+    for file in fs::read_dir(&place).unwrap().map(Result::unwrap) {
+        if file.file_type().unwrap().is_file() {
+            fs::copy(file.path(), copy.join(file.file_name())).unwrap();
+        }
+    }
+
+    let mut bytes = fs::read(copy.join(file)).unwrap();
+    let byte = find(&bytes);
+    bytes[byte] &= bytes[byte] - 1;
+    fs::write(copy.join(file), bytes).unwrap();
+    Server::open(&copy)?.handle(&request(2, 1, 0, &[]))
+}
+
+/// Where the page with the name starts, and where the name is.
+fn find(bytes: &[u8], name: &str) -> (usize, usize) {
+    // Other pages can still have a row that has moved.
+    let is_table = |page: &&[u8]| page[0] == 13;
+    let pages = bytes.chunks(4096).enumerate();
+    let mut found = pages
+        .filter(|(_, page)| is_table(page))
+        .filter_map(|(number, page)| {
+            let mut places = page.windows(name.len());
+            let place = places.position(|place| place == name.as_bytes())?;
+            Some((number * 4096, number * 4096 + place))
+        });
+    found.next().unwrap()
+}
+
+/// Otherwise every device would get some entries twice and never learn of others.
+#[test]
+fn a_journal_in_which_entries_are_missing_is_not_used() {
+    // The number of rows in the page. SQLite does not notice that there were more.
+    let rows = |bytes: &[u8]| find(bytes, "folder-9").0 + 4;
+    let entries = after_damage("gap", "journal.sqlite", rows).map(|entries| entries.len());
+    assert!(matches!(entries, Err(Error::Storage(_))), "{entries:?}");
+}
+
+#[test]
+#[ignore = "an entry of the journal has no checksum"]
+fn a_damaged_entry_is_noticed() {
+    let name = |bytes: &[u8]| find(bytes, "folder-300").1;
+    let entries = after_damage("damaged-entry", "journal.sqlite", name);
+    let last = entries.map(|entries| entries[299].clone());
+    assert!(last.is_err(), "{last:?}");
+}
+
+#[test]
+#[ignore = "SQLite takes everything after the damage for something that was never written"]
+fn a_damaged_wal_is_noticed() {
+    let name = |bytes: &[u8]| {
+        let mut places = bytes.windows(10);
+        places.position(|place| place == b"folder-150").unwrap()
+    };
+    let entries = after_damage("damaged-wal", "journal.sqlite-wal", name);
+    let len = entries.map(|entries| entries.len());
+    assert!(len.is_err(), "{len:?}");
+}

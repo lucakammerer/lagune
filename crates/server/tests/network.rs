@@ -147,6 +147,8 @@ fn only_the_server_can_answer() {
         "200 OK\r\nContent-Length: 0\r\n\r\n",
         "200 OK\r\nContent-Length: 13\r\n\r\n<html></html>",
         "302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n",
+        // The right answer, but only the status 200 is one of the server.
+        "302 Found\r\nLocation: /other\r\nContent-Length: 1\r\n\r\n\0",
         // The right answer, but with something behind it.
         "200 OK\r\nContent-Length: 2\r\n\r\n\0\0",
         // The right answer, but not all of it.

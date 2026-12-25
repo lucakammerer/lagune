@@ -121,6 +121,10 @@ fn ask<T: DeserializeOwned>(
     let mut answer = request
         .header("Authorization", authorization)
         .send(encode(question))?;
+    if answer.status() != 200 {
+        let message = format!("not from the server: {}", answer.status());
+        return Err(io::Error::new(ErrorKind::InvalidData, message).into());
+    }
     let body = answer.body_mut().with_config().limit(u64::MAX);
     decode::<Result<T, _>>(&body.read_to_vec()?)?.map_err(Error::Refused)
 }

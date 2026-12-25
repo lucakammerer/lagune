@@ -301,8 +301,10 @@ function showLogin(): void {
 }
 
 async function uploadAll(all: File[]): Promise<void> {
-  const parent = here().id;
-  const taken = new Set(shown?.folder.entries.map((entry) => entry.name));
+  if (!shown) return;
+  // Not the one in the address: its answer may still be on the way.
+  const { id: parent, folder } = shown;
+  const taken = new Set(folder.entries.map((entry) => entry.name));
   const failures: string[] = [];
   let done = 0;
   sending = new AbortController();
@@ -331,8 +333,6 @@ async function uploadAll(all: File[]): Promise<void> {
     }
   }
   upload.disabled = false;
-  // So that the same file can be chosen again.
-  chosen.value = "";
   // The browser took the focus away. Give it back, unless it is somewhere else by now.
   if (document.activeElement === document.body) upload.focus();
   const success = done === 1 ? "1 file uploaded." : `${done} files uploaded.`;
@@ -380,7 +380,12 @@ element("logout", HTMLButtonElement).addEventListener("click", async () => {
 
 // The browser would write its own words on the input, in its own language.
 upload.addEventListener("click", () => chosen.click());
-chosen.addEventListener("change", () => void uploadAll([...(chosen.files ?? [])]));
+chosen.addEventListener("change", () => {
+  const all = [...(chosen.files ?? [])];
+  // So that the same file can be chosen again.
+  chosen.value = "";
+  void uploadAll(all);
+});
 
 addEventListener("hashchange", async () => {
   preview.close();

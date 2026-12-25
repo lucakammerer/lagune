@@ -406,6 +406,26 @@ test("an answer that comes after signing out shows nothing", async (t) => {
   await isSignedOut(page);
 });
 
+test("an upload goes into the folder that is shown, not into the next one", async (t) => {
+  const { page, server } = await openLoggedIn(t);
+  const url = `/web/folder/${"1".padStart(32, "0")}`;
+  const release = hold(server, url);
+  await page.getByRole("link", { name: "Documents" }).click();
+  while (!server.log.includes(`GET ${url} 200`)) await page.waitForTimeout(20);
+  const [chooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "Upload files" }).click(),
+  ]);
+  const buffer = Buffer.from("first\n");
+  await chooser.setFiles({ name: "hello.txt", mimeType: "text/plain", buffer });
+  const uploads = () => server.log.filter((line) => line.startsWith("POST /web/upload"));
+  while (uploads().length + server.unknown.length === 0) await page.waitForTimeout(20);
+  release();
+  // It was sent to the first folder, where the recorded answer is that the id is taken.
+  await page.getByRole("status").getByText("was not uploaded").waitFor();
+  assert.deepEqual(uploads(), ["POST /web/upload 409"]);
+});
+
 test("an upload ends with signing out, and closing the page asks first", async (t) => {
   const { page, server } = await openLoggedIn(t);
   await page.getByRole("link", { name: "Documents" }).click();

@@ -501,6 +501,27 @@
         "referrer-policy": "no-referrer",
         "x-content-type-options": "nosniff"
       },
+      "status": 409,
+      "text": ""
+    },
+    "ask": "POST /web/upload",
+    "body": "first\n",
+    "headers": {
+      "cloud-file": "{\"id\":\"01010101010101010101010101010101\",\"parent\":\"00000000000000000000000000000000\",\"name\":\"hello.txt\"}",
+      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "sec-fetch-site": "same-origin"
+    }
+  },
+  {
+    "answer": {
+      "headers": {
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+        "cross-origin-opener-policy": "same-origin",
+        "cross-origin-resource-policy": "same-origin",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff"
+      },
       "status": 200,
       "text": ""
     },

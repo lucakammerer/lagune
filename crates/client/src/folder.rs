@@ -99,7 +99,7 @@ pub struct Folder {
     /// did, so until the next scan `ids` has both this key and the old one.
     prepared: BTreeMap<FileId, Key>,
     changes: Changes,
-    /// Something was done here, but nobody knows whether it survives a power failure.
+    /// Something was found or done here, but nobody knows whether it survives a power failure.
     is_unsafe: bool,
     /// The key of the folder [`UNFINISHED`], see [`Folder::mark`].
     mark: Option<Key>,
@@ -134,7 +134,7 @@ impl Folder {
             ids: BTreeMap::new(),
             prepared: BTreeMap::new(),
             changes: Changes::new(),
-            is_unsafe: false,
+            is_unsafe: true,
             mark: None,
             events: inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok(),
             watches: BTreeMap::new(),
@@ -165,8 +165,6 @@ impl Folder {
             return Err(io::Error::new(ErrorKind::NotFound, message));
         }
         folder.mark = found;
-        // The last process may have been killed in the middle of something.
-        folder.is_unsafe = true;
         for ((id, key), is_prepared) in known {
             folder.ids.entry(key.clone()).or_default().insert(id);
             let keys = match is_prepared {
@@ -188,6 +186,16 @@ impl Folder {
         fsync(&self.root)?;
         self.mark = Some(mark);
         Ok(self.mark.clone())
+    }
+
+    /// Makes sure that whatever was found or done here survives a power failure. Needed before anybody
+    /// records it. Otherwise a new file that the disk does not have yet would look deleted after that.
+    pub(crate) fn secure(&mut self) -> io::Result<()> {
+        if self.is_unsafe {
+            syncfs(&self.root)?;
+            self.is_unsafe = false;
+        }
+        Ok(())
     }
 
     /// What has to be stored since the last call, before anything else is told about these ids.
@@ -288,12 +296,6 @@ impl Folder {
         remote: &Tree,
         new_id: &mut dyn FnMut(&str) -> FileId,
     ) -> io::Result<()> {
-        if mem::take(&mut self.is_unsafe)
-            && let Err(error) = syncfs(&self.root)
-        {
-            self.is_unsafe = true;
-            return Err(error.into());
-        }
         self.recover(synced, remote)?;
         self.receive(&BTreeSet::new())?;
         let (now, is_complete) = self.walk(synced, remote, new_id)?;
@@ -516,6 +518,7 @@ impl Folder {
             let Some((folder, mut entries, mut is_settled)) = read else {
                 continue;
             };
+            self.is_unsafe = true;
             // Names that only look similar must not take the place of real ones.
             entries.sort_by_key(|name| name.to_str().is_none());
             for name in entries {
@@ -741,6 +744,20 @@ impl Folder {
         }
     }
 
+    /// Whether another file here still has the content that `id` had at the last scan.
+    fn has_copy(&mut self, id: FileId) -> io::Result<bool> {
+        let kind = self.local().get(id).map(|node| node.kind);
+        let nodes = self.local().iter();
+        let copies = nodes.filter(|(other, node)| *other != id && Some(node.kind) == kind);
+        let copies: Vec<_> = copies.map(|(other, _)| other).collect();
+        for copy in copies {
+            if self.find(copy)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// Opens the file `id`. `None` if it is not where and as it was at the last scan. It can still
     /// change while it is read.
     pub fn read(&mut self, id: FileId) -> io::Result<Option<File>> {
@@ -757,15 +774,19 @@ impl Folder {
     /// # Errors
     /// The operation is not possible, for example because the disk is full. Others may still be.
     pub fn apply(&mut self, op: &Op, bytes: &mut dyn Read) -> io::Result<bool> {
-        self.apply_after(op, bytes, &mut |_| Ok(()))
+        self.apply_after(op, bytes, true, &mut |_| Ok(()))
     }
 
     /// The same, but calls `store` before anything is visible. After that, the next process knows
     /// everything that has to be known if this one is killed.
+    ///
+    /// Unless `is_sent`, a new version replaces a file only if another one here has the old content,
+    /// for example the copy after a conflict. Its user can delete that during the download.
     pub(crate) fn apply_after(
         &mut self,
         op: &Op,
         bytes: &mut dyn Read,
+        is_sent: bool,
         store: &mut dyn FnMut(Changes) -> io::Result<()>,
     ) -> io::Result<bool> {
         let is_done = match op {
@@ -775,7 +796,7 @@ impl Folder {
                 name,
                 kind,
             } => self.create(*id, *parent, name, *kind, bytes, store)?,
-            Op::Edit { id, content } => self.replace(*id, *content, bytes, store)?,
+            Op::Edit { id, content } => self.replace(*id, *content, bytes, is_sent, store)?,
             Op::Move { id, parent, name } => {
                 store(self.take_changes())?;
                 self.rename(*id, *parent, name)?
@@ -797,10 +818,15 @@ impl Folder {
         bytes: &mut dyn Read,
         store: &mut dyn FnMut(Changes) -> io::Result<()>,
     ) -> io::Result<bool> {
+        if self.free_place(parent, name)?.is_none() {
+            return Ok(false);
+        }
+        let unfinished = self.prepare(id, kind, bytes, None, store)?;
+        // That can take minutes, and the user may have moved the folder out of here.
         let Some(folder) = self.free_place(parent, name)? else {
+            clear(&unfinished)?;
             return Ok(false);
         };
-        let unfinished = self.prepare(id, kind, bytes, None, store)?;
         if let Err(error) = relocate(&unfinished, PARTIAL, &folder, name) {
             clear(&unfinished)?;
             return was_faster(error);
@@ -814,6 +840,7 @@ impl Folder {
         id: FileId,
         content: Content,
         bytes: &mut dyn Read,
+        is_sent: bool,
         store: &mut dyn FnMut(Changes) -> io::Result<()>,
     ) -> io::Result<bool> {
         let Some((folder, name)) = self.find(id)? else {
@@ -822,6 +849,13 @@ impl Folder {
         let old = self.look(&folder, name.as_ref())?;
         let mode = old.map(|(_, stat)| Mode::from_raw_mode(stat.st_mode));
         let unfinished = self.prepare(id, Kind::File(content), bytes, mode, store)?;
+        // As in `create`.
+        let parent = self.local().get(id).map(|node| node.parent);
+        let folder = parent.map_or(Ok(None), |parent| self.folder(self.local(), parent))?;
+        let Some(folder) = folder else {
+            clear(&unfinished)?;
+            return Ok(false);
+        };
         // What is about to be there may be the only version of its user, unlike what is `PARTIAL`.
         let complete = make_folder(&unfinished, COMPLETE)?;
         relocate(&unfinished, PARTIAL, &complete, &name)?;
@@ -831,10 +865,11 @@ impl Folder {
             return was_faster(error);
         }
         // From here on, the next scan has to find out what is there if something goes wrong.
-        match self.is_at(&complete, &name, id) {
+        let is_same = self.is_at(&complete, &name, id);
+        match is_same.and_then(|is_same| Ok(is_same && (is_sent || self.has_copy(id)?))) {
             Ok(true) => {}
             Ok(false) => {
-                // The user saved it during the download.
+                // The user saved it during the download, or changed the only copy.
                 let _ = exchange();
                 return Ok(false);
             }

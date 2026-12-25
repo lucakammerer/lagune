@@ -28,6 +28,8 @@ pub struct Device {
     seen: i64,
     /// The number of the last request.
     sent: i64,
+    /// What it asked the server to do if nobody knows whether that happened.
+    pending: Vec<Op>,
     /// The process before this one may have been killed before it stored what it had done.
     is_restarted: bool,
     /// Something in the folder counted as synced at the last scan, but does not any more.
@@ -73,6 +75,7 @@ impl Device {
             remote: loaded.remote,
             seen: loaded.seen,
             sent: loaded.sent,
+            pending: loaded.pending,
             is_restarted: true,
             is_outdated: false,
             asides: VecDeque::new(),
@@ -130,6 +133,7 @@ impl Device {
     }
 
     fn commit(&mut self) -> Result<(), Error> {
+        self.folder.secure().map_err(Error::Disk)?;
         self.state.set_keys(self.folder.take_changes());
         self.state.commit().map_err(Error::Disk)
     }
@@ -201,8 +205,25 @@ impl Device {
     fn send(&mut self, batch: &Batch) -> Result<(), Error> {
         self.sent += 1;
         self.state.set_sent(self.sent);
+        if !batch.is_empty() {
+            self.pending = batch.iter().map(|(op, _)| op.clone()).collect();
+            self.state.set_pending(&self.pending);
+        }
         self.commit()?;
-        for (device, op) in self.server.sync(self.sent, self.seen, batch)? {
+        let entries = self.server.sync(self.sent, self.seen, batch)?;
+        let own = entries.iter().filter(|(device, _)| *device == self.number);
+        let own: Vec<_> = own.map(|(_, op)| op).collect();
+        if !own.is_empty() && !own.into_iter().eq(&self.pending) {
+            // What it did is not in the folder either, or has other ids, and would look deleted.
+            let message = "the server knows more about this device than the device itself, maybe \
+                           because it was restored from a backup. It has to log in as a new one";
+            return Err(Error::Disk(io::Error::new(ErrorKind::InvalidData, message)));
+        }
+        if !self.pending.is_empty() {
+            self.pending.clear();
+            self.state.set_pending(&self.pending);
+        }
+        for (device, op) in entries {
             self.remote.apply(&op).map_err(|error| {
                 let message = format!("the server did what is not possible: {op:?}, {error:?}");
                 io::Error::new(ErrorKind::InvalidData, message)
@@ -302,12 +323,18 @@ impl Device {
         };
         let mut set_aside = || {
             if !is_copy {
-                return apply(&mut self.folder, &mut self.state, op, &mut io::empty());
+                return apply(
+                    &mut self.folder,
+                    &mut self.state,
+                    op,
+                    &mut io::empty(),
+                    true,
+                );
             }
             let Some(mut file) = self.folder.read(*id)? else {
                 return Ok(false);
             };
-            match apply(&mut self.folder, &mut self.state, op, &mut file) {
+            match apply(&mut self.folder, &mut self.state, op, &mut file, true) {
                 // Changed while it was copied.
                 Err(error) if error.kind() == ErrorKind::InvalidData => Ok(false),
                 result => result,
@@ -395,11 +422,6 @@ impl Device {
         {
             return Ok(false);
         }
-        if let Op::Edit { .. } = op
-            && !self.is_kept(id).map_err(Error::Disk)?
-        {
-            return self.scan_again(id);
-        }
         let has_rules = |this: &Self| this.folder.local().get(id).is_some_and(has_rules);
         let had_rules = has_rules(self);
         let mut chunks = Chunks::default();
@@ -417,7 +439,8 @@ impl Device {
             server: &self.server,
             chunks: &mut chunks,
         };
-        let result = apply(&mut self.folder, &mut self.state, &op, &mut read);
+        let is_sent = !matches!(op, Op::Edit { .. }) || self.is_sent(id);
+        let result = apply(&mut self.folder, &mut self.state, &op, &mut read, is_sent);
         match (chunks.error, result) {
             // The server lost it, or it is damaged there. Others may still be fine.
             (Some(error @ Error::Refused(Refusal::Missing(_))), _) => Ok(self.leave_out(id, error)),
@@ -435,38 +458,26 @@ impl Device {
         }
     }
 
-    /// Whether the content of `id` is on the server or in another file here. A conflict copy was there
-    /// when the plan was made, but the user may have changed it since.
-    fn is_kept(&mut self, id: FileId) -> io::Result<bool> {
-        let local = self.folder.local();
-        let Some(kind) = local.get(id).map(|node| node.kind) else {
-            return Ok(false);
-        };
-        let has_content = |node: &Node| node.kind == kind;
-        if self.synced.get(id).is_some_and(has_content)
+    /// Whether the server has the content of `id`.
+    fn is_sent(&self, id: FileId) -> bool {
+        let kind = self.folder.local().get(id).map(|node| node.kind);
+        let has_content = |node: &Node| Some(node.kind) == kind;
+        self.synced.get(id).is_some_and(has_content)
             || self.remote.iter().any(|(_, node)| has_content(node))
-        {
-            return Ok(true);
-        }
-        let others = local.iter().filter(|(_, node)| has_content(node));
-        let others: Vec<_> = others.map(|(other, _)| other).collect();
-        for other in others {
-            if other != id && self.folder.is_current(other)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 }
 
-/// Does `op` in the folder. Everything until now is stored before that.
+/// Does `op` in the folder. Everything until now is stored before that. For `is_sent` see
+/// [`Folder::apply_after`].
 fn apply(
     folder: &mut Folder,
     state: &mut State,
     op: &Op,
     bytes: &mut dyn Read,
+    is_sent: bool,
 ) -> io::Result<bool> {
-    folder.apply_after(op, bytes, &mut |changes| {
+    folder.secure()?;
+    folder.apply_after(op, bytes, is_sent, &mut |changes| {
         state.set_keys(changes);
         state.commit()
     })

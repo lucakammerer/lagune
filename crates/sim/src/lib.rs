@@ -821,7 +821,10 @@ mod tests {
             while world.sync_one(1).unwrap() {
                 steps_without += usize::from(world.disks[1].get("a").is_none());
             }
-            assert!(steps_without <= 1, "save {save}, seed {seed}: {steps_without}");
+            assert!(
+                steps_without <= 1,
+                "save {save}, seed {seed}: {steps_without}"
+            );
             assert_eq!(world.disks[1].get("a").unwrap().bytes, Some(b"new".into()));
         }
     }

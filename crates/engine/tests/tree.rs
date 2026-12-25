@@ -202,18 +202,25 @@ fn check_conflict(old: &Model, one: &Model, other: &Model, merged: &Model) {
             assert!(merged.values().any(is_kept), "{node:?} is lost");
         }
     }
-    // The id of a copy comes from the file's id and the content. These are so small here that it can
-    // be that of something deleted.
+    // The id of a copy shortly follows that of the file and its content. These are so small here that
+    // it can be that of something deleted.
     let is_copy = |id: &FileId| {
-        let mut both = one
-            .iter()
-            .filter_map(|(id, one)| Some([one, other.get(id)?]));
         merged.get(id).is_some_and(|copy| {
-            let is_version =
-                |[a, b]: [&Node; 2]| a.kind != b.kind && [a.kind, b.kind].contains(&copy.kind);
-            matches!(copy.kind, Kind::File(_))
-                && copy.name.contains("(conflict")
-                && both.any(is_version)
+            let Kind::File(Content(hash)) = copy.kind else {
+                return false;
+            };
+            let [half, _] = *hash.as_chunks::<16>().0 else {
+                return false;
+            };
+            let mut both = one
+                .iter()
+                .filter_map(|(file, one)| Some((file, one.kind, other.get(file)?.kind)));
+            let is_from = |(file, one, other): (&FileId, Kind, Kind)| {
+                let first = file.0.wrapping_add(u128::from_le_bytes(half));
+                let is_version = one != other && [one, other].contains(&copy.kind);
+                is_version && id.0.wrapping_sub(first) < 1 << 32
+            };
+            copy.name.contains("(conflict") && both.any(is_from)
         })
     };
     // Only what is still needed comes back.

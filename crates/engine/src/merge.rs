@@ -174,7 +174,8 @@ impl Synced {
     }
 
     /// Whether the server has rules for what `op` creates there that this device does not have yet, or
-    /// a folder above in another place, where other rules match. Then it must not be sent before,
+    /// a folder above in another place, where other rules match. The same goes for the folders in which
+    /// it is on this device, if its user has moved one of them. Then it must not be sent before,
     /// because they may forbid it, and nobody can take it back. After that, a new scan is needed.
     pub fn waits_for_rules(&self, op: &Op, remote: &Tree, local: &Tree) -> bool {
         let Op::Create {
@@ -199,7 +200,11 @@ impl Synced {
             has_moved || node.is_some_and(|node| is_detour(folder, &node.name))
         };
         let above = |&id: &FileId| Some(remote.get(id).or(local.get(id))?.parent);
-        let mut folders = iter::successors(Some(*parent), above);
+        let folders = iter::successors(Some(*parent), above);
+        // Its user can have moved a folder above to where others have just made rules. Whether that or
+        // `op` is sent first depends on the ids.
+        let above_here = |&id: &FileId| Some(local.get(id)?.parent);
+        let mut folders = folders.chain(iter::successors(Some(*parent), above_here));
         // What replaced something synced, and what a conflict keeps, is sent whatever they say.
         self.exception(*id, *parent, name) != Some(false)
             && folders.any(|folder| {

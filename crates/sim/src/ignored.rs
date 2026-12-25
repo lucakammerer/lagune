@@ -1442,3 +1442,22 @@ fn what_is_ignored_stays_so_when_its_folder_is_renamed_together_with_the_rule() 
         assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
     }
 }
+
+/// The second user moves a folder to where the first one has just forbidden something. The server still
+/// has it in the old place, where nobody forbids anything.
+#[test]
+fn what_is_forbidden_where_its_folder_goes_is_not_sent() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &["a/web/x=0", "b/x=0"]);
+        sync(&mut world);
+        add(&mut world, 0, &["b/.gitignore=.env"]);
+        world.catch_up(0).unwrap();
+        world.disks[1].relocate("a/web", "b/web");
+        add(&mut world, 1, &["b/web/.env=secret", "b/web/y=1"]);
+        world.catch_up(1).unwrap();
+        assert!(world.disks[1].has(b"secret"));
+        assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
+        assert!(world.kept.contains(&b"1"[..]), "seed {seed}");
+    }
+}

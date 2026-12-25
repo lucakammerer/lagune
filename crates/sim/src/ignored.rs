@@ -1373,3 +1373,23 @@ fn what_is_ignored_in_a_folder_that_makes_room_is_not_sent() {
         assert!(!world.kept.contains(&b"secret"[..]));
     }
 }
+
+/// The first user renames a folder and changes the rule to its new name. Both arrive one by one, and
+/// the rule can be the first. It matches the `.env` of the second user before and after that, so this
+/// must not be sent.
+#[test]
+fn what_is_ignored_stays_so_when_its_folder_is_renamed_together_with_the_rule() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=/web/.env", "web/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=secret"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].relocate("web", "www");
+        add(&mut world, 0, &[".gitignore=/www/.env"]);
+        world.catch_up(0).unwrap();
+        world.catch_up(1).unwrap();
+        assert!(world.disks[1].has(b"secret"));
+        assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
+    }
+}

@@ -89,7 +89,7 @@ fn a_git_folder_from_another_device_does_not_hold_up_the_sync() {
 /// commands in its `config`.
 #[test]
 fn a_git_file_from_another_device_does_not_replace_the_repository() {
-    let (process, stolen, folder) = start("git-file");
+    let (process, stolen, folder) = start("git-file-in-the-way");
     let git = create(&stolen, 1, FileId::ROOT, ".git", Some("gitdir: stolen"));
     let _ = stolen.sync(1, 0, &vec![git]);
 

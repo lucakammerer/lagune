@@ -18,6 +18,7 @@ use client::{Device, Error, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
 use engine::{Content, FileId, Kind, Op};
 use oorandom::Rand64;
+use rusqlite::Connection;
 
 /// A device that can be stopped and started again.
 struct Computer {
@@ -408,6 +409,52 @@ fn nothing_is_called_like_the_folder_for_what_is_unfinished() {
     let mut second = Computer::new(&process, &folder, "second");
     Observer::new(&process).create(1, 0, ".cloud-unfinished", None);
     second.sync();
+}
+
+/// An older program only left out what is called exactly `.git`. What it has synced with another case
+/// stays on the disks as it is there, but is not synced any more.
+#[test]
+fn what_was_synced_before_its_name_was_refused_stays_on_the_disks() {
+    let (process, folder) = start("synced-before");
+    let names = ["first", "second"];
+    let mut computers = names.map(|name| Computer::new(&process, &folder, name));
+    fs::create_dir(computers[0].path("xGit")).unwrap();
+    computers[0].write("xGit/config", "own");
+    computers[0].write("a", "a");
+    computers.iter_mut().for_each(Computer::sync);
+    drop(process);
+
+    // As if that had been its name from the start.
+    let server = folder.join("server");
+    let mut paths = fs::read_dir(&server).unwrap().map(|it| it.unwrap().path());
+    let account = paths.find(|path| path.is_dir()).unwrap();
+    let journal = Connection::open(account.join("journal.sqlite")).unwrap();
+    let rename = "UPDATE journal SET name = '.Git' WHERE name = 'xGit'";
+    assert_eq!(journal.execute(rename, ()).unwrap(), 1);
+    drop(journal);
+    let process = Process::start(&server);
+    for computer in &mut computers {
+        computer.device = None;
+        let state = Connection::open(computer.folder.join("state")).unwrap();
+        let rename = "UPDATE state SET value = unhex(replace(hex(value), hex('xGit'), hex('.Git')))
+                      WHERE instr(value, CAST('xGit' AS BLOB)) > 0";
+        assert!(state.execute(rename, ()).unwrap() >= 2);
+        drop(state);
+        fs::rename(computer.path("xGit"), computer.path(".Git")).unwrap();
+        computer.url = process.url();
+    }
+    computers[1].write(".Git/config", "changed");
+    for computer in &mut computers {
+        computer.start();
+        computer.sync();
+    }
+    computers.iter_mut().for_each(Computer::sync);
+
+    let configs = computers.each_ref().map(|it| it.files()[".Git/config"].clone());
+    assert_eq!(configs, ["own", "changed"].map(|it| Some(it.to_string())));
+    let mut third = Computer::new(&process, &folder, "third");
+    third.sync();
+    assert_eq!(third.files().into_keys().collect::<Vec<_>>(), ["a"]);
 }
 
 /// Users of three devices do anything at any time, also while their device does not run.

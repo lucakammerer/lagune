@@ -336,6 +336,20 @@ fn a_device_that_is_denied_can_ask_again() {
     }
 }
 
+/// The server does not wait for a large question, so it has to hang up. Without a word about it, the
+/// device could ask the next one just before, and would get no answer.
+#[test]
+fn a_device_that_is_denied_learns_that_the_connection_ends() {
+    let process = Process::start(&empty_folder("denied-large"));
+    let mut stream = TcpStream::connect(&process.address).unwrap();
+    let head = head("put", &[7; 32], 100_000);
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let answer = answer.to_lowercase();
+    assert!(answer.contains("\r\nconnection: close\r\n"), "{answer:?}");
+}
+
 /// Random numbers, and what they are made to: requests and answers that are almost right.
 struct Random(oorandom::Rand64);
 

@@ -6,14 +6,19 @@ use axum::{
     Router,
     body::{Bytes, HttpBody},
     extract::{self, DefaultBodyLimit, FromRequest, State},
-    http::{StatusCode, header::AUTHORIZATION},
+    http::{
+        StatusCode,
+        header::{AUTHORIZATION, CONNECTION},
+    },
     response::{IntoResponse, Response},
     routing::post,
 };
 use blake3::Hash;
 use protocol::{LIMIT, Refusal, Token, decode, encode};
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::{net::TcpListener, runtime::Runtime, sync::Semaphore, task::spawn_blocking, time::timeout};
+use tokio::{
+    net::TcpListener, runtime::Runtime, sync::Semaphore, task::spawn_blocking, time::timeout,
+};
 
 use crate::{Accounts, Error, Request, is_missing};
 
@@ -41,10 +46,7 @@ pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
         // A batch can be large, and only devices that are logged in get this far.
         .layer(DefaultBodyLimit::disable())
         // Anybody can send this, on many connections at once.
-        .route(
-            "/login",
-            post(login).layer(DefaultBodyLimit::max(SMALL)),
-        )
+        .route("/login", post(login).layer(DefaultBodyLimit::max(SMALL)))
         .with_state(Arc::new(accounts));
     Runtime::new()?.block_on(async {
         let listener = TcpListener::bind(address).await?;
@@ -192,10 +194,11 @@ impl FromRequest<Arc<Accounts>> for Question {
             Err(error) => {
                 // Otherwise the server would hang up while the end is on the way, and the next
                 // question on this connection would fail.
-                if small {
-                    let _ = Small::from_request(request, accounts).await;
+                if small && Small::from_request(request, accounts).await.is_ok() {
+                    return Err(error.into_response());
                 }
-                Err(error.into_response())
+                // So that the device asks the next one on another connection.
+                Err(([(CONNECTION, "close")], error).into_response())
             }
         }
     }

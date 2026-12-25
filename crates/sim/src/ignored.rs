@@ -1193,3 +1193,76 @@ fn rules_that_are_put_back_without_ignoring_themselves_are_sent_at_once() {
     world.catch_up(1).unwrap();
     assert_eq!(on_server(&world), paths(&[".gitignore=mine"]));
 }
+
+/// The first user swaps the names of `.env`, which is synced although a rule matches it, and `b`. The
+/// second device has given one of them a detour when its user creates a new `.env`. That is no new
+/// version of the old one, which is still on the disk, also if the first user has swapped them back.
+#[test]
+fn what_takes_a_place_during_a_detour_is_not_sent() {
+    let mut detours = BTreeSet::new();
+    for (is_swapped_back, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".env=0", "b=1"]);
+        sync(&mut world);
+        add(&mut world, 0, &[ENV_RULES]);
+        sync(&mut world);
+        world.disks[0].swap(".env", "b");
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.sync_one(1).unwrap();
+        if world.disks[1].get(".env").is_some() {
+            // The other one is on the detour.
+            continue;
+        }
+        detours.insert(is_swapped_back);
+        let mut expected = paths(&[ENV_RULES, ".env=1", "b=0"]);
+        if is_swapped_back {
+            world.disks[0].swap(".env", "b");
+            world.catch_up(0).unwrap();
+            world.pull(1, None).unwrap();
+            // It plans, but its user is faster.
+            world.devices[1].restart(&mut world.disks[1]).unwrap();
+            expected = paths(&[ENV_RULES, ".env=0", "b=1"]);
+        }
+        add(&mut world, 1, &[".env=secret"]);
+        sync(&mut world);
+        assert_eq!(on_server(&world), expected);
+        expected.insert(".env (conflict)=secret".into());
+        assert_eq!(on_disk(&world, 1), expected);
+    }
+    assert_eq!(detours.len(), 2);
+}
+
+/// The move of the second user is undone, because the first one moved the other folder into it. Then
+/// the first user moves both to where the second one has them. If the second one is not killed, that
+/// wins against a new change there, so it has to do so after a restart too.
+#[test]
+fn a_restart_does_not_forget_the_old_place_of_an_undone_move() {
+    type Change = fn(&mut Disk);
+    let changes: [Change; 2] = [|disk| remove(disk, "a/b"), |disk| disk.relocate("a/b", "c")];
+    let cases: [_; 4] = std::array::from_fn(|case| (changes[case % 2], case < 2));
+    for ((change, is_killed), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &["a/", "b/x=0"]);
+        sync(&mut world);
+        world.disks[0].relocate("a", "b/a");
+        world.disks[1].relocate("b", "a/b");
+        world.catch_up(0).unwrap();
+        world.pull(1, None).unwrap();
+        world.devices[1].restart(&mut world.disks[1]).unwrap();
+        world.disks[0].relocate("b/a", "a");
+        world.disks[0].relocate("b", "a/b");
+        world.catch_up(0).unwrap();
+        world.pull(1, None).unwrap();
+        change(&mut world.disks[1]);
+        if is_killed {
+            world.devices[1].restart(&mut world.disks[1]).unwrap();
+        }
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        let expected = paths(&["a/", "a/b/", "a/b/x=0"]);
+        assert_eq!(on_server(&world), expected);
+        assert_eq!(on_disk(&world, 1), expected);
+    }
+}

@@ -495,12 +495,10 @@ impl Device {
         Ok(())
     }
 
-    /// No other device sees a detour.
+    /// On a detour it has no place that both have. What takes the old one is something new.
     fn move_shared(&mut self, id: FileId, parent: FileId, name: &str) {
-        if let Some(place) = self.shared.get_mut(&id)
-            && !name.starts_with(DETOUR)
-        {
-            *place = Some((parent, name.into()));
+        if let Some(place) = self.shared.get_mut(&id) {
+            *place = (!name.starts_with(DETOUR)).then(|| (parent, name.into()));
         }
     }
 

@@ -20,9 +20,12 @@ pub struct Synced {
     /// `nodes` has forgotten the file, because the other side deleted it.
     names: BTreeMap<FileId, String>,
     /// The old place of everything whose local move was undone. Until it is where the remote side has
-    /// it, `nodes` has the local place instead. `None` if there is no old place that still counts: it
-    /// is new on both sides, but not in the same place, or see [`Synced::restarted`].
+    /// it, `nodes` has the local place instead. `None` if it is new on both sides, but not in the same
+    /// place, so there is no old one.
     undone: BTreeMap<FileId, Option<(FileId, String)>>,
+    /// What this device took out of its old place, or may have, see [`Synced::restarted`], and what is
+    /// not in its new one yet. Whatever has the old place now is no new version of it.
+    left: BTreeSet<FileId>,
     /// The new name of every deleted folder that has to stay but was in the way. That is no move by
     /// the user, which would bring it back.
     new_names: BTreeMap<FileId, String>,
@@ -119,7 +122,7 @@ impl Synced {
     /// on the disk because of what is ignored in it.
     fn place(&self, id: FileId, remote: &Tree) -> Option<(FileId, &str, bool)> {
         let node = self.get(id)?;
-        if is_folder(node) && remote.get(id).is_none() {
+        if self.left.contains(&id) || is_folder(node) && remote.get(id).is_none() {
             return None;
         }
         let (parent, name) = match self.undone.get(&id) {
@@ -172,13 +175,20 @@ impl Synced {
             };
             let is_moved = remote.get(id).is_some_and(|node| Some(place(node)) != old);
             if is_moved && local.get(id).map(place) != Some(place(node)) {
-                self.undone.insert(id, None);
+                self.left.insert(id);
             }
         }
     }
 
-    /// Records an operation that one side took over from the other. A detour is none, because no
-    /// other device sees it.
+    /// `id` is nowhere any more, or new on one side.
+    fn forget(&mut self, id: FileId) {
+        self.nodes.remove(&id);
+        self.undone.remove(&id);
+        self.left.remove(&id);
+    }
+
+    /// Records an operation that one side took over from the other. A detour changes no place, because
+    /// no other device sees it.
     pub fn apply(&mut self, op: &Op) {
         match op.clone() {
             Op::Create {
@@ -194,25 +204,26 @@ impl Synced {
                     node.kind = Kind::File(content);
                 }
             }
-            Op::Move { id, name, .. } if is_detour(id, &name) => {}
+            Op::Move { id, name, .. } if is_detour(id, &name) => {
+                if self.nodes.contains_key(&id) {
+                    self.left.insert(id);
+                }
+            }
             Op::Move { id, parent, name } => {
                 self.undone.remove(&id);
+                self.left.remove(&id);
                 if let Some(node) = self.nodes.get_mut(&id) {
                     (node.parent, node.name) = (parent, name);
                 }
             }
-            Op::Delete { id } => {
-                self.nodes.remove(&id);
-            }
+            Op::Delete { id } => self.forget(id),
         }
     }
 
     /// Records what both sides have alike, however it got there.
     fn agree(&mut self, id: FileId, remote: Option<&Node>, local: Option<&Node>) {
         match (remote, local) {
-            (None, None) => {
-                self.nodes.remove(&id);
-            }
+            (None, None) => self.forget(id),
             (Some(remote), Some(local)) => {
                 // Without an old version, the remote place counts as the new one. Of two contents
                 // none may pass for the old one, so there is none, as in a folder.
@@ -225,6 +236,9 @@ impl Synced {
                 });
                 if (remote.parent, &remote.name) == (local.parent, &local.name) {
                     self.undone.remove(&id);
+                    if !self.names.contains_key(&id) {
+                        self.left.remove(&id);
+                    }
                     (node.parent, node.name) = (remote.parent, remote.name.clone());
                 }
                 if remote.kind == local.kind {
@@ -410,8 +424,7 @@ pub fn merge(
     for id in overruled {
         // From now on it is new on the side that deleted it. Otherwise what is below a moved
         // folder would look deleted again as soon as that folder is back.
-        synced.nodes.remove(&id);
-        synced.undone.remove(&id);
+        synced.forget(id);
         if let Some(node) = local.get(id) {
             let exception = Exception::new(node.parent, &node.name, false);
             synced.exceptions.insert(id, exception);

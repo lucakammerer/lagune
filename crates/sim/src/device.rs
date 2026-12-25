@@ -296,6 +296,7 @@ impl Device {
     /// did not know that yet, so it can take something new for a new version of what was moved away.
     pub fn restart(&mut self, disk: &mut Disk) -> Result<(), String> {
         self.scan(disk)?;
+        self.synced.restarted(&self.remote, &self.local);
         self.plan(disk)?;
         self.scan(disk)
     }

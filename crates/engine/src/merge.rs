@@ -19,9 +19,9 @@ pub struct Synced {
     /// The name from before of everything that is on a detour on the disk. It is still needed when
     /// `nodes` has forgotten the file, because the other side deleted it.
     names: BTreeMap<FileId, String>,
-    /// The old place of everything whose local move was undone, or `None` if it is new on both sides,
-    /// but not in the same place. Until it is where the remote side has it, `nodes` has the local
-    /// place instead.
+    /// The old place of everything whose local move was undone. Until it is where the remote side has
+    /// it, `nodes` has the local place instead. `None` if there is no old place that still counts: it
+    /// is new on both sides, but not in the same place, or see [`Synced::restarted`].
     undone: BTreeMap<FileId, Option<(FileId, String)>>,
     /// The new name of every deleted folder that has to stay but was in the way. That is no move by
     /// the user, which would bring it back.
@@ -156,6 +156,23 @@ impl Synced {
                 && let Some(exception) = exceptions.remove(&old)
             {
                 exceptions.insert(new, exception);
+            }
+        }
+    }
+
+    /// The device was killed, and `local` is what the first scan after that found. If another device
+    /// moved something and it has left its old place here too, this device may have done that without
+    /// recording it. So what has the old place now is no new version of it, and a new scan is needed.
+    pub fn restarted(&mut self, remote: &Tree, local: &Tree) {
+        let place = |node: &Node| (node.parent, node.name.clone());
+        for (&id, node) in &self.nodes {
+            let old = match self.undone.get(&id) {
+                Some(old) => old.clone(),
+                None => Some(place(node)),
+            };
+            let is_moved = remote.get(id).is_some_and(|node| Some(place(node)) != old);
+            if is_moved && local.get(id).map(place) != Some(place(node)) {
+                self.undone.insert(id, None);
             }
         }
     }

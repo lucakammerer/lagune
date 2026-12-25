@@ -115,18 +115,21 @@ impl Rules {
     }
 
     fn is_tracked(&self, name: &str, is_folder: bool) -> bool {
-        let mut repositories = self
+        let repositories = self
             .folders()
             .filter_map(|folder| Some((folder, folder.repository.as_ref()?)));
-        repositories.next().is_some_and(|(folder, Tracked(paths))| {
-            let path = format!("{}{name}", &self.0.path[folder.path.len()..]);
-            let within = format!("{path}/").into_bytes();
-            let mut from_first = paths.range(within.clone()..);
-            let mut folders = path.match_indices('/').map(|(slash, _)| &path[..=slash]);
-            paths.contains(path.as_bytes())
-                || folders.any(|folder| paths.contains(folder.as_bytes()))
-                || is_folder && from_first.next().is_some_and(|it| it.starts_with(&within))
-        })
+        // An outer repository can still track what was there before the inner one.
+        repositories
+            .enumerate()
+            .any(|(outside, (folder, Tracked(paths)))| {
+                let path = format!("{}{name}", &self.0.path[folder.path.len()..]);
+                let within = format!("{path}/").into_bytes();
+                let mut from_first = paths.range(within.clone()..);
+                let mut folders = path.match_indices('/').map(|(slash, _)| &path[..=slash]);
+                paths.contains(path.as_bytes())
+                    || outside == 0 && folders.any(|folder| paths.contains(folder.as_bytes()))
+                    || is_folder && from_first.next().is_some_and(|it| it.starts_with(&within))
+            })
     }
 
     /// This folder and the ones above it.

@@ -299,6 +299,47 @@ fn files_in_a_folder_left_out_of_a_sparse_checkout_count_as_tracked() {
     assert_eq!(git(&folder, &SOURCES), expected);
 }
 
+/// Whoever starts a repository in a folder of another one can still have files there that the outer one
+/// tracks.
+#[test]
+fn what_the_outer_repository_tracks_counts_in_the_inner_one() {
+    let folder = empty_folder("tracked_outside");
+    let inner = folder.join("sub");
+    git(&folder, &["init", "-q"]);
+    for path in ["sub/a.log", "sub/out/b", "sub/c"] {
+        write(&folder, path, "");
+    }
+    git(&folder, &["add", "."]);
+    git(&inner, &["init", "-q"]);
+    write(&inner, ".gitignore", "*.log\nout/\n");
+    write(&inner, "new.log", "");
+    write(&inner, "out/new", "");
+    let expected = paths(&["sub/.gitignore", "sub/a.log", "sub/c", "sub/out/b"]);
+    assert_eq!(git(&folder, &SOURCES), expected);
+    assert_eq!(synced(&folder), expected);
+}
+
+/// There the outer one says of everything that it may be tracked, but the inner one knows better.
+#[test]
+fn a_repository_in_a_folder_left_out_of_a_sparse_checkout_has_its_own_rules() {
+    let folder = empty_folder("sparse_outside");
+    git(&folder, &["init", "-q"]);
+    for path in ["in/a", "out/a"] {
+        write(&folder, path, "");
+    }
+    git(&folder, &["add", "."]);
+    let identity = ["-c", "user.name=x", "-c", "user.email=x"];
+    git(&folder, &[&identity[..], &["commit", "-qm", "x"]].concat());
+    let sparse = ["sparse-checkout", "set", "--cone", "--sparse-index", "in"];
+    git(&folder, &sparse);
+    let inner = folder.join("out/inner");
+    write(&inner, ".gitignore", ".env\n");
+    write(&inner, ".env", "password");
+    git(&inner, &["init", "-q"]);
+    assert_eq!(git(&inner, &SOURCES), paths(&[".gitignore"]));
+    assert_eq!(synced(&folder), paths(&["in/a", "out/inner/.gitignore"]));
+}
+
 /// Matching must not take forever, however many ways there are to do it.
 #[test]
 fn many_stars_are_fast() {

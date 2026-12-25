@@ -1357,3 +1357,19 @@ fn what_stays_ignored_does_so_when_it_is_saved_as_a_new_file() {
         assert!(!world.kept.contains(&b"secret"[..]), "{path:?} was sent");
     }
 }
+
+/// Both users create the folder `web`, so that of the second one makes room. The rule does not match
+/// its new name, but it was not its user who moved it.
+#[test]
+fn what_is_ignored_in_a_folder_that_makes_room_is_not_sent() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=/web/.env"]);
+        sync(&mut world);
+        add(&mut world, 0, &["web/x=0"]);
+        add(&mut world, 1, &["web/x=1", "web/.env=secret"]);
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        assert!(!world.kept.contains(&b"secret"[..]));
+    }
+}

@@ -171,6 +171,53 @@ fn only_the_server_can_answer() {
     hotel.join().unwrap();
 }
 
+/// Every connection is an open file of the server, and it can only have so many. After that it
+/// accepts nobody and cannot open a chunk either. No password is needed for that.
+#[test]
+fn strangers_who_say_nothing_more_lock_nobody_out() {
+    let folder = empty_folder("silent");
+    create_account(&folder, "ada");
+    // Usually there are 1,024.
+    let mut command = Command::new("sh");
+    command.args(["-c", "ulimit -n 64 && exec \"$@\"", "sh"]);
+    command.args([env!("CARGO_BIN_EXE_server"), "serve"]);
+    command.arg(&folder).arg("127.0.0.1:0");
+    let mut child = spawn(command.stdout(Stdio::piped()));
+    let mut line = String::new();
+    let stdout = child.stdout.take().unwrap();
+    BufReader::new(stdout).read_line(&mut line).unwrap();
+    let address = line.trim_end().strip_prefix("listening on ").unwrap();
+    let process = Process {
+        child,
+        address: address.into(),
+    };
+    let (_, token) = client::login(&process.url(), "ada", PASSWORD, "laptop").unwrap();
+    let laptop = Remote::new(&process.url(), &token);
+    laptop.put(b"bytes").unwrap();
+
+    let strangers = (0..100).map(|_| {
+        let mut stream = TcpStream::connect(&process.address).unwrap();
+        let head = "POST /login HTTP/1.1\r\nHost: cloud\r\nContent-Length: 100\r\n\r\n";
+        stream.write_all(head.as_bytes()).unwrap();
+        stream
+    });
+    let strangers: Vec<_> = strangers.collect();
+    // Until the server has accepted as many as it can.
+    thread::sleep(Duration::from_secs(2));
+
+    // In a thread, because a device that is not accepted waits without end.
+    let (sender, answers) = mpsc::channel();
+    thread::spawn(move || {
+        while laptop.put(b"bytes").is_err() {
+            thread::sleep(Duration::from_secs(1));
+        }
+        let _ = sender.send(());
+    });
+    let answer = answers.recv_timeout(Duration::from_secs(90));
+    assert!(answer.is_ok(), "the server answers nobody");
+    drop(strangers);
+}
+
 /// Whether this is the process in which the test `name` should happen. If not, runs it in one of its
 /// own with that variable, because those of this one cannot change while other tests run.
 fn is_run_with(variable: &str, value: &OsStr, name: &str) -> bool {

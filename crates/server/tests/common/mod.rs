@@ -39,7 +39,7 @@ pub fn create_account(folder: &Path, name: &str) {
 }
 
 pub struct Process {
-    child: Child,
+    pub child: Child,
     /// For example `127.0.0.1:12345`.
     pub address: String,
 }

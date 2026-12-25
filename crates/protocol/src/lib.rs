@@ -1,0 +1,42 @@
+//! What the devices and the server say to each other.
+//!
+//! Every request is a POST. Its body is one encoded value, and so is that of the answer, which is
+//! always a `Result<_, Refusal>`.
+
+use std::io::{self, ErrorKind};
+
+use blake3::Hash;
+use engine::Op;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+/// What a device shows instead of the password: `Authorization: Bearer`, then this in hexadecimal.
+pub type Token = [u8; 32];
+
+/// What the server should do all at once, each with the chunks of its content in order.
+pub type Batch = Vec<(Op, Vec<Hash>)>;
+
+/// Why the server did not do what a device asked for.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum Refusal {
+    /// The device has to send these chunks first. They are not there, or damaged.
+    Missing(Vec<Hash>),
+    /// The chunks are not what the operation says.
+    WrongContent,
+    Op(engine::Error),
+    /// The device has seen more than the journal has.
+    Ahead,
+    /// The name, the password or the token is wrong, or the token was revoked.
+    Denied,
+}
+
+pub fn encode(value: &impl Serialize) -> Vec<u8> {
+    postcard::to_stdvec(value).expect("there is no limit to a vector")
+}
+
+/// Fails unless the bytes are one such value and nothing else.
+pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
+    match postcard::take_from_bytes(bytes) {
+        Ok((value, [])) => Ok(value),
+        _ => Err(io::Error::new(ErrorKind::InvalidData, "not understood")),
+    }
+}

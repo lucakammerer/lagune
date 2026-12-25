@@ -1,0 +1,118 @@
+//! The server as a device sees it.
+
+use std::io::{self, ErrorKind};
+
+use blake3::Hash;
+use engine::{Content, Op};
+use protocol::{Batch, Refusal, Token, decode, encode};
+use serde::{Serialize, de::DeserializeOwned};
+use ureq::Agent;
+
+#[derive(Debug)]
+pub enum Error {
+    Refused(Refusal),
+    /// There was no answer, or it was not from the server. Nobody knows whether the server did what
+    /// it was asked for, but the next answer shows it. A large request can end like this too if the
+    /// device is denied, because the server does not wait for the rest of it.
+    Failed(io::Error),
+}
+
+impl From<io::Error> for Error {
+    fn from(error: io::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
+impl From<ureq::Error> for Error {
+    fn from(error: ureq::Error) -> Self {
+        Self::Failed(error.into_io())
+    }
+}
+
+/// Adds the device `device` to the account `name`. The number is what the journal calls it.
+pub fn login(url: &str, name: &str, password: &str, device: &str) -> Result<(i64, Token), Error> {
+    ask(&agent(), url, "login", "", &(name, password, device))
+}
+
+/// The connection of a device that is logged in.
+pub struct Remote {
+    agent: Agent,
+    url: String,
+    authorization: String,
+}
+
+impl Remote {
+    /// `url` is without a slash at the end.
+    pub fn new(url: &str, token: &Token) -> Self {
+        Self {
+            agent: agent(),
+            url: url.into(),
+            authorization: format!("Bearer {}", Hash::from_bytes(*token)),
+        }
+    }
+
+    /// Everything that happened after entry `seen` of the journal, and the number of the device that
+    /// did it. `number` is higher than that of every earlier request.
+    pub fn sync(&self, number: i64, seen: i64, batch: &Batch) -> Result<Vec<(i64, Op)>, Error> {
+        self.ask("sync", &(number, seen, batch))
+    }
+
+    pub fn put(&self, bytes: &[u8]) -> Result<Hash, Error> {
+        verified(blake3::hash(bytes), self.ask("put", &bytes)?)
+    }
+
+    pub fn get(&self, hash: &Hash) -> Result<Vec<u8>, Error> {
+        let bytes: Vec<u8> = self.ask("get", hash)?;
+        verified(*hash, blake3::hash(&bytes))?;
+        Ok(bytes)
+    }
+
+    /// The chunks of a content, in order. `None` if no file ever had it.
+    pub fn chunks(&self, content: Content) -> Result<Option<Vec<Hash>>, Error> {
+        self.ask("chunks", &content)
+    }
+
+    /// The number and the name of every device of the account.
+    pub fn devices(&self) -> Result<Vec<(i64, String)>, Error> {
+        self.ask("devices", &())
+    }
+
+    /// When this returns, the token of that device is worth nothing.
+    pub fn revoke(&self, device: i64) -> Result<(), Error> {
+        self.ask("revoke", &device)
+    }
+
+    fn ask<T: DeserializeOwned>(&self, what: &str, value: &impl Serialize) -> Result<T, Error> {
+        ask(&self.agent, &self.url, what, &self.authorization, value)
+    }
+}
+
+/// Something on the way may have changed the bytes.
+fn verified(expected: Hash, hash: Hash) -> Result<Hash, Error> {
+    if hash == expected {
+        Ok(hash)
+    } else {
+        let message = format!("chunk {expected} was damaged on the way");
+        Err(io::Error::new(ErrorKind::InvalidData, message).into())
+    }
+}
+
+fn agent() -> Agent {
+    // Nobody else may get the password or the token.
+    Agent::config_builder().max_redirects(0).build().into()
+}
+
+fn ask<T: DeserializeOwned>(
+    agent: &Agent,
+    url: &str,
+    what: &str,
+    authorization: &str,
+    question: &impl Serialize,
+) -> Result<T, Error> {
+    let request = agent.post(format!("{url}/{what}"));
+    let mut answer = request
+        .header("Authorization", authorization)
+        .send(encode(question))?;
+    let body = answer.body_mut().with_config().limit(u64::MAX);
+    decode::<Result<T, _>>(&body.read_to_vec()?)?.map_err(Error::Refused)
+}

@@ -1,8 +1,10 @@
 use alloc::{collections::BTreeMap, string::String};
 
+use serde::{Deserialize, Serialize};
+
 /// Identifies a file or folder for its whole life, whatever its name or place. The caller
 /// chooses it, because the engine has no source of randomness.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct FileId(pub u128);
 
 impl FileId {
@@ -11,10 +13,10 @@ impl FileId {
 }
 
 /// BLAKE3 hash of a file's bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Content(pub [u8; 32]);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Folder,
     File(Content),
@@ -27,7 +29,7 @@ pub struct Node {
     pub kind: Kind,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Op {
     Create {
         id: FileId,
@@ -67,7 +69,7 @@ impl Op {
 }
 
 /// Why an operation was refused. The tree is then unchanged.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Error {
     /// No such file or folder, or it is the root, which cannot be changed.
     NotFound,

@@ -118,6 +118,15 @@ The simulated device and server do this already. The real ones have to do the sa
 - **`--seed N` runs one history, `--seconds N` continues with N+1, N+2 and so on.** Wrong arguments fail, so that a typo in a gate cannot turn into a run that checks nothing.
 - **`oorandom`** is a small generator with one fixed algorithm. `rand` documents that `StdRng` and `SmallRng` may change with any release, which would make old seeds worthless. **`blake3`** is the hash from SPEC.md; its `pure` feature avoids a C compiler.
 
+## Chunk store
+- **`crates/storage` is a crate of its own**, because the client cuts files into chunks and the server keeps them.
+- **Chunks have 256 KiB to 4 MiB, 1 MiB is the target.** Smaller ones find more that is the same, but need more requests and more files on the server. Most small files are one chunk. If the sizes or the places to cut change, all devices send all their files again, so `the_places_to_cut_never_change` pins them, also against updates of `fastcdc`.
+- **`fastcdc`** has the algorithm from the 2020 paper, no dependencies, and reads a file as a stream, so a large file needs little memory.
+- **Every read is verified, and a damaged chunk is an error**, never bytes. `put` reads what is there already too, instead of trusting its name: a device that sends the bytes again repairs the chunk. That costs one read for every chunk that is sent twice.
+- **A chunk gets its name when it is complete.** It is written to `unfinished/` and synced to the disk, then renamed, then its folder is synced. The last step is also done for a chunk that was there already, because whoever wrote it may have been killed before it. `strace` shows this order; no test can, because only a power failure would show a mistake.
+- **Only one process uses a store.** Opening it removes what a killed process left in `unfinished/`, which would take away what a second one is writing. The lock is from the system, so it ends with the process.
+- **The folder has to exist.** Creating it would hide a wrong path in the configuration behind an empty store.
+
 ## Changed tests
 - **`merge_keeps_every_change_of_both_sides`** used to stop at a conflict and now checks its outcome too. The check that planning anew halfway leads to the same outcome now leaves out ids that change their kind. It was wrong for them: between deleting the file and creating the folder, the id is on one side only, so a rename by the other side is forgotten. The version before this task fails it too, with 60,000 instead of 2,000 cases. The final outcome is still checked for them.
 - **`a_download_does_not_touch_what_is_new_on_the_disk`** expected the sync to stop when two users take the same name. Now the second file gets another name, so the test looks for it under any name, with the same id and bytes.

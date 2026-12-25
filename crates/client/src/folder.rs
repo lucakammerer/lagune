@@ -79,6 +79,14 @@ struct Stamp {
     changed: Time,
 }
 
+impl Reason {
+    /// Whether something synced may still be there behind this. A link or a pipe has taken its place, and
+    /// what is only called like it has another one.
+    fn is_hiding(&self) -> bool {
+        !matches!(self, Self::Name(_) | Self::Link | Self::Special)
+    }
+}
+
 impl Stamp {
     fn of(stat: &Stat) -> Self {
         Self {
@@ -99,7 +107,7 @@ pub struct Folder {
     /// The key of everything that was ever found or created here and is not known to be deleted. It
     /// may be in an ignored folder, where nobody looks.
     keys: BTreeMap<FileId, Key>,
-    /// More than one only for the names of a hard link.
+    /// More than one only for the names of a hard link, and for what is mounted twice.
     ids: BTreeMap<Key, BTreeSet<FileId>>,
     /// What is complete and about to get its place. If the process is killed, nobody knows whether it
     /// did, so until the next scan `ids` has both this key and the old one.
@@ -132,7 +140,15 @@ impl Folder {
     /// file is which, and swap two of them. Fails with [`ErrorKind::WouldBlock`] if it is open already.
     pub fn open(path: &Path) -> io::Result<Self> {
         let folder = Self::lock(path)?;
-        try_swap(&folder.root)?;
+        try_swap(&folder.root).map_err(|error| {
+            let message = match error.raw_os_error().map(Errno::from_raw_os_error) {
+                Some(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+                    "its disk cannot swap two files, so no new version of a file could arrive"
+                }
+                _ => "cannot write to it",
+            };
+            io::Error::new(error.kind(), format!("{path:?}: {message}: {error}"))
+        })?;
         Ok(folder)
     }
 
@@ -142,10 +158,17 @@ impl Folder {
         // Two devices would take what the other one downloads for new files of the user. The lock is
         // from the system, so it leaves nothing behind and ends with the process.
         flock(&root, FlockOperation::NonBlockingLockExclusive).map_err(|error| {
-            let message = format!("cannot lock {path:?}, maybe another program syncs it: {error}");
+            let message = match error {
+                Errno::WOULDBLOCK => format!("another program syncs {path:?} already"),
+                _ => format!("the disk of {path:?} cannot lock a folder: {error}"),
+            };
             io::Error::new(error.kind(), message)
         })?;
-        let (_, mount) = name_to_handle_at(&root, Path::new(""), AT_EMPTY_PATH)?;
+        let handle = name_to_handle_at(&root, Path::new(""), AT_EMPTY_PATH);
+        let (_, mount) = handle.map_err(|error| {
+            let message = format!("the disk of {path:?} cannot say which file is which: {error}");
+            io::Error::new(error.kind(), message)
+        })?;
         Ok(Self {
             disk: fstat(&root)?.st_dev,
             mount,
@@ -271,22 +294,22 @@ impl Folder {
         (local, ignored)
     }
 
-    /// Why nothing gets the place that `op` needs, if something closed is there.
-    pub(crate) fn in_the_way(&self, op: &Op) -> Option<Reason> {
+    /// The name of something closed that has the place which `op` needs, and why it stays there.
+    pub(crate) fn in_the_way<'a>(&self, op: &'a Op) -> Option<(&'a str, Reason)> {
         let (Op::Create { parent, name, .. } | Op::Move { parent, name, .. }) = op else {
             return None;
         };
         let id = self.local().at(*parent, name)?;
         let reason = self.ignored().contains(&id).then(|| self.closed(id))??;
         // The name that it has in the tree is not really taken.
-        (!matches!(reason, Reason::Name(_))).then_some(reason)
+        (!matches!(reason, Reason::Name(_))).then_some((name.as_str(), reason))
     }
 
     /// Why `id`, which is ignored, can neither become one with a folder of the server nor make room:
     /// nobody can say what is in that folder, or it is mounted.
     fn closed(&self, id: FileId) -> Option<Reason> {
         let is_folder = self.local().get(id)?.kind == Kind::Folder;
-        if self.keys.get(&id)?.starts_with(MOUNTED) {
+        if self.is_mounted(id) {
             return Some(Reason::OtherDisk);
         }
         if let Some(reason) = self.left_out().get(&id) {
@@ -301,6 +324,11 @@ impl Folder {
             Ok(())
         };
         is_folder.then(read)?.err()
+    }
+
+    fn is_mounted(&self, id: FileId) -> bool {
+        let key = self.keys.get(&id);
+        key.is_some_and(|key| key.starts_with(MOUNTED))
     }
 
     /// Records that something has the id `new` now, see [`engine::merge`]. A new scan is needed if
@@ -383,7 +411,8 @@ impl Folder {
                 self.found.distrust(FileId::ROOT);
             }
             let is_complete = is_complete && !is_new;
-            self.look_again(synced, remote, new_id, &expected, is_complete)
+            self.look_again(synced, remote, new_id, &expected, is_complete)?;
+            self.check_missing(synced, remote, &before.local)
         });
         if let Err(error) = result {
             // What happened since is not known any more.
@@ -428,6 +457,36 @@ impl Folder {
             (self.found, is_complete) = self.walk(synced, remote, new_id)?;
             is_sure = true;
         }
+    }
+
+    /// Fails if something synced only looks deleted: where it was, in `synced`, in `remote` or at the
+    /// last scan, something is mounted now, or there is a new version that nobody can read.
+    fn check_missing(&self, synced: &Synced, remote: &Tree, before: &Tree) -> io::Result<()> {
+        for (id, there) in remote.iter() {
+            // What only the server has does not look deleted.
+            let Some(old) = synced.get(id) else {
+                continue;
+            };
+            if self.local().get(id).is_some() {
+                continue;
+            }
+            // It may have moved to a new folder that is not synced yet, and that one is hidden now.
+            let last = iter::successors(before.get(id), |node| before.get(node.parent));
+            for node in [old, there].into_iter().chain(last) {
+                let Some(other) = self.local().at(node.parent, &node.name) else {
+                    continue;
+                };
+                // What a rule ignores is not in `left_out`, but can be mounted too.
+                let reason = match self.is_mounted(other) {
+                    true => Some(Reason::OtherDisk),
+                    false => self.left_out().get(&other).cloned(),
+                };
+                if let Some(reason) = reason.filter(Reason::is_hiding) {
+                    return Err(self.found.not_readable(other, &reason));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Every folder that is synced.
@@ -614,7 +673,9 @@ impl Folder {
                 let is_mounted = key.starts_with(MOUNTED);
                 let may_be_twice = !is_folder && stat.st_nlink > 1;
                 let place = (parent, &*shown);
-                let Some(id) = self.identify(&now.local, key, place, may_be_twice, new_id) else {
+                // The same folder can be mounted in several places.
+                let is_shared = is_mounted || may_be_twice;
+                let Some(id) = self.identify(&now.local, key, place, is_shared, new_id) else {
                     is_settled = false;
                     continue;
                 };
@@ -714,8 +775,7 @@ impl Folder {
         }
     }
 
-    /// The id of what is at `place`. `None` if it is in `now` already: it was moved during the scan,
-    /// or it is a folder that is mounted twice.
+    /// The id of what is at `place`. `None` if it is in `now` already: it was moved during the scan.
     fn identify(
         &mut self,
         now: &Tree,
@@ -729,7 +789,7 @@ impl Folder {
         if !used.is_empty() && !may_be_twice {
             return None;
         }
-        // Each name of a hard link keeps the id that it had.
+        // Each name of a hard link keeps the id that it had. So does each place of a mounted folder.
         let id = free.into_iter().max_by_key(|&id| {
             let old = self.found.local.get(id);
             let is_here = |old: &Node| (old.parent, &*old.name) == place;
@@ -1162,21 +1222,23 @@ impl Found {
         id: FileId,
         reason: Reason,
     ) -> io::Result<()> {
-        let is_hidden = !matches!(reason, Reason::Name(_) | Reason::Link | Reason::Special);
         let node = self.local.get(id);
-        let other = node.and_then(|node| remote.at(node.parent, &node.name));
-        // What only the server has does not look deleted. If it is `id`, this device has it from there.
-        let is_synced = |other: FileId| other == id || synced.get(other).is_some();
-        if id == FileId::ROOT
-            || is_hidden && (synced.get(id).is_some() || other.is_some_and(is_synced))
-        {
-            let path = names(&self.local, id).join("/");
-            let message = format!("{path:?} is synced, but not readable any more: {reason:?}");
-            return Err(io::Error::other(message));
+        let there = node.and_then(|node| remote.at(node.parent, &node.name));
+        // If the server has it as `id`, this device has it from there. For what else was here, see
+        // [`Folder::check_missing`].
+        let is_synced = synced.get(id).is_some() || there == Some(id);
+        if id == FileId::ROOT || reason.is_hiding() && is_synced {
+            return Err(self.not_readable(id, &reason));
         }
         self.left_out.insert(id, reason);
         self.ignored.insert(id);
         Ok(())
+    }
+
+    fn not_readable(&self, id: FileId, reason: &Reason) -> io::Error {
+        let path = names(&self.local, id).join("/");
+        let message = format!("{path:?} is synced, but not readable any more: {reason:?}");
+        io::Error::other(message)
     }
 }
 
@@ -1268,10 +1330,7 @@ fn try_swap(root: &OwnedFd) -> io::Result<()> {
         // If this fails or the process is killed, they are still where nothing is ever synced.
         let _ = unlinkat(&unfinished, name, AtFlags::empty());
     }
-    result.map_err(|error| {
-        let message = format!("two files cannot swap places here, so no new version could: {error}");
-        io::Error::new(error.kind(), message)
-    })
+    Ok(result?)
 }
 
 /// `None` if there is no file, but maybe something else.

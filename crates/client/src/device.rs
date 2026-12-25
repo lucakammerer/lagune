@@ -236,8 +236,10 @@ impl Device {
                 // from here on only what the user does later counts as a change.
                 self.synced.apply(&op);
                 self.state.set_synced(op.id(), &self.synced);
-                self.is_outdated |=
-                    matches!(op, Op::Delete { id } if self.folder.local().get(id).is_some());
+                // The scan has to know that too. Otherwise what is mounted over it, for example, would
+                // count as something new, and this as deleted.
+                let is_here = self.folder.local().get(op.id()).is_some();
+                self.is_outdated |= is_here == matches!(op, Op::Delete { .. });
                 if self.uploads.front() == Some(&op) {
                     self.uploads.pop_front();
                     continue;
@@ -423,8 +425,8 @@ impl Device {
         {
             return Ok(false);
         }
-        if let Some(reason) = self.folder.in_the_way(&op) {
-            let message = format!("what is not synced here has its place: {reason:?}");
+        if let Some((name, reason)) = self.folder.in_the_way(&op) {
+            let message = format!("{name:?} is not synced here and has its place: {reason:?}");
             let error = io::Error::new(ErrorKind::AlreadyExists, message);
             return Ok(self.leave_out(id, Error::Disk(error)));
         }

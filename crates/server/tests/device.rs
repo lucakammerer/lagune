@@ -8,7 +8,8 @@ use std::{
     env,
     ffi::OsStr,
     fs::{self, File},
-    io::{self, ErrorKind, Write},
+    io::{self, ErrorKind, Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
@@ -132,8 +133,41 @@ fn set_mode(path: &Path, mode: u32) {
 /// The device does what it can, and says that something about `name` is not possible.
 fn sync_all_but(name: &str, computer: &mut Computer) {
     let error = computer.device.as_mut().unwrap().sync().unwrap_err();
-    let is_named = matches!(&error, Error::Disk(error) if error.to_string().contains(name));
-    assert!(is_named, "{error:?}");
+    let Error::Disk(error) = error else {
+        panic!("{error:?}");
+    };
+    let message = error.to_string();
+    assert!(message.contains(name), "{message}");
+    // That would only be what happens if it tries nevertheless.
+    assert!(!message.contains("changes all the time"), "{message}");
+}
+
+/// Passes everything on to the server at `address`, but hangs up instead of the answer with this
+/// number. Returns its own URL.
+fn lose_answer(address: &str, number: usize) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let address = address.to_string();
+    thread::spawn(move || {
+        let mut answers = 0;
+        for client in listener.incoming() {
+            let mut client = client.unwrap();
+            let mut server = TcpStream::connect(&address).unwrap();
+            let [mut from, mut to] = [&client, &server].map(|it| it.try_clone().unwrap());
+            thread::spawn(move || io::copy(&mut from, &mut to));
+            let mut buffer = [0; 4096];
+            while let Ok(len @ 1..) = server.read(&mut buffer) {
+                answers += usize::from(buffer.starts_with(b"HTTP/1.1"));
+                if answers == number {
+                    let _ = client.shutdown(Shutdown::Both);
+                    let _ = server.shutdown(Shutdown::Both);
+                    return;
+                }
+                client.write_all(&buffer[..len]).unwrap();
+            }
+        }
+    });
+    url
 }
 
 fn run(program: &str, args: &[&str]) {
@@ -167,7 +201,10 @@ fn if_the_folder_is_another_one_nothing_is_deleted() {
     fs::create_dir_all(synced.join(".cloud-unfinished/complete")).unwrap();
     assert_refused(&first);
     fs::remove_dir_all(&synced).unwrap();
-    run("cp", &["-a", away.to_str().unwrap(), synced.to_str().unwrap()]);
+    run(
+        "cp",
+        &["-a", away.to_str().unwrap(), synced.to_str().unwrap()],
+    );
     fs::remove_file(first.path("a")).unwrap();
     assert_refused(&first);
 
@@ -269,6 +306,73 @@ fn what_is_below_a_mounted_folder_is_not_deleted() {
     assert_eq!(observer.journal(), journal);
 }
 
+/// The same folder is mounted in two places, for example for two containers, and only one of these was
+/// synced before. The scan sees the other one first.
+#[test]
+fn a_folder_that_is_mounted_twice_hides_nothing_silently() {
+    if !may_mount("a_folder_that_is_mounted_twice_hides_nothing_silently") {
+        return;
+    }
+    let (process, folder) = start("mounted-twice");
+    let mut first = Computer::new(&process, &folder, "first");
+    let [new, photos] = ["new", "d/photos"].map(|path| first.path(path));
+    let elsewhere = folder.join("elsewhere");
+    for path in [&photos, &elsewhere] {
+        fs::create_dir_all(path).unwrap();
+    }
+    first.write("d/photos/x", "x");
+    first.sync();
+    let observer = Observer::new(&process);
+    let journal = observer.journal();
+
+    fs::create_dir(&new).unwrap();
+    let [new, photos, elsewhere] = [&new, &photos, &elsewhere].map(|it| it.to_str().unwrap());
+    for place in [new, photos] {
+        run("mount", &["--bind", elsewhere, place]);
+    }
+    for _ in 0..2 {
+        sync_all_but("photos", &mut first);
+        first.start();
+    }
+    assert_eq!(observer.journal(), journal);
+    run("umount", &[photos]);
+    first.sync();
+    assert_eq!(observer.journal(), journal);
+}
+
+/// The server has it, but the answer got lost, and before the next sync something was mounted over it.
+/// That looks like the closed folder here. Its device learns only after the scan that it was synced.
+#[test]
+fn what_was_sent_without_an_answer_does_not_look_deleted() {
+    let (process, folder) = start("no-answer");
+    let mut first = Computer::new(&process, &folder, "first");
+    let data = first.path("data");
+    fs::create_dir(&data).unwrap();
+    // The first one only says what others did.
+    first.url = lose_answer(&process.address, 2);
+    first.start();
+    let result = first.device.as_mut().unwrap().sync();
+    assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
+    let observer = Observer::new(&process);
+    let journal = observer.journal();
+    assert_eq!(journal.len(), 1, "{journal:?}");
+
+    fs::rename(&data, folder.join("elsewhere")).unwrap();
+    fs::create_dir(&data).unwrap();
+    set_mode(&data, 0);
+    first.url = process.url();
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        for _ in 0..2 {
+            first.start();
+            sync_all_but("data", &mut first);
+        }
+    }));
+    // Otherwise nobody can delete it before the next run.
+    set_mode(&data, 0o700);
+    result.unwrap();
+    assert_eq!(observer.journal(), journal);
+}
+
 /// For example because their user has logged in twice. Each one would take what the other one
 /// downloads for new files of its user, and both write to the same place in `.cloud-unfinished`.
 #[test]
@@ -283,6 +387,9 @@ fn two_devices_never_use_the_same_folder_at_once() {
     let state = first.folder.join("other state");
     let server = Remote::new(&process.url(), &token);
     let mut second = Device::open(&state, &first.path(""), server, number);
+    if let Err(error) = &second {
+        assert!(error.to_string().contains("another program"), "{error}");
+    }
     for _ in 0..3 {
         // It may also refuse to start.
         if let Ok(second) = &mut second {
@@ -573,6 +680,35 @@ fn what_nobody_can_look_into_holds_up_only_its_own_place() {
     }
 }
 
+/// Others move something synced to where this device has a closed folder. It is still here, so nothing
+/// looks deleted, and only this move has to wait.
+#[test]
+fn a_move_to_a_closed_place_holds_up_only_itself() {
+    let (process, folder) = start("moved-to-a-closed-place");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    first.write("a", "1");
+    first.sync();
+    second.sync();
+    let data = first.path("data");
+    fs::create_dir(&data).unwrap();
+    set_mode(&data, 0);
+    fs::rename(second.path("a"), second.path("data")).unwrap();
+    second.sync();
+    let result = panic::catch_unwind(AssertUnwindSafe(|| {
+        sync_all_but("data", &mut first);
+        second.write("other", "2");
+        second.sync();
+        sync_all_but("data", &mut first);
+    }));
+    // Otherwise nobody can delete it before the next run.
+    set_mode(&data, 0o700);
+    result.unwrap();
+    assert!(first.path("other").exists());
+    assert_eq!(fs::read_to_string(first.path("a")).unwrap(), "1");
+    assert_eq!(second.files()["data"].as_deref(), Some("1"));
+}
+
 /// It makes room like an ignored one, because nothing has to be read for that.
 #[test]
 fn a_file_that_nobody_can_read_makes_room_for_a_synced_one() {
@@ -586,12 +722,17 @@ fn a_file_that_nobody_can_read_makes_room_for_a_synced_one() {
     first.sync();
     assert_eq!(fs::read_to_string(first.path("a")).unwrap(), "2");
     let entries = fs::read_dir(first.path("")).unwrap();
-    let files = entries.map(|entry| entry.unwrap().path()).filter(|path| path.is_file());
+    let files = entries
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.is_file());
     let contents = files.map(|path| {
         set_mode(&path, 0o600);
         fs::read_to_string(path).unwrap()
     });
-    assert_eq!(contents.collect::<BTreeSet<_>>(), BTreeSet::from(["1".into(), "2".into()]));
+    assert_eq!(
+        contents.collect::<BTreeSet<_>>(),
+        BTreeSet::from(["1".into(), "2".into()])
+    );
 }
 
 /// Its name in the tree looks like that of the other folder, but on the disk both have a place.

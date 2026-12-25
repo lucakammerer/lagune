@@ -621,6 +621,52 @@ fn a_new_version_that_cannot_be_read_is_not_a_deletion() {
     assert!(error.to_string().contains("\"a\""), "{error}");
 }
 
+/// The same if that is not where the server has the old one now, or where it was synced last. For its
+/// device, a folder that is mounted over another one looks just like the closed one here.
+#[test]
+fn what_is_hidden_does_not_look_deleted_wherever_it_was() {
+    type Change = fn(&mut Device);
+    let moved_there: Change = |device| {
+        let (id, parent, name) = (device.id("a"), FileId::ROOT, "b".into());
+        device.remote.apply(&Op::Move { id, parent, name }).unwrap();
+        device.write("new", "new");
+        device.set_mode("new", 0);
+        fs::rename(device.path.join("new"), device.path.join("a")).unwrap();
+    };
+    let moved_here: Change = |device| {
+        fs::rename(device.path.join("a"), device.path.join("c")).unwrap();
+        device.scan();
+        device.write("new", "new");
+        device.set_mode("new", 0);
+        fs::rename(device.path.join("new"), device.path.join("c")).unwrap();
+    };
+    let moved_into_a_new_folder: Change = |device| {
+        fs::create_dir(device.path.join("d")).unwrap();
+        fs::rename(device.path.join("a"), device.path.join("d/a")).unwrap();
+        device.scan();
+        fs::rename(device.path.join("d"), device.path.join("../outside/d")).unwrap();
+        fs::create_dir(device.path.join("d")).unwrap();
+        device.set_mode("d", 0);
+    };
+    for (change, name) in [
+        (moved_there, "a"),
+        (moved_here, "c"),
+        (moved_into_a_new_folder, "d"),
+    ] {
+        let mut device = Device::new("hidden");
+        device.write("a", "old");
+        device.sync();
+        change(&mut device);
+        // Not only the first time.
+        let results = [(); 2].map(|()| device.try_scan());
+        device.set_mode(name, 0o700);
+        for result in results {
+            let error = result.expect_err(name);
+            assert!(error.to_string().contains(&format!("{name:?}")), "{error}");
+        }
+    }
+}
+
 /// A scan does not read again what looks unchanged. A file that nobody can read would then count as
 /// synced from the second scan on, with a content that it never had.
 #[test]
@@ -1019,8 +1065,12 @@ fn a_disk_that_cannot_swap_files_is_refused() {
     const INNER: &str = "CLOUD_TEST_NO_SWAP";
     if let Some(path) = env::var_os(INNER) {
         let path = PathBuf::from(path);
-        let Ok(folder) = Folder::open(&path) else {
-            return;
+        let folder = match Folder::open(&path) {
+            Ok(folder) => folder,
+            Err(error) => {
+                assert!(error.to_string().contains("cannot swap two files"), "{error}");
+                return;
+            }
         };
         let mut device = Device {
             path,

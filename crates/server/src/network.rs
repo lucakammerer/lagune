@@ -6,7 +6,11 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, FromRequestParts, State},
-    http::{StatusCode, header::AUTHORIZATION, request::Parts},
+    http::{
+        StatusCode,
+        header::{AUTHORIZATION, CONNECTION},
+        request::Parts,
+    },
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -134,6 +138,11 @@ async fn aside<T: Send + 'static>(
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         match self {
+            // If not all of the request was read, the server hangs up after this. Without the header
+            // the device would send its next request into the closed connection.
+            Self::Refused(refusal @ Refusal::Denied) => {
+                ([(CONNECTION, "close")], encode(&Err::<(), _>(refusal))).into_response()
+            }
             Self::Refused(refusal) => encode(&Err::<(), _>(refusal)).into_response(),
             error => {
                 eprintln!("{error:?}");

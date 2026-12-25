@@ -130,6 +130,9 @@ fn a_stranger_is_denied_before_the_server_reads_what_they_send() {
         stream.read_to_end(&mut answer).unwrap();
         let denied = protocol::encode(&Err::<(), _>(Refusal::Denied));
         assert!(answer.ends_with(&denied), "{answer:?}");
+        // It has hung up, so it has to say that too.
+        let head = String::from_utf8_lossy(&answer).to_lowercase();
+        assert!(head.contains("\r\nconnection: close\r\n"), "{head}");
     }
 }
 

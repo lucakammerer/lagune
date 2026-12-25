@@ -137,7 +137,9 @@ fn what_could_not_be_finished_leaves_nothing_behind() {
     // Something that cannot be replaced by a file.
     fs::create_dir(file).unwrap();
     store.put(b"some bytes").unwrap_err();
-    store.get(&hash).unwrap_err();
+    // This does not say that the chunk is damaged, so no device may have to send it again.
+    let error = store.get(&hash).unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::IsADirectory);
     assert_eq!(files(&folder), [] as [PathBuf; 0]);
     drop(store);
 

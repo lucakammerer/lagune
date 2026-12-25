@@ -261,7 +261,7 @@ fn check_order(trace: &str) {
         let open_file = line.split(['<', '>']).nth(1).unwrap_or_default();
         let mut names = line.split('"').skip(1).step_by(2);
         match line.split_once('(').unwrap().0 {
-            "fsync" => {
+            "fsync" | "fdatasync" => {
                 synced.insert(open_file);
                 unsafe_folders.remove(open_file);
             }
@@ -272,11 +272,11 @@ fn check_order(trace: &str) {
                 assert!(synced.contains(names.next().unwrap()), "{line}");
                 unsafe_folders.insert(folder_of(names.next().unwrap()));
             }
-            _ if open_file.ends_with(".sqlite-wal") => {
-                let is_safe = unsafe_folders.is_empty();
+            _ => {
+                synced.remove(open_file);
+                let is_safe = unsafe_folders.is_empty() || !open_file.ends_with(".sqlite-wal");
                 assert!(is_safe, "{unsafe_folders:?} before {line}");
             }
-            _ => {}
         }
     }
 }

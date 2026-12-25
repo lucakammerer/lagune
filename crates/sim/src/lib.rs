@@ -628,7 +628,7 @@ impl World {
         let is_restored = std::mem::take(&mut self.is_restored);
         let is_disputed = has_gone_back || self.users.may_contradict;
         if !std::mem::take(&mut self.users.contradicted) {
-            self.check_wanted(&now)?;
+            self.check_wanted(&now, &left)?;
         } else if is_disputed && !self.users.have_rules && !is_restored {
             self.check_undisputed(&now, has_gone_back)?;
         }
@@ -724,10 +724,11 @@ impl World {
         item.bytes.is_none() && !self.server.has(id) && self.server.had(id)
     }
 
-    /// `now`, which is on the disks, must be exactly what the users want.
-    fn check_wanted(&self, now: &Items) -> Result<(), String> {
+    /// `now`, which is on the disks, must be exactly what the users want. `left` is still on a disk only
+    /// because of what is ignored in it.
+    fn check_wanted(&self, now: &Items, left: &Ids) -> Result<(), String> {
         let mut wanted = self.users.wanted.clone();
-        wanted.retain(|id, item| !self.is_left(*id, item));
+        wanted.retain(|id, _| !left.contains(id));
         // A deleted folder comes back if its user put something in it that is not ignored, or if
         // something in it is not ignored any more, which can be a folder that was left as well.
         // Whether that is so depends on the rules.
@@ -749,9 +750,8 @@ impl World {
             now.get(id).is_some_and(|now| {
                 // An ignored file may have to make room for one that is not, and may be synced later.
                 // A deleted folder that comes back may have been faster than a new one.
-                let may_make_room = !self.server.has(*id)
-                    || self.users.collided.contains(id)
-                    || taken.contains(&item.place);
+                let may_make_room =
+                    self.users.collided.contains(id) || taken.contains(&item.place);
                 let made_room = now.place.0 == item.place.0 && now.place.1.contains("(conflict");
                 (now.place == item.place || may_make_room && made_room) && now.bytes == item.bytes
             })

@@ -818,6 +818,55 @@ fn what_was_synced_before_its_name_was_refused_stays_on_the_disks() {
     assert_eq!(third.files().into_keys().collect::<Vec<_>>(), ["a"]);
 }
 
+/// All files are saved as new ones, and one of them never is what the scan has just seen. Until the new
+/// one can be sent, the others keep the old one, and that holds up no other file.
+#[test]
+fn what_replaces_a_file_leaves_the_old_one_until_it_is_sent() {
+    let (process, folder) = start("replaced");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    let quiet: Vec<_> = (0..20).map(|number| number.to_string()).collect();
+    let names = || quiet.iter().map(String::as_str).chain(["busy"]);
+    names().for_each(|name| first.write(name, "old"));
+    first.sync();
+    second.sync();
+
+    fs::create_dir(first.folder.join("new")).unwrap();
+    for name in names() {
+        let new = first.folder.join("new").join(name);
+        let bytes = match name {
+            "busy" => "0".repeat(4 << 20),
+            _ => "new".into(),
+        };
+        fs::write(&new, bytes).unwrap();
+        fs::rename(new, first.path(name)).unwrap();
+    }
+    let is_done = AtomicBool::new(false);
+    let mut file = File::options().append(true).open(first.path("busy"));
+    let result = thread::scope(|scope| {
+        scope.spawn(|| {
+            while !is_done.load(Ordering::Relaxed) {
+                file.as_mut().unwrap().write_all(b"1").unwrap();
+            }
+        });
+        let result = first.device.as_mut().unwrap().sync();
+        is_done.store(true, Ordering::Relaxed);
+        result
+    });
+    assert!(matches!(result, Err(Error::Disk(_))), "{result:?}");
+    second.sync();
+    let files = second.files();
+    for name in names() {
+        let expected = if name == "busy" { "old" } else { "new" };
+        let bytes = files.get(name).and_then(Option::as_deref);
+        assert_eq!(bytes, Some(expected), "{name}");
+    }
+
+    first.sync();
+    second.sync();
+    assert_eq!(first.files(), second.files());
+}
+
 /// Users of three devices do anything at any time, also while their device does not run.
 #[test]
 fn devices_have_the_same_files_in_the_end() {

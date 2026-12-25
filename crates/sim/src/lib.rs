@@ -967,6 +967,94 @@ mod tests {
         }
     }
 
+    /// Many programs save a file by putting a new one in its place, and some keep the old one with
+    /// another name. The server always has one of them, so nobody gets a deletion alone, however long
+    /// the first device is offline. A disk has none for one step, and that must not wait for others.
+    #[test]
+    fn what_replaces_a_file_does_not_wait_for_others() {
+        type Save = fn(&mut Disk, &mut Rand64);
+        let saves: [Save; 3] = [
+            |disk, rng| {
+                disk.remove("a");
+                disk.create("a".into(), Some(b"new".into()), rng);
+            },
+            |disk, rng| {
+                disk.relocate("a", "a~");
+                disk.create("a".into(), Some(b"new".into()), rng);
+            },
+            // This one was synced already before it was finished.
+            |disk, _| {
+                disk.remove("a");
+                disk.relocate("a.tmp", "a");
+            },
+        ];
+        for (save, seed) in (0..saves.len()).flat_map(|save| (0..8).map(move |seed| (save, seed))) {
+            let mut world = World::new(Engine::default(), 2, Rand64::new(seed));
+            change(&mut world, |disk, rng| {
+                put(disk, 1, "a", Some("old"));
+                disk.create("a.tmp".into(), Some(b"new".into()), rng);
+            });
+            world.settle().unwrap();
+            change(&mut world, |disk, rng| {
+                saves[save](disk, rng);
+                for file in 0..30 {
+                    disk.create(file.to_string(), Some(b"new".into()), rng);
+                }
+            });
+            world.devices[0].scan(&world.disks[0]).unwrap();
+            while world.sync_one(0).unwrap() {
+                let is_there = world.server.paths().contains_key("a");
+                assert!(is_there, "save {save}, seed {seed}");
+            }
+            world.devices[1].scan(&world.disks[1]).unwrap();
+            world.pull(1, None).unwrap();
+            let mut steps_without = 0;
+            while world.sync_one(1).unwrap() {
+                steps_without += usize::from(world.disks[1].get("a").is_none());
+            }
+            assert!(
+                steps_without <= 1,
+                "save {save}, seed {seed}: {steps_without}"
+            );
+            assert_eq!(world.disks[1].get("a").unwrap().bytes, Some(b"new".into()));
+        }
+    }
+
+    /// Then it is an edit for the others, so they have the old version until the new one is there, and
+    /// if one of them renamed the file meanwhile, it is still one file.
+    #[test]
+    #[ignore = "needs a decision: the device would give the new file the id of the old one"]
+    fn what_replaces_a_file_keeps_its_id() {
+        for (is_renamed, seed) in [false, true]
+            .into_iter()
+            .flat_map(|is_renamed| (0..8).map(move |seed| (is_renamed, seed)))
+        {
+            let mut world = World::new(Engine::default(), 2, Rand64::new(seed));
+            change(&mut world, |disk, _| put(disk, 1, "a", Some("old")));
+            world.settle().unwrap();
+            change(&mut world, |disk, rng| {
+                disk.remove("a");
+                disk.create("a".into(), Some(b"new".into()), rng);
+            });
+            let name = if is_renamed { "b" } else { "a" };
+            world.disks[1].relocate("a", name);
+            world.catch_up(0).unwrap();
+            world.devices[1].scan(&world.disks[1]).unwrap();
+            world.pull(1, None).unwrap();
+            while world.sync_one(1).unwrap() {
+                assert!(world.disks[1].get(name).is_some(), "seed {seed}");
+            }
+            world.catch_up(0).unwrap();
+            for disk in &world.disks {
+                let expected = Entry {
+                    id: FileId(1),
+                    bytes: Some(b"new".into()),
+                };
+                assert!(disk.iter().eq([(name, &expected)]), "seed {seed}");
+            }
+        }
+    }
+
     /// The disk has to show it, because it cannot swap names at once. If both users change something
     /// at that moment, the file must not end up with the temporary name or lose a change.
     #[test]

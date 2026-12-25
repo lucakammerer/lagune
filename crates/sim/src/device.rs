@@ -683,7 +683,7 @@ impl Device {
     /// Drops what must not be sent yet from the plan, and what relies on that.
     fn leave_out_waiting(&mut self) {
         while !self.uploads.is_empty() {
-            let len = engine::batch_len(&self.uploads);
+            let len = engine::batch_len(&self.remote, &self.uploads);
             let mut ops = self.uploads.iter().take(len);
             let is_waiting = ops.clone().any(|op| {
                 (self.engine.waits_for_rules)(&self.synced, op, &self.remote, &self.local)
@@ -806,7 +806,7 @@ impl Device {
         })
     }
 
-    /// Sends the next operation, or all of a detour at once.
+    /// Sends the next operation, or all that belong together at once.
     fn upload(
         &mut self,
         disk: &Disk,
@@ -815,7 +815,7 @@ impl Device {
         fault: Option<Fault>,
     ) -> Result<(), String> {
         self.find_private()?;
-        let len = engine::batch_len(&self.uploads);
+        let len = engine::batch_len(&self.remote, &self.uploads);
         let has_moved = |op: &Op| {
             let above = |id: &FileId| Some(self.local.get(*id)?.parent);
             let node = self.local.get(op.id());

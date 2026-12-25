@@ -75,8 +75,8 @@ struct Exception {
     is_ignored: bool,
     /// The files with rules that go away, if that is the reason.
     lost: Vec<RuleFile>,
-    /// Those that take their places. When all of them are there, the rules decide again. Empty if
-    /// there are none.
+    /// Those that take their places. When all of them are there, the rules decide again. Empty as long
+    /// as there is none for one of them.
     until: Vec<RuleFile>,
 }
 
@@ -720,24 +720,25 @@ fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local, asides: &[Asi
         !is_cancelled && !synced.is_over(exception)
     });
     synced.exceptions = exceptions;
-    // What takes the place of the rules that go away, if anything does.
     let is_file = |node: Option<&Node>| node.is_some_and(|node| node.kind != Kind::Folder);
+    // The new file with rules in this place, if there is one.
+    let new = |parent, name: &str| {
+        let new = merged.at(parent, name);
+        new.filter(|&id| is_file(merged.get(id)))
+    };
     let lost_rules = |parent: FileId| {
         RULE_FILES.into_iter().filter_map(move |name| {
-            let file = |id| RuleFile {
+            let id = local.tree.at(parent, name)?;
+            let is_lost = if asides.is_empty() {
+                is_file(local.get(id)) && new(parent, name) != Some(id)
+            } else {
+                is_file(local.tree.get(id)) && makes_room(id)
+            };
+            is_lost.then(|| RuleFile {
                 id,
                 parent,
                 name: name.into(),
-            };
-            let old = local.tree.at(parent, name)?;
-            let new = merged.at(parent, name);
-            let new = new.filter(|&id| is_file(merged.get(id)));
-            let is_lost = if asides.is_empty() {
-                is_file(local.get(old)) && new != Some(old)
-            } else {
-                is_file(local.tree.get(old)) && makes_room(old)
-            };
-            is_lost.then(|| (file(old), new.map(file)))
+            })
         })
     };
     for &id in local.ignored {
@@ -747,37 +748,32 @@ fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local, asides: &[Asi
         let above = |id: &FileId| Some(local.tree.get(*id)?.parent);
         let folders = iter::successors(Some(node.parent), above);
         // A file with rules that ignores itself does so again if its user puts it back.
-        let lost = folders.flat_map(lost_rules).filter(|(old, _)| old.id != id);
-        let (mut lost, new): (Vec<_>, Vec<_>) = lost.unzip();
+        let more = folders.flat_map(lost_rules).filter(|file| file.id != id);
+        let old = synced
+            .exceptions
+            .get(&id)
+            .filter(|exception| (exception.parent, &exception.name) == (node.parent, &node.name));
+        if old.is_some_and(|old| old.lost.is_empty()) {
+            continue; // It made room, so that has nothing to do with rules.
+        }
+        // It needs all of them back, not only those that went away first or last. The same file in
+        // another place was other rules.
+        let mut lost = old.map(|old| old.lost.clone()).unwrap_or_default();
+        for file in more {
+            if !lost.contains(&file) {
+                lost.push(file);
+            }
+        }
         if lost.is_empty() {
             continue;
         }
-        // If some come back and others do not, nobody knows what the new ones do not say.
-        let mut until: Option<Vec<_>> = new.into_iter().collect();
-        let old = synced
-            .exceptions
-            .get_mut(&id)
-            .filter(|exception| (exception.parent, &exception.name) == (node.parent, &node.name));
-        if let Some(old) = old {
-            // It needs all of them back, not only those that went away first or last.
-            let mut missing = old.until.clone();
-            missing.retain(|file| {
-                let mut places = lost.iter().map(|lost| (lost.parent, &lost.name));
-                places.all(|place| place != (file.parent, &file.name))
-            });
-            // The same file in another place was other rules.
-            lost.retain(|file| !old.lost.contains(file));
-            if old.until.is_empty() {
-                if !old.lost.is_empty() {
-                    old.lost.append(&mut lost);
-                }
-                continue;
-            }
-            lost.append(&mut old.lost);
-            if let Some(until) = &mut until {
-                until.append(&mut missing);
-            }
-        }
+        // The new ones can come long after the old ones went away, and can be replaced again before
+        // that. If some come back and others do not, nobody knows what the new ones do not say.
+        let until = lost.iter().map(|file| {
+            let id = new(file.parent, &file.name)?;
+            Some(RuleFile { id, ..file.clone() })
+        });
+        let until: Option<Vec<_>> = until.collect();
         let exception = Exception {
             lost,
             until: until.unwrap_or_default(),

@@ -43,6 +43,17 @@ fn remove(disk: &mut Disk, folder: &str) {
     }
 }
 
+/// Saves `path=bytes` as a new file. Some programs keep the old one with another name.
+fn save(world: &mut World, device: usize, entry: &str, has_backup: bool) {
+    let (path, _) = entry.split_once('=').unwrap();
+    if has_backup {
+        world.disks[device].relocate(path, &format!("{path}~"));
+    } else {
+        world.disks[device].remove(path);
+    }
+    add(world, device, &[entry]);
+}
+
 /// One device syncs until it has nothing left to do. It is often killed before it records what it
 /// did, or starts again after that.
 fn catch_up(world: &mut World, device: usize) {
@@ -228,6 +239,32 @@ fn a_new_rule_deletes_nothing() {
         expected.insert("d/other.log=1".into());
         assert_eq!(on_disk(&world, 1), expected);
         assert!(world.disks[0].get("d/a.log").is_some());
+    }
+}
+
+/// The second user saves a synced file that a rule matches as a new one, and does so again when the
+/// server has the first half of that. Nobody deleted the file, so it must not disappear for the others.
+#[test]
+fn what_is_saved_as_a_new_file_twice_is_still_synced() {
+    for (has_backup, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &["a.log=0"]);
+        sync(&mut world);
+        add(&mut world, 0, &[".gitignore=*.log"]);
+        sync(&mut world);
+        save(&mut world, 1, "a.log=1", has_backup);
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        while on_server(&world).contains("a.log=0") {
+            world.sync_one(1).unwrap();
+        }
+        save(&mut world, 1, "a.log=2", false);
+        sync(&mut world);
+        let mut expected = paths(&[".gitignore=*.log", "a.log=2"]);
+        if has_backup {
+            expected.insert("a.log~=0".into());
+        }
+        assert_eq!(on_server(&world), expected);
+        assert_eq!(on_disk(&world, 0), expected);
     }
 }
 
@@ -511,6 +548,81 @@ fn replaced_rules_count_only_when_they_are_there() {
         sync(&mut world);
         assert_eq!(world.disks[0].has(b"1"), !is_still_ignored);
         assert!(world.disks[1].get("a.log").is_some());
+    }
+}
+
+/// The first user saves the rules as a new file, and both versions match `.env`. The second user
+/// creates it as soon as the old rules are no longer on the server. Nobody can take back what is sent
+/// then, so the new ones have to be there already.
+#[test]
+fn a_new_file_is_not_sent_between_the_old_and_the_new_rules() {
+    for (has_backup, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        save(&mut world, 0, ".gitignore=.env\n*.log", has_backup);
+        world.devices[0].scan(&world.disks[0]).unwrap();
+        while on_server(&world).contains(".gitignore=.env") {
+            world.sync_one(0).unwrap();
+        }
+        world.catch_up(1).unwrap();
+        add(&mut world, 1, &[".env=secret"]);
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        assert!(!world.kept.contains(&b"secret"[..]));
+    }
+}
+
+/// Like `replaced_rules_count_only_when_they_are_there`, but the new rules come late. As soon as
+/// there are some in that place, they decide.
+#[test]
+fn replaced_rules_decide_also_if_they_come_late() {
+    type Replace = fn(&mut World);
+    let cases: [(&str, Replace); 4] = [
+        (
+            "the second device is stopped, and they are replaced again",
+            |world| {
+                save(world, 0, ".gitignore=*.tmp", false);
+                world.catch_up(0).unwrap();
+                world.pull(1, None).unwrap();
+                while world.disks[1].get(".gitignore").is_some() {
+                    world.sync_one(1).unwrap();
+                }
+                save(world, 0, ".gitignore=*.tmp\n*.bak", false);
+            },
+        ),
+        ("the first user writes them later", |world| {
+            world.disks[0].remove(".gitignore");
+            sync(world);
+            add(world, 0, &[".gitignore=*.tmp"]);
+        }),
+        ("the second user writes them later", |world| {
+            world.disks[0].remove(".gitignore");
+            sync(world);
+            add(world, 1, &[".gitignore=*.tmp"]);
+        }),
+        ("some that match it come first", |world| {
+            world.disks[0].remove(".gitignore");
+            sync(world);
+            add(world, 0, &[".gitignore=a.*"]);
+            sync(world);
+            assert!(!on_server(world).contains("a.log=1"));
+            save(world, 0, ".gitignore=*.tmp", true);
+        }),
+    ];
+    for (case, seed) in with_seeds([0_usize, 1, 2, 3]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=*.log"]);
+        sync(&mut world);
+        add(&mut world, 1, &["a.log=1"]);
+        world.catch_up(1).unwrap();
+        let (name, replace) = cases[case];
+        replace(&mut world);
+        // They count when it is noted that they are there, and then it needs another scan.
+        catch_up(&mut world, 0);
+        catch_up(&mut world, 1);
+        sync(&mut world);
+        assert!(on_server(&world).contains("a.log=1"), "{name}, seed {seed}");
     }
 }
 
@@ -1173,8 +1285,9 @@ fn what_is_saved_as_a_new_file_before_a_deletion_arrives_is_synced() {
     }
 }
 
-/// The second user replaces a synced file that a rule matches, swaps it with another one and swaps
-/// them back. The device scans in between, but does not merge, so for it the file never left.
+/// The first user deletes a synced file that a rule matches. The second one has replaced it, swaps the
+/// new one with another file and swaps them back. The device scans in between, but does not merge, so
+/// for it the file never left.
 #[test]
 fn what_was_away_only_between_two_merges_is_still_synced() {
     let mut world = world(0);
@@ -1182,10 +1295,12 @@ fn what_was_away_only_between_two_merges_is_still_synced() {
     sync(&mut world);
     add(&mut world, 0, &[".gitignore=/b"]);
     sync(&mut world);
-    world.disks[1].remove("b");
-    add(&mut world, 1, &["b=saved"]);
+    world.disks[0].remove("b");
+    world.catch_up(0).unwrap();
+    save(&mut world, 1, "b=saved", false);
     world.devices[1].scan(&world.disks[1]).unwrap();
-    world.sync_one(1).unwrap();
+    world.pull(1, None).unwrap();
+    world.step(1, Some(Fault::RequestLost)).unwrap();
     assert_eq!(on_server(&world), paths(&["a=0", ".gitignore=/b"]));
     for _ in 0..2 {
         world.disks[1].swap("a", "b");

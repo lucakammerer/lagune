@@ -72,7 +72,11 @@ fn batches() -> Vec<Batch> {
         // Nobody may ever see the name in the middle.
         vec![rename(2, ".cloud-2"), rename(3, "a"), rename(2, "b")],
         vec![(edit, edited)],
-        vec![(Op::Delete { id: FileId(3) }, Vec::new())],
+        // A program saved a file as a new one, and nobody may ever see that there is none.
+        vec![
+            (Op::Delete { id: FileId(3) }, Vec::new()),
+            create(4, 1, "a", vec![b"four", b"two"]),
+        ],
     ]
 }
 

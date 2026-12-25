@@ -1043,12 +1043,14 @@ fn a_git_folder_that_git_does_not_accept_does_not_end_the_rules() {
     let mut device = Device::new("no_repository");
     git(&device.path, &["init", "-q"]);
     device.write(".gitignore", ".env\n");
-    fs::create_dir_all(device.path.join("empty/.git/objects")).unwrap();
-    fs::create_dir(device.path.join("broken")).unwrap();
-    device.write("broken/.git", "");
-    for name in ["empty", "broken"] {
+    fs::create_dir_all(device.path.join("empty/.git")).unwrap();
+    for part in ["objects", "refs"] {
+        fs::create_dir_all(device.path.join("no_head/.git").join(part)).unwrap();
+    }
+    for name in ["empty", "no_head"] {
         device.write(&format!("{name}/.env"), "password");
-        git(&device.path, &["check-ignore", &format!("{name}/.env")]);
+        // Only from inside, Git looks for a repository there.
+        git(&device.path.join(name), &["check-ignore", ".env"]);
     }
     device.scan();
     let nodes = device.folder.local().iter();

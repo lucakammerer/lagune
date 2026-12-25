@@ -142,7 +142,6 @@ fn answers_that_nobody_reads_do_not_fill_the_memory() {
 }
 
 #[test]
-#[ignore = "one device can use all threads that wait for the disk, see Network in DECISIONS.md"]
 fn many_requests_of_one_device_do_not_hold_up_others() {
     let (process, ada, bob) = start("many-requests");
     // Small, because every thread has one in memory.

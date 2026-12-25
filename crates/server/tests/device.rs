@@ -8,6 +8,7 @@ use std::{
     env,
     fs::{self, File},
     io::{self, ErrorKind, Write},
+    os::unix::fs::PermissionsExt,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::Command,
@@ -418,6 +419,41 @@ fn a_file_that_changes_all_the_time_holds_up_no_other_one() {
     first.sync();
     second.sync();
     assert_eq!(first.files(), second.files());
+}
+
+/// Such as the data of a container, which belongs to another user. This device never sent it, so it is
+/// only left out. That must stay so if others have a folder with this name.
+#[test]
+fn a_closed_folder_holds_up_nothing_if_others_have_one_with_its_name() {
+    let (process, folder) = start("closed");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    for computer in [&first, &second] {
+        fs::create_dir(computer.path("data")).unwrap();
+    }
+    let set_mode = |path: &Path, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    set_mode(&first.path("data"), 0);
+    first.sync();
+    second.write("data/x", "x");
+    second.write("other", "2");
+    second.sync();
+    first.write("mine", "1");
+    // It may say that something is not possible.
+    for _ in 0..3 {
+        let _ = first.device.as_mut().unwrap().sync();
+    }
+    // Whatever it is called by now. Otherwise nobody can delete it before the next run.
+    for entry in fs::read_dir(first.path("")).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            set_mode(&path, 0o700);
+        }
+    }
+    second.sync();
+    assert!(first.path("other").exists(), "nothing arrives any more");
+    assert!(second.path("mine").exists(), "nothing is sent any more");
 }
 
 /// Users of three devices do anything at any time, also while their device does not run.

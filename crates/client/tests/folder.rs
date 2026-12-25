@@ -621,6 +621,26 @@ fn a_new_version_that_cannot_be_read_is_not_a_deletion() {
     assert!(error.to_string().contains("\"a\""), "{error}");
 }
 
+/// A scan does not read again what looks unchanged. A file that nobody can read would then count as
+/// synced from the second scan on, with a content that it never had.
+#[test]
+fn a_file_that_nobody_can_read_is_left_out_by_every_scan() {
+    let mut device = Device::new("unreadable-again");
+    device.write("a", "a");
+    device.set_mode("a", 0);
+    // Otherwise it is read again anyway, because the clock for the times of files stands still.
+    thread::sleep(Duration::from_millis(50));
+    let denied = Reason::Unreadable(io::ErrorKind::PermissionDenied);
+    for _ in 0..3 {
+        device.scan();
+        assert_eq!(device.left_out(), [("a", denied.clone())]);
+    }
+    device.set_mode("a", 0o600);
+    device.scan();
+    assert_eq!(device.found("a"), Kind::File(content("a")));
+    assert!(device.left_out().is_empty());
+}
+
 /// The user moved a folder away and left a link to it, or made a new one with the same name.
 #[test]
 fn a_download_changes_nothing_in_the_place_of_another_folder() {

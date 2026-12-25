@@ -5,7 +5,17 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::Mutex,
 };
+
+/// Held while a process starts. Until it runs its own program, it has a copy of every file that is
+/// open in this one, and with that the lock of every store. So nobody may open one again meanwhile.
+pub static STARTING: Mutex<()> = Mutex::new(());
+
+fn spawn(command: &mut Command) -> Child {
+    let _starting = STARTING.lock();
+    command.spawn().unwrap()
+}
 
 pub fn empty_folder(test: &str) -> PathBuf {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
@@ -19,12 +29,9 @@ pub fn empty_folder(test: &str) -> PathBuf {
 pub const PASSWORD: &str = "Ä password";
 
 pub fn create_account(folder: &Path, name: &str) {
-    let mut process = Command::new(env!("CARGO_BIN_EXE_server"))
-        .arg("create")
-        .args([folder, name.as_ref()])
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
+    command.arg("create").args([folder, name.as_ref()]);
+    let mut process = spawn(command.stdin(Stdio::piped()));
     let mut stdin = process.stdin.take().unwrap();
     writeln!(stdin, "{PASSWORD}").unwrap();
     drop(stdin);
@@ -39,12 +46,9 @@ pub struct Process {
 
 impl Process {
     pub fn start(folder: &Path) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_server"))
-            .arg("serve")
-            .args([folder, "127.0.0.1:0".as_ref()])
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
+        command.arg("serve").args([folder, "127.0.0.1:0".as_ref()]);
+        let mut child = spawn(command.stdout(Stdio::piped()));
         let mut line = String::new();
         let stdout = child.stdout.take().unwrap();
         BufReader::new(stdout).read_line(&mut line).unwrap();

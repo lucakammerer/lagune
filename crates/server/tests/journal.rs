@@ -10,7 +10,7 @@ use std::{
 
 use blake3::Hash;
 use client::Remote;
-use common::{PASSWORD, Process, create_account, empty_folder};
+use common::{PASSWORD, Process, STARTING, create_account, empty_folder};
 use engine::{Content, FileId, Kind, Op};
 use protocol::{Refusal, Token};
 use server::{Error, Request, Server};
@@ -60,6 +60,7 @@ impl Devices for InProcess {
     }
 
     fn restart(&mut self) {
+        let _starting = STARTING.lock();
         self.server = None;
         self.server = Some(Server::open(&self.folder).unwrap());
     }

@@ -513,6 +513,23 @@ fn what_a_killed_process_left_behind_is_not_lost() {
     assert_eq!(device.read("recovered/a"), "mine 0");
 }
 
+/// The user put a folder or a link in the place of the file at the moment at which the process took it
+/// out of there, and then the process was killed. No scan may fail because of that, and what is in the
+/// folder is the user's.
+#[test]
+fn a_folder_or_link_that_a_killed_process_took_away_is_given_back() {
+    let mut device = Device::new("killed-other-kind");
+    let complete = device.path.join(".cloud-unfinished/complete");
+    fs::create_dir_all(complete.join("a")).unwrap();
+    fs::write(complete.join("a/x"), "mine").unwrap();
+    symlink("nowhere", complete.join("b")).unwrap();
+    fs::create_dir(complete.join("empty")).unwrap();
+    device.scan();
+    assert_eq!(device.read("recovered/a/x"), "mine");
+    assert!(device.path.join("recovered/b").is_symlink());
+    assert!(!device.path.join("recovered/empty").exists());
+}
+
 #[test]
 fn what_cannot_be_synced_is_left_out_and_says_why() {
     let mut device = Device::new("left-out");

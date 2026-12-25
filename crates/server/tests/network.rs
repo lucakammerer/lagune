@@ -8,7 +8,11 @@ use std::{
     net::{Shutdown, TcpListener, TcpStream},
     path::Path,
     process::{Command, Stdio},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -95,6 +99,60 @@ fn others_get_answers_while_one_sends_a_large_file() {
     let whole = sending.join().unwrap();
     assert!(longest < whole / 4, "waited {longest:?} of {whole:?}");
     drop(half);
+}
+
+/// Verifying a large file takes longer than it takes another device to send a small one. A server that
+/// refuses the large one because of that, each time after reading all of it again, never gets it.
+#[test]
+#[ignore = "the journal is not locked while a file is verified, so the device has never seen all of it"]
+fn a_large_file_is_accepted_while_another_device_sends_small_ones() {
+    let folder = empty_folder("starved");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let url = process.url();
+    let [(large, token), (_, other)] =
+        ["laptop", "phone"].map(|device| client::login(&url, "ada", PASSWORD, device).unwrap());
+    let [sender, other] = [token, other].map(|token| Remote::new(&url, &token));
+
+    let chunk = vec![7; 4 * 1024 * 1024];
+    let chunks = vec![sender.put(&chunk).unwrap(); 32];
+    let content = Content(blake3::hash(&chunk.repeat(chunks.len())).into());
+    let op = Op::Create {
+        id: FileId(1),
+        parent: FileId::ROOT,
+        name: "large".into(),
+        kind: Kind::File(content),
+    };
+    let batch = vec![(op, chunks)];
+    let is_done = AtomicBool::new(false);
+    let accepted = thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut seen = 0;
+            for number in 1.. {
+                if is_done.load(Ordering::Relaxed) {
+                    break;
+                }
+                let op = Op::Create {
+                    id: FileId(1 + number as u128),
+                    parent: FileId::ROOT,
+                    name: format!("small {number}"),
+                    kind: Kind::Folder,
+                };
+                let entries = other.sync(number, seen, &vec![(op, Vec::new())]).unwrap();
+                seen += entries.len() as i64;
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let mut seen = 0;
+        let accepted = (1..=5).find(|&number| {
+            let entries = sender.sync(number, seen, &batch).unwrap();
+            seen += entries.len() as i64;
+            entries.iter().any(|(by, _)| *by == large)
+        });
+        is_done.store(true, Ordering::Relaxed);
+        accepted
+    });
+    assert!(accepted.is_some(), "refused 5 times");
 }
 
 #[test]
@@ -277,6 +335,21 @@ fn a_stranger_cannot_send_a_large_login() {
     assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
 }
 
+/// If the server did not read what was sent, and hung up without a word, the next request could come just
+/// before that and get no answer.
+#[test]
+fn a_denied_device_learns_the_reason_every_time() {
+    let process = Process::start(&empty_folder("denied-again"));
+    let stranger = Remote::new(&process.url(), &[0; 32]);
+    for number in 0..2000 {
+        let result = stranger.revoke(1);
+        assert!(
+            matches!(result, Err(Error::Refused(Refusal::Denied))),
+            "{number} {result:?}"
+        );
+    }
+}
+
 /// Otherwise anybody could fill the memory of the server.
 #[test]
 fn a_stranger_is_denied_before_the_server_reads_what_they_send() {
@@ -306,6 +379,8 @@ fn only_the_server_can_answer() {
         "200 OK\r\nContent-Length: 0\r\n\r\n",
         "200 OK\r\nContent-Length: 13\r\n\r\n<html></html>",
         "302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n",
+        // The right answer, but only the status 200 is one of the server.
+        "302 Found\r\nLocation: /other\r\nContent-Length: 1\r\n\r\n\0",
         // The right answer, but with something behind it.
         "200 OK\r\nContent-Length: 2\r\n\r\n\0\0",
         // The right answer, but not all of it.
@@ -630,4 +705,32 @@ fn a_connection_with_tls_can_end_at_any_moment() {
         assert!(*bytes == chunk(255));
     }
     assert!(results[0].is_ok());
+}
+
+/// An old device must not send a new server its two numbers the other way round. If both sides
+/// change, no other test notices it.
+#[test]
+fn what_a_device_asks_never_changes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let limit = Some(Duration::from_secs(5));
+        stream.set_read_timeout(limit).unwrap();
+        let expected = [&[2, 4, 1, 3, 200, 1, 1][..], &[9; 32]].concat();
+        let mut request = Vec::new();
+        while !request.ends_with(&expected) {
+            let mut part = [0; 4096];
+            let len = stream.read(&mut part).expect("it sends something else");
+            assert!(len > 0);
+            request.extend(&part[..len]);
+        }
+        assert!(request.starts_with(b"POST /sync HTTP/1.1\r\n"));
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n\0\0";
+        stream.write_all(answer).unwrap();
+    });
+    let batch = vec![(Op::Delete { id: FileId(200) }, vec![Hash::from([9; 32])])];
+    let entries = Remote::new(&url, &[0; 32]).sync(1, 2, &batch);
+    server.join().unwrap();
+    assert_eq!(entries.unwrap(), []);
 }

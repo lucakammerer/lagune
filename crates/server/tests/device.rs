@@ -122,6 +122,21 @@ impl Observer {
         let entries = self.server.sync(self.requests.get(), 0, &batch);
         entries.unwrap().into_iter().map(|(_, op)| op).collect()
     }
+
+    /// Sends something that no device ever would. The server may refuse it. A folder has no bytes.
+    fn create(&self, id: u128, parent: u128, name: &str, bytes: Option<&str>) {
+        let hash = bytes.map(|bytes| self.server.put(bytes.as_bytes()).unwrap());
+        let op = Op::Create {
+            id: FileId(id),
+            parent: FileId(parent),
+            name: name.into(),
+            kind: hash.map_or(Kind::Folder, |hash| Kind::File(Content(hash.into()))),
+        };
+        let seen = self.journal().len() as i64;
+        self.requests.update(|number| number + 1);
+        let batch = vec![(op, hash.into_iter().collect())];
+        let _ = self.server.sync(self.requests.get(), seen, &batch);
+    }
 }
 
 /// What is between the devices and the server.
@@ -718,6 +733,89 @@ fn a_file_that_changes_all_the_time_holds_up_no_other_one() {
     first.sync();
     second.sync();
     assert_eq!(first.files(), second.files());
+}
+
+/// SPEC.md: never file by file. Git runs commands that `config` names, also when a shell only asks for
+/// the state of the folder.
+#[test]
+fn no_repository_gets_from_the_server_to_a_disk() {
+    let (process, folder) = start("git");
+    let mut second = Computer::new(&process, &folder, "second");
+    let observer = Observer::new(&process);
+    observer.create(1, 0, ".git", None);
+    observer.create(2, 1, "config", Some("[core]\n\tfsmonitor = false\n"));
+    let _ = second.device.as_mut().unwrap().sync();
+    assert_eq!(second.files(), BTreeMap::new());
+}
+
+/// A file called `.git` says where the repository is. If that is nowhere, nobody knows what Git tracks.
+#[test]
+fn a_git_file_from_the_server_does_not_end_the_sync() {
+    let (process, folder) = start("git-file");
+    let mut second = Computer::new(&process, &folder, "second");
+    let observer = Observer::new(&process);
+    observer.create(1, 0, ".git", Some("gitdir: nowhere"));
+    let _ = second.device.as_mut().unwrap().sync();
+    second.write("a", "a");
+    let _ = second.device.as_mut().unwrap().sync();
+    let journal = observer.journal();
+    let is_a = |op: &Op| matches!(op, Op::Create { name, .. } if name == "a");
+    assert!(journal.iter().any(is_a), "{journal:?}");
+}
+
+/// No device can have it, so every one would report it for ever, and none could delete it.
+#[test]
+fn nothing_is_called_like_the_folder_for_what_is_unfinished() {
+    let (process, folder) = start("unfinished");
+    let mut second = Computer::new(&process, &folder, "second");
+    Observer::new(&process).create(1, 0, ".cloud-unfinished", None);
+    second.sync();
+}
+
+/// An older program only left out what is called exactly `.git`. What it has synced with another case
+/// stays on the disks as it is there, but is not synced any more.
+#[test]
+fn what_was_synced_before_its_name_was_refused_stays_on_the_disks() {
+    let (process, folder) = start("synced-before");
+    let names = ["first", "second"];
+    let mut computers = names.map(|name| Computer::new(&process, &folder, name));
+    fs::create_dir(computers[0].path("xGit")).unwrap();
+    computers[0].write("xGit/config", "own");
+    computers[0].write("a", "a");
+    computers.iter_mut().for_each(Computer::sync);
+    drop(process);
+
+    // As if that had been its name from the start.
+    let server = folder.join("server");
+    let mut paths = fs::read_dir(&server).unwrap().map(|it| it.unwrap().path());
+    let account = paths.find(|path| path.is_dir()).unwrap();
+    let journal = Connection::open(account.join("journal.sqlite")).unwrap();
+    let rename = "UPDATE journal SET name = '.Git' WHERE name = 'xGit'";
+    assert_eq!(journal.execute(rename, ()).unwrap(), 1);
+    drop(journal);
+    let process = Process::start(&server);
+    for computer in &mut computers {
+        computer.device = None;
+        let state = Connection::open(computer.folder.join("state")).unwrap();
+        let rename = "UPDATE state SET value = unhex(replace(hex(value), hex('xGit'), hex('.Git')))
+                      WHERE instr(value, CAST('xGit' AS BLOB)) > 0";
+        assert!(state.execute(rename, ()).unwrap() >= 2);
+        drop(state);
+        fs::rename(computer.path("xGit"), computer.path(".Git")).unwrap();
+        computer.url = process.url();
+    }
+    computers[1].write(".Git/config", "changed");
+    for computer in &mut computers {
+        computer.start();
+        computer.sync();
+    }
+    computers.iter_mut().for_each(Computer::sync);
+
+    let configs = computers.each_ref().map(|it| it.files()[".Git/config"].clone());
+    assert_eq!(configs, ["own", "changed"].map(|it| Some(it.to_string())));
+    let mut third = Computer::new(&process, &folder, "third");
+    third.sync();
+    assert_eq!(third.files().into_keys().collect::<Vec<_>>(), ["a"]);
 }
 
 /// Users of three devices do anything at any time, also while their device does not run.

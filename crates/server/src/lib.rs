@@ -10,7 +10,7 @@ use std::{
 };
 
 use blake3::{Hash, Hasher};
-use engine::{Content, FileId, Kind, Op, Tree};
+use engine::{Content, FileId, Kind, Op, Tree, is_never_synced};
 use protocol::{Batch, Refusal};
 use rusqlite::{Connection, OptionalExtension, Row, types::Type};
 use storage::Store;
@@ -197,6 +197,11 @@ impl Journal {
         if is_latest(&transaction, device, number)? && seen == len {
             for (op, chunks) in batch {
                 tree.apply(op).map_err(Refusal::Op)?;
+                if let Op::Create { parent, name, .. } | Op::Move { parent, name, .. } = op
+                    && is_never_synced(*parent, name)
+                {
+                    return Err(Refusal::Op(engine::Error::InvalidName).into());
+                }
                 if let Some(Content(content)) = op.content() {
                     let chunks: Vec<u8> = chunks.iter().flat_map(Hash::as_bytes).copied().collect();
                     transaction

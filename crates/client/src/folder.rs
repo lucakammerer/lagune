@@ -16,6 +16,7 @@ use std::{
 
 use engine::{
     Content, FileId, IgnoreFiles, Kind, Node, Op, RULE_FILES, Rules, Scan, Synced, Tracked, Tree,
+    UNFINISHED,
 };
 use name_to_handle_at::{AT_EMPTY_PATH, name_to_handle_at};
 use rustix::{
@@ -29,9 +30,7 @@ use rustix::{
     path::Arg,
 };
 
-/// What has no place yet, or was just taken out of it. It is never synced.
-const UNFINISHED: &str = ".cloud-unfinished";
-/// What this program is still making, in that folder. Its user has never seen it.
+/// What this program is still making, in [`UNFINISHED`]. Its user has never seen it.
 const PARTIAL: &str = "partial";
 /// Where the old version of a file is until it is deleted, in that folder too. It has its name.
 const COMPLETE: &str = "complete";
@@ -598,6 +597,7 @@ impl Folder {
             self.is_unsafe = true;
             // Names that only look similar must not take the place of real ones.
             entries.sort_by_key(|name| name.to_str().is_none());
+            let mut look_alikes = 0;
             for name in entries {
                 if parent == FileId::ROOT && name == UNFINISHED {
                     continue;
@@ -651,8 +651,15 @@ impl Folder {
                     Ok(Some(content)) => Kind::File(*content),
                     _ => Kind::File(Content([0; 32])),
                 };
+                let len = shown.len();
                 while now.create(id, parent, &shown, kind).is_err() {
+                    shown.truncate(len);
                     shown.push(char::REPLACEMENT_CHARACTER);
+                    // Counted for the whole folder, so that nobody tries again what is taken already.
+                    if look_alikes > 0 {
+                        shown.push_str(&look_alikes.to_string());
+                    }
+                    look_alikes += 1;
                 }
                 if is_ignored {
                     now.ignored.insert(id);

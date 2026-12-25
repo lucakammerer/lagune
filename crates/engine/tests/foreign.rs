@@ -1,0 +1,127 @@
+//! What the server has although no device of ours ever sends it.
+
+use std::{collections::BTreeSet, slice};
+
+use engine::{
+    Content, FileId, IgnoreFiles, Kind, Op, Rules, Scan, Synced, Tree, is_never_synced, merge, plan,
+    with_ignored,
+};
+
+const NONE: BTreeSet<FileId> = BTreeSet::new();
+
+fn create(id: u128, parent: u128, name: &str, kind: Kind) -> Op {
+    Op::Create {
+        id: FileId(id),
+        parent: FileId(parent),
+        name: name.into(),
+        kind,
+    }
+}
+
+fn file(byte: u8) -> Kind {
+    Kind::File(Content([byte; 32]))
+}
+
+fn changed(tree: &Tree, ops: &[Op]) -> Tree {
+    let mut tree = tree.clone();
+    ops.iter().for_each(|op| tree.apply(op).unwrap());
+    tree
+}
+
+/// A repository is there already. It keeps its name and its id, and nothing has to get out of the way.
+#[test]
+fn a_repository_from_the_server_does_not_touch_the_one_on_the_disk() {
+    let local = changed(&Tree::default(), &[create(9, 0, ".git", Kind::Folder)]);
+    let ignored = BTreeSet::from([FileId(9)]);
+    let folder = [
+        create(1, 0, ".git", Kind::Folder),
+        create(2, 1, "config", file(1)),
+        create(3, 1, ".git", Kind::Folder),
+    ];
+    let one_file = [create(1, 0, ".git", file(1))];
+    let other_case = [create(1, 0, ".GIT", file(1))];
+    for foreign in [&folder[..], &one_file, &other_case] {
+        let note = create(8, 0, "note", file(8));
+        let expected = changed(&Tree::default(), slice::from_ref(&note));
+        let remote = changed(&expected, foreign);
+        let mut synced = Synced::default();
+        let merged = merge(&mut synced, &remote, &local, &ignored, &NONE).unwrap();
+        assert_eq!(merged, expected);
+        let on_disk = with_ignored(&synced, &merged, &local, &ignored);
+        assert_eq!(plan(&local, &on_disk), [note]);
+        assert_eq!(changed(&remote, &plan(&remote, &merged)), expected);
+    }
+}
+
+/// As if a user had done that, see "Ignored files in the sync" in DECISIONS.md: for the others the
+/// folder is deleted, and what one of them changed in it comes back in its old place.
+#[test]
+fn a_folder_that_is_called_git_is_deleted_for_the_others() {
+    let start = [
+        create(1, 0, "a", Kind::Folder),
+        create(2, 1, "changed", file(1)),
+        create(3, 1, "same", file(1)),
+    ];
+    let old = changed(&Tree::default(), &start);
+    let mut synced = Synced::default();
+    start.iter().for_each(|op| synced.apply(op));
+    let rename = Op::Move {
+        id: FileId(1),
+        parent: FileId::ROOT,
+        name: ".Git".into(),
+    };
+    let remote = changed(&old, &[rename]);
+    let edit = Op::Edit {
+        id: FileId(2),
+        content: Content([2; 32]),
+    };
+    let local = changed(&old, &[edit]);
+    // The one who did it still has all of it on the disk, but it is not synced any more.
+    let rules = Rules::new(IgnoreFiles::default());
+    let scan = Scan::new(&synced, &remote);
+    assert!(scan.is_ignored(&rules, FileId(1), FileId::ROOT, ".Git", true));
+
+    let merged = merge(&mut synced, &remote, &local, &NONE, &NONE).unwrap();
+    let delete = Op::Delete { id: FileId(3) };
+    assert_eq!(plan(&local, &merged), [delete]);
+    assert_eq!(changed(&remote, &plan(&remote, &merged)), merged);
+    assert_eq!(merged.iter().count(), 2);
+}
+
+/// The second list are names that people use. `git update-index` says the same about all of them, with
+/// `core.protectHFS` and `core.protectNTFS`, except for the last two of the first list.
+#[test]
+fn a_name_by_which_a_disk_opens_git_is_never_synced() {
+    let never = [
+        ".git",
+        ".GIT",
+        ".git.",
+        ".Git . .",
+        "git~1",
+        "GIT~1 ",
+        ".git:x",
+        ".git::$INDEX_ALLOCATION",
+        ".git\\x",
+        ".g\u{200c}it",
+        "\u{feff}.git",
+        ".g\u{ad}it",
+        ".git\u{fe0f}",
+    ];
+    let fine = [
+        ".gitignore",
+        ".git.x",
+        ".git x",
+        ".git~1",
+        ".gitä",
+        "..git",
+        " .git",
+        "git",
+        "git~2",
+        "git~10",
+        "a.git",
+        "日本.git",
+    ];
+    let is_never = |name: &&str| is_never_synced(FileId(1), name);
+    assert_eq!(never.into_iter().find(|name| !is_never(name)), None);
+    assert_eq!(fine.into_iter().find(|name| is_never(name)), None);
+}

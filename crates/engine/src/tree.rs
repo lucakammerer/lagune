@@ -85,7 +85,7 @@ pub enum Error {
     /// No such file or folder, or it is the root, which cannot be changed.
     NotFound,
     IdTaken,
-    /// Empty, `.`, `..`, or containing `/` or NUL.
+    /// Empty, `.`, `..`, or containing `/` or NUL. For the server also what is never synced.
     InvalidName,
     /// The parent already has a child with exactly this name.
     NameTaken,

@@ -1,11 +1,45 @@
 use alloc::{boxed::Box, collections::BTreeSet, format, string::String, sync::Arc, vec, vec::Vec};
-use core::iter;
+use core::{iter, ops::RangeInclusive};
 
-/// Whether nothing with this `name` is ever synced. Git accepts it in no case either, because some
-/// disks do not tell `.GIT` from `.git`.
+/// Whether nothing with this `name` is ever synced, because a disk may open `.git` by it. Some do not
+/// tell `.GIT` from it, or do without invisible signs and what is at the end. `git~1` is its short name
+/// on Windows. Git accepts none of these names in a project either, except for a few of the signs.
 pub(crate) fn is_git_folder(name: &str) -> bool {
-    name.eq_ignore_ascii_case(".git")
+    let is_called = |git: &str| {
+        let mut rest = name.chars().filter(|&sign| !is_invisible(sign));
+        let is_next = |sign: char| rest.next().is_some_and(|it| it.eq_ignore_ascii_case(&sign));
+        let starts_like_it = git.chars().all(is_next);
+        let end = rest.find(|sign| !['.', ' '].contains(sign));
+        // On Windows, a colon ends the name of a file, and a backslash that of a folder.
+        starts_like_it && end.is_none_or(|sign| [':', '\\'].contains(&sign))
+    };
+    is_called(".git") || is_called("git~1")
 }
+
+fn is_invisible(sign: char) -> bool {
+    !sign.is_ascii() && INVISIBLE.iter().any(|signs| signs.contains(&sign))
+}
+
+/// What Unicode calls `Default_Ignorable_Code_Point`.
+const INVISIBLE: [RangeInclusive<char>; 17] = [
+    '\u{ad}'..='\u{ad}',
+    '\u{34f}'..='\u{34f}',
+    '\u{61c}'..='\u{61c}',
+    '\u{115f}'..='\u{1160}',
+    '\u{17b4}'..='\u{17b5}',
+    '\u{180b}'..='\u{180f}',
+    '\u{200b}'..='\u{200f}',
+    '\u{202a}'..='\u{202e}',
+    '\u{2060}'..='\u{206f}',
+    '\u{3164}'..='\u{3164}',
+    '\u{fe00}'..='\u{fe0f}',
+    '\u{feff}'..='\u{feff}',
+    '\u{ffa0}'..='\u{ffa0}',
+    '\u{fff0}'..='\u{fff8}',
+    '\u{1bca0}'..='\u{1bca3}',
+    '\u{1d173}'..='\u{1d17a}',
+    '\u{e0000}'..='\u{e0fff}',
+];
 
 /// The files with rules. When one of them changes on the disk, a new scan is needed.
 pub const RULE_FILES: [&str; 2] = [".gitignore", ".cloudignore"];
@@ -153,8 +187,8 @@ pub struct Tracked(BTreeSet<Vec<u8>>);
 impl Tracked {
     /// Reads the file `index` of a repository. The default is right if there is none yet.
     ///
-    /// `None` if it is damaged, unknown, or split into two files. Then nobody knows which ignored
-    /// files belong to the project, so the caller must not guess.
+    /// `None` if it is damaged, unknown, split into two files, or made to need a lot of memory. Then
+    /// nobody knows which ignored files belong to the project, so the caller must not guess.
     pub fn parse(index: &[u8]) -> Option<Self> {
         // The index does not say whether its hashes are SHA-1 or SHA-256, but only one of them fits.
         [20, 32]
@@ -176,6 +210,7 @@ fn parse_index(index: &[u8], hash_len: usize) -> Option<Tracked> {
     let count = number(&mut rest)?;
     let mut paths = BTreeSet::new();
     let mut path = Vec::new();
+    let mut kept_in_all = 0;
     for _ in 0..count {
         let before = rest.len();
         // Times, owner, size and hash.
@@ -188,6 +223,12 @@ fn parse_index(index: &[u8], hash_len: usize) -> Option<Tracked> {
             // It starts like the one before, without that many bytes at the end.
             let kept = path.len().checked_sub(offset(&mut rest)?)?;
             path.truncate(kept);
+            // Every path is in memory as a whole, so a small file could need any amount of it. An
+            // entry has more than 60 bytes, so even real paths with 900 bytes each stay below this.
+            kept_in_all += kept;
+            if kept_in_all > 16 * index.len() {
+                return None;
+            }
         } else {
             path.clear();
         }

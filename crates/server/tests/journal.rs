@@ -161,6 +161,7 @@ macro_rules! both_ways {
 both_ways! {
     a_device_learns_what_happened_since_its_cursor
     a_batch_is_applied_as_a_whole_or_not_at_all
+    what_is_never_synced_is_refused
     a_device_changes_nothing_before_it_has_seen_everything
     an_overtaken_request_changes_nothing_even_after_a_restart
     a_refused_request_overtakes_too
@@ -254,6 +255,39 @@ fn a_batch_is_applied_as_a_whole_or_not_at_all(open: Open) {
     let good = [folder(2, "a"), folder(1, "b")];
     let entries = server.handle(&request(1, 2, 0, &good)).unwrap();
     assert_eq!(entries, good.map(|op| (1, op)));
+}
+
+/// No device of ours sends it, and Git runs commands that a `.git` names.
+fn what_is_never_synced_is_refused(open: Open) {
+    let mut server = open("never-synced");
+    let first = [folder(1, "a"), folder(2, "b")];
+    server.handle(&request(1, 1, 0, &first)).unwrap();
+    let move_to = |parent, name: &str| Op::Move {
+        id: FileId(2),
+        parent,
+        name: name.into(),
+    };
+    let refused = [
+        folder(3, ".git"),
+        file(3, ".GIT", b""),
+        folder(3, ".git."),
+        folder(3, ".cloud-unfinished"),
+        move_to(FileId::ROOT, ".git"),
+        move_to(FileId(1), ".Git"),
+    ];
+    for (number, op) in (2..).zip(refused) {
+        // Nor what is sent together with it.
+        let batch = [folder(4, "c"), op];
+        let result = server.handle(&request(1, number, 2, &batch));
+        let is_refused = matches!(result, Err(Refusal::Op(engine::Error::InvalidName)));
+        assert!(is_refused, "{batch:?}: {result:?}");
+    }
+    let fine = [
+        move_to(FileId(1), ".cloud-unfinished"),
+        folder(3, ".gitignore"),
+    ];
+    let entries = server.handle(&request(1, 10, 2, &fine)).unwrap();
+    assert_eq!(entries, fine.map(|op| (1, op)));
 }
 
 fn a_device_changes_nothing_before_it_has_seen_everything(open: Open) {

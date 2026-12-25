@@ -573,37 +573,53 @@ fn a_new_file_is_not_sent_between_the_old_and_the_new_rules() {
     }
 }
 
-/// The same, but the new rules come late: the second device syncs when only the old ones are deleted
-/// on the server, or it is stopped between the two and the first user replaces the new ones again. As
-/// soon as there are rules in that place, they decide.
+/// Like `replaced_rules_count_only_when_they_are_there`, but the new rules come late. As soon as
+/// there are some in that place, they decide.
 #[test]
 fn replaced_rules_decide_also_if_they_come_late() {
-    for (is_replaced_again, seed) in with_seeds([false, true]) {
-        let mut world = world(seed);
-        add(&mut world, 0, &[".gitignore=*.log"]);
-        sync(&mut world);
-        add(&mut world, 1, &["a.log=1"]);
-        world.catch_up(1).unwrap();
-        world.disks[0].remove(".gitignore");
-        add(&mut world, 0, &[".gitignore=*.tmp"]);
-        if is_replaced_again {
+    type Replace = fn(&mut World);
+    let cases: [(&str, Replace); 4] = [
+        ("the second device is stopped, and they are replaced again", |world| {
+            save(world, 0, ".gitignore=*.tmp", false);
             world.catch_up(0).unwrap();
             world.pull(1, None).unwrap();
             while world.disks[1].get(".gitignore").is_some() {
                 world.sync_one(1).unwrap();
             }
+            save(world, 0, ".gitignore=*.tmp\n*.bak", false);
+        }),
+        ("the first user writes them later", |world| {
             world.disks[0].remove(".gitignore");
-            add(&mut world, 0, &[".gitignore=*.tmp\n*.bak"]);
-        } else {
-            world.devices[0].scan(&world.disks[0]).unwrap();
-            while on_server(&world).contains(".gitignore=*.log") {
-                world.sync_one(0).unwrap();
-            }
-            world.catch_up(1).unwrap();
-        }
+            sync(world);
+            add(world, 0, &[".gitignore=*.tmp"]);
+        }),
+        ("the second user writes them later", |world| {
+            world.disks[0].remove(".gitignore");
+            sync(world);
+            add(world, 1, &[".gitignore=*.tmp"]);
+        }),
+        ("some that match it come first", |world| {
+            world.disks[0].remove(".gitignore");
+            sync(world);
+            add(world, 0, &[".gitignore=a.*"]);
+            sync(world);
+            assert!(!on_server(world).contains("a.log=1"));
+            save(world, 0, ".gitignore=*.tmp", true);
+        }),
+    ];
+    for (case, seed) in with_seeds([0_usize, 1, 2, 3]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=*.log"]);
         sync(&mut world);
-        let is_sent = on_server(&world).contains("a.log=1");
-        assert!(is_sent, "replaced again: {is_replaced_again}, seed {seed}");
+        add(&mut world, 1, &["a.log=1"]);
+        world.catch_up(1).unwrap();
+        let (name, replace) = cases[case];
+        replace(&mut world);
+        // They count when it is noted that they are there, and then it needs another scan.
+        catch_up(&mut world, 0);
+        catch_up(&mut world, 1);
+        sync(&mut world);
+        assert!(on_server(&world).contains("a.log=1"), "{name}, seed {seed}");
     }
 }
 

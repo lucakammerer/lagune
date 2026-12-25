@@ -16,7 +16,7 @@ use std::{
 
 use client::{Device, Error, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
-use engine::Op;
+use engine::{Content, FileId, Kind, Op};
 use oorandom::Rand64;
 
 /// A device that can be stopped and started again.
@@ -108,6 +108,21 @@ impl Observer {
         self.requests.update(|number| number + 1);
         let entries = self.server.sync(self.requests.get(), 0, &Vec::new());
         entries.unwrap().into_iter().map(|(_, op)| op).collect()
+    }
+
+    /// Sends something that no device ever would. The server may refuse it. A folder has no bytes.
+    fn create(&self, id: u128, parent: u128, name: &str, bytes: Option<&str>) {
+        let hash = bytes.map(|bytes| self.server.put(bytes.as_bytes()).unwrap());
+        let op = Op::Create {
+            id: FileId(id),
+            parent: FileId(parent),
+            name: name.into(),
+            kind: hash.map_or(Kind::Folder, |hash| Kind::File(Content(hash.into()))),
+        };
+        let seen = self.journal().len() as i64;
+        self.requests.update(|number| number + 1);
+        let batch = vec![(op, hash.into_iter().collect())];
+        let _ = self.server.sync(self.requests.get(), seen, &batch);
     }
 }
 
@@ -356,6 +371,19 @@ fn a_file_that_changes_all_the_time_holds_up_no_other_one() {
     first.sync();
     second.sync();
     assert_eq!(first.files(), second.files());
+}
+
+/// SPEC.md: never file by file. Git runs commands that `config` names, also when a shell only asks for
+/// the state of the folder.
+#[test]
+fn no_repository_gets_from_the_server_to_a_disk() {
+    let (process, folder) = start("git");
+    let mut second = Computer::new(&process, &folder, "second");
+    let observer = Observer::new(&process);
+    observer.create(1, 0, ".git", None);
+    observer.create(2, 1, "config", Some("[core]\n\tfsmonitor = false\n"));
+    let _ = second.device.as_mut().unwrap().sync();
+    assert_eq!(second.files(), BTreeMap::new());
 }
 
 /// Users of three devices do anything at any time, also while their device does not run.

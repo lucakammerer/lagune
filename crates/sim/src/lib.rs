@@ -482,7 +482,7 @@ fn path(tree: &Tree, id: FileId) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use rustix::time::{ClockId, clock_gettime};
 
     use super::{disk::Entry, *};
 
@@ -1085,6 +1085,11 @@ mod tests {
         }
     }
 
+    /// How long this thread has been running. Unlike a clock, it does not count what other programs do.
+    fn cpu_time() -> Duration {
+        clock_gettime(ClockId::ThreadCPUTime).try_into().unwrap()
+    }
+
     /// The first sync of a large folder, and that of a second device. An engine or device that
     /// starts over after every operation would need hours.
     #[test]
@@ -1100,9 +1105,9 @@ mod tests {
             }
         });
         for device in 0..2 {
-            let start = Instant::now();
+            let start = cpu_time();
             assert!(world.catch_up(device).unwrap() > FILES);
-            let elapsed = start.elapsed();
+            let elapsed = cpu_time() - start;
             assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
         }
         world.settle().unwrap();

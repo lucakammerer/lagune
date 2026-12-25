@@ -413,6 +413,7 @@ name = "engine"
 version = "0.0.0"
 dependencies = [
  "proptest",
+ "rustix",
  "serde",
 ]
 
@@ -1224,6 +1225,7 @@ dependencies = [
  "client",
  "engine",
  "oorandom",
+ "rustix",
 ]
 
 [[package]]

@@ -17,12 +17,8 @@ concurrency:
 
 jobs:
   gate:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, ubuntu-slim]
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 14
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     env:
       # Only useful for building again in the same place, and large in the cache.
       CARGO_INCREMENTAL: 0
@@ -33,7 +29,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      # Saved only when there is none for this key yet.
+      # Saved only when there is none for this key yet. With other dependencies, the last one still has
+      # most of them.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -41,17 +38,15 @@ jobs:
             ~/.cargo/registry/cache
             target/debug
             target/release
-          key: ${{ matrix.os }}-gate-${{ hashFiles('.github/workflows/gate.yml', 'rust-toolchain.toml', 'Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
+          key: gate-${{ hashFiles('.github/workflows/gate.yml', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
+          restore-keys: gate-${{ hashFiles('.github/workflows/gate.yml', 'rust-toolchain.toml') }}-
       # The Git of the image is newer than 2.52, which matches `a**/b` in another way than the engine.
       - name: Install strace and the Git of Ubuntu
         run: |
           sudo apt-get update -qq
           sudo apt-get install -qq --no-install-recommends --allow-downgrades strace git/noble-updates
       - name: Install the toolchain
-        run: |
-          command -v rustup || curl -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-          PATH="$HOME/.cargo/bin:$PATH" rustup toolchain install
+        run: rustup toolchain install
       - run: ./gate.sh
       # Our own crates are built anew every time, so they do not belong in the cache.
       - run: cargo clean --workspace

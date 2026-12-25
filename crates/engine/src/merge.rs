@@ -41,6 +41,9 @@ pub struct Synced {
     expected: BTreeSet<FileId>,
 }
 
+/// How many bytes a name may have on Linux. Other systems count characters, which are never more.
+const MAX_NAME: usize = 255;
+
 type OldPlace = Option<(FileId, String)>;
 
 /// Everything in [`Synced`] about one file or folder, to store it. See [`Synced::record`].
@@ -949,17 +952,23 @@ fn build(nodes: BTreeMap<FileId, Node>, remote: &Tree, local: &Local) -> (Tree, 
 }
 
 /// The name of `node` with a remark that nothing else is called. The extension of a file stays, so
-/// that it still opens with the same program.
+/// that it still opens with the same program. What is too long for a file system is cut.
 fn conflict_name(node: &Node, is_taken: impl Fn(&str) -> bool) -> String {
     let (stem, extension) = match node.name.rfind('.') {
         Some(dot) if dot > 0 && node.kind != Kind::Folder => node.name.split_at(dot),
         _ => (&*node.name, ""),
     };
-    let mut name = format!("{stem} (conflict){extension}");
+    let with = |remark: &str| {
+        let space = MAX_NAME.saturating_sub(remark.len());
+        let extension = &extension[..extension.floor_char_boundary(space)];
+        let stem = &stem[..stem.floor_char_boundary(space - extension.len())];
+        format!("{stem}{remark}{extension}")
+    };
+    let mut name = with(" (conflict)");
     let mut number = 1;
     while is_taken(&name) {
         number += 1;
-        name = format!("{stem} (conflict {number}){extension}");
+        name = with(&format!(" (conflict {number})"));
     }
     name
 }

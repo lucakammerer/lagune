@@ -514,6 +514,29 @@ fn replaced_rules_count_only_when_they_are_there() {
     }
 }
 
+/// The first user saves the rules as a new file, and both versions match `.env`. The second user
+/// creates it when the old rules are deleted on the server and the new ones are not there yet.
+/// Nobody can take back what is sent then.
+#[test]
+fn a_new_file_is_not_sent_between_the_old_and_the_new_rules() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        world.disks[0].remove(".gitignore");
+        add(&mut world, 0, &[".gitignore=.env\n*.log"]);
+        world.devices[0].scan(&world.disks[0]).unwrap();
+        while on_server(&world).contains(".gitignore=.env") {
+            world.sync_one(0).unwrap();
+        }
+        world.catch_up(1).unwrap();
+        add(&mut world, 1, &[".env=secret"]);
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        assert!(!world.kept.contains(&b"secret"[..]));
+    }
+}
+
 /// On the second device `.env` made room, and then some rules are replaced that have nothing to do
 /// with its new name.
 #[test]

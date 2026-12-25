@@ -196,7 +196,8 @@ fn last_number(state: &Path) -> i64 {
 }
 
 /// A sync of the disk fails or is cut off by a kill, and later the power fails. Whenever the server
-/// had a request, its number must be safe, and with it everything else that was stored until then.
+/// had a request, its number must be safe, and with it everything else that was stored until then. It is
+/// higher than that of the request before.
 fn check_power(folder: &Path, login: &Login, fault: &str) {
     let process = copy_of_template(folder);
     let first = folder.join("first");
@@ -222,7 +223,7 @@ fn check_power(folder: &Path, login: &Login, fault: &str) {
     }
     let request: String = b"POST /sync".map(|byte| format!("\\x{byte:02x}")).concat();
     let mut disk = Disk::default();
-    let mut requests = 0;
+    let (mut requests, mut last) = (0, 0);
     let copy = folder.join("copy");
     for line in trace.lines() {
         disk.follow(&state, line);
@@ -230,7 +231,8 @@ fn check_power(folder: &Path, login: &Login, fault: &str) {
             requests += 1;
             disk.after_power_failure(&copy, || false);
             let known = last_number(&copy);
-            assert!(known >= requests, "request {requests}, but {known} is safe");
+            assert!(known > last, "request {requests}, but {known} is safe");
+            last = known;
         }
     }
     assert!(requests > 1, "{requests} requests");

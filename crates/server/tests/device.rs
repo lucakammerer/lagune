@@ -18,6 +18,7 @@ use client::{Device, Error, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
 use engine::Op;
 use oorandom::Rand64;
+use rusqlite::Connection;
 
 /// A device that can be stopped and started again.
 struct Computer {
@@ -176,21 +177,33 @@ fn a_device_with_a_damaged_state_deletes_nothing() {
     let files = first.files();
     let path = first.folder.join("state");
     let state = fs::read(&path).unwrap();
-    let is_leaf = |page: &[u8]| page[0] == 10;
-    let pages = state.chunks(4096).enumerate();
-    let pages: Vec<_> = pages.filter(|(_, page)| is_leaf(page)).collect();
-    assert!(pages.len() > 9, "{} pages", pages.len());
-    for (number, page) in pages {
+    let mut hidden = 0;
+    for (number, page) in state.chunks(4096).enumerate() {
+        let is_leaf = page[0] == 10;
+        if !is_leaf {
+            continue;
+        }
         let mut damaged = state.clone();
         // The number of entries in this page.
         damaged[number * 4096 + 4] = page[4] & (page[4] - 1);
         fs::write(&path, damaged).unwrap();
+        // If others were missing, the device could send something. For the next page its state would be
+        // an old one, and with that it does not sync anyway.
+        let query = "SELECT count(*) FROM state WHERE part = 2";
+        let database = Connection::open(&path).unwrap();
+        let on_server: i64 = database.query_row(query, (), |row| row.get(0)).unwrap();
+        drop(database);
+        if on_server == 200 {
+            continue;
+        }
+        hidden += 1;
         if let Ok(mut device) = first.open() {
             let result = device.sync();
             let len = first.files().len();
             assert_eq!(len, files.len(), "page {number}: {result:?}");
         }
     }
+    assert!(hidden > 0);
 }
 
 /// What the user does while nothing runs is no less than what they do later.

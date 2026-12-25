@@ -1,26 +1,18 @@
-//! Kills the server at each of its writes, or lets the write fail, and starts it again. `strace`
-//! does that, so SQLite's own writes are included.
+//! Kills the server at each of its writes, or lets the write fail, and starts it again.
+
+#[path = "common/strace.rs"]
+mod strace;
 
 use std::{
-    collections::BTreeMap,
     env,
     fs::{self, File},
     io::{self, Write},
-    panic,
     path::Path,
-    process::{Command, ExitStatus},
-    thread,
 };
 
 use blake3::Hash;
 use engine::{Content, FileId, Kind, Op, Tree};
 use server::{Error, Request, Server};
-
-/// Everything that changes something on the disk. Opening a file can create it too, but what that
-/// leaves is there at the next one of these.
-const WRITES: &str = "?write,?writev,?pwrite64,?pwritev,?pwritev2,?fsync,?fdatasync,?sync_file_range,\
-    ?ftruncate,?fallocate,?rename,?renameat,?renameat2,?link,?linkat,?unlink,?unlinkat,?mkdir,\
-    ?mkdirat,?rmdir";
 
 /// Set in the process that is killed: the folder of the server.
 const FOLDER: &str = "KILLED_SERVER";
@@ -129,25 +121,17 @@ fn run(folder: &Path) {
 }
 
 /// Starts this program again as the process that is killed, with an empty folder.
-fn strace(folder: &Path, args: &[&str]) -> ExitStatus {
+fn start(folder: &Path, args: &[&str]) -> bool {
     let _ = fs::remove_dir_all(folder);
     let _ = fs::remove_file(folder.with_extension("told"));
     fs::create_dir(folder).unwrap();
-    strace_again(folder, args)
+    start_again(folder, args)
 }
 
-/// Like [`strace`], but with what is in the folder already.
-fn strace_again(folder: &Path, args: &[&str]) -> ExitStatus {
-    let output = Command::new("strace")
-        .args(["-qq", "-y", "-o"])
-        .arg(folder.with_extension("trace"))
-        .args(["-e", &format!("trace={WRITES}")])
-        .args(args)
-        .arg(env::current_exe().unwrap())
-        .env(FOLDER, folder)
-        .output()
-        .expect("this test needs strace");
-    output.status
+/// Like [`start`], but with what is in the folder already.
+fn start_again(folder: &Path, args: &[&str]) -> bool {
+    let trace = folder.with_extension("trace");
+    strace::strace(&trace, strace::WRITES, args, FOLDER, folder.as_ref())
 }
 
 /// Starts the server again. Returns whether a device had an answer from it before.
@@ -231,9 +215,9 @@ fn check_restart_before_sync(folder: &Path, trace: &str) {
     let until_told = trace.rsplit_once(".told>").unwrap().0;
     let syncs = until_told.lines().filter(|line| line.starts_with("fsync("));
     let fault = format!("inject=fsync:signal=KILL:when={}", syncs.count());
-    assert!(!strace(folder, &["-e", &fault]).success());
+    assert!(!start(folder, &["-e", &fault]));
 
-    assert!(strace_again(folder, &[]).success());
+    assert!(start_again(folder, &[]));
     let told = fs::read_to_string(folder.with_extension("told")).unwrap();
     assert_eq!(told, format!("{} 1\n", batches().concat().len()));
     let trace = fs::read_to_string(folder.with_extension("trace")).unwrap();
@@ -250,15 +234,12 @@ fn main() {
         return run(Path::new(&folder));
     }
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("kills");
-    assert!(strace(&folder, &[]).success());
+    assert!(start(&folder, &[]));
     check(&folder);
 
-    // strace counts every system call for itself.
-    let trace = fs::read_to_string(folder.with_extension("trace")).unwrap();
-    let mut counts = BTreeMap::new();
-    for line in trace.lines() {
-        *counts.entry(line.split_once('(').unwrap().0).or_insert(0) += 1;
-    }
+    let trace = folder.with_extension("trace");
+    let counts = strace::count(&trace);
+    let trace = fs::read_to_string(trace).unwrap();
     for call in ["pwrite64", "fsync", "rename"] {
         assert!(counts.contains_key(call), "no {call} in {counts:?}");
     }
@@ -270,35 +251,14 @@ fn main() {
 
     check_restart_before_sync(&folder, &trace);
 
-    let steps = counts
-        .iter()
-        .flat_map(|(call, &count)| (1..=count).map(move |step| (call, step)));
-    let faults: Vec<_> = steps
-        .flat_map(|(call, step)| {
-            ["signal=KILL", "error=ENOSPC"]
-                .map(|fault| format!("inject={call}:{fault}:when={step}"))
-        })
-        .collect();
-
-    let threads = 4;
-    thread::scope(|scope| {
-        for thread in 0..threads {
-            let faults = faults.iter().skip(thread).step_by(threads);
-            let folder = folder.with_file_name(format!("kills-{thread}"));
-            scope.spawn(move || {
-                for fault in faults {
-                    let result = panic::catch_unwind(|| {
-                        let is_done = strace(&folder, &["-e", fault]).success();
-                        let has_answered = check(&folder);
-                        if fault.contains("KILL") {
-                            assert!(!is_done, "not killed");
-                        } else {
-                            assert!(is_done || !has_answered, "does not go on after an error");
-                        }
-                    });
-                    assert!(result.is_ok(), "failed with strace -e {fault}");
-                }
-            });
+    strace::try_all(&counts, |thread, fault| {
+        let folder = folder.with_file_name(format!("kills-{thread}"));
+        let is_done = start(&folder, &["-e", fault]);
+        let has_answered = check(&folder);
+        if fault.contains("KILL") {
+            assert!(!is_done, "not killed");
+        } else {
+            assert!(is_done || !has_answered, "does not go on after an error");
         }
     });
 }

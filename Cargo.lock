@@ -167,7 +167,9 @@ version = "0.0.0"
 dependencies = [
  "blake3",
  "engine",
+ "name-to-handle-at",
  "protocol",
+ "rustix",
  "serde",
  "ureq",
 ]
@@ -258,6 +260,16 @@ version = "0.0.0"
 dependencies = [
  "proptest",
  "serde",
+]
+
+[[package]]
+name = "errno"
+version = "0.3.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
+dependencies = [
+ "libc",
+ "windows-sys",
 ]
 
 [[package]]
@@ -456,6 +468,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "linux-raw-sys"
+version = "0.12.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -488,6 +506,15 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys",
+]
+
+[[package]]
+name = "name-to-handle-at"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6e13544470bcbc798dc9f927b418e85f44d9e72d8e1456f884107e9850dfb22d"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -652,6 +679,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustix"
+version = "1.1.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "78fc28619c8989d5a51b5e9d2aa50debdfbb0ede0659b117f31a1bf800072f51"
+dependencies = [
+ "bitflags",
+ "errno",
+ "libc",
+ "linux-raw-sys",
+ "windows-sys",
+]
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -715,6 +755,7 @@ name = "sim"
 version = "0.0.0"
 dependencies = [
  "blake3",
+ "client",
  "engine",
  "oorandom",
 ]

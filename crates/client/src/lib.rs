@@ -1,4 +1,6 @@
-//! The server as a device sees it.
+//! The server and the synced folder as a device sees them.
+
+mod folder;
 
 use std::io::{self, ErrorKind};
 
@@ -7,6 +9,8 @@ use engine::{Content, Op};
 use protocol::{Batch, Refusal, Token, decode, encode};
 use serde::{Serialize, de::DeserializeOwned};
 use ureq::Agent;
+
+pub use folder::{Folder, Reason};
 
 #[derive(Debug)]
 pub enum Error {

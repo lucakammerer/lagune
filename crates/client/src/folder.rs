@@ -1,0 +1,713 @@
+//! The synced folder on a disk of Linux.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
+    fs::File,
+    io::{self, ErrorKind, Read, Seek},
+    iter,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
+    path::{Path, PathBuf},
+};
+
+use engine::{
+    Content, FileId, IgnoreFiles, Kind, Node, Op, RULE_FILES, Rules, Scan, Synced, Tracked, Tree,
+};
+use name_to_handle_at::{AT_EMPTY_PATH, name_to_handle_at};
+use rustix::{
+    fs::{
+        AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, Stat, fchmod, fstat, fsync,
+        mkdirat, openat, renameat_with, statat, unlinkat,
+    },
+    io::Errno,
+    path::Arg,
+};
+
+/// What has no place yet, or was just taken out of it. It is never synced.
+const UNFINISHED: &str = ".cloud-unfinished";
+/// A download that is still under way, in that folder.
+const PARTIAL: &str = "partial";
+/// What is complete and has its name, in that folder too.
+const COMPLETE: &str = "complete";
+/// Where the user finds what nobody can assign after the process was killed.
+const RECOVERED: &str = "recovered";
+
+/// What the file system calls a file or folder for as long as it exists. Unlike the inode number,
+/// nothing else ever gets it.
+type Key = Vec<u8>;
+
+/// Why something is not synced although no rule says so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Reason {
+    /// Its name is not Unicode. This is the real one, the tree has one that looks similar.
+    Name(OsString),
+    /// It is a symbolic link.
+    Link,
+    /// It is neither a file nor a folder.
+    Special,
+    /// It is on another disk that is mounted here.
+    OtherDisk,
+    /// It is a Git repository, but nobody can tell what Git tracks in it.
+    Repository,
+    /// It is not possible to read it, or the rules in it.
+    Unreadable(ErrorKind),
+}
+
+/// Reads and changes the synced folder.
+pub struct Folder {
+    root: OwnedFd,
+    /// The file system that it is on.
+    disk: u64,
+    found: Found,
+    /// The key of everything that was ever found or created here and is not known to be deleted. It
+    /// may be in an ignored folder, where nobody looks.
+    keys: BTreeMap<FileId, Key>,
+    /// More than one only for the names of a hard link.
+    ids: BTreeMap<Key, BTreeSet<FileId>>,
+}
+
+/// What the last scan found, with what was done since.
+#[derive(Default)]
+struct Found {
+    local: Tree,
+    ignored: BTreeSet<FileId>,
+    left_out: BTreeMap<FileId, Reason>,
+}
+
+impl Folder {
+    /// Fails if the folder does not exist or its file system cannot say which file is which.
+    pub fn open(path: &Path) -> io::Result<Self> {
+        let root = open_folder(CWD, path)?;
+        key_of(&root)?;
+        Ok(Self {
+            disk: fstat(&root)?.st_dev,
+            root,
+            found: Found::default(),
+            keys: BTreeMap::new(),
+            ids: BTreeMap::new(),
+        })
+    }
+
+    /// The folder at the last scan, with what [`Folder::apply`] did since.
+    pub fn local(&self) -> &Tree {
+        &self.found.local
+    }
+
+    /// What in it is not synced. If it is a folder, it is empty there, because nobody looked into it.
+    pub fn ignored(&self) -> &BTreeSet<FileId> {
+        &self.found.ignored
+    }
+
+    /// What of that is not synced although no rule says so.
+    pub fn left_out(&self) -> &BTreeMap<FileId, Reason> {
+        &self.found.left_out
+    }
+
+    /// Records that something has the id `new` now, see [`engine::merge`]. A new scan is needed if
+    /// it is in the tree.
+    pub fn change_id(&mut self, old: FileId, new: FileId) {
+        if let Some(key) = self.forget(old) {
+            self.know(new, key);
+        }
+    }
+
+    fn know(&mut self, id: FileId, key: Key) {
+        self.forget(id);
+        self.ids.entry(key.clone()).or_default().insert(id);
+        self.keys.insert(id, key);
+    }
+
+    fn forget(&mut self, id: FileId) -> Option<Key> {
+        let key = self.keys.remove(&id)?;
+        if let Some(ids) = self.ids.get_mut(&key) {
+            ids.remove(&id);
+            if ids.is_empty() {
+                self.ids.remove(&key);
+            }
+        }
+        Some(key)
+    }
+
+    /// Reads the whole folder. `new_id` gives what is new at a path an id that nothing ever had.
+    ///
+    /// # Errors
+    /// If something that is synced cannot be read. Otherwise it would look deleted. The last scan
+    /// still counts then.
+    pub fn scan(
+        &mut self,
+        synced: &Synced,
+        remote: &Tree,
+        new_id: &mut dyn FnMut(&str) -> FileId,
+    ) -> io::Result<()> {
+        self.recover(synced, remote)?;
+        let scan = Scan::new(synced, remote);
+        let mut now = Found::default();
+        // With the rules of the folder above.
+        let mut folders: Vec<(FileId, Option<Rules>)> = vec![(FileId::ROOT, None)];
+        while let Some((parent, above)) = folders.pop() {
+            let read = |now: &Found| {
+                let folder = self.folder(&now.local, parent).map_err(unreadable)?;
+                let Some(folder) = folder else {
+                    return Ok(None); // It was moved or deleted a moment ago.
+                };
+                let rules = read_rules(&folder, above, now.local.get(parent))?;
+                let entries = entries(&folder).map_err(unreadable)?;
+                Ok(Some((folder, rules, entries)))
+            };
+            let (folder, rules, mut entries) = match read(&now) {
+                Ok(Some(read)) => read,
+                Ok(None) => continue,
+                Err(reason) => {
+                    now.leave_out(synced, remote, parent, reason)?;
+                    continue;
+                }
+            };
+            // Names that only look similar must not take the place of real ones.
+            entries.sort_by_key(|name| name.to_str().is_none());
+            for name in entries {
+                if parent == FileId::ROOT && name == UNFINISHED {
+                    continue;
+                }
+                let found = self.look(&folder, &name);
+                let found = found.map_err(|error| {
+                    io::Error::new(error.kind(), format!("cannot look at {name:?}: {error}"))
+                });
+                let Some((key, stat)) = found? else {
+                    continue;
+                };
+                let mut shown = name.to_string_lossy().into_owned();
+                let file_type = FileType::from_raw_mode(stat.st_mode);
+                let is_folder = file_type == FileType::Directory;
+                let may_be_twice = !is_folder && stat.st_nlink > 1;
+                let place = (parent, &*shown);
+                let Some(id) = self.identify(&now.local, key, place, may_be_twice, new_id) else {
+                    continue;
+                };
+                // What is ignored may be large, and its content does not matter.
+                let is_ignored = scan.is_ignored(&rules, id, parent, &shown, is_folder);
+                let content = match file_type {
+                    _ if is_ignored => Ok(None),
+                    _ if name.to_str().is_none() => Err(Reason::Name(name)),
+                    _ if stat.st_dev != self.disk => Err(Reason::OtherDisk),
+                    FileType::Directory => Ok(None),
+                    FileType::RegularFile => match read_hash(&folder, &name) {
+                        Ok(None) => continue,
+                        content => content.map_err(unreadable),
+                    },
+                    FileType::Symlink => Err(Reason::Link),
+                    _ => Err(Reason::Special),
+                };
+                let kind = match &content {
+                    _ if is_folder => Kind::Folder,
+                    Ok(Some(content)) => Kind::File(*content),
+                    _ => Kind::File(Content([0; 32])),
+                };
+                while now.create(id, parent, &shown, kind).is_err() {
+                    shown.push(char::REPLACEMENT_CHARACTER);
+                }
+                if is_ignored {
+                    now.ignored.insert(id);
+                } else if let Err(reason) = content {
+                    now.leave_out(synced, remote, id, reason)?;
+                } else if is_folder {
+                    folders.push((id, Some(rules.clone())));
+                }
+            }
+        }
+        self.found = now;
+        Ok(())
+    }
+
+    /// The id of what is at `place`. `None` if it is in `now` already: it was moved during the scan,
+    /// or it is a folder that is mounted twice.
+    fn identify(
+        &mut self,
+        now: &Tree,
+        key: Key,
+        place: (FileId, &str),
+        may_be_twice: bool,
+        new_id: &mut dyn FnMut(&str) -> FileId,
+    ) -> Option<FileId> {
+        let known = self.ids.get(&key).into_iter().flatten().copied();
+        let (used, free): (Vec<_>, Vec<_>) = known.partition(|&id| now.get(id).is_some());
+        if !used.is_empty() && !may_be_twice {
+            return None;
+        }
+        // Each name of a hard link keeps the id that it had.
+        let id = free.into_iter().max_by_key(|&id| {
+            let old = self.found.local.get(id);
+            let is_here = |old: &Node| (old.parent, &*old.name) == place;
+            (old.is_some_and(is_here), old.is_some())
+        });
+        Some(id.unwrap_or_else(|| {
+            let mut path = names(now, place.0);
+            path.push(place.1);
+            let id = new_id(&path.join("/"));
+            self.know(id, key);
+            id
+        }))
+    }
+
+    /// What `name` in `folder` is, without following a link. `None` if there is nothing.
+    fn look(&self, folder: &OwnedFd, name: &OsStr) -> io::Result<Option<(Key, Stat)>> {
+        let stat = match statat(folder, name, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(stat) => stat,
+            Err(Errno::NOENT) => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        if stat.st_dev != self.disk {
+            // Something here may have the same key as something on that disk.
+            let key = [stat.st_dev, stat.st_ino].map(u64::to_le_bytes).concat();
+            return Ok(Some(([&b"other disk"[..], &key].concat(), stat)));
+        }
+        match name_to_handle_at(folder, name.as_ref(), 0) {
+            Ok((key, _)) => Ok(Some((key.handle, stat))),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Opens the folder `id` of `tree`. `None` if it is not there any more. Never follows a link, so
+    /// it cannot lead out of the synced folder.
+    fn folder(&self, tree: &Tree, id: FileId) -> io::Result<Option<OwnedFd>> {
+        let mut folder = self.root.try_clone()?;
+        if id == FileId::ROOT {
+            return Ok(Some(folder));
+        }
+        for name in names(tree, id) {
+            folder = match open_folder(&folder, name) {
+                Ok(folder) => folder,
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
+                Err(error) => return Err(error.into()),
+            };
+        }
+        let is_same = self.keys.get(&id) == Some(&key_of(&folder)?);
+        Ok(is_same.then_some(folder))
+    }
+
+    /// The folder in which `id` is, and its name there. `None` if it is not where and as it was at
+    /// the last scan.
+    fn find(&self, id: FileId) -> io::Result<Option<(OwnedFd, String)>> {
+        let Some(node) = self.local().get(id) else {
+            return Ok(None);
+        };
+        let Some(folder) = self.folder(self.local(), node.parent)? else {
+            return Ok(None);
+        };
+        let is_there = self.is_at(&folder, &node.name, id)?;
+        Ok(is_there.then(|| (folder, node.name.clone())))
+    }
+
+    /// Whether `name` in `folder` is `id`, as it was at the last scan.
+    fn is_at(&self, folder: &OwnedFd, name: &str, id: FileId) -> io::Result<bool> {
+        let found = self.look(folder, name.as_ref())?;
+        if found.is_none_or(|(key, _)| self.keys.get(&id) != Some(&key)) {
+            return Ok(false);
+        }
+        match self.local().get(id).map(|node| node.kind) {
+            Some(Kind::File(content)) if !self.ignored().contains(&id) => {
+                Ok(read_hash(folder, name.as_ref())? == Some(content))
+            }
+            _ => Ok(true),
+        }
+    }
+
+    /// Opens the file `id`. `None` if it is not where and as it was at the last scan. It can still
+    /// change while it is read.
+    pub fn read(&self, id: FileId) -> io::Result<Option<File>> {
+        let place = self.find(id)?;
+        place.map_or(Ok(None), |(folder, name)| open_file(&folder, name.as_ref()))
+    }
+
+    /// Does the next operation of a plan, and nothing by halves, also if the process is killed.
+    /// `bytes` are the content that it gives a file. When this returns, it is safely on the disk.
+    ///
+    /// False if the user was faster, or if the operation relies on one that was left out. Whatever
+    /// is there now stays. A new scan is needed then.
+    ///
+    /// # Errors
+    /// The operation is not possible, for example because the disk is full. Others may still be.
+    pub fn apply(&mut self, op: &Op, bytes: &mut dyn Read) -> io::Result<bool> {
+        let is_done = match op {
+            Op::Create {
+                id,
+                parent,
+                name,
+                kind,
+            } => self.create(*id, *parent, name, *kind, bytes)?,
+            Op::Edit { id, content } => self.replace(*id, *content, bytes)?,
+            Op::Move { id, parent, name } => self.rename(*id, *parent, name)?,
+            Op::Delete { id } => self.delete(*id)?,
+        };
+        Ok(is_done && self.found.local.apply(op).is_ok())
+    }
+
+    fn create(
+        &mut self,
+        id: FileId,
+        parent: FileId,
+        name: &str,
+        kind: Kind,
+        bytes: &mut dyn Read,
+    ) -> io::Result<bool> {
+        let Some(folder) = self.free_place(parent, name)? else {
+            return Ok(false);
+        };
+        let (complete, flags) = match kind {
+            Kind::File(content) => {
+                let complete = self.download(name, content, bytes, None)?;
+                (complete, AtFlags::empty())
+            }
+            Kind::Folder => {
+                let complete = self.complete()?;
+                mkdirat(&complete, name, Mode::from_raw_mode(0o777))?;
+                (complete, AtFlags::REMOVEDIR)
+            }
+        };
+        let new = self.look(&complete, name.as_ref())?;
+        if let Err(error) = relocate(&complete, name, &folder, name) {
+            unlinkat(&complete, name, flags)?;
+            return was_faster(error);
+        }
+        if let Some((key, _)) = new {
+            self.know(id, key);
+        }
+        fsync(&folder)?;
+        Ok(true)
+    }
+
+    fn replace(&mut self, id: FileId, content: Content, bytes: &mut dyn Read) -> io::Result<bool> {
+        let Some((folder, name)) = self.find(id)? else {
+            return Ok(false);
+        };
+        let old = self.look(&folder, name.as_ref())?;
+        let mode = old.map(|(_, stat)| Mode::from_raw_mode(stat.st_mode));
+        let complete = self.download(&name, content, bytes, mode)?;
+        let new = self.look(&complete, name.as_ref())?;
+        let exchange = || renameat_with(&complete, &name, &folder, &name, RenameFlags::EXCHANGE);
+        if let Err(error) = exchange() {
+            unlinkat(&complete, &name, AtFlags::empty())?;
+            return was_faster(error);
+        }
+        if !self.is_at(&complete, &name, id)? {
+            // The user saved it during the download. If this fails too, the next scan finds it.
+            return exchange().map_or_else(was_faster, |()| Ok(false));
+        }
+        if let Some((key, _)) = new {
+            self.know(id, key);
+        }
+        fsync(&folder)?;
+        unlinkat(&complete, &name, AtFlags::empty())?;
+        Ok(true)
+    }
+
+    fn rename(&mut self, id: FileId, parent: FileId, name: &str) -> io::Result<bool> {
+        if let Some(Reason::Name(_)) = self.left_out().get(&id) {
+            // The name that it has in the tree is not really taken.
+            return Ok(true);
+        }
+        let (Some((from, old)), Some(to)) = (self.find(id)?, self.free_place(parent, name)?) else {
+            return Ok(false);
+        };
+        if let Err(error) = relocate(&from, &old, &to, name) {
+            return was_faster(error);
+        }
+        fsync(&to)?;
+        fsync(&from)?;
+        Ok(true)
+    }
+
+    fn delete(&mut self, id: FileId) -> io::Result<bool> {
+        let Some((folder, name)) = self.find(id)? else {
+            return Ok(false);
+        };
+        if self.local().get(id).map(|node| node.kind) == Some(Kind::Folder) {
+            // Nothing happens if there is something in it.
+            if let Err(error) = unlinkat(&folder, &name, AtFlags::REMOVEDIR) {
+                return was_faster(error);
+            }
+        } else {
+            let complete = self.complete()?;
+            if let Err(error) = relocate(&folder, &name, &complete, &name) {
+                return was_faster(error);
+            }
+            if !self.is_at(&complete, &name, id)? {
+                // The user saved it a moment ago. If this fails too, the next scan finds it.
+                let give_back = relocate(&complete, &name, &folder, &name);
+                return give_back.map_or_else(was_faster, |()| Ok(false));
+            }
+            unlinkat(&complete, &name, AtFlags::empty())?;
+        }
+        self.forget(id);
+        fsync(&folder)?;
+        Ok(true)
+    }
+
+    /// The folder `parent` if there is no `name` in it.
+    fn free_place(&self, parent: FileId, name: &str) -> io::Result<Option<OwnedFd>> {
+        let Some(folder) = self.folder(self.local(), parent)? else {
+            return Ok(None);
+        };
+        let is_free = self.look(&folder, name.as_ref())?.is_none();
+        Ok(is_free.then_some(folder))
+    }
+
+    /// Where something is as long as it has no place, or was just taken out of it.
+    fn complete(&self) -> io::Result<OwnedFd> {
+        make_folder(&make_folder(&self.root, UNFINISHED)?, COMPLETE)
+    }
+
+    /// Writes a file that gets the name `name` when it is complete, and returns the folder it is in.
+    fn download(
+        &self,
+        name: &str,
+        content: Content,
+        bytes: &mut dyn Read,
+        mode: Option<Mode>,
+    ) -> io::Result<OwnedFd> {
+        let unfinished = make_folder(&self.root, UNFINISHED)?;
+        let mut write = || {
+            let flags = OFlags::RDWR | OFlags::CREATE | OFlags::TRUNC;
+            let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+            let file = openat(&unfinished, PARTIAL, flags, Mode::from_raw_mode(0o666))?;
+            let mut file = File::from(file);
+            io::copy(bytes, &mut file)?;
+            file.rewind()?;
+            if hash(&file)? != content {
+                let message = format!("other bytes than expected for {name:?}");
+                return Err(io::Error::new(ErrorKind::InvalidData, message));
+            }
+            if let Some(mode) = mode {
+                fchmod(&file, mode)?;
+            }
+            file.sync_all()?;
+            let complete = self.complete()?;
+            relocate(&unfinished, PARTIAL, &complete, name)?;
+            Ok(complete)
+        };
+        write().inspect_err(|_| {
+            // Otherwise it takes up space until the next scan.
+            let _ = unlinkat(&unfinished, PARTIAL, AtFlags::empty());
+        })
+    }
+
+    /// Clears up after a process that was killed. A file that it took out of its place is deleted
+    /// only if the server has it. Otherwise the user gets it back, but nobody knows where it was.
+    fn recover(&self, synced: &Synced, remote: &Tree) -> io::Result<()> {
+        let unfinished = match open_folder(&self.root, UNFINISHED) {
+            Err(Errno::NOENT) => return Ok(()),
+            unfinished => unfinished?,
+        };
+        match unlinkat(&unfinished, PARTIAL, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let complete = self.complete()?;
+        let mut is_empty = true;
+        for name in entries(&complete)? {
+            let Some(content) = read_hash(&complete, &name)? else {
+                // Files and new folders are all that is ever here.
+                unlinkat(&complete, &*name, AtFlags::REMOVEDIR)?;
+                continue;
+            };
+            let key = self.look(&complete, &name)?.map(|(key, _)| key);
+            let ids = key.and_then(|key| self.ids.get(&key)).into_iter().flatten();
+            let old = ids.filter_map(|id| synced.get(*id));
+            let mut nodes = remote.iter().map(|(_, node)| node).chain(old);
+            if nodes.any(|node| node.kind == Kind::File(content)) {
+                unlinkat(&complete, &*name, AtFlags::empty())?;
+            } else {
+                is_empty = false;
+            }
+        }
+        for number in 1.. {
+            if is_empty {
+                break;
+            }
+            let name = match number {
+                1 => RECOVERED.to_string(),
+                _ => format!("{RECOVERED} {number}"),
+            };
+            match relocate(&unfinished, COMPLETE, &self.root, &name) {
+                Err(Errno::EXIST) => {}
+                result => {
+                    result?;
+                    fsync(&self.root)?;
+                    is_empty = true;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Found {
+    fn create(
+        &mut self,
+        id: FileId,
+        parent: FileId,
+        name: &str,
+        kind: Kind,
+    ) -> Result<(), engine::Error> {
+        let name = name.into();
+        let op = Op::Create {
+            id,
+            parent,
+            name,
+            kind,
+        };
+        self.local.apply(&op)
+    }
+
+    /// Notes why `id` is not synced. Fails if it is already and may be the same as before.
+    fn leave_out(
+        &mut self,
+        synced: &Synced,
+        remote: &Tree,
+        id: FileId,
+        reason: Reason,
+    ) -> io::Result<()> {
+        let place = |node: &Node| (node.parent, node.name.clone());
+        let old_place = self.local.get(id).map(place);
+        let is_hidden = !matches!(reason, Reason::Name(_) | Reason::Link | Reason::Special);
+        let is_there = |(_, node)| Some(place(node)) == old_place;
+        if id == FileId::ROOT
+            || is_hidden && (synced.get(id).is_some() || remote.iter().any(is_there))
+        {
+            let path = names(&self.local, id).join("/");
+            let message = format!("{path:?} is synced, but not readable any more: {reason:?}");
+            return Err(io::Error::other(message));
+        }
+        self.left_out.insert(id, reason);
+        self.ignored.insert(id);
+        Ok(())
+    }
+}
+
+/// The names on the way from the root to `id`.
+fn names(tree: &Tree, id: FileId) -> Vec<&str> {
+    let nodes = iter::successors(tree.get(id), |node| tree.get(node.parent));
+    let mut names: Vec<_> = nodes.map(|node| &*node.name).collect();
+    names.reverse();
+    names
+}
+
+fn unreadable(error: io::Error) -> Reason {
+    Reason::Unreadable(error.kind())
+}
+
+/// The rules for what is in `folder`, which is `node`. `above` are those of the folder it is in.
+fn read_rules(
+    folder: &OwnedFd,
+    above: Option<Rules>,
+    node: Option<&Node>,
+) -> Result<Rules, Reason> {
+    let read = |path: &Path| -> io::Result<Option<Vec<u8>>> {
+        let Some(mut file) = open_file(folder, path.as_ref())? else {
+            return Ok(None);
+        };
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+        Ok(Some(bytes))
+    };
+    let [gitignore, cloudignore] = RULE_FILES.map(|name| read(name.as_ref()));
+    let gitignore = gitignore.map_err(unreadable)?.unwrap_or_default();
+    let cloudignore = cloudignore.map_err(unreadable)?.unwrap_or_default();
+    let mut repository = None;
+    if statat(folder, ".git", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
+        let mut git = PathBuf::from(".git");
+        // In a submodule or another worktree, that is a file which says where the folder is.
+        if let Some(link) = read(&git).map_err(unreadable)?
+            && let Some(path) = link.strip_prefix(b"gitdir: ")
+        {
+            git = OsStr::from_bytes(path.trim_ascii_end()).into();
+            open_folder(folder, &*git).map_err(|_| Reason::Repository)?;
+        }
+        let index = read(&git.join("index")).map_err(|_| Reason::Repository)?;
+        let tracked = index.map_or(Some(Tracked::default()), |index| Tracked::parse(&index));
+        repository = Some(tracked.ok_or(Reason::Repository)?);
+    }
+    let files = IgnoreFiles {
+        gitignore: &gitignore,
+        cloudignore: &cloudignore,
+        repository,
+    };
+    Ok(match (above, node) {
+        (Some(above), Some(node)) => above.enter(&node.name, files),
+        _ => Rules::new(files),
+    })
+}
+
+fn open_folder(folder: impl AsFd, path: impl Arg) -> Result<OwnedFd, Errno> {
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    openat(folder, path, flags, Mode::empty())
+}
+
+/// Opens the folder `name`, which only this program uses. Creates it if it is not there. Nobody else
+/// may look into it, because what is in it can come from a private folder.
+fn make_folder(folder: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
+    match mkdirat(folder, name, Mode::RWXU) {
+        Ok(()) | Err(Errno::EXIST) => Ok(open_folder(folder, name)?),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// `None` if there is no file, but maybe something else.
+fn open_file(folder: &OwnedFd, name: &OsStr) -> io::Result<Option<File>> {
+    // Without `NONBLOCK`, a pipe would wait for somebody who writes to it.
+    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    match openat(folder, name, flags, Mode::empty()) {
+        Ok(file) => {
+            let file = File::from(file);
+            let is_file = file.metadata()?.is_file();
+            Ok(is_file.then_some(file))
+        }
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::NXIO) => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn read_hash(folder: &OwnedFd, name: &OsStr) -> io::Result<Option<Content>> {
+    let file = open_file(folder, name)?;
+    file.map(|file| hash(&file)).transpose()
+}
+
+fn hash(file: &File) -> io::Result<Content> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update_reader(file)?;
+    Ok(Content(hasher.finalize().into()))
+}
+
+fn key_of(folder: &OwnedFd) -> io::Result<Key> {
+    Ok(name_to_handle_at(folder, Path::new(""), AT_EMPTY_PATH)?
+        .0
+        .handle)
+}
+
+fn entries(folder: &OwnedFd) -> io::Result<Vec<OsString>> {
+    let names = Dir::read_from(folder)?.map(|entry| {
+        let entry = entry?;
+        Ok(OsStr::from_bytes(entry.file_name().to_bytes()).to_owned())
+    });
+    let names: io::Result<Vec<_>> = names.collect();
+    names.map(|mut names| {
+        names.retain(|name| name != "." && name != "..");
+        names
+    })
+}
+
+/// Never replaces anything.
+fn relocate(from: &OwnedFd, old: &str, to: &OwnedFd, new: &str) -> Result<(), Errno> {
+    renameat_with(from, old, to, new, RenameFlags::NOREPLACE)
+}
+
+/// Whether `error` only says that the disk is not as it was any more.
+fn was_faster(error: Errno) -> io::Result<bool> {
+    match error {
+        Errno::NOENT | Errno::EXIST | Errno::NOTEMPTY | Errno::NOTDIR => Ok(false),
+        error => Err(error.into()),
+    }
+}

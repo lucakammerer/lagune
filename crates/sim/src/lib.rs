@@ -4,12 +4,14 @@ mod device;
 mod disk;
 #[cfg(test)]
 mod ignored;
+mod real;
 mod server;
 mod users;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
-    iter,
+    fs, iter,
+    path::{Path, PathBuf},
     sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::Duration,
@@ -19,6 +21,7 @@ use device::Device;
 use disk::{Disk, Item, Items, NAMES, NAMES_WITH_RULES};
 use engine::{Aside, FileId, Op, Rules, Scan, Synced, Tree};
 use oorandom::Rand64;
+use real::Real;
 use server::{Fault, Server};
 use users::Users;
 
@@ -74,8 +77,19 @@ const FAULTS: [Fault; 6] = [
 /// Runs the history of `seed` and describes the first violation. The history has its own thread,
 /// so that a panic or an endless loop in the engine is reported with its seed as well.
 pub fn check(seed: u64, engine: Engine) -> Result<(), String> {
+    check_with(seed, engine, None)
+}
+
+/// The same with a real folder in `folder` for every device beside its simulated disk. Both must
+/// always have the same. They stay there after a violation.
+pub fn check_on_disk(seed: u64, folder: &Path) -> Result<(), String> {
+    let folder = folder.join(format!("history-{seed}"));
+    check_with(seed, Engine::default(), Some(folder))
+}
+
+fn check_with(seed: u64, engine: Engine, folder: Option<PathBuf>) -> Result<(), String> {
     let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || sender.send(history(seed, engine)));
+    thread::spawn(move || sender.send(history(seed, engine, folder)));
     match receiver.recv_timeout(HANG) {
         Ok(result) => result,
         Err(RecvTimeoutError::Disconnected) => Err("panicked".into()),
@@ -84,11 +98,17 @@ pub fn check(seed: u64, engine: Engine) -> Result<(), String> {
     .map_err(|violation| format!("seed {seed}: {violation}"))
 }
 
-fn history(seed: u64, engine: Engine) -> Result<(), String> {
+fn history(seed: u64, engine: Engine, folder: Option<PathBuf>) -> Result<(), String> {
     let mut rng = Rand64::new(seed.into());
     let devices = rng.rand_range(1..4) as usize;
     let events = rng.rand_range(1..100 * devices as u64);
     let mut world = World::new(engine, devices, rng);
+    if let Some(folder) = &folder {
+        for (id, device) in world.devices.iter_mut().enumerate() {
+            let real = Real::new(&folder.join(id.to_string()));
+            device.real = Some(real.map_err(|error| format!("no folder: {error}"))?);
+        }
+    }
     world.users.may_contradict = world.rng.rand_range(0..2) == 0;
     // Odd seeds have faults. They have a generator of their own, so that the history of an even seed
     // does not depend on them.
@@ -118,7 +138,9 @@ fn history(seed: u64, engine: Engine) -> Result<(), String> {
             _ => world.change(device)?,
         }
     }
-    world.settle()
+    world.settle()?;
+    let removed = folder.map_or(Ok(()), fs::remove_dir_all);
+    removed.map_err(|error| format!("cannot clear up: {error}"))
 }
 
 /// Every device has its own disk and user.
@@ -178,6 +200,10 @@ impl World {
             let names = now.iter().filter_map(|id| Some(&new.get(id)?.place.1));
             let on_detour = names.filter(|name| name.starts_with(DETOUR));
             self.users.names.extend(on_detour.cloned());
+            if let Some(real) = &this.real {
+                let result = real.change(disk, &changed);
+                result.map_err(|error| format!("the user cannot do that: {error}"))?;
+            }
             *disk = changed;
         }
         Ok(())

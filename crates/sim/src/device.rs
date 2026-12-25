@@ -11,7 +11,9 @@ use oorandom::Rand64;
 use crate::{
     DETOUR, Engine,
     disk::{Disk, Entry},
-    path, server,
+    path,
+    real::Real,
+    server,
 };
 use server::{Answer, Fault, Request, Server};
 
@@ -65,6 +67,8 @@ pub struct Device {
     /// Something in this plan did not fit on the disk, so what relies on it is not possible either.
     /// It comes back with the next plan.
     left_out: bool,
+    /// The same disk as a real folder, if there is one.
+    pub real: Option<Real>,
 }
 
 type Place = (FileId, String);
@@ -105,6 +109,7 @@ impl Device {
             downloads: VecDeque::new(),
             uploads: VecDeque::new(),
             left_out: false,
+            real: None,
         }
     }
 
@@ -158,6 +163,9 @@ impl Device {
             }
         }
         self.exempt_replacements();
+        if let Some(real) = &mut self.real {
+            real.scan(disk, &self.synced, &self.remote, &self.local, &self.ignored)?;
+        }
         Ok(())
     }
 
@@ -274,6 +282,9 @@ impl Device {
         self.next_id += 1;
         let new = FileId((self.id as u128 + 1) << 64 | self.next_id);
         if disk.change_id(id, new) {
+            if let Some(real) = &mut self.real {
+                real.change_id(id, new);
+            }
             self.new_ids.push((id, new));
             self.synced.separate(id, new);
             if let Some(stay) = self.stays.remove(&id) {
@@ -565,6 +576,9 @@ impl Device {
         {
             if is_current {
                 disk.put(old_path, Entry { id, bytes: None });
+                if let Some(real) = &mut self.real {
+                    real.change_id(aside.id, id);
+                }
                 self.synced.change_id(aside.id, id);
                 self.synced.apply(&aside.op);
                 if let Some(node) = self.local.get(aside.id) {
@@ -587,8 +601,17 @@ impl Device {
             .map_err(|error| format!("engine refused {aside:?}: {error:?}"))?;
         let id = server::id(&aside.op);
         let new_path = path(&self.local, id);
+        let bytes = disk.get(&old_path).and_then(|entry| entry.bytes.clone());
         if !is_current || disk.get(&new_path).is_some() {
             // The user was faster.
+            if is_current || id == aside.id && !self.ignored.contains(&id) {
+                self.do_for_real(&aside.op, bytes.as_deref(), false, disk)?;
+            } else if let Some(real) = &self.real
+                && id != aside.id
+            {
+                // There is nothing to copy any more.
+                real.read(aside.id, None)?;
+            }
             return self.scan(disk);
         }
         if let Some(node) = self.local.get(id) {
@@ -617,10 +640,30 @@ impl Device {
             if private.is_some_and(|private| private.contains(&aside.id)) {
                 return Err(format!("copies {old_path:?}, which is ignored"));
             }
-            let bytes = disk.get(&old_path).and_then(|entry| entry.bytes.clone());
-            disk.put(new_path, Entry { id, bytes });
+            disk.put(
+                new_path,
+                Entry {
+                    id,
+                    bytes: bytes.clone(),
+                },
+            );
         }
-        Ok(())
+        self.do_for_real(&aside.op, bytes.as_deref(), true, disk)
+    }
+
+    /// The real folder has to do the same, or nothing if its user was faster.
+    fn do_for_real(
+        &mut self,
+        op: &Op,
+        bytes: Option<&[u8]>,
+        is_possible: bool,
+        disk: &Disk,
+    ) -> Result<(), String> {
+        let bytes = bytes.filter(|_| op.content().is_some());
+        let real = self.real.as_mut();
+        real.map_or(Ok(()), |real| {
+            real.apply(op, bytes, is_possible, disk, &self.local)
+        })
     }
 
     /// Sends the next operation, or all of a detour at once.
@@ -638,8 +681,12 @@ impl Device {
             let content = op.content();
             let mut bytes = None;
             if content.is_some() {
-                let entry = disk.get(&path(&self.local, server::id(op)));
+                let id = server::id(op);
+                let entry = disk.get(&path(&self.local, id));
                 bytes = entry.and_then(|entry| entry.bytes.as_deref());
+                if let Some(real) = &self.real {
+                    real.read(id, bytes.filter(|_| self.is_current(id, disk)))?;
+                }
                 if bytes.map(server::hash) != content {
                     // Changed, moved or gone since the scan.
                     return self.scan(disk);
@@ -682,9 +729,10 @@ impl Device {
         let node = self.local.get(id);
         let old_rules = node.filter(|node| has_rules(node));
         let old_rules = old_rules.map(|node| (node.parent, node.name.clone()));
+        let is_kept = !matches!(op, Op::Edit { .. }) || self.is_kept(id, disk);
         let mut is_current = match op {
             Op::Create { .. } => true,
-            Op::Edit { .. } => self.is_current(id, disk) && self.is_kept(id, disk),
+            Op::Edit { .. } => self.is_current(id, disk) && is_kept,
             Op::Move { .. } | Op::Delete { .. } => self.is_current(id, disk),
         };
         match self.local.apply(op) {
@@ -700,15 +748,19 @@ impl Device {
             Op::Edit { .. } => true,
             Op::Delete { .. } => disk.is_empty_folder(&old_path),
         };
-        if !is_current {
-            // The user was faster. Whatever is there now must not be touched.
-            return self.scan(disk).map(|()| true);
-        }
         let bytes = match op.content() {
             Some(content) => Some(server.read(content).ok_or("server lost a file")?.to_vec()),
             None => None,
         };
+        if !is_current {
+            // The user was faster. Whatever is there now must not be touched.
+            if is_kept && !self.ignored.contains(&id) {
+                self.do_for_real(op, bytes.as_deref(), false, disk)?;
+            }
+            return self.scan(disk).map(|()| true);
+        }
         let before = old_rules.map(|rules| (rules, disk.clone()));
+        let real_bytes = bytes.clone();
         let replaced = match op {
             Op::Create { parent, name, .. } => {
                 self.shared.insert(id, Some((*parent, name.clone())));
@@ -726,6 +778,7 @@ impl Device {
                 disk.remove(&old_path)
             }
         };
+        self.do_for_real(op, real_bytes.as_deref(), true, disk)?;
         if fault != Some(Fault::Killed) {
             self.synced.apply(op);
         }

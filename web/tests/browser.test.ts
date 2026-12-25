@@ -22,15 +22,18 @@ after(() => browser.close());
 
 interface App {
   page: Page;
+  /** Has to be empty at the end. Also what the policy refused, because the app needs nothing of it. */
+  errors: string[];
   server: StandIn;
 }
 
 async function open(t: TestContext): Promise<App> {
   const server = await standIn();
-  const context = await browser.newContext({ locale: "en" });
+  const context = await browser.newContext({ locale: "en", timezoneId: "Europe/Berlin" });
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
-  // The ids that were recorded.
+  // The time and the ids that were recorded.
+  await page.clock.setFixedTime("2026-12-25T20:40:00Z");
   await page.addInitScript(() => {
     let next = 1;
     crypto.getRandomValues = (bytes) => {
@@ -40,6 +43,9 @@ async function open(t: TestContext): Promise<App> {
   });
   const errors: string[] = [];
   page.on("pageerror", (error) => errors.push(String(error)));
+  page.on("console", (message) => {
+    if (/Content Security Policy|Trusted/.test(message.text())) errors.push(message.text());
+  });
   t.after(async () => {
     await context.close();
     server.close();
@@ -47,23 +53,31 @@ async function open(t: TestContext): Promise<App> {
     assert.deepEqual(server.unknown, []);
   });
   await page.goto(`http://localhost:${server.port}/`);
-  return { page, server };
+  return { page, server, errors };
+}
+
+async function signIn(page: Page): Promise<void> {
+  await page.getByLabel("Name").fill("ada");
+  await page.getByLabel("Password").fill(PASSWORD);
+  await page.getByRole("button", { name: "Sign in" }).click();
 }
 
 async function openLoggedIn(t: TestContext): Promise<App> {
   const app = await open(t);
-  await app.page.getByLabel("Name").fill("ada");
-  await app.page.getByLabel("Password").fill(PASSWORD);
-  await app.page.getByRole("button", { name: "Sign in" }).click();
+  await signIn(app.page);
   await app.page.getByRole("heading", { name: "Files" }).waitFor();
   return app;
 }
 
-/** Presses Tab until the element with this role and name has the focus. */
+/** Presses Tab until the element with this role and name has the focus, and shows it. */
 async function tabTo(page: Page, role: "button" | "link" | "textbox", name: string): Promise<void> {
   const target = page.getByRole(role, { name, exact: true });
   for (let presses = 0; presses < 20; presses += 1) {
-    if (await target.evaluate((element) => element === document.activeElement)) return;
+    if (await target.evaluate((element) => element === document.activeElement)) {
+      const outline = await target.evaluate((element) => getComputedStyle(element).outlineStyle);
+      assert.equal(outline, "solid", `nobody sees that ${name} has the focus`);
+      return;
+    }
     await page.keyboard.press("Tab");
   }
   assert.fail(`the keyboard does not reach ${name}`);
@@ -80,6 +94,8 @@ test("everything works with the keyboard alone", async (t) => {
   await keyboard.type("wrong");
   await keyboard.press("Enter");
   await page.getByRole("alert").getByText("The name or the password is wrong.").waitFor();
+  const password = page.getByLabel("Password");
+  assert.equal(await password.getAttribute("aria-invalid"), "true");
 
   await keyboard.press("ControlOrMeta+a");
   await keyboard.type(PASSWORD);
@@ -150,9 +166,7 @@ test("a screen reader finds a role and a name for everything", async (t) => {
 - status`,
   );
   assert.equal(await page.evaluate(() => document.activeElement?.id), "login-name");
-  await page.getByLabel("Name").fill("ada");
-  await page.getByLabel("Password").fill(PASSWORD);
-  await page.getByRole("button", { name: "Sign in" }).click();
+  await signIn(page);
   await page.getByRole("link", { name: "Documents" }).click();
   await page.getByRole("heading", { name: "Documents" }).waitFor();
   assert.equal(await page.title(), "Documents – Cloud");
@@ -202,6 +216,38 @@ test("names are text, whatever is in them", async (t) => {
   await page.getByText("There is no preview for this kind of file.").waitFor();
 });
 
+test("no name looks like something else", async (t) => {
+  const { page } = await openLoggedIn(t);
+  await page.getByRole("link", { name: "Names" }).click();
+  await page.getByRole("heading", { name: "Names" }).waitFor();
+  const buttons = page.getByRole("listitem").getByRole("button");
+  const all = await buttons.allTextContents();
+  const nothing = "Name without visible characters";
+  assert.equal(all.filter((name) => name === nothing).length, 2);
+  const names = all.filter((name) => name !== nothing);
+  const long = names.find((name) => name.startsWith("long")) ?? "";
+  assert.ok(long.length < 260 && long.includes(" … ") && long.endsWith("long .exe"), long);
+  assert.deepEqual(
+    names.filter((name) => name !== long).sort(),
+    [" a.txt", "a.txt", "a\ufffd.txt", "line\ufffdbreak.txt", "שלום.txt"].sort(),
+  );
+  // The space can be seen.
+  const left = (name: string) =>
+    buttons.nth(all.indexOf(name)).evaluate((button) => {
+      const range = document.createRange();
+      const text = button.firstChild as Text;
+      range.setStart(text, text.data.indexOf("a"));
+      range.setEnd(text, text.data.indexOf("a") + 1);
+      return range.getBoundingClientRect().left;
+    });
+  assert.ok((await left(" a.txt")) > (await left("a.txt")));
+  await page.setViewportSize({ width: 320, height: 640 });
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await buttons.nth(all.indexOf(long)).click();
+  await page.getByRole("dialog", { name: long }).getByText("harmless").waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+});
+
 test("files of others run no scripts in the app", async (t) => {
   const { page, server } = await openLoggedIn(t);
   for (const [name, shown] of [
@@ -234,7 +280,7 @@ test("files of others run no scripts in the app", async (t) => {
 
 /** Should there be a mistake in the app, this is what still protects it. */
 test("the browser itself refuses scripts and hides the token", async (t) => {
-  const { page } = await openLoggedIn(t);
+  const { page, errors } = await openLoggedIn(t);
   assert.equal(await page.evaluate(() => document.cookie), "");
   assert.deepEqual(await page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
   const [cookie, ...others] = await page.context().cookies();
@@ -262,9 +308,11 @@ test("the browser itself refuses scripts and hides the token", async (t) => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     return blocked;
   });
-  for (const what of ["innerHTML", "connect-src", "fetch"]) {
+  for (const what of ["innerHTML", "script-src-attr", "connect-src", "fetch"]) {
     assert.ok(refused.includes(what), `${what} is missing in ${refused}`);
   }
+  assert.ok(errors.length > 0, "the other tests would not notice a violation either");
+  errors.length = 0;
   assert.equal(await page.title(), "Files – Cloud");
 });
 
@@ -296,15 +344,302 @@ test("a page of somebody else can do nothing with the login", async (t) => {
   assert.ok(server.log.includes(`GET /web/folder/${"0".repeat(32)} 403`));
   await page.reload();
   await page.getByRole("heading", { name: "Files" }).waitFor();
+
+  // Nor can it show the app in its own page, to make somebody click there, or keep hold of its window.
+  await attacker.evaluate((app) => {
+    const frame = document.createElement("iframe");
+    frame.src = app;
+    document.body.append(frame);
+    return new Promise((resolve) => frame.addEventListener("load", resolve));
+  }, `http://localhost:${server.port}/`);
+  assert.equal(await attacker.frameLocator("iframe").locator("#login-form").count(), 0);
+  const [popup] = await Promise.all([
+    attacker.waitForEvent("popup"),
+    attacker.evaluate((app) => {
+      Object.assign(window, { popup: window.open(app) });
+    }, `http://localhost:${server.port}/`),
+  ]);
+  await popup.getByRole("heading").waitFor();
+  assert.equal(await attacker.evaluate("popup.closed"), true);
 });
 
-test("who is not logged in any more gets the login", async (t) => {
-  const { page, server } = await openLoggedIn(t);
-  server.revoke();
-  await page.getByRole("link", { name: "Files" }).click();
-  await page.reload();
+const LOST = "You were signed out. Please sign in again.";
+
+/** The login, and nothing of what was there before. */
+async function isSignedOut(page: Page): Promise<void> {
   await page.getByRole("heading", { name: "Sign in" }).waitFor();
-  assert.equal(await page.getByRole("button", { name: "page.html" }).count(), 0);
+  await page.waitForFunction(() => !document.querySelector("#preview-name")?.textContent);
+  assert.equal(await page.evaluate(() => document.activeElement?.id), "login-name");
+  assert.doesNotMatch(await page.locator("body").innerHTML(), /Documents|hello|wörld|page\.html/);
+}
+
+test("signing out leaves nothing in the page", async (t) => {
+  const { page } = await openLoggedIn(t);
+  await page.getByRole("link", { name: "Documents" }).click();
+  await page.getByRole("button", { name: "hello.txt" }).click();
+  await page.getByText("Hello, wörld!").waitFor();
+  await page.getByRole("button", { name: "Close" }).click();
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await isSignedOut(page);
+  assert.equal(await page.getByRole("status").textContent(), "");
+  await page.goBack();
+  await isSignedOut(page);
+});
+
+/** Lets no answer for this address through until the returned function is called. */
+function hold(server: StandIn, url: string): () => void {
+  let release = () => {};
+  server.hold = { url, until: new Promise((resolve) => (release = resolve)) };
+  return () => release();
+}
+
+test("an answer that comes after signing out shows nothing", async (t) => {
+  const { page, server } = await openLoggedIn(t);
+  const url = `/web/folder/${"1".padStart(32, "0")}`;
+  const release = hold(server, url);
+  await page.getByRole("link", { name: "Documents" }).click();
+  while (!server.log.includes(`GET ${url} 200`)) await page.waitForTimeout(20);
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await isSignedOut(page);
+  release();
+  await page.waitForTimeout(300);
+  await isSignedOut(page);
+});
+
+test("an upload ends with signing out, and closing the page asks first", async (t) => {
+  const { page, server } = await openLoggedIn(t);
+  await page.getByRole("link", { name: "Documents" }).click();
+  await page.getByRole("heading", { name: "Documents" }).waitFor();
+  const release = hold(server, "/web/upload");
+  const [chooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "Upload files" }).click(),
+  ]);
+  const buffer = Buffer.from("first\n");
+  await chooser.setFiles(
+    [NEW, "second.txt"].map((name) => ({ name, mimeType: "text/plain", buffer })),
+  );
+  const uploads = () => server.log.filter((line) => line.startsWith("POST /web/upload")).length;
+  while (uploads() === 0) await page.waitForTimeout(20);
+  const [dialog] = await Promise.all([
+    page.waitForEvent("dialog"),
+    page.close({ runBeforeUnload: true }),
+  ]);
+  assert.equal(dialog.type(), "beforeunload");
+  await dialog.dismiss();
+
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await isSignedOut(page);
+  // Somebody else signs in here, and must not get the second file.
+  await signIn(page);
+  await page.getByRole("heading", { name: "Documents" }).waitFor();
+  release();
+  await page.waitForTimeout(300);
+  assert.equal(uploads(), 1);
+  assert.equal(await page.getByRole("status").textContent(), "");
+});
+
+/** Another device can do that at any time. */
+test("who was signed out by somebody else is told so, whatever they do next", async (t) => {
+  const next = {
+    folder: (page: Page) => page.getByRole("link", { name: "Files" }).click(),
+    file: (page: Page) => page.getByRole("button", { name: "hello.txt" }).click(),
+    logout: (page: Page) => page.getByRole("button", { name: "Sign out" }).click(),
+  };
+  for (const [what, act] of Object.entries(next)) {
+    await t.test(what, async (t) => {
+      const { page, server } = await openLoggedIn(t);
+      await page.getByRole("link", { name: "Documents" }).click();
+      await page.getByRole("heading", { name: "Documents" }).waitFor();
+      server.revoke();
+      await act(page);
+      await isSignedOut(page);
+      assert.equal(await page.getByRole("status").textContent(), LOST);
+    });
+  }
+});
+
+test("who was signed out during an upload learns which files are missing", async (t) => {
+  const { page, server } = await openLoggedIn(t);
+  await page.getByRole("link", { name: "Documents" }).click();
+  await page.getByRole("heading", { name: "Documents" }).waitFor();
+  server.revoke();
+  const [chooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "Upload files" }).click(),
+  ]);
+  await chooser.setFiles(
+    // The first one is there already, so it is not even sent.
+    ["hello.txt", NEW, "second.txt", "third.txt"].map((name) => ({
+      name,
+      mimeType: "text/plain",
+      buffer: Buffer.from("first\n"),
+    })),
+  );
+  await page.getByRole("heading", { name: "Sign in" }).waitFor();
+  const quoted = (name: string) => `“\u2068${name}\u2069”`;
+  await page.waitForFunction(() => document.querySelector("#status")?.textContent?.includes("Nor"));
+  assert.equal(
+    await page.getByRole("status").textContent(),
+    [
+      "0 files uploaded.",
+      `${quoted("hello.txt")} was not uploaded: there is something with this name already. Nothing was replaced.`,
+      `${quoted(NEW)} was not uploaded: you were signed out.`,
+      `Nor were ${quoted("second.txt")}, ${quoted("third.txt")}.`,
+    ].join("\n"),
+  );
+  assert.equal(server.log.filter((line) => line.startsWith("POST /web/upload")).length, 1);
+});
+
+test("a folder that is gone is no dead end", async (t) => {
+  const { page, server } = await open(t);
+  await page.goto(`http://localhost:${server.port}/#${"63".padStart(32, "0")}`);
+  await signIn(page);
+  await page.getByRole("heading", { name: "Not available" }).waitFor();
+  await page.getByRole("status").getByText("it does not exist any more").waitFor();
+  assert.equal(await page.getByRole("button", { name: "Upload files" }).count(), 0);
+  await page.getByRole("link", { name: "Files" }).click();
+  await page.getByRole("link", { name: "Documents" }).waitFor();
+  await page.getByRole("button", { name: "Upload files" }).waitFor();
+  assert.equal(await page.getByRole("status").textContent(), "");
+});
+
+test("without a connection the app says so and keeps working later", async (t) => {
+  const { page } = await openLoggedIn(t);
+  await page.context().setOffline(true);
+  await page.getByRole("link", { name: "Documents" }).click();
+  await page.getByRole("status").getByText("there is no connection to the server").waitFor();
+  await page.context().setOffline(false);
+  await page.getByRole("link", { name: "Files" }).click();
+  await page.getByRole("link", { name: "Documents" }).click();
+  await page.getByRole("button", { name: "hello.txt" }).waitFor();
+});
+
+test("an upload whose answer was lost is not called a failure", async (t) => {
+  for (const [breaks, message] of [
+    ["after", "1 file uploaded."],
+    ["before", "It may still arrive, so look into the folder before you try again."],
+  ] as const) {
+    await t.test(breaks, async (t) => {
+      const { page, server } = await openLoggedIn(t);
+      await page.getByRole("link", { name: "Documents" }).click();
+      await page.getByRole("heading", { name: "Documents" }).waitFor();
+      server.breakUpload = breaks;
+      const [chooser] = await Promise.all([
+        page.waitForEvent("filechooser"),
+        page.getByRole("button", { name: "Upload files" }).click(),
+      ]);
+      const buffer = Buffer.from("first\n");
+      await chooser.setFiles({ name: NEW, mimeType: "text/plain", buffer });
+      const status = page.getByRole("status");
+      await status.getByText(message).waitFor();
+      assert.doesNotMatch((await status.textContent()) ?? "", /was not uploaded|replaced/);
+      const isThere = (await page.getByRole("button", { name: NEW }).count()) === 1;
+      assert.equal(isThere, breaks === "after");
+    });
+  }
+});
+
+test("a folder with 100,000 files has pages", async (t) => {
+  const { page, server } = await openLoggedIn(t);
+  const id = "1".padStart(32, "0");
+  const files = Array.from({ length: 100_000 }, (_, index) => ({
+    id: (index + 1000).toString(16).padStart(32, "0"),
+    name: `file ${index + 1}.txt`,
+    folder: false,
+  }));
+  const documents = { id, name: "Documents", folder: true };
+  server.large.set(id, JSON.stringify({ path: [documents], entries: files }));
+  await page.getByRole("link", { name: "Documents" }).click();
+  const heading = page.getByRole("heading", { name: "Documents" });
+  await heading.waitFor();
+  const pages = page.getByRole("navigation", { name: "Pages" });
+  const rows = page.getByRole("list", { name: "Documents" }).getByRole("listitem");
+  const isPage = async (range: string, count: number, first: string) => {
+    await pages.getByText(range).waitFor();
+    assert.equal(await rows.count(), count);
+    assert.equal(await rows.first().textContent(), first);
+    // A screen reader says it together with the heading, which has the focus.
+    assert.equal(await page.evaluate(() => document.activeElement?.id), "heading");
+    assert.equal(await heading.getAttribute("aria-describedby"), "range");
+  };
+  await isPage("1 to 1,000 of 100,000", 1000, "file 1.txt");
+  assert.equal(await pages.getByRole("link", { name: "Previous" }).count(), 0);
+
+  await tabTo(page, "link", "Next");
+  await page.keyboard.press("Enter");
+  await isPage("1,001 to 2,000 of 100,000", 1000, "file 1001.txt");
+  await page.goBack();
+  await isPage("1 to 1,000 of 100,000", 1000, "file 1.txt");
+  // All of that was the same answer.
+  assert.equal(server.log.filter((line) => line.endsWith("large")).length, 1);
+
+  // Further up, the keyboard must not get lost behind the bar with the pages.
+  await rows.nth(500).getByRole("button").focus();
+  await page.keyboard.press("Shift+Tab");
+  for (let presses = 0; presses < 20; presses += 1) await page.keyboard.press("Shift+Tab");
+  const [bar, focused] = await page.evaluate(() => [
+    document.querySelector("#pages")?.getBoundingClientRect().bottom ?? Infinity,
+    document.activeElement?.getBoundingClientRect().top ?? 0,
+  ]);
+  assert.ok(Number(focused) >= Number(bar), `${focused} is behind ${bar}`);
+
+  // An address from a time when there was more.
+  await page.goto(`http://localhost:${server.port}/#${id}/999`);
+  await isPage("99,001 to 100,000 of 100,000", 1000, "file 99001.txt");
+  assert.equal(await pages.getByRole("link", { name: "Next" }).count(), 0);
+  await page.reload();
+  await pages.getByText("99,001 to 100,000 of 100,000").waitFor();
+});
+
+/** Every login adds a device. */
+test("pressing Enter twice is one login", async (t) => {
+  const { page, server } = await open(t);
+  await page.getByLabel("Name").fill("ada");
+  await page.getByLabel("Password").fill(PASSWORD);
+  await page.evaluate(() => {
+    const form = document.querySelector("form");
+    form?.requestSubmit();
+    form?.requestSubmit();
+  });
+  await page.getByRole("heading", { name: "Files" }).waitFor();
+  assert.equal(server.log.filter((line) => line.startsWith("POST /web/login")).length, 1);
+});
+
+/** WCAG 2.2 AA: 4.5 for text, 3 for the border of what can be used. */
+test("everything can be read, light and dark", async (t) => {
+  const { page } = await open(t);
+  const check = async (selector: string, property: "color" | "borderTopColor", least: number) => {
+    for (const colorScheme of ["light", "dark"] as const) {
+      await page.emulateMedia({ colorScheme });
+      const ratio = await page.locator(selector).first().evaluate((element, property) => {
+        const luminance = (color: string) => {
+          const [red = 0, green = 0, blue = 0] = (color.match(/[\d.]+/g) ?? []).map((part) => {
+            const value = Number(part) / 255;
+            return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+          });
+          return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+        };
+        const own = getComputedStyle(element);
+        const page = getComputedStyle(document.documentElement).backgroundColor;
+        const isClear = own.backgroundColor === "rgba(0, 0, 0, 0)" || property !== "color";
+        const back = luminance(isClear ? page : own.backgroundColor);
+        const front = luminance(own[property]);
+        return (Math.max(front, back) + 0.05) / (Math.min(front, back) + 0.05);
+      }, property);
+      assert.ok(ratio >= least, `${selector} ${property} ${colorScheme}: ${ratio}`);
+    }
+  };
+  for (const text of ["h1", "label", "#login-error", "#login-form button", "#status"]) {
+    await check(text, "color", 4.5);
+  }
+  await check("#login-name", "borderTopColor", 3);
+  await signIn(page);
+  await page.getByRole("heading", { name: "Files" }).waitFor();
+  for (const text of ["#path a", "#range", "#entries a", "#entries button", "#entries span", "#download"]) {
+    await check(text, "color", 4.5);
+  }
+  await check("#upload", "borderTopColor", 3);
 });
 
 test("the app fits on a phone, light and dark", async (t) => {

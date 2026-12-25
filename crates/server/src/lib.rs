@@ -147,7 +147,8 @@ impl Server {
     }
 
     /// Creates something for a device that has not seen the journal. That undoes nothing that it does
-    /// not know: the id is new, and a name that is taken is refused.
+    /// not know: the id is new, and a name that is taken is refused. Unless the same is there already:
+    /// then the answer to a first try was lost, and a browser may even repeat that by itself.
     fn create(&self, device: i64, op: Op, chunks: Vec<Hash>) -> Result<(), Error> {
         let batch = vec![(op, chunks)];
         self.verify(&batch)?;
@@ -160,9 +161,12 @@ impl Server {
         // There is no higher one if the device was revoked meanwhile, see `retire`.
         let number = latest.unwrap_or(0).checked_add(1).ok_or(Refusal::Denied)?;
         let (tree, seen) = journal.current()?;
+        let seen = *seen;
+        if is_there(tree, &batch[0].0) {
+            return Ok(());
+        }
         // If `answer` refused it, the tree would be made anew from the whole journal every time.
         tree.check(&batch[0].0).map_err(Refusal::Op)?;
-        let seen = *seen;
         journal.answer(&Request {
             device,
             number,
@@ -250,6 +254,18 @@ impl Journal {
         let entries = entries.query_map([seen], read)?;
         Ok(entries.collect::<Result<_, _>>()?)
     }
+}
+
+/// Whether somebody has created the same already, in the same place.
+fn is_there(tree: &Tree, op: &Op) -> bool {
+    let Op::Create {
+        parent, name, kind, ..
+    } = op
+    else {
+        return false;
+    };
+    let mut children = tree.children(*parent);
+    children.any(|(_, node)| node.name == *name && node.kind == *kind)
 }
 
 /// Whether the device has to send the chunk again.

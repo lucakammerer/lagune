@@ -41,6 +41,12 @@ export interface StandIn {
   unknown: string[];
   /** Every request, with the status of the answer. */
   log: string[];
+  /** Every upload breaks off before the server has done it, or only the next answer is lost. */
+  breakUpload: "before" | "after" | undefined;
+  /** The answers for this address are ready, but do not arrive before that. */
+  hold: { url: string; until: Promise<void> } | undefined;
+  /** Folders that are too large to be recorded, as JSON by id. */
+  large: Map<string, string>;
   /** From now on nobody is logged in any more. */
   revoke(): void;
   close(): void;
@@ -65,9 +71,23 @@ export async function standIn(): Promise<StandIn> {
     if (request.method === "POST" && found?.answer.status === 200) now = index;
     return found;
   };
+  const large = new Map<string, string>();
   const server = createServer(async (request, response) => {
     let body = "";
     for await (const part of request.setEncoding("utf8")) body += part;
+    const breaks = request.url === "/web/upload" ? standIn.breakUpload : undefined;
+    if (breaks === "before") {
+      request.socket.destroy();
+      return;
+    }
+    if (breaks) standIn.breakUpload = undefined;
+    const folder = large.get(request.url?.replace("/web/folder/", "") ?? "");
+    if (folder) {
+      log.push(`${request.method} ${request.url} large`);
+      response.writeHead(200, find("GET /web/folder/" + "0".repeat(32), 2).answer.headers);
+      response.end(folder);
+      return;
+    }
     const found = answer(request, body);
     if (!found) {
       unknown.push(`${request.method} ${request.url} ${JSON.stringify(request.headers)} ${body}`);
@@ -75,13 +95,21 @@ export async function standIn(): Promise<StandIn> {
       return;
     }
     log.push(`${found.ask} ${found.answer.status}`);
+    if (breaks === "after") {
+      request.socket.destroy();
+      return;
+    }
+    if (standIn.hold?.url === request.url) await standIn.hold.until;
     response.writeHead(found.answer.status, found.answer.headers).end(bodyOf(found));
   });
   await new Promise<void>((resolve) => server.listen(0, "localhost", resolve));
-  return {
+  const standIn: StandIn = {
     port: (server.address() as AddressInfo).port,
     unknown,
     log,
+    breakUpload: undefined,
+    hold: undefined,
+    large,
     revoke: () => {
       now = recorded.findLastIndex(({ ask }) => ask === "POST /web/logout");
     },
@@ -90,4 +118,5 @@ export async function standIn(): Promise<StandIn> {
       server.closeAllConnections();
     },
   };
+  return standIn;
 }

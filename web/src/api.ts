@@ -25,10 +25,18 @@ export class Refused extends Error {
   }
 }
 
+/** The connection broke, and nobody knows on which side of the answer. */
+export class Unsure extends Error {}
+
 /** The cookie with the token comes with the answer. No script can read it, this one included. */
 export async function login(name: string, password: string): Promise<void> {
   const headers = { "content-type": "application/json" };
-  await ask("/web/login", { method: "POST", headers, body: JSON.stringify({ name, password }) });
+  // Every login is a device of its own. With the time, its user knows which one to lock out.
+  const now = new Date();
+  const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString();
+  const device = `Web browser, ${local.slice(0, 16).replace("T", " ")}`;
+  const body = JSON.stringify({ name, password, device });
+  await ask("/web/login", { method: "POST", headers, body });
 }
 
 export async function logout(): Promise<void> {
@@ -65,9 +73,26 @@ export async function start(
 }
 
 /** Never replaces anything: if the name is taken, the server refuses with 409. */
-export async function upload(parent: string, file: File): Promise<void> {
-  const headers = { "cloud-file": place(newId(), parent, file.name) };
-  await ask("/web/upload", { method: "POST", headers, body: file });
+export async function upload(parent: string, file: File, signal: AbortSignal): Promise<void> {
+  const id = newId();
+  const headers = { "cloud-file": place(id, parent, file.name) };
+  try {
+    await ask("/web/upload", { method: "POST", headers, body: file, signal });
+  } catch (error) {
+    if (error instanceof Refused && error.status < 500) throw error;
+    // Maybe only the answer was lost. The id is new, so nobody else has made a file with it.
+    if (await isThere(parent, id, signal)) return;
+    // 500 is from our server, but others may be from a proxy that did not want to wait for it.
+    throw error instanceof Refused && error.status === 500 ? error : new Unsure();
+  }
+}
+
+async function isThere(parent: string, id: string, signal: AbortSignal): Promise<boolean> {
+  try {
+    return (await folder(parent, signal)).entries.some((entry) => entry.id === id);
+  } catch {
+    return false;
+  }
 }
 
 /** Where an uploaded file goes. A header can only have ASCII. */

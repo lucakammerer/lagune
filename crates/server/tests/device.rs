@@ -7,6 +7,7 @@ use std::{
     collections::BTreeMap,
     fs::{self, File, Permissions},
     io::{self, ErrorKind, Write},
+    iter,
     os::unix::fs::PermissionsExt,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
@@ -325,6 +326,37 @@ fn a_rule_that_is_written_during_a_sync_counts_for_what_was_not_sent_yet() {
         user.join().unwrap().journal().len()
     });
     assert!(sent < FILES, "it sent everything");
+}
+
+/// The same while a single large file is on its way. The others see it only when all of it is there.
+#[test]
+fn a_rule_that_is_written_while_a_file_is_sent_counts_for_it() {
+    let (process, folder) = start("rule-meanwhile-large");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut rng = Rand64::new(1);
+    let numbers = iter::repeat_with(|| rng.rand_u64().to_le_bytes());
+    let bytes: Vec<u8> = numbers.take(4 << 20).flatten().collect();
+    fs::write(first.path("large"), bytes).unwrap();
+    let rules = first.path(".cloudignore");
+    let entries = |path: &Path| fs::read_dir(path).unwrap().map(|it| it.unwrap().path());
+    let account = entries(&folder.join("server")).find(|path| path.is_dir());
+    let account = account.unwrap();
+    // One of the folders for chunks has something in it.
+    let has_begun = || {
+        let mut folders = entries(&account).filter(|path| path.file_name().unwrap().len() == 2);
+        folders.any(|folder| entries(&folder).next().is_some())
+    };
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while !has_begun() {
+                thread::yield_now();
+            }
+            fs::write(&rules, "*").unwrap();
+        });
+        first.sync();
+    });
+    let journal = Observer::new(&process).journal();
+    assert!(journal.is_empty(), "{journal:?}");
 }
 
 /// The file system takes the name, but not with the remark that it needs after a conflict.

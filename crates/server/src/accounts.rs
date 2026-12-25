@@ -3,7 +3,9 @@
 
 use std::{
     collections::{HashMap, hash_map::Entry},
-    fs, io,
+    fs::{DirBuilder, OpenOptions},
+    io::{self, ErrorKind},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -45,9 +47,17 @@ const TABLES: &str = "
 impl Accounts {
     /// The folder has to exist.
     pub fn open(folder: &Path) -> Result<Self, Error> {
+        let database = folder.join("accounts.sqlite");
+        // Only for the user who runs the server. SQLite does the same with the files beside it.
+        let mut only_ours = OpenOptions::new();
+        only_ours.write(true).create_new(true).mode(0o600);
+        match only_ours.open(&database) {
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error.into()),
+            _ => {}
+        }
         Ok(Self {
             folder: folder.into(),
-            database: open_database(&folder.join("accounts.sqlite"), TABLES)?.into(),
+            database: open_database(&database, TABLES)?.into(),
             servers: Mutex::default(),
         })
     }
@@ -63,7 +73,8 @@ impl Accounts {
             (&id, name, password),
         )?;
         // If this process is killed now, an empty folder stays, but never an account without one.
-        fs::create_dir(self.folder.join(id))?;
+        // Nobody else on this computer can look into it, whatever is allowed for the files in it.
+        DirBuilder::new().mode(0o700).create(self.folder.join(id))?;
         storage::sync_folder(&self.folder)?;
         Ok(transaction.commit()?)
     }

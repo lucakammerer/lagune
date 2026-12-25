@@ -1,6 +1,7 @@
 use std::{
     fs,
     io::ErrorKind,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
 
@@ -153,6 +154,25 @@ fn a_request_under_way_changes_nothing_after_the_device_was_revoked() {
         batch: vec![(folder, Vec::new())],
     });
     assert_eq!(entries.unwrap(), []);
+}
+
+/// The files of everyone and the hashes of the passwords are in there.
+#[test]
+fn other_users_of_the_computer_can_read_nothing() {
+    let path = empty_folder("permissions");
+    let accounts = Accounts::open(&path).unwrap();
+    accounts.create("ada", "password").unwrap();
+    let token = accounts.login("ada", "password", "laptop").unwrap();
+    accounts.enter(&token).unwrap();
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&path).unwrap() {
+        let entry = entry.unwrap();
+        let mode = entry.metadata().unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0, "{:?} has {mode:o}", entry.file_name());
+        names.push(entry.file_name());
+    }
+    // The folder of the account, and the list with the two files that SQLite puts beside it.
+    assert_eq!(names.len(), 4, "{names:?}");
 }
 
 #[test]

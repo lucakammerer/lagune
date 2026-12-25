@@ -77,6 +77,27 @@ fn damage_is_detected_and_repaired_by_the_same_bytes() {
     }
 }
 
+/// A bad place on the disk is damage too. If the device only got an error, it would never send the
+/// chunk again, and no file with this chunk could be synced any more.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chunk_that_the_disk_cannot_read_is_damaged() {
+    let folder = empty_folder("unreadable");
+    let store = Store::open(&folder).unwrap();
+    let hash = store.put(b"some bytes").unwrap();
+    let [file] = &files(&folder)[..] else {
+        panic!("not one file");
+    };
+    fs::remove_file(file).unwrap();
+    // There is nothing at address 0, so reading this fails with the same error as a broken disk.
+    std::os::unix::fs::symlink("/proc/self/mem", file).unwrap();
+    assert_eq!(fs::read(file).unwrap_err().raw_os_error(), Some(5));
+    assert_eq!(store.get(&hash).unwrap_err().kind(), ErrorKind::InvalidData);
+
+    store.put(b"some bytes").unwrap();
+    assert_eq!(store.get(&hash).unwrap(), b"some bytes");
+}
+
 #[test]
 fn what_could_not_be_finished_leaves_nothing_behind() {
     let folder = empty_folder("unfinished");

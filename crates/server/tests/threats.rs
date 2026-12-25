@@ -84,3 +84,15 @@ fn a_git_folder_from_another_device_does_not_hold_up_the_sync() {
     assert_eq!(read(&folder, ".git/config").as_deref(), Some("own"));
     assert_eq!(read(&folder, "note").as_deref(), Some("note"));
 }
+
+/// A file called `.git` says where the repository is. This one could lead to a synced folder, with
+/// commands in its `config`.
+#[test]
+fn a_git_file_from_another_device_does_not_replace_the_repository() {
+    let (process, stolen, folder) = start("git-file");
+    let git = create(&stolen, 1, FileId::ROOT, ".git", Some("gitdir: stolen"));
+    let _ = stolen.sync(1, 0, &vec![git]);
+
+    sync(&process, &folder);
+    assert_eq!(read(&folder, ".git/config").as_deref(), Some("own"));
+}

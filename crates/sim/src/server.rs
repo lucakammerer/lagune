@@ -152,23 +152,6 @@ impl Server {
         self.has(id) && ops.any(|op| *op == Op::Delete { id })
     }
 
-    /// Whether something with this name in `parent` was ever here.
-    pub fn has_seen(&self, parent: FileId, name: &str) -> bool {
-        self.journal.iter().any(|(_, op)| match op {
-            Op::Create {
-                parent: old_parent,
-                name: old_name,
-                ..
-            }
-            | Op::Move {
-                parent: old_parent,
-                name: old_name,
-                ..
-            } => (*old_parent, &**old_name) == (parent, name),
-            Op::Edit { .. } | Op::Delete { .. } => false,
-        })
-    }
-
     pub fn read(&self, content: Content) -> Option<&[u8]> {
         self.chunks.get(&content.0).map(Vec::as_slice)
     }

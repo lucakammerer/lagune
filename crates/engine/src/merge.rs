@@ -236,8 +236,9 @@ impl Synced {
         });
     }
 
-    /// If the user moved something, the rules decide about it, also if it comes back later. What
-    /// got out of the way has its new place from now on.
+    /// If the user moved something, the rules decide about it, also if it comes back later. What is
+    /// not on the disk any more may be in an ignored folder. If it was synced, that means it was
+    /// moved there. What got out of the way has its new place from now on.
     fn update_exceptions(&mut self, local: &Local) {
         let node = |id| local.on_detour.get(&id).or_else(|| local.tree.get(id));
         let is_in = |node: &Node, exception: &Exception| {
@@ -246,8 +247,9 @@ impl Synced {
         let mut done = core::mem::take(&mut self.asides);
         done.retain(|&id, exception| node(id).is_some_and(|node| is_in(node, exception)));
         self.exceptions.append(&mut done);
-        self.exceptions
-            .retain(|&id, exception| node(id).is_none_or(|node| is_in(node, exception)));
+        self.exceptions.retain(|&id, exception| {
+            node(id).map_or(exception.is_ignored, |node| is_in(node, exception))
+        });
     }
 
     /// If the user moved or deleted something after its move was undone, that is a new change, so
@@ -328,8 +330,8 @@ pub struct Aside {
 /// outcome, see [`with_ignored`], and its content does not matter. Nothing in `remote` may have its
 /// id: scan again, and what is still ignored then needs a new one, see [`Synced::separate`].
 ///
-/// [`Synced`] has to be stored before anything is done on the local side. Together with that,
-/// whatever has the id of something that will be created there needs a new one too. It is in an
+/// [`Synced`] has to be stored before anything is done on either side. Together with that, whatever
+/// has the id of something that will be created on the local side needs a new one too. It is in an
 /// ignored folder, so it is not in `local`.
 ///
 /// `held` are the files whose copy does not fit on the disk now. The tree does without these copies,

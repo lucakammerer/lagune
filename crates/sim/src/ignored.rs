@@ -948,3 +948,85 @@ fn an_ignored_file_is_not_sent_when_its_deletion_is_confirmed_late() {
         assert!(world.disks[0].has(b"secret"));
     }
 }
+
+const ENV_RULES: &str = ".gitignore=.env\nout";
+
+/// `.env` is synced although a rule matches it, because a conflict kept the version of the second user
+/// or a program saved it as a new file.
+fn world_with_env(engine: Engine, is_conflict: bool, seed: u128) -> World {
+    let mut world = World::new(engine, 2, Rand64::new(seed));
+    add(&mut world, 0, &[".env=0"]);
+    sync(&mut world);
+    add(&mut world, 0, &[ENV_RULES]);
+    sync(&mut world);
+    if is_conflict {
+        world.disks[0].remove(".env");
+        catch_up(&mut world, 0);
+    } else {
+        world.disks[1].remove(".env");
+    }
+    add(&mut world, 1, &[".env=kept", "out/"]);
+    sync(&mut world);
+    assert_eq!(on_server(&world), paths(&[ENV_RULES, ".env=kept"]));
+    world
+}
+
+/// The second user moves it to where it is ignored, so the others delete it, and back. Now the rules
+/// decide about it, also if the answer to the deletion is lost, or if the other user has deleted it
+/// too.
+#[test]
+fn what_was_kept_against_a_rule_is_not_sent_after_it_was_ignored() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum End {
+        Confirmed,
+        AnswerLost,
+        DeletedByBoth,
+    }
+    let ends = [End::Confirmed, End::AnswerLost, End::DeletedByBoth];
+    let cases: [_; 6] = std::array::from_fn(|case| (case < 3, ends[case % 3]));
+    for ((is_conflict, end), seed) in with_seeds(cases) {
+        let mut world = world_with_env(Engine::default(), is_conflict, seed);
+        world.disks[1].relocate(".env", "out/x");
+        match end {
+            End::Confirmed => sync(&mut world),
+            End::AnswerLost => {
+                world.devices[1].scan(&world.disks[1]).unwrap();
+                world.step(1, Some(Fault::AnswerLost)).unwrap();
+            }
+            End::DeletedByBoth => {
+                world.disks[0].remove(".env");
+                catch_up(&mut world, 0);
+                catch_up(&mut world, 1);
+            }
+        }
+        world.disks[1].relocate("out/x", ".env");
+        add(&mut world, 1, &[".env=secret"]);
+        sync(&mut world);
+        let mut expected = paths(&[ENV_RULES]);
+        assert_eq!(on_server(&world), expected);
+        assert_eq!(on_disk(&world, 0), expected);
+        expected.extend(paths(&["out/", ".env=secret"]));
+        assert_eq!(on_disk(&world, 1), expected);
+        assert!(!world.kept.contains(&b"secret"[..]));
+    }
+}
+
+/// This engine never forgets that no rule applied to `.env`. The random histories rarely do these
+/// steps, so this shows that the simulator would notice.
+#[test]
+fn catches_an_engine_that_syncs_against_the_rules_forever() {
+    let engine = Engine {
+        is_ignored: |scan, _, rules, id, parent, name, is_folder| {
+            name != ".env" && scan.is_ignored(rules, id, parent, name, is_folder)
+        },
+        ..Engine::default()
+    };
+    for (is_conflict, seed) in with_seeds([false, true]) {
+        let mut world = world_with_env(engine, is_conflict, seed);
+        world.disks[1].relocate(".env", "out/x");
+        sync(&mut world);
+        world.disks[1].relocate("out/x", ".env");
+        let failure = world.catch_up(1).unwrap_err();
+        assert!(failure.contains("which is ignored"), "{failure}");
+    }
+}

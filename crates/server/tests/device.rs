@@ -5,8 +5,9 @@ mod common;
 use std::{
     cell::Cell,
     collections::BTreeMap,
-    fs::{self, File},
+    fs::{self, File, Permissions},
     io::{self, ErrorKind, Write},
+    os::unix::fs::PermissionsExt,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::Command,
@@ -403,6 +404,37 @@ fn what_is_ignored_stays_so_while_its_folder_and_its_rule_move() {
     let journal = Observer::new(&process).journal();
     let is_secret = |op: &&Op| matches!(op, Op::Create { name, .. } if name == ".env");
     assert_eq!(journal.iter().filter(is_secret).count(), 0);
+}
+
+/// As long as the rules cannot get to the disk, what they may forbid is not sent. The user learns why,
+/// and it is sent as soon as they are there.
+#[test]
+fn what_waits_for_rules_says_why() {
+    let (process, folder) = start("waiting");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    fs::create_dir(first.path("closed")).unwrap();
+    first.sync();
+    second.sync();
+    first.write("closed/.cloudignore", "secret\n");
+    first.sync();
+    for file in ["closed/public", "closed/secret", "open"] {
+        second.write(file, "text");
+    }
+    let closed = second.path("closed");
+    let set_mode = |mode| fs::set_permissions(&closed, Permissions::from_mode(mode)).unwrap();
+    set_mode(0o555);
+    let result = second.device.as_mut().unwrap().sync();
+    set_mode(0o755);
+    let error = format!("{:?}", result.unwrap_err());
+    assert!(error.contains(".cloudignore"), "{error}");
+    let files = |computer: &Computer| computer.files().into_keys().collect::<Vec<_>>();
+    first.sync();
+    assert_eq!(files(&first), ["closed", "closed/.cloudignore", "open"]);
+    second.sync();
+    first.sync();
+    let expected = ["closed", "closed/.cloudignore", "closed/public", "open"];
+    assert_eq!(files(&first), expected);
 }
 
 /// For example the log of another program. It never is what the scan has just seen.

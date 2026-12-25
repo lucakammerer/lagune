@@ -60,13 +60,14 @@ fn wide_histories_pass() {
 }
 
 /// These seeds were found before new files waited for rules, and only without that they still have the
-/// rare histories that they are here for.
-fn check_hasty(seed: u64) -> Result<(), String> {
-    let engine = Engine {
+/// rare histories that they are here for. The real engine has to pass with them too.
+fn check_also_hasty(seed: u64) -> Result<(), String> {
+    let hasty = Engine {
         waits_for_rules: |_, _, _, _| false,
         ..Engine::default()
     };
-    check(seed, engine)
+    check(seed, hasty)?;
+    check(seed, Engine::default())
 }
 
 /// Two files with rules went away one after the other, and only one came back, or something new in the
@@ -76,7 +77,7 @@ fn rules_that_go_away_one_by_one_are_all_missed() {
     for seed in [
         200031194, 200033659, 200072151, 200086603, 200133302, 5009346,
     ] {
-        assert_eq!(check_hasty(seed), Ok(()));
+        assert_eq!(check_also_hasty(seed), Ok(()));
     }
 }
 
@@ -84,7 +85,7 @@ fn rules_that_go_away_one_by_one_are_all_missed() {
 #[test]
 fn rules_that_went_away_from_two_places_are_both_missed() {
     for seed in [700074322, 700380803] {
-        assert_eq!(check_hasty(seed), Ok(()));
+        assert_eq!(check_also_hasty(seed), Ok(()));
     }
 }
 
@@ -94,11 +95,27 @@ fn rules_that_went_away_from_two_places_are_both_missed() {
 #[test]
 fn rare_histories_with_ignored_files_pass() {
     for seed in [
-        200134126, 300008526, 300251346, 300266463, 300282731, 300376839, 300464362, 300574358,
-        300702959, 300839487, 300883694, 300946703, 300949935, 301686442, 700059910, 700104582,
-        20006342, 60054691, 17901146643082470811,
+        200134126,
+        300008526,
+        300251346,
+        300266463,
+        300282731,
+        300376839,
+        300464362,
+        300574358,
+        300702959,
+        300839487,
+        300883694,
+        300946703,
+        300949935,
+        301686442,
+        700059910,
+        700104582,
+        20006342,
+        60054691,
+        17901146643082470811,
     ] {
-        assert_eq!(check_hasty(seed), Ok(()));
+        assert_eq!(check_also_hasty(seed), Ok(()));
     }
 }
 
@@ -332,6 +349,16 @@ fn catches_an_engine_that_sends_ignored_files() {
         ..Engine::default()
     });
     assert!(failure.contains("which is ignored"), "{failure}");
+}
+
+/// A new file may wait for rules, but not for ever.
+#[test]
+fn catches_an_engine_that_never_stops_waiting_for_rules() {
+    let failure = caught_engine(Engine {
+        waits_for_rules: |_, op, _, _| matches!(op, Op::Create { .. }),
+        ..Engine::default()
+    });
+    assert!(failure.contains("does not sync"), "{failure}");
 }
 
 /// The server never had them, so they look deleted there.

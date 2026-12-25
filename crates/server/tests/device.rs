@@ -401,6 +401,15 @@ fn a_git_file_from_the_server_does_not_end_the_sync() {
     assert!(journal.iter().any(is_a), "{journal:?}");
 }
 
+/// No device can have it, so every one would report it for ever, and none could delete it.
+#[test]
+fn nothing_is_called_like_the_folder_for_what_is_unfinished() {
+    let (process, folder) = start("unfinished");
+    let mut second = Computer::new(&process, &folder, "second");
+    Observer::new(&process).create(1, 0, ".cloud-unfinished", None);
+    second.sync();
+}
+
 /// Users of three devices do anything at any time, also while their device does not run.
 #[test]
 fn devices_have_the_same_files_in_the_end() {

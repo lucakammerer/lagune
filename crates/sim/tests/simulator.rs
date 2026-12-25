@@ -307,7 +307,8 @@ fn catches_an_engine_whose_new_rules_delete_synced_files() {
 }
 
 /// A user moved a synced file to where it is ignored, so the others deleted it, but one of them brings
-/// it back. This engine takes the ignored one for it because of the id. Too rare for `SEEDS`.
+/// it back. This engine takes the ignored one for it because of the id. Rare, so these seeds are known
+/// to have it.
 #[test]
 fn catches_an_engine_that_knows_ignored_files_only_by_their_id() {
     let engine = Engine {
@@ -317,7 +318,7 @@ fn catches_an_engine_that_knows_ignored_files_only_by_their_id() {
         },
         ..Engine::default()
     };
-    for seed in [35362, 52195, 75102] {
+    for seed in [1098, 13130, 52195] {
         let failure = check(seed, engine).expect_err("the simulator catches this engine");
         assert!(failure.contains("copies"), "{failure}");
         assert_eq!(check(seed, Engine::default()), Ok(()));

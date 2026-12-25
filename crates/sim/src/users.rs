@@ -191,26 +191,26 @@ impl Users {
     }
 
     /// Some of what is ignored on one device, or has to stay because of that, got new ids there.
-    /// `on_disk` is what it has now, and `only_here` what of that the others do not have.
+    /// `on_disk` is what it has now, and `only_here` what of that the others do not have. A folder can
+    /// be in `new_ids` twice: first it gets an id of its own, and then that of a new one.
     pub fn change_ids(&mut self, new_ids: &[(FileId, FileId)], on_disk: &Items, only_here: &Ids) {
         let old_id = |id| {
-            new_ids
-                .iter()
-                .find(|(_, new)| *new == id)
-                .map_or(id, |ids| ids.0)
+            let last_first = new_ids.iter().rev();
+            last_first.fold(id, |id, (old, new)| if *new == id { *old } else { id })
         };
-        for (old, new) in new_ids {
+        for (_, new) in new_ids {
             let Some(item) = on_disk.get(new) else {
                 continue;
             };
+            let old = old_id(*new);
             // Others can have `old` as well, somewhere else.
             let place = (old_id(item.place.0), item.place.1.clone());
             if self
                 .wanted
-                .get(old)
+                .get(&old)
                 .is_some_and(|wanted| wanted.place == place)
             {
-                self.wanted.remove(old);
+                self.wanted.remove(&old);
             }
             // If it was combined with a new folder of the server, that one is in there already.
             self.wanted.entry(*new).or_insert_with(|| item.clone());

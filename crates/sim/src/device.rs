@@ -720,7 +720,11 @@ impl Device {
                 disk.relocate(&old_path, &new_path);
                 None
             }
-            Op::Delete { .. } => disk.remove(&old_path),
+            Op::Delete { .. } => {
+                // What takes its place from now on is something new.
+                self.shared.remove(&id);
+                disk.remove(&old_path)
+            }
         };
         if fault != Some(Fault::Killed) {
             self.synced.apply(op);

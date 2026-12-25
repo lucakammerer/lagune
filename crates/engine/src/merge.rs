@@ -164,8 +164,9 @@ impl Synced {
     }
 
     /// The device was killed, and `local` is what the first scan after that found. If another device
-    /// moved something and it has left its old place here too, this device may have done that without
-    /// recording it. So what has the old place now is no new version of it, and a new scan is needed.
+    /// moved or deleted something and it has left its old place here too, this device may have done
+    /// that without recording it. So what has the old place now is no new version of it, and a new scan
+    /// is needed after the next [`merge`].
     pub fn restarted(&mut self, remote: &Tree, local: &Tree) {
         let place = |node: &Node| (node.parent, node.name.clone());
         for (&id, node) in &self.nodes {
@@ -173,8 +174,8 @@ impl Synced {
                 Some(old) => old.clone(),
                 None => Some(place(node)),
             };
-            let is_moved = remote.get(id).is_some_and(|node| Some(place(node)) != old);
-            if is_moved && local.get(id).map(place) != Some(place(node)) {
+            let has_left = remote.get(id).is_none_or(|node| Some(place(node)) != old);
+            if has_left && local.get(id).map(place) != Some(place(node)) {
                 self.left.insert(id);
             }
         }

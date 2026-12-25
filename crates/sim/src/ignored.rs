@@ -1050,26 +1050,48 @@ fn rules_that_make_room_for_others_are_missed_until_those_are_there() {
     }
 }
 
-/// `.env` is synced although a rule matches it, and the first user gives it another name. The second
+type Change = fn(&mut Disk);
+
+const RENAME: Change = |disk| disk.relocate(".env", "kept");
+const DELETE: Change = |disk| drop(disk.remove(".env"));
+
+/// `.env` is synced although a rule matches it, and the first user renames or deletes it. The second
 /// device knows that, but has not done it yet.
-fn world_with_renamed_env(seed: u128) -> World {
+fn world_with_changed_env(change: Change, seed: u128) -> World {
     let mut world = world(seed);
     add(&mut world, 0, &[".env=0"]);
     sync(&mut world);
     add(&mut world, 0, &[ENV_RULES]);
     sync(&mut world);
-    world.disks[0].relocate(".env", "kept");
+    change(&mut world.disks[0]);
     world.catch_up(0).unwrap();
     world.devices[1].scan(&world.disks[1]).unwrap();
     world.pull(1, None).unwrap();
     world
 }
 
+/// The second device does the next step and is killed before it records that. It does not start again
+/// yet.
+fn kill_second_device(world: &mut World) {
+    let World {
+        rng,
+        server,
+        devices,
+        disks,
+        kept,
+        ..
+    } = world;
+    let killed = Some(Fault::Killed);
+    devices[1]
+        .sync_one(&mut disks[1], server, kept, rng, killed)
+        .unwrap();
+    assert!(world.disks[1].get(".env").is_none());
+}
+
 /// The second device renames it too, but is killed before it records that. What its user puts in the
 /// old place then is no new version of that file, whatever happens to the file itself.
 #[test]
 fn what_takes_the_place_of_an_unrecorded_move_is_not_sent() {
-    type Change = fn(&mut Disk);
     let cases: [Change; 4] = [
         |_| {},
         |disk| disk.relocate("kept", "again"),
@@ -1077,19 +1099,8 @@ fn what_takes_the_place_of_an_unrecorded_move_is_not_sent() {
         |disk| disk.relocate("kept", ".git"),
     ];
     for (change, seed) in with_seeds(cases) {
-        let mut world = world_with_renamed_env(seed);
-        let World {
-            rng,
-            server,
-            devices,
-            disks,
-            kept,
-            ..
-        } = &mut world;
-        let killed = Some(Fault::Killed);
-        devices[1]
-            .sync_one(&mut disks[1], server, kept, rng, killed)
-            .unwrap();
+        let mut world = world_with_changed_env(RENAME, seed);
+        kill_second_device(&mut world);
         assert!(world.disks[1].get("kept").is_some());
         change(&mut world.disks[1]);
         add(&mut world, 1, &[".env=secret"]);
@@ -1107,12 +1118,30 @@ fn what_takes_the_place_of_an_unrecorded_move_is_not_sent() {
     }
 }
 
+/// The same if the first user deletes it.
+#[test]
+fn what_takes_the_place_of_an_unrecorded_deletion_is_not_sent() {
+    for seed in 0..32 {
+        let mut world = world_with_changed_env(DELETE, seed);
+        kill_second_device(&mut world);
+        add(&mut world, 1, &[".env=secret"]);
+        world.devices[1].restart(&mut world.disks[1]).unwrap();
+        sync(&mut world);
+        let mut expected = paths(&[ENV_RULES]);
+        assert_eq!(on_server(&world), expected);
+        assert_eq!(on_disk(&world, 0), expected);
+        expected.insert(".env=secret".into());
+        assert_eq!(on_disk(&world, 1), expected);
+        assert!(!world.kept.contains(&b"secret"[..]));
+    }
+}
+
 /// Before the second device renames it too, its user saves it as a new file. The device may have
 /// planned the renaming already. The new version is synced like the old one.
 #[test]
 fn what_is_saved_as_a_new_file_before_a_move_arrives_is_synced() {
     for (is_planned, seed) in with_seeds([false, true]) {
-        let mut world = world_with_renamed_env(seed);
+        let mut world = world_with_changed_env(RENAME, seed);
         if is_planned {
             world.devices[1].restart(&mut world.disks[1]).unwrap();
         }
@@ -1120,6 +1149,24 @@ fn what_is_saved_as_a_new_file_before_a_move_arrives_is_synced() {
         add(&mut world, 1, &[".env=saved"]);
         sync(&mut world);
         let expected = paths(&[ENV_RULES, "kept=0", ".env=saved"]);
+        assert_eq!(on_server(&world), expected);
+        assert_eq!(on_disk(&world, 0), expected);
+        assert_eq!(on_disk(&world, 1), expected);
+    }
+}
+
+/// The same if the first user deletes it.
+#[test]
+fn what_is_saved_as_a_new_file_before_a_deletion_arrives_is_synced() {
+    for (is_planned, seed) in with_seeds([false, true]) {
+        let mut world = world_with_changed_env(DELETE, seed);
+        if is_planned {
+            world.devices[1].restart(&mut world.disks[1]).unwrap();
+        }
+        world.disks[1].remove(".env");
+        add(&mut world, 1, &[".env=saved"]);
+        sync(&mut world);
+        let expected = paths(&[ENV_RULES, ".env=saved"]);
         assert_eq!(on_server(&world), expected);
         assert_eq!(on_disk(&world, 0), expected);
         assert_eq!(on_disk(&world, 1), expected);
@@ -1239,7 +1286,6 @@ fn what_takes_a_place_during_a_detour_is_not_sent() {
 /// wins against a new change there, so it has to do so after a restart too.
 #[test]
 fn a_restart_does_not_forget_the_old_place_of_an_undone_move() {
-    type Change = fn(&mut Disk);
     let changes: [Change; 2] = [|disk| remove(disk, "a/b"), |disk| disk.relocate("a/b", "c")];
     let cases: [_; 4] = std::array::from_fn(|case| (changes[case % 2], case < 2));
     for ((change, is_killed), seed) in with_seeds(cases) {

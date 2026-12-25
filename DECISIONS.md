@@ -127,6 +127,16 @@ The simulated device and server do this already. The real ones have to do the sa
 - **Only one process uses a store.** Opening it removes what a killed process left in `unfinished/`, which would take away what a second one is writing. The lock is from the system, so it ends with the process.
 - **The folder has to exist.** Creating it would hide a wrong path in the configuration behind an empty store.
 
+## Journal
+- **The journal is the only truth, and the tree is made from it when the server starts.** A second table with the tree could contradict it. The price is a start that takes longer the more has ever happened.
+- **SQLite does the atomic commits.** The operations of a batch, the chunks of their files and the number of the request are in one transaction. If any of it fails, the server forgets its tree and makes it anew from the journal, because after a failed commit only the database knows what is true.
+- **The cursor is stored on the device, the number of its last request on the server.** The server needs no cursor: every request has one. The number is stored for requests that change nothing too. Otherwise a late upload would be accepted after a restart, although the device had given up on it. The price is one write for every question.
+- **A file is accepted only when all its chunks were read and together have the hash of the file.** The answer names the chunks that are missing or damaged, so a device can ask first and send only these. It also syncs the folders of the chunks, because whoever wrote them may have been killed before that.
+- **Everything else is refused as a whole**, and then not even the number of the request counts.
+- **A device that has seen more than the journal has gets an error.** That happens after a restore from an old backup. If the journal has grown past the cursor again, nobody notices yet; the plan has a task for that.
+- **`rusqlite` with its own SQLite** (`bundled`), so that every server has the same version. This needs a C compiler. The journal is in WAL mode with `synchronous = FULL`; with `NORMAL`, a power failure could take back what a device was told already.
+- **`tests/kills.rs` needs `strace`**, and so Linux. It kills the server at every single system call that writes, those of SQLite included, and in a second run lets that call fail as if the disk were full. It also checks that the last write before every answer is a sync. Hooks in our own code would not reach SQLite's writes. It has no test harness, because strace counts per thread and the harness writes too.
+
 ## Changed tests
 - **`merge_keeps_every_change_of_both_sides`** used to stop at a conflict and now checks its outcome too. The check that planning anew halfway leads to the same outcome now leaves out ids that change their kind. It was wrong for them: between deleting the file and creating the folder, the id is on one side only, so a rename by the other side is forgotten. The version before this task fails it too, with 60,000 instead of 2,000 cases. The final outcome is still checked for them.
 - **`a_download_does_not_touch_what_is_new_on_the_disk`** expected the sync to stop when two users take the same name. Now the second file gets another name, so the test looks for it under any name, with the same id and bytes.

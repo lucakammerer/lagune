@@ -87,6 +87,14 @@ impl Store {
         Ok(bytes)
     }
 
+    /// Like [`Self::get`]. When this returns, the chunk also survives a power failure: whoever wrote
+    /// it may have been killed before that was so.
+    pub fn secure(&self, hash: &Hash) -> io::Result<Vec<u8>> {
+        let bytes = self.get(hash)?;
+        sync_folder(&self.place(hash).0)?;
+        Ok(bytes)
+    }
+
     /// The folder and the name of a chunk.
     fn place(&self, hash: &Hash) -> (PathBuf, String) {
         let name = hash.to_string();

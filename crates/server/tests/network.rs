@@ -430,6 +430,37 @@ fn a_device_connects_again_if_the_server_hung_up_between_two_requests() {
     server.join().unwrap();
 }
 
+/// Its system is still there, but the server reads nothing for a while, for example because all of
+/// its threads are busy. That is no dead connection either.
+#[test]
+fn a_device_waits_for_a_server_that_reads_nothing_for_a_while() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    // More than both systems keep until the server reads it.
+    let chunk = vec![7; 1 << 26];
+    let hash = blake3::hash(&chunk);
+    let len = protocol::encode(&chunk).len();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // Longer than it may take until a dead connection is noticed.
+        thread::sleep(Duration::from_secs(65));
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            head.push(byte[0]);
+        }
+        stream.read_exact(&mut vec![0; len]).unwrap();
+        let body = protocol::encode(&Ok::<_, Refusal>(hash));
+        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&body).unwrap();
+    });
+    let result = Remote::new(&url, &[0; 32]).put(&chunk);
+    assert_eq!(result.unwrap(), hash);
+    server.join().unwrap();
+}
+
 /// It has to read all of a large file again before it answers, which can take minutes. The device
 /// would send the same request again and again if it gave up.
 #[test]

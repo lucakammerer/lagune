@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use blake3::Hash;
+use blake3::{Hash, Hasher};
 use client::{Error, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder, spawn};
 use engine::{Content, FileId, Kind, Op};
@@ -35,7 +35,7 @@ fn start_sending(address: &str, token: &str, sent: &[u8], len: usize) -> TcpStre
     let mut stream = TcpStream::connect(address).unwrap();
     let head = format!(
         "POST /put HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n\
-         Content-Length: {len}\r\nExpect: 100-continue\r\nConnection: close\r\n\r\n"
+         Content-Length: {len}\r\nExpect: 100-continue\r\n\r\n"
     );
     stream.write_all(head.as_bytes()).unwrap();
     stream.write_all(sent).unwrap();
@@ -59,8 +59,16 @@ fn others_get_answers_while_one_sends_a_large_file() {
     let half = start_sending(&process.address, &hex, &chunk[..1024 * 1024], chunk.len());
 
     let sender = Remote::new(&url, &token);
-    let chunks = vec![sender.put(&chunk).unwrap(); 32];
-    let content = Content(blake3::hash(&chunk.repeat(chunks.len())).into());
+    // An optimized build verifies 32 chunks too fast to tell who waits for whom.
+    let mut hasher = Hasher::new();
+    let mut len = 0;
+    let start = Instant::now();
+    while len < 32 || start.elapsed() < Duration::from_secs(1) {
+        hasher.update(&chunk);
+        len += 1;
+    }
+    let chunks = vec![sender.put(&chunk).unwrap(); len];
+    let content = Content(hasher.finalize().into());
     let op = Op::Create {
         id: FileId(1),
         parent: FileId::ROOT,
@@ -142,10 +150,16 @@ fn what_a_device_was_still_sending_when_it_was_revoked_is_denied() {
     assert!(wants_body.starts_with(b"HTTP/1.1 100 "));
     phone.revoke(stolen).unwrap();
     stream.write_all(&body).unwrap();
-    let mut answer = Vec::new();
-    stream.read_to_end(&mut answer).unwrap();
+    let timeout = Some(Duration::from_secs(60));
+    stream.set_read_timeout(timeout).unwrap();
     let denied = protocol::encode(&Err::<(), _>(Refusal::Denied));
-    assert!(answer.ends_with(&denied), "{answer:?}");
+    let mut answer = Vec::new();
+    while !answer.ends_with(&denied) {
+        let mut part = [0; 4096];
+        let len = stream.read(&mut part).unwrap();
+        assert!(len > 0, "{answer:?}");
+        answer.extend(&part[..len]);
+    }
     phone.get(&blake3::hash(b"bytes")).unwrap_err();
 }
 
@@ -276,6 +290,9 @@ fn a_stranger_is_denied_before_the_server_reads_what_they_send() {
         stream.read_to_end(&mut answer).unwrap();
         let denied = protocol::encode(&Err::<(), _>(Refusal::Denied));
         assert!(answer.ends_with(&denied), "{answer:?}");
+        // It has hung up, so it has to say that too.
+        let head = String::from_utf8_lossy(&answer).to_lowercase();
+        assert!(head.contains("\r\nconnection: close\r\n"), "{head}");
     }
 }
 

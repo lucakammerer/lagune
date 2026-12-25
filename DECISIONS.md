@@ -3,6 +3,16 @@
 ## The gate is `./gate.sh`
 The plan asks for a green gate without defining one. It is formatting, clippy with warnings as errors, all tests and a minute of simulation with fresh seeds, with `--locked` so a stale lockfile fails.
 
+## The gate on GitHub
+- **`.github/workflows/gate.yml` runs `./gate.sh` and nothing else**, for every push to main and every pull request. It only prepares the computer, so there is no second list of checks.
+- **Minutes are the limit.** GitHub Free gives $12 a month, which is 2,000 minutes with two cores, for all private repositories together, and every run is rounded up. How long a run takes depends on which computer GitHub gives it: about three minutes with the cache, up to five without. The first 36 pushes to main came within 44 hours. At that pace a month costs 1,800 to 2,400 minutes, and the other projects need about 400, so it is too much already, and there is nothing left for a run of every push to every branch: branches run the gate on another computer, and `gh workflow run gate --ref <branch>` starts one here. If the minutes run out, GitHub checks nothing until the next month, main included.
+- **On main a run that has started is never cancelled.** If several pushes wait, only the newest one is checked, which contains the others.
+- **The tests are built with `opt-level = 1` there**, which saves over a minute and a half. Overflow checks and debug assertions stay on. `./gate.sh` on the server still runs them without.
+- **The files of the tests are on an `ext4` in memory there**, which saves another 40 seconds, because the tests sync all the time. The system calls and the file system are the same, and no test can notice whether something survives a power failure.
+- **There is no run if only `*.md` files in the root changed**, because no test reads them. That is rare, one of the first 36 pushes to main. Such a commit has no result of its own; that of the last one with code counts.
+- **It uses the Git of Ubuntu 24.04, 2.43, like the server.** Since 2.52, `foo**/bar` no longer matches `foobar`, because that was a bug, but the engine still does what Git did before. The Git on GitHub's computers is newer, so `ignores_what_git_ignores` fails with it. Whoever has a new Git and such a rule therefore has files that Git shows and that are not synced, until the engine does the same as the new one.
+- **The computer with one core costs a third, but does not work**: its file system has no file handles, which the client needs.
+
 ## The engine is `no_std`
 SPEC.md demands no IO, no clock, no threads and the same result for the same input. All of the forbidden APIs, and the randomly seeded `HashMap`, live in `std`, so the engine uses only `core` and `alloc`. `#![no_std]` does not stop a dependency from using `std`, so a test builds the engine for `x86_64-unknown-none`, which has none. Consequence: engine dependencies must support `no_std`; engine tests may use `std`.
 
@@ -226,5 +236,6 @@ The simulated device and server do this already. The real ones have to do the sa
 - **`tests/journal.rs`** runs every test twice, in the same process and over the network with the real program. For that a refusal has a type of its own, `Refusal`, which is also what is sent. The checks are the same.
 - **`tests/accounts.rs`** lets go of the files of an account before it opens the server again. They are shared between threads now, so they stay open, and locked, as long as somebody has them.
 - **`tests/journal.rs`** opens a store again only while no other test starts a process. For a moment that process has a copy of the lock, so about one run in 25 failed although nothing was wrong. The checks are the same.
+- **`others_get_answers_while_one_sends_a_large_file`** sent 32 chunks. An optimized server verifies these in 0.1 s, and then waiting for a processor counted as waiting for the other device. Now the file is so large that hashing it takes at least a second. Without optimization it still has 32 chunks.
 - **`tests/kills.rs`** shares what starts `strace` with `tests/device_kills.rs` now. The checks are the same.
 - **`start_sending` in `tests/network.rs`** also asks the server to say when it wants the body, so that a test can revoke a device exactly between the head of a request and its body. What the tests check is the same.

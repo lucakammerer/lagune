@@ -776,6 +776,36 @@ mod tests {
         }
     }
 
+    /// Many programs save a file by putting a new one in its place. The others have none until the
+    /// new one is there, so that must not wait for anything else.
+    #[test]
+    fn what_replaces_a_file_does_not_wait_for_others() {
+        for seed in 0..8 {
+            let mut world = World::new(Engine::default(), 2, Rand64::new(seed));
+            change(&mut world, |disk, _| put(disk, 1, "a", Some("old")));
+            world.settle().unwrap();
+            change(&mut world, |disk, rng| {
+                disk.remove("a");
+                disk.create("a".into(), Some(b"new".into()), rng);
+                for file in 0..30 {
+                    disk.create(file.to_string(), Some(b"new".into()), rng);
+                }
+            });
+            world.devices[0].scan(&world.disks[0]).unwrap();
+            let mut steps_without = [0; 2];
+            while world.sync_one(0).unwrap() {
+                steps_without[0] += usize::from(!world.server.paths().contains_key("a"));
+            }
+            world.devices[1].scan(&world.disks[1]).unwrap();
+            world.pull(1, None).unwrap();
+            while world.sync_one(1).unwrap() {
+                steps_without[1] += usize::from(world.disks[1].get("a").is_none());
+            }
+            let is_short = steps_without.iter().all(|&steps| steps <= 1);
+            assert!(is_short, "seed {seed}: {steps_without:?}");
+        }
+    }
+
     /// The disk has to show it, because it cannot swap names at once. If both users change something
     /// at that moment, the file must not end up with the temporary name or lose a change.
     #[test]

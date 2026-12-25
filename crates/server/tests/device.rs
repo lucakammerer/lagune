@@ -201,8 +201,8 @@ fn may_mount(name: &str) -> bool {
     };
     let test = env::current_exe().unwrap();
     let mut command = Command::new("unshare");
-    command.arg(flags).arg(test).args(["--exact", name]);
-    command.args(["--include-ignored", "--nocapture"]);
+    command.arg(flags).arg(test);
+    command.args(["--exact", name, "--nocapture"]);
     let status = spawn(command.env(INNER, "1")).wait();
     assert!(status.unwrap().success());
     false
@@ -645,36 +645,49 @@ fn a_mounted_folder_holds_up_only_its_own_place() {
     assert_eq!(first.files()["photos/x"].as_deref(), Some("x"));
 }
 
-/// Such as a second disk in the computer. What is on it is not synced, but as long as it is not
-/// mounted, its place is a folder like any other.
+/// Such as a second disk in the computer. While it is not mounted, its place is an empty folder like any
+/// other, so that gets synced. A scan cannot see whether something is below the disk that its user moved
+/// there since the last one. So it does not guess, and says what is in the way until the disk is gone.
 #[test]
-#[ignore = "the owner has to decide whether a disk over an empty synced folder may stop the sync"]
-fn a_disk_that_is_not_always_mounted_holds_up_nothing() {
-    if !may_mount("a_disk_that_is_not_always_mounted_holds_up_nothing") {
+fn a_disk_over_a_synced_folder_stops_the_sync_even_if_that_is_empty() {
+    if !may_mount("a_disk_over_a_synced_folder_stops_the_sync_even_if_that_is_empty") {
         return;
     }
     let (process, folder) = start("sometimes-mounted");
     let mut first = Computer::new(&process, &folder, "first");
-    let mut second = Computer::new(&process, &folder, "second");
     let disk = first.path("disk");
     fs::create_dir(&disk).unwrap();
-    let disk = disk.to_str().unwrap();
-    let mount = || run("mount", &["-t", "tmpfs", "none", disk]);
+    let path = disk.to_str().unwrap();
+    let mount = || run("mount", &["-t", "tmpfs", "none", path]);
     mount();
+    first.write("moved", "1");
     first.sync();
-    run("umount", &[disk]);
+    run("umount", &[path]);
     first.sync();
+    let observer = Observer::new(&process);
+    let journal = observer.journal();
+
+    fs::rename(first.path("moved"), disk.join("moved")).unwrap();
+    mount();
+    for _ in 0..2 {
+        sync_all_but("disk", &mut first);
+        first.start();
+    }
+    assert_eq!(observer.journal(), journal);
+    run("umount", &[path]);
+    first.sync();
+    let is_deletion = |op: &Op| matches!(op, Op::Delete { .. });
+    assert!(!observer.journal().iter().any(is_deletion));
+
+    // This is how its user gets out of that.
+    fs::rename(disk.join("moved"), first.path("moved")).unwrap();
+    fs::remove_dir(&disk).unwrap();
+    first.sync();
+    fs::create_dir(&disk).unwrap();
     mount();
     first.write("mine", "1");
-    // It may say that something is not possible.
-    for _ in 0..2 {
-        let _ = first.device.as_mut().unwrap().sync();
-    }
-    second.sync();
-    assert!(second.path("mine").exists(), "nothing is sent any more");
-    let journal = Observer::new(&process).journal();
-    let is_deletion = |op: &&Op| matches!(op, Op::Delete { .. });
-    assert_eq!(journal.iter().find(is_deletion), None);
+    first.sync();
+    assert!(first.path("moved").exists());
 }
 
 /// Users of three devices do anything at any time, also while their device does not run.

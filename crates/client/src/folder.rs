@@ -20,8 +20,8 @@ use engine::{
 use name_to_handle_at::{AT_EMPTY_PATH, name_to_handle_at};
 use rustix::{
     fs::{
-        AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, Stat, XattrFlags, fchmod,
-        fgetxattr, fremovexattr, fsetxattr, fstat, fsync,
+        AtFlags, CWD, Dir, FileType, Gid, Mode, OFlags, RenameFlags, Stat, XattrFlags, fchmod,
+        fchown, fgetxattr, fremovexattr, fsetxattr, fstat, fsync,
         inotify::{self, CreateFlags, ReadFlags, WatchFlags},
         mkdirat, openat, renameat_with, statat, syncfs, unlinkat,
     },
@@ -91,6 +91,7 @@ const ACL: &str = "system.posix_acl_access";
 /// Who may read and write a file.
 #[derive(PartialEq, Eq)]
 struct Rights {
+    group: Gid,
     /// With an ACL, what this says about the group is only the most that the ACL can give.
     mode: Mode,
     /// Empty if there is none.
@@ -101,17 +102,26 @@ impl Rights {
     /// `None` if nobody can say.
     fn of(folder: &OwnedFd, name: &str) -> Option<Self> {
         let file = open_file(folder, name.as_ref()).ok()??;
-        let mode = Mode::from_raw_mode(fstat(&file).ok()?.st_mode);
+        let stat = fstat(&file).ok()?;
         let mut acl = vec![0; 1 << 16]; // It cannot be larger.
         let len = match fgetxattr(&file, ACL, &mut acl[..]) {
             Err(Errno::NODATA | Errno::OPNOTSUPP) => 0,
             len => len.ok()?,
         };
         acl.truncate(len);
-        Some(Self { mode, acl })
+        Some(Self {
+            group: Gid::from_raw(stat.st_gid),
+            mode: Mode::from_raw_mode(stat.st_mode),
+            acl,
+        })
     }
 
     fn give(&self, file: &File) -> Result<(), Errno> {
+        let mode = match fchown(file, None, Some(self.group)) {
+            // The user is not in that group, and what it may do is not for another one.
+            Err(Errno::PERM) => self.mode - Mode::RWXG,
+            result => result.map(|()| self.mode)?,
+        };
         if self.acl.is_empty() {
             // It may have got one from the folder in which it was created.
             match fremovexattr(file, ACL) {
@@ -121,7 +131,7 @@ impl Rights {
         } else {
             fsetxattr(file, ACL, &self.acl, XattrFlags::empty())?;
         }
-        fchmod(file, self.mode)
+        fchmod(file, mode)
     }
 }
 

@@ -10,7 +10,7 @@ use std::{
         fd::OwnedFd,
         unix::{
             ffi::OsStrExt,
-            fs::{MetadataExt, PermissionsExt, symlink},
+            fs::{MetadataExt, PermissionsExt, chown, symlink},
         },
     },
     path::{Path, PathBuf},
@@ -1375,6 +1375,48 @@ fn a_new_version_keeps_the_access_control_list() {
         };
         assert_eq!(found, expected, "{name}");
     }
+}
+
+/// Otherwise, all users may be able to read what is only for a team.
+#[test]
+fn a_new_version_belongs_to_the_same_group() {
+    let groups = Command::new("id").arg("-G").output().unwrap().stdout;
+    let groups = String::from_utf8(groups).unwrap();
+    let mut device = Device::new("group");
+    // If the user has only one group, this only shows that nothing else happens to it.
+    for group in groups.split_whitespace().map(|group| group.parse().unwrap()) {
+        let name = &format!("of {group}");
+        device.write(name, "old");
+        chown(device.path.join(name), None, Some(group)).unwrap();
+        device.set_mode(name, 0o640);
+        device.sync();
+        let (id, content) = (device.id(name), content("new"));
+        let op = Op::Edit { id, content };
+        assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+        let found = fs::metadata(device.path.join(name)).unwrap();
+        assert_eq!((found.gid(), found.mode() & 0o777), (group, 0o640));
+    }
+}
+
+/// Then nobody else may read it.
+#[test]
+fn a_new_version_that_cannot_belong_to_the_same_group_is_private() {
+    const NAME: &str = "a_new_version_that_cannot_belong_to_the_same_group_is_private";
+    // As the system calls the file that is open.
+    let folder = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let partial = folder.join("other-group/synced/.cloud-unfinished/partial");
+    if runs_with_fault(NAME, partial.to_str().unwrap(), "fchown:error=EPERM") {
+        return;
+    }
+    let mut device = Device::new("other-group");
+    device.write("a", "old");
+    device.set_mode("a", 0o664);
+    device.sync();
+    let (id, content) = (device.id("a"), content("new"));
+    let op = Op::Edit { id, content };
+    assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+    let mode = fs::metadata(device.path.join("a")).unwrap().mode();
+    assert_eq!(mode & 0o777, 0o604);
 }
 
 /// The kernel takes no path with more than 4,096 bytes at once.

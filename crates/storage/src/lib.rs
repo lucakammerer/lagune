@@ -33,7 +33,7 @@ pub struct Store {
 /// Here a chunk is written before it gets its name, so that nothing incomplete ever has one.
 const UNFINISHED: &str = "unfinished";
 
-/// What Unix says if the disk cannot read a place any more. [`ErrorKind`] has no name for it.
+/// What Unix says if the disk cannot read a place any more. [`ErrorKind`] has no stable name for it.
 const EIO: i32 = 5;
 
 impl Store {

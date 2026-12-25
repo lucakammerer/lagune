@@ -386,6 +386,21 @@ fn no_repository_gets_from_the_server_to_a_disk() {
     assert_eq!(second.files(), BTreeMap::new());
 }
 
+/// A file called `.git` says where the repository is. If that is nowhere, nobody knows what Git tracks.
+#[test]
+fn a_git_file_from_the_server_does_not_end_the_sync() {
+    let (process, folder) = start("git-file");
+    let mut second = Computer::new(&process, &folder, "second");
+    let observer = Observer::new(&process);
+    observer.create(1, 0, ".git", Some("gitdir: nowhere"));
+    let _ = second.device.as_mut().unwrap().sync();
+    second.write("a", "a");
+    let _ = second.device.as_mut().unwrap().sync();
+    let journal = observer.journal();
+    let is_a = |op: &Op| matches!(op, Op::Create { name, .. } if name == "a");
+    assert!(journal.iter().any(is_a), "{journal:?}");
+}
+
 /// Users of three devices do anything at any time, also while their device does not run.
 #[test]
 fn devices_have_the_same_files_in_the_end() {

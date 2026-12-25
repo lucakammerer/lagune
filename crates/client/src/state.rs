@@ -28,6 +28,8 @@ enum Part {
 const SEEN: &[u8] = b"seen";
 /// The number of the last request.
 const SENT: &[u8] = b"sent";
+/// The operations of the last request that had any, unless it was answered.
+const PENDING: &[u8] = b"pending";
 /// How to recognise the synced folder.
 const MARK: &[u8] = b"mark";
 
@@ -44,6 +46,7 @@ pub(crate) struct Loaded {
     pub remote: Tree,
     pub seen: i64,
     pub sent: i64,
+    pub pending: Vec<Op>,
     /// `None` if there was no process before this one.
     pub mark: Option<Key>,
     pub keys: Vec<((FileId, Key), bool)>,
@@ -94,6 +97,7 @@ impl State {
             remote: tree(nodes)?,
             seen: state.single(SEEN)?.unwrap_or_default(),
             sent: state.single(SENT)?.unwrap_or_default(),
+            pending: state.single(PENDING)?.unwrap_or_default(),
             mark: state.single(MARK)?,
             keys: keys.collect::<io::Result<_>>()?,
         };
@@ -133,6 +137,10 @@ impl State {
 
     pub fn set_sent(&mut self, sent: i64) {
         self.set(Part::Single, SENT.into(), Some(&sent));
+    }
+
+    pub fn set_pending(&mut self, ops: &Vec<Op>) {
+        self.set(Part::Single, PENDING.into(), Some(ops));
     }
 
     pub fn set_mark(&mut self, mark: &Key) {

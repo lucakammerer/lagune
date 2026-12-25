@@ -395,6 +395,33 @@ fn a_download_does_not_replace_what_was_saved_meanwhile() {
     }
 }
 
+/// The user moves the folder out of the sync during the download. What is in it is no longer ours.
+#[test]
+fn a_download_changes_nothing_in_a_folder_that_left_meanwhile() {
+    for is_new in [true, false] {
+        let mut device = Device::new("leaves");
+        fs::create_dir(device.path.join("d")).unwrap();
+        device.write("d/x", "x");
+        device.sync();
+        let folder = device.id("d");
+        let op = if is_new {
+            create(9, folder, "new", Some("new"))
+        } else {
+            let mut nodes = device.folder.local().iter();
+            let (id, _) = nodes.find(|(id, _)| *id != folder).unwrap();
+            let content = content("new");
+            Op::Edit { id, content }
+        };
+        let [inside, outside] = ["d", "../outside/d"].map(|path| device.path.join(path));
+        let mut bytes = Meanwhile(b"new", || fs::rename(&inside, &outside).unwrap());
+        assert!(!device.folder.apply(&op, &mut bytes).unwrap(), "{op:?}");
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 1, "{op:?}");
+        assert_eq!(fs::read_to_string(outside.join("x")).unwrap(), "x");
+        device.scan();
+        assert_eq!(device.paths_on_disk(), BTreeSet::new());
+    }
+}
+
 /// The user saves at the very moment at which the file is deleted or moved.
 #[test]
 fn a_deletion_or_move_does_not_lose_what_is_saved_at_that_moment() {

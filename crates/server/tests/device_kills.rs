@@ -18,7 +18,7 @@ use client::{Device, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
 
 /// Set in the process that is killed: the folder of the device, the address of the server, the number
-/// of the device and its token.
+/// of the device and its token, and then the names of files that its user creates later.
 const DEVICE: &str = "KILLED_DEVICE";
 
 type Login = (i64, [u8; 32]);
@@ -40,13 +40,33 @@ fn open(folder: &Path, url: &str, (number, token): &Login) -> Device {
 /// The process that is killed.
 fn run(device: &str) {
     let args: Vec<_> = device.split(' ').collect();
-    let [folder, url, number, token] = args[..] else {
+    let [folder, url, number, token, ref later @ ..] = args[..] else {
         panic!("{args:?}");
     };
     let token = *Hash::from_hex(token).unwrap().as_bytes();
     let mut device = open(folder.as_ref(), url, &(number.parse().unwrap(), token));
     // The same process goes on after an error, for example when the disk is no longer full.
     device.sync().or_else(|_| device.sync()).unwrap();
+    for name in later {
+        write(folder.as_ref(), name, name);
+        device.sync().unwrap();
+    }
+}
+
+/// The user saves a file, and nobody else makes sure that it is safely on the disk. If the device
+/// recorded it before that, a power failure would look like a deletion.
+fn check_files_are_safe_before_they_count(folder: &Path, url: &str, (number, token): &Login) {
+    fs::create_dir_all(folder.join("synced")).unwrap();
+    let token = Hash::from_bytes(*token);
+    let device = format!("{} {url} {number} {token} later", folder.display());
+    let trace = folder.with_extension("trace");
+    let calls = strace::WRITES;
+    assert!(strace::strace(&trace, calls, &[], DEVICE, device.as_ref()));
+    let trace = fs::read_to_string(trace).unwrap();
+    let (_, after) = trace.split_once("/synced/later>").expect("it is written");
+    let (before, _) = after.split_once("/state-wal>").expect("it is recorded");
+    let is_sync = |line: &str| line.starts_with("syncfs(") && line.contains("/synced>");
+    assert!(before.lines().any(is_sync), "{trace}");
 }
 
 fn write(folder: &Path, path: &str, bytes: &str) {
@@ -173,6 +193,16 @@ fn main() {
     }
     drop(process);
 
+    let safe = folder.join("safe");
+    let copied = Command::new("cp")
+        .arg("-r")
+        .args([&template, &safe])
+        .status();
+    assert!(copied.unwrap().success());
+    let process = Process::start(&safe);
+    check_files_are_safe_before_they_count(&safe.join("first"), &process.url(), &logins[0]);
+    drop(process);
+
     let (is_done, found) = history(&folder.join("0"), &logins, &[]);
     assert!(is_done);
     let expected = [
@@ -199,7 +229,7 @@ fn main() {
     assert_eq!(found, expected);
 
     let counts = strace::count(&folder.join("0.trace"));
-    for call in ["pwrite64", "fsync", "renameat2", "sendto"] {
+    for call in ["pwrite64", "fsync", "syncfs", "renameat2", "sendto"] {
         assert!(counts.contains_key(call), "no {call} in {counts:?}");
     }
     let [kills, survived] = [const { AtomicUsize::new(0) }; 2];

@@ -52,6 +52,20 @@ pub enum Op {
     },
 }
 
+impl Op {
+    /// The content that it gives a file.
+    pub fn content(&self) -> Option<Content> {
+        match self {
+            Self::Create {
+                kind: Kind::File(content),
+                ..
+            }
+            | Self::Edit { content, .. } => Some(*content),
+            _ => None,
+        }
+    }
+}
+
 /// Why an operation was refused. The tree is then unchanged.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {

@@ -527,7 +527,7 @@ impl Device {
         let fits = |op: &Op| !is_full || !matches!(op, Op::Create { .. } | Op::Edit { .. });
         while let Some(aside) = self.asides.pop_front() {
             // If an ignored folder gets another id, that needs no space.
-            if !is_full || server::content(&aside.op).is_none() {
+            if !is_full || aside.op.content().is_none() {
                 self.set_aside(&aside, disk)?;
                 return Ok(true);
             }
@@ -635,7 +635,7 @@ impl Device {
         let len = engine::batch_len(&self.uploads);
         let mut batch = Vec::new();
         for op in self.uploads.iter().take(len) {
-            let content = server::content(op);
+            let content = op.content();
             let mut bytes = None;
             if content.is_some() {
                 let entry = disk.get(&path(&self.local, server::id(op)));
@@ -704,7 +704,7 @@ impl Device {
             // The user was faster. Whatever is there now must not be touched.
             return self.scan(disk).map(|()| true);
         }
-        let bytes = match server::content(op) {
+        let bytes = match op.content() {
             Some(content) => Some(server.read(content).ok_or("server lost a file")?.to_vec()),
             None => None,
         };

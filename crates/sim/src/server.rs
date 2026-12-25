@@ -118,13 +118,13 @@ impl Server {
             batch.clear();
         }
         for (op, bytes) in batch {
-            if content(&op) != bytes.as_deref().map(hash) {
+            if op.content() != bytes.as_deref().map(hash) {
                 return Err(format!("server refused {op:?}: wrong bytes"));
             }
             self.tree
                 .apply(&op)
                 .map_err(|error| format!("server refused {op:?}: {error:?}"))?;
-            if let (Some(Content(hash)), Some(bytes)) = (content(&op), bytes) {
+            if let (Some(Content(hash)), Some(bytes)) = (op.content(), bytes) {
                 kept.insert(bytes.clone());
                 self.chunks.insert(hash, bytes);
             }
@@ -166,18 +166,6 @@ impl Server {
             (crate::path(&self.tree, id), bytes)
         });
         entries.collect()
-    }
-}
-
-/// The content that `op` gives a file.
-pub fn content(op: &Op) -> Option<Content> {
-    match op {
-        Op::Create {
-            kind: Kind::File(content),
-            ..
-        }
-        | Op::Edit { content, .. } => Some(*content),
-        _ => None,
     }
 }
 

@@ -9,11 +9,18 @@ workspace = true
 
 [dependencies]
 argon2 = "0.6.0"
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
 blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
 engine = { path = "../engine" }
 getrandom = { version = "0.4.4", features = ["std"] }
+protocol = { path = "../protocol" }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }
+serde = { version = "1.0.230", default-features = false }
 storage = { path = "../storage" }
+tokio = { version = "1.55.0", features = ["net", "rt-multi-thread", "sync"] }
+
+[dev-dependencies]
+client = { path = "../client" }
 
 # It starts itself again to be killed. The threads and the output of a test harness would be in the
 # way there.

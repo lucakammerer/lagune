@@ -1,0 +1,160 @@
+mod common;
+
+use std::{
+    io::{Read, Write},
+    net::TcpStream,
+    thread,
+    time::{Duration, Instant},
+};
+
+use blake3::Hash;
+use client::{Error, Remote};
+use common::{PASSWORD, Process, create_account, empty_folder};
+use engine::{Content, FileId, Kind, Op};
+use protocol::Refusal;
+
+fn is_denied<T>(result: Result<T, Error>) -> bool {
+    matches!(result, Err(Error::Refused(Refusal::Denied)))
+}
+
+/// Only the beginning of a request, as over a slow line.
+fn start_sending(address: &str, token: &str, sent: &[u8], len: usize) -> TcpStream {
+    let mut stream = TcpStream::connect(address).unwrap();
+    let head = format!(
+        "POST /put HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\n\
+         Content-Length: {len}\r\n\r\n"
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.write_all(sent).unwrap();
+    stream
+}
+
+/// First its bytes are on the way, then the server reads all of them again to verify them. Both can
+/// take minutes, also for the other devices of the same account.
+#[test]
+fn others_get_answers_while_one_sends_a_large_file() {
+    let folder = empty_folder("large");
+    create_account(&folder, "ada");
+    create_account(&folder, "bob");
+    let process = Process::start(&folder);
+    let url = process.url();
+    let [(_, token), (_, same), (_, other)] =
+        ["ada", "ada", "bob"].map(|name| client::login(&url, name, PASSWORD, "laptop").unwrap());
+
+    let chunk = vec![7; 4 * 1024 * 1024];
+    let hex = Hash::from_bytes(token).to_string();
+    let half = start_sending(&process.address, &hex, &chunk[..1024 * 1024], chunk.len());
+
+    let sender = Remote::new(&url, &token);
+    let chunks = vec![sender.put(&chunk).unwrap(); 32];
+    let content = Content(blake3::hash(&chunk.repeat(chunks.len())).into());
+    let op = Op::Create {
+        id: FileId(1),
+        parent: FileId::ROOT,
+        name: "large".into(),
+        kind: Kind::File(content),
+    };
+    let start = Instant::now();
+    let sending = thread::spawn(move || {
+        let entries = sender.sync(1, 0, &vec![(op, chunks)]).unwrap();
+        assert_eq!(entries.len(), 1);
+        start.elapsed()
+    });
+    let others = [same, other].map(|token| Remote::new(&url, &token));
+    let mut longest = Duration::ZERO;
+    let mut number = 0;
+    while !sending.is_finished() {
+        number += 1;
+        for other in &others {
+            let start = Instant::now();
+            other.sync(number, 0, &Vec::new()).unwrap();
+            longest = longest.max(start.elapsed());
+        }
+    }
+    let whole = sending.join().unwrap();
+    assert!(longest < whole / 4, "waited {longest:?} of {whole:?}");
+    drop(half);
+}
+
+#[test]
+fn only_a_device_that_is_logged_in_gets_an_answer() {
+    let folder = empty_folder("denied");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let url = process.url();
+    assert!(is_denied(client::login(&url, "ada", "password", "laptop")));
+    assert!(is_denied(client::login(&url, "bob", PASSWORD, "laptop")));
+    let [(_, phone), (stolen, token)] =
+        ["phone", "laptop"].map(|device| client::login(&url, "ada", PASSWORD, device).unwrap());
+    let laptop = Remote::new(&url, &token);
+    let hash = laptop.put(b"bytes").unwrap();
+
+    let phone = Remote::new(&url, &phone);
+    let names = |devices: Vec<(i64, String)>| devices.into_iter().map(|(_, name)| name);
+    assert!(names(phone.devices().unwrap()).eq(["laptop", "phone"]));
+    phone.revoke(stolen).unwrap();
+    assert!(names(phone.devices().unwrap()).eq(["phone"]));
+
+    for denied in [laptop, Remote::new(&url, &[0; 32])] {
+        // The server hangs up in the middle of this, so the device learns the reason only when it
+        // asks again.
+        denied.put(&vec![0; 4 * 1024 * 1024]).unwrap_err();
+        assert!(is_denied(denied.sync(1, 0, &Vec::new())));
+        assert!(is_denied(denied.put(b"bytes")));
+        assert!(is_denied(denied.get(&hash)));
+        assert!(is_denied(denied.chunks(Content(hash.into()))));
+        assert!(is_denied(denied.devices()));
+        assert!(is_denied(denied.revoke(stolen)));
+    }
+    assert_eq!(phone.get(&hash).unwrap(), b"bytes");
+}
+
+/// Otherwise anybody could fill the memory of the server.
+#[test]
+fn a_stranger_is_denied_before_the_server_reads_what_they_send() {
+    let folder = empty_folder("stranger");
+    let process = Process::start(&folder);
+    for token in ["", "no hash", &"0".repeat(64)] {
+        let mut stream = start_sending(&process.address, token, b"", 1 << 40);
+        let timeout = Some(Duration::from_secs(60));
+        stream.set_read_timeout(timeout).unwrap();
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        let denied = protocol::encode(&Err::<(), _>(Refusal::Denied));
+        assert!(answer.ends_with(&denied), "{answer:?}");
+    }
+}
+
+/// A wrong address, or a hotel that wants to show a page first. What it says must not count as an
+/// answer.
+#[test]
+fn only_the_server_can_answer() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let pages = [
+        "200 OK\r\nContent-Length: 0\r\n\r\n",
+        "200 OK\r\nContent-Length: 13\r\n\r\n<html></html>",
+        "302 Found\r\nLocation: /other\r\nContent-Length: 0\r\n\r\n",
+        // The right answer, but with something behind it.
+        "200 OK\r\nContent-Length: 2\r\n\r\n\0\0",
+        // The right answer, but not all of it.
+        "200 OK\r\nContent-Length: 2\r\n\r\n\0",
+    ];
+    let hotel = thread::spawn(move || {
+        for page in pages {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 4096];
+            assert!(stream.read(&mut request).unwrap() > 0);
+            let answer = format!(
+                "HTTP/1.1 {}",
+                page.replacen("\r\n", "\r\nConnection: close\r\n", 1)
+            );
+            stream.write_all(answer.as_bytes()).unwrap();
+        }
+    });
+    for page in pages {
+        let result = Remote::new(&url, &[0; 32]).revoke(1);
+        assert!(matches!(result, Err(Error::Failed(_))), "{page} {result:?}");
+    }
+    hotel.join().unwrap();
+}

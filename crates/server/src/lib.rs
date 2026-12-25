@@ -1,18 +1,22 @@
 //! The server: what every device has to know, in the order in which it happened.
 
 mod accounts;
+mod network;
 
 use std::{
     io::{self, ErrorKind},
     path::Path,
+    sync::{Mutex, MutexGuard, PoisonError},
 };
 
 use blake3::{Hash, Hasher};
 use engine::{Content, FileId, Kind, Op, Tree};
+use protocol::{Batch, Refusal};
 use rusqlite::{Connection, OptionalExtension, Row, types::Type};
 use storage::Store;
 
-pub use accounts::{Accounts, Token};
+pub use accounts::Accounts;
+pub use network::serve;
 
 /// Asks what happened since the device knew `seen` entries of the journal.
 pub struct Request {
@@ -21,25 +25,23 @@ pub struct Request {
     /// Higher than that of every earlier request of this device.
     pub number: i64,
     pub seen: i64,
-    /// What the server should do before, all at once, each with the chunks of its content in order.
-    pub batch: Vec<(Op, Vec<Hash>)>,
+    /// What the server should do before.
+    pub batch: Batch,
 }
 
-/// Why a request was refused. Unless it is [`Error::Database`], nothing of it was done, but its
-/// number counts. After that one, the next answer shows whether it was.
+/// Unless it is [`Error::Database`], nothing of the request was done, but its number counts. After
+/// that one, the next answer shows whether it was.
 #[derive(Debug)]
 pub enum Error {
-    /// The device has to send these chunks first. They are not there, or damaged.
-    Missing(Vec<Hash>),
-    /// The chunks are not what the operation says.
-    WrongContent,
-    Refused(engine::Error),
-    /// The device has seen more than the journal has.
-    Ahead,
-    /// The name, the password or the token is wrong, or the token was revoked.
-    Denied,
+    Refused(Refusal),
     Storage(io::Error),
     Database(rusqlite::Error),
+}
+
+impl From<Refusal> for Error {
+    fn from(refusal: Refusal) -> Self {
+        Self::Refused(refusal)
+    }
 }
 
 impl From<io::Error> for Error {
@@ -54,11 +56,15 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
-/// The files of one account.
+/// The files of one account. While one device waits for the disk, others can use it.
 pub struct Server {
     // Closed before the store, whose lock is also that of the journal.
-    database: Connection,
+    journal: Mutex<Journal>,
     pub store: Store,
+}
+
+struct Journal {
+    database: Connection,
     /// What the whole journal leads to, and its length. `None` if a request failed halfway, because
     /// then only the database knows what is true.
     current: Option<(Tree, i64)>,
@@ -94,11 +100,8 @@ impl Server {
         let store = Store::open(folder)?;
         let database = open_database(&folder.join("journal.sqlite"), TABLES)?;
         let current = Some(replay(&database)?);
-        Ok(Self {
-            database,
-            store,
-            current,
-        })
+        let journal = Mutex::new(Journal { database, current });
+        Ok(Self { journal, store })
     }
 
     /// Everything that happened after entry `seen` of the journal, and which device did it.
@@ -106,36 +109,87 @@ impl Server {
     /// Applies the batch first, unless the device has not seen the whole journal: it may be about to
     /// undo what it does not know. Nor if a later request was faster, even one that was refused: the
     /// device gave up on this one, and its user may have taken the change back.
-    pub fn handle(&mut self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
-        let result = self.answer(request);
+    pub fn handle(&self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
+        // This can take minutes, so others must not wait for it.
+        let verified = self.verify(&request.batch);
+        let mut journal = lock(&self.journal);
+        let result = verified.and_then(|()| journal.answer(request));
         if result.is_err() {
             // What failed took the number back with it.
-            is_latest(&self.database, request)?;
+            is_latest(&journal.database, request.device, request.number)?;
         }
         result
     }
 
+    /// From now on this device changes nothing, not even with a request that is under way.
+    fn retire(&self, device: i64) -> rusqlite::Result<bool> {
+        is_latest(&lock(&self.journal).database, device, i64::MAX)
+    }
+
+    /// The chunks of a content, in order. `None` if no file ever had it.
+    pub fn chunks(&self, content: Content) -> Result<Option<Vec<Hash>>, Error> {
+        let chunks: Option<Vec<u8>> = lock(&self.journal)
+            .database
+            .prepare_cached("SELECT chunks FROM contents WHERE content = ?1")?
+            .query_row([content.0], |row| row.get(0))
+            .optional()?;
+        let hashes = |chunks: Vec<u8>| {
+            let (hashes, _) = chunks.as_chunks();
+            hashes.iter().copied().map(Hash::from_bytes).collect()
+        };
+        Ok(chunks.map(hashes))
+    }
+
+    /// Reads all chunks of the batch, because what the journal names must be there.
+    fn verify(&self, batch: &Batch) -> Result<(), Error> {
+        let mut missing = Vec::new();
+        for (op, chunks) in batch {
+            let Some(Content(content)) = op.content() else {
+                continue;
+            };
+            let mut hasher = Hasher::new();
+            for hash in chunks {
+                match self.store.secure(hash) {
+                    Ok(bytes) => {
+                        hasher.update(&bytes);
+                    }
+                    Err(error) if is_missing(&error) => missing.push(*hash),
+                    Err(error) => return Err(error.into()),
+                }
+            }
+            if missing.is_empty() && hasher.finalize() != content {
+                return Err(Refusal::WrongContent.into());
+            }
+        }
+        if missing.is_empty() {
+            Ok(())
+        } else {
+            Err(Refusal::Missing(missing).into())
+        }
+    }
+}
+
+impl Journal {
     fn answer(&mut self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
         let Request {
             device,
+            number,
             seen,
             ref batch,
-            ..
         } = *request;
-        self.verify(batch)?;
         let (mut tree, mut len) = match self.current.take() {
             Some(current) => current,
             None => replay(&self.database)?,
         };
         if seen > len {
             self.current = Some((tree, len));
-            return Err(Error::Ahead);
+            return Err(Refusal::Ahead.into());
         }
 
         let transaction = self.database.transaction()?;
-        if is_latest(&transaction, request)? && seen == len {
+        if is_latest(&transaction, device, number)? && seen == len {
             for (op, chunks) in batch {
-                tree.apply(op).map_err(Error::Refused)?;
+                tree.apply(op).map_err(Refusal::Op)?;
                 if let Some(Content(content)) = op.content() {
                     let chunks: Vec<u8> = chunks.iter().flat_map(Hash::as_bytes).copied().collect();
                     transaction
@@ -156,50 +210,17 @@ impl Server {
         let entries = entries.query_map([seen], read)?;
         Ok(entries.collect::<Result<_, _>>()?)
     }
+}
 
-    /// The chunks of a content, in order. `None` if no file ever had it.
-    pub fn chunks(&self, content: Content) -> Result<Option<Vec<Hash>>, Error> {
-        let chunks: Option<Vec<u8>> = self
-            .database
-            .prepare_cached("SELECT chunks FROM contents WHERE content = ?1")?
-            .query_row([content.0], |row| row.get(0))
-            .optional()?;
-        let hashes = |chunks: Vec<u8>| {
-            let (hashes, _) = chunks.as_chunks();
-            hashes.iter().copied().map(Hash::from_bytes).collect()
-        };
-        Ok(chunks.map(hashes))
-    }
+/// Whether the device has to send the chunk again.
+fn is_missing(error: &io::Error) -> bool {
+    matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData)
+}
 
-    /// Reads all chunks of the batch, because what the journal names must be there.
-    fn verify(&self, batch: &[(Op, Vec<Hash>)]) -> Result<(), Error> {
-        let mut missing = Vec::new();
-        for (op, chunks) in batch {
-            let Some(Content(content)) = op.content() else {
-                continue;
-            };
-            let mut hasher = Hasher::new();
-            for hash in chunks {
-                match self.store.secure(hash) {
-                    Ok(bytes) => {
-                        hasher.update(&bytes);
-                    }
-                    Err(error) => match error.kind() {
-                        ErrorKind::NotFound | ErrorKind::InvalidData => missing.push(*hash),
-                        _ => return Err(error.into()),
-                    },
-                }
-            }
-            if missing.is_empty() && hasher.finalize() != content {
-                return Err(Error::WrongContent);
-            }
-        }
-        if missing.is_empty() {
-            Ok(())
-        } else {
-            Err(Error::Missing(missing))
-        }
-    }
+/// Whoever panicked with the lock left nothing half done: SQLite takes back what was not committed,
+/// and [`Journal::current`] is `None` then.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 fn open_database(path: &Path, tables: &str) -> rusqlite::Result<Connection> {
@@ -219,20 +240,21 @@ fn replay(database: &Connection) -> Result<(Tree, i64), Error> {
         .prepare("SELECT device, op, id, parent, name, content FROM journal ORDER BY entry")?;
     let (mut tree, mut len) = (Tree::default(), 0);
     for entry in entries.query_map((), read)? {
-        tree.apply(&entry?.1).map_err(Error::Refused)?;
+        let applied = tree.apply(&entry?.1);
+        applied.map_err(|error| io::Error::other(format!("the journal is damaged: {error:?}")))?;
         len += 1;
     }
     Ok((tree, len))
 }
 
 /// Whether the device sent no later request before. Notes the number of this one.
-fn is_latest(database: &Connection, request: &Request) -> rusqlite::Result<bool> {
+fn is_latest(database: &Connection, device: i64, number: i64) -> rusqlite::Result<bool> {
     let changed = database
         .prepare_cached(
             "INSERT INTO devices VALUES (?1, ?2) ON CONFLICT DO UPDATE
              SET latest = excluded.latest WHERE excluded.latest > latest",
         )?
-        .execute((request.device, request.number))?;
+        .execute((device, number))?;
     Ok(changed == 1)
 }
 

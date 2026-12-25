@@ -5,24 +5,23 @@ use std::{
     collections::{HashMap, hash_map::Entry},
     fs, io,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
 };
 
 use argon2::{
     Argon2,
     password_hash::{self, PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
+use protocol::{Refusal, Token};
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::{Error, Server, open_database};
-
-/// What a device shows instead of the password.
-pub type Token = [u8; 32];
+use crate::{Error, Server, lock, open_database};
 
 pub struct Accounts {
     folder: PathBuf,
-    database: Connection,
+    database: Mutex<Connection>,
     /// The accounts that were used since the start.
-    servers: HashMap<String, Server>,
+    servers: Mutex<HashMap<String, Arc<Server>>>,
 }
 
 const TABLES: &str = "
@@ -48,16 +47,17 @@ impl Accounts {
     pub fn open(folder: &Path) -> Result<Self, Error> {
         Ok(Self {
             folder: folder.into(),
-            database: open_database(&folder.join("accounts.sqlite"), TABLES)?,
-            servers: HashMap::new(),
+            database: open_database(&folder.join("accounts.sqlite"), TABLES)?.into(),
+            servers: Mutex::default(),
         })
     }
 
     /// Fails if there is an account with this name.
-    pub fn create(&mut self, name: &str, password: &str) -> Result<(), Error> {
+    pub fn create(&self, name: &str, password: &str) -> Result<(), Error> {
         let id = format!("{:032x}", u128::from_ne_bytes(random()?));
         let password = hash(password)?.to_string();
-        let transaction = self.database.transaction()?;
+        let mut database = lock(&self.database);
+        let transaction = database.transaction()?;
         transaction.execute(
             "INSERT INTO accounts VALUES (?1, ?2, ?3)",
             (&id, name, password),
@@ -70,8 +70,7 @@ impl Accounts {
 
     /// Adds a device to the account. Its user knows it by the name `device`.
     pub fn login(&self, name: &str, password: &str, device: &str) -> Result<Token, Error> {
-        let account: Option<(String, String)> = self
-            .database
+        let account: Option<(String, String)> = lock(&self.database)
             .query_row(
                 "SELECT id, password FROM accounts WHERE name = ?1",
                 [name],
@@ -81,11 +80,11 @@ impl Accounts {
         let Some((account, expected)) = account else {
             // Takes as long as a wrong password, so that nobody learns which accounts there are.
             hash(password)?;
-            return Err(Error::Denied);
+            return Err(Refusal::Denied.into());
         };
         let expected = PasswordHash::new(&expected).map_err(io::Error::other)?;
         match Argon2::default().verify_password(password.as_bytes(), &expected) {
-            Err(password_hash::Error::PasswordInvalid) => return Err(Error::Denied),
+            Err(password_hash::Error::PasswordInvalid) => return Err(Refusal::Denied.into()),
             result => result.map_err(io::Error::other)?,
         }
 
@@ -93,7 +92,7 @@ impl Accounts {
         // Random and not the next one: the journal still knows the number of a revoked device, and
         // that of one that a restored backup of the accounts has forgotten.
         let number = i64::from_ne_bytes(random()?);
-        self.database.execute(
+        lock(&self.database).execute(
             "INSERT INTO devices VALUES (?1, ?2, ?3, ?4)",
             (number, account, device, key(&token)),
         )?;
@@ -101,13 +100,13 @@ impl Accounts {
     }
 
     /// The number of the device with this token, and the files of its account.
-    pub fn enter(&mut self, token: &Token) -> Result<(i64, &mut Server), Error> {
+    pub fn enter(&self, token: &Token) -> Result<(i64, Arc<Server>), Error> {
         let (device, account) = self.find(token)?;
-        let server = match self.servers.entry(account) {
-            Entry::Occupied(entry) => entry.into_mut(),
+        let server = match lock(&self.servers).entry(account) {
+            Entry::Occupied(entry) => entry.get().clone(),
             Entry::Vacant(entry) => {
                 let server = Server::open(&self.folder.join(entry.key()))?;
-                entry.insert(server)
+                entry.insert(server.into()).clone()
             }
         };
         Ok((device, server))
@@ -116,8 +115,8 @@ impl Accounts {
     /// The number and the name of every device of the account.
     pub fn devices(&self, token: &Token) -> Result<Vec<(i64, String)>, Error> {
         let (_, account) = self.find(token)?;
-        let mut devices = self
-            .database
+        let database = lock(&self.database);
+        let mut devices = database
             .prepare_cached("SELECT device, name FROM devices WHERE account = ?1 ORDER BY name")?;
         let devices = devices.query_map([account], |row| Ok((row.get(0)?, row.get(1)?)))?;
         Ok(devices.collect::<Result<_, _>>()?)
@@ -127,20 +126,22 @@ impl Accounts {
     /// `token` has no such device.
     pub fn revoke(&self, token: &Token, device: i64) -> Result<(), Error> {
         let (_, account) = self.find(token)?;
-        self.database.execute(
+        let (_, server) = self.enter(token)?;
+        lock(&self.database).execute(
             "DELETE FROM devices WHERE device = ?1 AND account = ?2",
             (device, account),
         )?;
+        server.retire(device)?;
         Ok(())
     }
 
     /// The number of the device and the id of its account.
-    fn find(&self, token: &Token) -> Result<(i64, String), Error> {
-        self.database
+    pub(crate) fn find(&self, token: &Token) -> Result<(i64, String), Error> {
+        lock(&self.database)
             .prepare_cached("SELECT device, account FROM devices WHERE token = ?1")?
             .query_row([key(token)], |row| Ok((row.get(0)?, row.get(1)?)))
             .optional()?
-            .ok_or(Error::Denied)
+            .ok_or(Refusal::Denied.into())
     }
 }
 

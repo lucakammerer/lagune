@@ -5,7 +5,8 @@ use std::{
 };
 
 use engine::{Content, FileId, Kind, Op};
-use server::{Accounts, Error, Request, Token};
+use protocol::{Refusal, Token};
+use server::{Accounts, Error, Request};
 
 fn empty_folder(test: &str) -> PathBuf {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
@@ -40,7 +41,7 @@ fn upload(
 }
 
 fn is_denied<T>(result: Result<T, Error>) -> bool {
-    matches!(result, Err(Error::Denied))
+    matches!(result, Err(Error::Refused(Refusal::Denied)))
 }
 
 /// Not by asking for it, and not by claiming to have a file with it. That the server already has it
@@ -55,8 +56,7 @@ fn no_account_gets_a_chunk_of_another_by_its_hash() {
     });
     let secret = b"secret of ada";
     let hash = blake3::hash(secret);
-    let (_, server) = accounts.enter(&ada).unwrap();
-    server.store.put(secret).unwrap();
+    accounts.enter(&ada).unwrap().1.store.put(secret).unwrap();
     assert_eq!(upload(&mut accounts, &ada, "a", secret).unwrap().len(), 1);
 
     for _ in 0..2 {
@@ -65,7 +65,7 @@ fn no_account_gets_a_chunk_of_another_by_its_hash() {
         assert_eq!(error.kind(), ErrorKind::NotFound);
         assert_eq!(server.chunks(Content(hash.into())).unwrap(), None);
         match upload(&mut accounts, &bob, "b", secret) {
-            Err(Error::Missing(chunks)) => assert_eq!(chunks, [hash]),
+            Err(Error::Refused(Refusal::Missing(chunks))) => assert_eq!(chunks, [hash]),
             result => panic!("{result:?}"),
         }
         drop(accounts);
@@ -99,6 +99,8 @@ fn a_revoked_token_is_worth_nothing_and_its_number_never_comes_back() {
     let (device, server) = accounts.enter(&stolen).unwrap();
     server.store.put(b"bytes").unwrap();
     upload(&mut accounts, &stolen, "a", b"bytes").unwrap();
+    // The next server cannot open the folder before this.
+    drop(server);
 
     // The second time is that of a device that got no answer.
     for _ in 0..2 {
@@ -129,10 +131,34 @@ fn a_revoked_token_is_worth_nothing_and_its_number_never_comes_back() {
     assert_eq!(entries.unwrap(), [(new_device, folder)]);
 }
 
+/// The server may still be reading the chunks of a large file from the stolen device.
+#[test]
+fn a_request_under_way_changes_nothing_after_the_device_was_revoked() {
+    let accounts = Accounts::open(&empty_folder("under-way")).unwrap();
+    accounts.create("ada", "password").unwrap();
+    let [phone, stolen] =
+        ["phone", "laptop"].map(|name| accounts.login("ada", "password", name).unwrap());
+    let (device, server) = accounts.enter(&stolen).unwrap();
+    accounts.revoke(&phone, device).unwrap();
+    let folder = Op::Create {
+        id: FileId(1),
+        parent: FileId::ROOT,
+        name: "a".into(),
+        kind: Kind::Folder,
+    };
+    let entries = server.handle(&Request {
+        device,
+        number: 1,
+        seen: 0,
+        batch: vec![(folder, Vec::new())],
+    });
+    assert_eq!(entries.unwrap(), []);
+}
+
 #[test]
 fn only_the_password_gives_a_token() {
     let path = empty_folder("password");
-    let mut accounts = Accounts::open(&path).unwrap();
+    let accounts = Accounts::open(&path).unwrap();
     accounts.create("ada", "right password").unwrap();
     // Otherwise whoever creates an account could take over another one.
     accounts.create("ada", "other password").unwrap_err();

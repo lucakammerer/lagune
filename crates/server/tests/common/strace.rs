@@ -7,9 +7,9 @@ use std::{
 
 /// Everything that changes something on the disk. Opening a file can create it too, but what that
 /// leaves is there at the next one of these.
-pub const WRITES: &str = "?write,?writev,?pwrite64,?pwritev,?pwritev2,?fsync,?fdatasync,?sync_file_range,\
-    ?ftruncate,?fallocate,?rename,?renameat,?renameat2,?link,?linkat,?unlink,?unlinkat,?mkdir,\
-    ?mkdirat,?rmdir";
+pub const WRITES: &str = "?write,?writev,?pwrite64,?pwritev,?pwritev2,?fsync,?fdatasync,?syncfs,\
+    ?sync_file_range,?ftruncate,?fallocate,?rename,?renameat,?renameat2,?link,?linkat,?unlink,\
+    ?unlinkat,?mkdir,?mkdirat,?rmdir";
 
 /// Starts this program again with the variable `name` set to `value`. Every system call of `calls` goes
 /// to the file `trace`. Whether it succeeded.

@@ -231,6 +231,75 @@ fn a_file_that_moves_while_a_device_starts_never_looks_deleted() {
     assert_eq!(journal.iter().find(is_deletion), None);
 }
 
+/// The disk of the computer is restored from a backup, or what the device stored is lost. The server
+/// still has what this device did since. Its user never deleted that.
+#[test]
+fn a_device_that_forgot_what_it_did_deletes_nothing() {
+    let (process, folder) = start("forgotten");
+    let mut second = Computer::new(&process, &folder, "second");
+    for has_backup in [true, false] {
+        let mut first = Computer::new(&process, &folder, &format!("first {has_backup}"));
+        let [state, backup] = ["state", "backup"].map(|name| first.folder.join(name));
+        first.write("old", "old");
+        first.sync();
+        first.device = None;
+        fs::copy(&state, &backup).unwrap();
+        first.start();
+        first.write("new", "new");
+        first.sync();
+        second.sync();
+        let files = second.files();
+
+        first.device = None;
+        fs::remove_file(first.path("new")).unwrap();
+        if has_backup {
+            fs::copy(&backup, &state).unwrap();
+        } else {
+            fs::remove_file(&state).unwrap();
+            fs::remove_file(first.path("old")).unwrap();
+        }
+        // However often it tries.
+        for _ in 0..10 {
+            first.start();
+            let result = first.device.as_mut().unwrap().sync();
+            assert!(matches!(result, Err(Error::Disk(_))), "{result:?}");
+        }
+        second.sync();
+        assert_eq!(second.files(), files);
+    }
+}
+
+/// Of two versions, the one of this device is only in a copy until that is sent. The other one is
+/// large, and while it arrives, the user deletes the copy.
+#[test]
+fn a_download_does_not_replace_what_lost_its_copy_meanwhile() {
+    let (process, folder) = start("copy");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    first.write("a", "old");
+    first.sync();
+    second.sync();
+    first.write("a", &"large".repeat(2 << 20));
+    first.sync();
+    second.write("a", "mine");
+    // So that it begins with the download and not with sending the copy.
+    second.start();
+    let [copy, partial] = ["a (conflict)", ".cloud-unfinished/partial"].map(|it| second.path(it));
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let is_arriving = || fs::metadata(&partial).is_ok_and(|file| file.len() > 1 << 20);
+            while !is_arriving() {
+                thread::yield_now();
+            }
+            fs::remove_file(copy).unwrap();
+        });
+        second.sync();
+    });
+    let files = second.files();
+    let has_mine = files.values().flatten().any(|bytes| bytes == "mine");
+    assert!(has_mine, "{:?}", files.keys());
+}
+
 /// The file system takes the name, but not with the remark that it needs after a conflict.
 #[test]
 fn a_conflict_about_a_long_name_holds_up_nothing() {

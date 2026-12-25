@@ -98,6 +98,33 @@ fn a_chunk_that_the_disk_cannot_read_is_damaged() {
     assert_eq!(store.get(&hash).unwrap(), b"some bytes");
 }
 
+/// Whoever reads meanwhile gets the damaged chunk or the new one, but never none.
+#[test]
+fn a_chunk_is_never_away_while_it_is_repaired() {
+    let folder = empty_folder("repair");
+    let store = Store::open(&folder).unwrap();
+    let good = vec![7; 100_000];
+    let hash = store.put(&good).unwrap();
+    let [file] = &files(&folder)[..] else {
+        panic!("not one file");
+    };
+    let bad = folder.join("bad");
+    for _ in 0..50 {
+        fs::write(&bad, b"bad").unwrap();
+        fs::rename(&bad, file).unwrap();
+        thread::scope(|scope| {
+            let repairs = [(); 2].map(|()| scope.spawn(|| store.put(&good).unwrap()));
+            while !repairs.iter().all(|repair| repair.is_finished()) {
+                match store.get(&hash) {
+                    Ok(bytes) => assert!(bytes == good),
+                    Err(error) => assert_eq!(error.kind(), ErrorKind::InvalidData),
+                }
+            }
+        });
+        assert!(store.get(&hash).unwrap() == good);
+    }
+}
+
 #[test]
 fn what_could_not_be_finished_leaves_nothing_behind() {
     let folder = empty_folder("unfinished");

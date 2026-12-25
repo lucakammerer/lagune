@@ -2,7 +2,7 @@
 //! does that, so SQLite's own writes are included.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     env,
     fs::{self, File},
     io::{self, Write},
@@ -14,6 +14,7 @@ use std::{
 
 use blake3::Hash;
 use engine::{Content, FileId, Kind, Op, Tree};
+use protocol::Refusal;
 use server::{Error, Request, Server};
 
 /// Everything that changes something on the disk. Opening a file can create it too, but what that
@@ -104,12 +105,22 @@ fn sync(
             continue;
         }
         assert_eq!(known.max(start), start, "half of a batch");
-        let mut sent = Vec::new();
-        for (op, chunks) in batch {
-            let hashes = chunks.iter().map(|chunk| server.store.put(chunk));
-            sent.push((op, hashes.collect::<Result<_, _>>()?));
+        // First without the chunks, because the server may have them.
+        let named = batch.iter().map(|(op, chunks)| {
+            let hashes = chunks.iter().map(|chunk| blake3::hash(chunk));
+            (op.clone(), hashes.collect())
+        });
+        let named: protocol::Batch = named.collect();
+        let mut result = send(server, start, named.clone());
+        if let Err(Error::Refused(Refusal::Missing(missing))) = &result {
+            for chunk in batch.iter().flat_map(|(_, chunks)| chunks) {
+                if missing.contains(&blake3::hash(chunk)) {
+                    server.store.put(chunk)?;
+                }
+            }
+            result = send(server, start, named);
         }
-        assert_eq!(send(server, start, sent)?, end - start);
+        assert_eq!(result?, end - start);
     }
     Ok(())
 }
@@ -241,6 +252,56 @@ fn check_restart_before_sync(folder: &Path, trace: &str) {
     assert!(until_told.lines().any(|line| is_sync(&line)), "{trace}");
 }
 
+/// Being killed does not show this, only a power failure would: a file gets its name when its bytes
+/// are safe, and nothing is written to the journal before all names in the folders are.
+fn check_order(trace: &str) {
+    let (mut synced, mut unsafe_folders) = (BTreeSet::new(), BTreeSet::new());
+    let folder_of = |path: &str| path.rsplit_once('/').unwrap().0.to_owned();
+    for line in trace.lines() {
+        let open_file = line.split(['<', '>']).nth(1).unwrap_or_default();
+        let mut names = line.split('"').skip(1).step_by(2);
+        match line.split_once('(').unwrap().0 {
+            "fsync" => {
+                synced.insert(open_file);
+                unsafe_folders.remove(open_file);
+            }
+            "mkdir" => {
+                unsafe_folders.insert(folder_of(names.next().unwrap()));
+            }
+            "rename" => {
+                assert!(synced.contains(names.next().unwrap()), "{line}");
+                unsafe_folders.insert(folder_of(names.next().unwrap()));
+            }
+            _ if open_file.ends_with(".sqlite-wal") => {
+                let is_safe = unsafe_folders.is_empty();
+                assert!(is_safe, "{unsafe_folders:?} before {line}");
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Kills the server after a chunk got its name, but before that was safe. The next process has the
+/// chunk, so the device does not send it again. The journal must not name it before it is safe.
+fn check_restart_before_name_is_safe(folder: &Path, trace: &str) {
+    let until_name = trace.split_once("rename(").unwrap().0;
+    let syncs = until_name.lines().filter(|line| line.starts_with("fsync("));
+    let fault = format!("inject=fsync:signal=KILL:when={}", syncs.count() + 1);
+    assert!(!strace(folder, &["-e", &fault]).success());
+
+    let name = blake3::hash(b"one").to_string();
+    let chunks = folder.join(&name[..2]);
+    assert!(chunks.join(&name).exists());
+    assert!(strace_again(folder, &[]).success());
+    let trace = fs::read_to_string(folder.with_extension("trace")).unwrap();
+    assert!(!trace.contains(&name), "sent again: {trace}");
+    // The first answer is to a request that names nothing.
+    let until_told = trace.split(".told>").nth(1).unwrap();
+    let until_commit = until_told.rsplit_once("pwrite64(").unwrap().0;
+    let sync = format!("<{}>", chunks.display());
+    assert!(until_commit.contains(&sync), "no sync of {sync}: {trace}");
+}
+
 fn main() {
     if !cfg!(target_os = "linux") {
         println!("skipped, because there is no strace");
@@ -268,7 +329,10 @@ fn main() {
         assert!(!line.contains(".told>") || is_safe, "told after {before}");
     }
 
+    check_order(&trace);
+
     check_restart_before_sync(&folder, &trace);
+    check_restart_before_name_is_safe(&folder, &trace);
 
     let steps = counts
         .iter()

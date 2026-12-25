@@ -351,11 +351,14 @@ impl Device {
         Ok(is_done)
     }
 
-    /// Sends the next operation, or all of a detour at once. False if that is left out.
+    /// Sends the next operation, or all of a detour at once. False if that is left out, for example
+    /// until this device has the rules for it.
     fn upload(&mut self) -> Result<bool, Error> {
         let len = engine::batch_len(&self.uploads);
         let ops: Vec<_> = self.uploads.iter().take(len).cloned().collect();
-        let is_sent = if self.left_out && !is_possible(&self.remote, &ops) {
+        let (remote, local) = (&self.remote, self.folder.local());
+        let is_waiting = |op: &Op| self.synced.waits_for_rules(op, remote, local);
+        let is_sent = if ops.iter().any(is_waiting) || self.left_out && !is_possible(remote, &ops) {
             false
         } else {
             self.send_ops(ops)?

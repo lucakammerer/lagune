@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use engine::{
-    Aside, Content, FileId, Kind, Node, Op, Record, Synced, Tree, batch_len, merge, plan,
-    with_ignored,
+    Aside, Content, FileId, IgnoreFiles, Kind, Node, Op, Record, Rules, Scan, Synced, Tree,
+    batch_len, merge, plan, with_ignored,
 };
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
@@ -163,8 +163,9 @@ fn exchange(
 ) {
     let mut downloads = plan(local, merged).into_iter();
     let mut uploads = plan(remote, merged);
-    // Long enough for both to finish. No plan needs more than three operations per node.
-    let rest = [true, false].into_iter().cycle().take(100);
+    // Long enough for both to finish.
+    let longest = downloads.len().max(uploads.len());
+    let rest = [true, false].into_iter().cycle().take(2 * longest);
     for is_download in turns.iter().copied().chain(rest) {
         let (side, ops): (_, Vec<Op>) = if is_download {
             (&mut *local, downloads.next().into_iter().collect())
@@ -201,6 +202,20 @@ fn check_conflict(old: &Model, one: &Model, other: &Model, merged: &Model) {
             assert!(merged.values().any(is_kept), "{node:?} is lost");
         }
     }
+    // The id of a copy comes from the file's id and the content. These are so small here that it can
+    // be that of something deleted.
+    let is_copy = |id: &FileId| {
+        let mut both = one
+            .iter()
+            .filter_map(|(id, one)| Some([one, other.get(id)?]));
+        merged.get(id).is_some_and(|copy| {
+            let is_version =
+                |[a, b]: [&Node; 2]| a.kind != b.kind && [a.kind, b.kind].contains(&copy.kind);
+            matches!(copy.kind, Kind::File(_))
+                && copy.name.contains("(conflict")
+                && both.any(is_version)
+        })
+    };
     // Only what is still needed comes back.
     for (id, node) in one.iter().filter(|(id, _)| !other.contains_key(id)) {
         let is_unchanged = |id: &FileId| {
@@ -218,7 +233,7 @@ fn check_conflict(old: &Model, one: &Model, other: &Model, merged: &Model) {
             && !has_content
             && !one.iter().any(was_put_in)
         {
-            assert!(!merged.contains_key(id), "{id:?} came back");
+            assert!(!merged.contains_key(id) || is_copy(id), "{id:?} came back");
         }
     }
 }
@@ -246,6 +261,95 @@ fn op() -> impl Strategy<Value = Op> {
         3 => (id(), id(), name()).prop_map(|(id, parent, name)| Op::Move { id, parent, name }),
         1 => id().prop_map(|id| Op::Delete { id }),
     ]
+}
+
+/// What the users of a large tree do at once.
+#[derive(Clone, Debug)]
+enum Step {
+    One(Op),
+    /// Each takes the place of the next one, which no list of legal operations does by chance.
+    Rotate(Vec<FileId>),
+}
+
+/// More files than names, and names that the engine gives itself.
+fn step() -> impl Strategy<Value = Step> {
+    let id = || (0..LARGE).prop_map(FileId);
+    let name = prop::sample::select(vec![
+        "a".to_string(),
+        "b.x".into(),
+        "a (conflict)".into(),
+        "a (conflict 2)".into(),
+        "b (conflict).x".into(),
+        ".a".into(),
+        "a.".into(),
+        format!(".cloud-{:032x}", 1),
+    ]);
+    let kind = prop_oneof![2 => Just(Kind::Folder), 1 => content().prop_map(Kind::File)];
+    let op = prop_oneof![
+        3 => (id(), id(), name.clone(), kind).prop_map(|(id, parent, name, kind)| Op::Create { id, parent, name, kind }),
+        1 => (id(), content()).prop_map(|(id, content)| Op::Edit { id, content }),
+        3 => (id(), id(), name).prop_map(|(id, parent, name)| Op::Move { id, parent, name }),
+        1 => id().prop_map(|id| Op::Delete { id }),
+    ];
+    prop_oneof![
+        6 => op.prop_map(Step::One),
+        2 => prop::collection::vec(id(), 2..5).prop_map(Step::Rotate),
+    ]
+}
+const LARGE: u128 = 24;
+
+/// Those of `steps` that are possible, done to `tree`. No id changes its kind, and only the file
+/// itself has the name of its detour.
+fn stepped(tree: &Tree, steps: &[Step], kinds: &mut BTreeMap<FileId, bool>) -> Tree {
+    let mut tree = tree.clone();
+    for step in steps {
+        let mut next = tree.clone();
+        let is_possible = match step {
+            Step::One(Op::Create { id, name, kind, .. }) => {
+                let is_folder = *kind == Kind::Folder;
+                let is_same_kind = *kinds.get(id).unwrap_or(&is_folder) == is_folder;
+                is_same_kind && !(*id == FileId(1) && name.starts_with(".cloud-")) && {
+                    let Step::One(op) = step else { unreachable!() };
+                    let is_ok = next.apply(op).is_ok();
+                    if is_ok {
+                        kinds.insert(*id, is_folder);
+                    }
+                    is_ok
+                }
+            }
+            Step::One(Op::Move { id, name, .. })
+                if *id == FileId(1) && name.starts_with(".cloud-") =>
+            {
+                false
+            }
+            Step::One(op) => next.apply(op).is_ok(),
+            Step::Rotate(ids) => {
+                let places: Option<Vec<_>> = ids.iter().map(|&id| tree.get(id).cloned()).collect();
+                places.is_some_and(|places| {
+                    let away = ids.iter().zip(0..).map(|(&id, n)| Op::Move {
+                        id,
+                        parent: FileId::ROOT,
+                        name: format!("away {n}"),
+                    });
+                    let to = ids.iter().zip(places.iter().cycle().skip(1));
+                    let to = to.map(|(&id, node)| Op::Move {
+                        id,
+                        parent: node.parent,
+                        name: node.name.clone(),
+                    });
+                    let ops: Vec<_> = away.chain(to).collect();
+                    let is_detour = |(id, node): (FileId, &Node)| {
+                        id == FileId(1) && node.name.starts_with(".cloud-")
+                    };
+                    ops.iter().all(|op| next.apply(op).is_ok()) && !next.iter().any(is_detour)
+                })
+            }
+        };
+        if is_possible {
+            tree = next;
+        }
+    }
+    tree
 }
 
 proptest! {
@@ -313,6 +417,36 @@ proptest! {
         // What was taken over is settled: changing it again is no conflict.
         let local = changed(&local, &later);
         prop_assert_eq!(merge(&mut synced, &remote, &local, &NONE, &NONE), Ok(local));
+    }
+
+    /// Many circles of names and folders at once, deep folders and names like those of the engine.
+    #[test]
+    fn large_trees_become_alike(
+        before in prop::collection::vec(step(), 20..150),
+        remote_steps in prop::collection::vec(step(), 0..40),
+        local_steps in prop::collection::vec(step(), 0..40),
+        turns in prop::collection::vec(any::<bool>(), 0..60),
+    ) {
+        let kinds = &mut BTreeMap::new();
+        let old = stepped(&Tree::default(), &before, kinds);
+        let mut remote = stepped(&old, &remote_steps, kinds);
+        let mut local = stepped(&old, &local_steps, kinds);
+        for target in [&remote, &local] {
+            let mut tree = old.clone();
+            let ops = plan(&tree, target);
+            prop_assert!(ops.len() <= 3 * LARGE as usize, "{} operations", ops.len());
+            for op in ops {
+                prop_assert_eq!(tree.apply(&op), Ok(()), "{:?}", op);
+            }
+            prop_assert_eq!(&tree, target);
+        }
+        let mut synced = synced_with(&old);
+        let [old, one, other] = [&old, &remote, &local].map(nodes);
+        let merged = merge_after_asides(&mut synced, &remote, &mut local);
+        prop_assert!(is_tree(&nodes(&merged)));
+        check_conflict(&old, &one, &other, &nodes(&merged));
+        check_conflict(&old, &other, &one, &nodes(&merged));
+        exchange(&mut synced, &mut remote, &mut local, &merged, &turns, true);
     }
 
     /// The local side stops while something is on a detour, and both change more. That counts as if
@@ -730,6 +864,50 @@ fn a_detour_is_still_known_after_a_deletion_that_lost() {
     }
 }
 
+/// The rules leave out everything but `a`. The user saves it by replacing it while it is on a detour.
+/// If the new file was ignored, the others would lose `a`, and nobody would say why.
+#[test]
+fn what_replaces_a_file_on_a_detour_is_not_ignored() {
+    let [old_id, new_id] = [FileId(1), FileId(3)];
+    let file = |id, name: &str, byte| Op::Create {
+        id,
+        parent: FileId::ROOT,
+        name: name.into(),
+        kind: Kind::File(Content([byte; 32])),
+    };
+    let detour = format!(".cloud-{:032x}", old_id.0);
+    let move_to = |name: &str| Op::Move {
+        id: old_id,
+        parent: FileId::ROOT,
+        name: name.into(),
+    };
+    let old = changed(&Tree::default(), &[file(old_id, "a", 1)]);
+    let remote = changed(&old, &[move_to("b")]);
+    let rules = Rules::new(IgnoreFiles {
+        gitignore: b"*\n!a\n",
+        cloudignore: b"",
+        repository: None,
+    });
+    let mut synced = synced_with(&old);
+    synced.apply(&move_to(&detour));
+    let is_ignored = |synced: &Synced, id, name: &str| {
+        let scan = Scan::new(synced, &remote);
+        scan.is_ignored(&rules, id, FileId::ROOT, name, false)
+    };
+    assert!(!is_ignored(&synced, new_id, &detour));
+    assert!(is_ignored(&synced, new_id, ".cloud-x"));
+    let mut local = changed(&Tree::default(), &[file(new_id, &detour, 2)]);
+    let asides = merge(&mut synced, &remote, &local, &NONE, &NONE).unwrap_err();
+    // Also if the device is killed before it has its name back, and after that.
+    assert!(!is_ignored(&synced, new_id, &detour));
+    for aside in asides {
+        assert_eq!(local.apply(&aside.op), Ok(()));
+    }
+    let name = &local.get(new_id).unwrap().name;
+    assert_eq!(name, "a");
+    assert!(!is_ignored(&synced, new_id, name));
+}
+
 /// The user changes the copy of a conflict, so there is a second one, and then deletes the first.
 /// The version is still in the second copy, so it does not need a third.
 #[test]
@@ -782,6 +960,41 @@ fn a_copy_is_found_again_after_an_earlier_one_was_deleted() {
     assert_eq!(merged.get(second), local.get(second));
 }
 
+/// Everybody has the copy of a conflict, and two users delete it, one of them offline. Then the first
+/// user saves the same version again, in a new conflict. That copy has the id of the first one, so the
+/// deletion that arrives late takes the only place of that version away.
+#[ignore = "a copy can have the id of one that was deleted, and how a device tells them apart is not decided"]
+#[test]
+fn a_late_deletion_does_not_reach_a_new_copy() {
+    let id = FileId(1 << 100);
+    let kind = |byte| Kind::File(Content([byte; 32]));
+    let create = Op::Create {
+        id,
+        parent: FileId::ROOT,
+        name: "a".into(),
+        kind: kind(1),
+    };
+    let edit = |byte| Op::Edit {
+        id,
+        content: Content([byte; 32]),
+    };
+    // What the server has after a conflict about `old`.
+    let with_copy = |old: &Tree, remote, local| {
+        let (remote, local) = (changed(old, &[edit(remote)]), changed(old, &[edit(local)]));
+        let asides = merge(&mut synced_with(old), &remote, &local, &NONE, &NONE).unwrap_err();
+        let [aside] = &asides[..] else {
+            panic!("{asides:?}")
+        };
+        (aside.op.id(), changed(&remote, &[aside.op.clone()]))
+    };
+    let (first, everybody) = with_copy(&changed(&Tree::default(), &[create]), 2, 3);
+    let without_copy = changed(&everybody, &[Op::Delete { id: first }]);
+    let (_, remote) = with_copy(&without_copy, 4, 3);
+    let synced = &mut synced_with(&everybody);
+    let merged = merge(synced, &remote, &without_copy, &NONE, &NONE).unwrap();
+    assert!(merged.iter().any(|(_, node)| node.kind == kind(3)));
+}
+
 /// The device replaces every file that is not held. If `merge` passed over the conflict of another
 /// one, that version would be gone.
 #[test]
@@ -806,4 +1019,43 @@ fn a_held_file_does_not_hide_the_conflict_of_another_one() {
     let asides = merge(&mut synced_with(&old), &remote, &local, &NONE, &held).unwrap_err();
     let copied: Vec<_> = asides.iter().map(|aside| aside.id).collect();
     assert_eq!(copied, [ids[1]]);
+}
+
+/// 255 bytes are the most that Linux allows. Otherwise the device could not rename the file as `merge`
+/// wants, and without that there is no tree.
+#[test]
+fn a_conflict_name_is_no_longer_than_a_disk_allows() {
+    let old_names = [
+        format!("{}.txt", "a".repeat(251)),
+        // The extension does not fit either, and no cut may split a character.
+        format!("a.{}", "ä".repeat(126)),
+        format!(".{}", "€".repeat(84)),
+    ];
+    for old_name in old_names {
+        // The second one has to be told apart although the end of the name is cut.
+        let file = |id: u8, name: &str| Op::Create {
+            id: FileId(id.into()),
+            parent: FileId::ROOT,
+            name: name.into(),
+            kind: Kind::File(Content([id; 32])),
+        };
+        let mut remote = changed(&Tree::default(), &[file(1, &old_name)]);
+        for id in 2..5 {
+            let mut local = Tree::default();
+            assert_eq!(local.apply(&file(id, &old_name)), Ok(()));
+            let asides = merge(&mut Synced::default(), &remote, &local, &NONE, &NONE).unwrap_err();
+            let [
+                Aside {
+                    op: Op::Move { name, .. },
+                    ..
+                },
+            ] = &asides[..]
+            else {
+                panic!("{asides:?}")
+            };
+            assert!(name.len() <= 255, "{} bytes", name.len());
+            assert!(name.contains("(conflict"), "{name}");
+            assert_eq!(remote.apply(&file(id, name)), Ok(()));
+        }
+    }
 }

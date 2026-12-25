@@ -37,7 +37,11 @@ impl<'a> Scan<'a> {
         }
         let exception = self.synced.exception(id, parent, name);
         exception.unwrap_or_else(|| {
-            rules.is_ignored(name, is_folder) && !self.places.contains(&(parent, name, is_folder))
+            // The rules know the name that the file had, and not the one of its detour.
+            let is_saved_on_detour = !is_folder && self.synced.replaced(id, name).is_some();
+            rules.is_ignored(name, is_folder)
+                && !is_saved_on_detour
+                && !self.places.contains(&(parent, name, is_folder))
         })
     }
 }

@@ -153,6 +153,13 @@ pub(crate) fn is_detour(id: FileId, name: &str) -> bool {
     name.starts_with(".cloud-") && name.trim_end_matches('~') == detour_name(id)
 }
 
+/// The file whose temporary name `name` is.
+pub(crate) fn detour_id(name: &str) -> Option<FileId> {
+    let id = name.strip_prefix(".cloud-")?.trim_end_matches('~');
+    let id = FileId(u128::from_str_radix(id, 16).ok()?);
+    is_detour(id, name).then_some(id)
+}
+
 /// How many of the first `ops` of a plan the server has to apply at once, with all or none of
 /// them in its journal. More than one only for a detour, which ends with the last of them.
 pub fn batch_len<'a>(ops: impl IntoIterator<Item = &'a Op>) -> usize {

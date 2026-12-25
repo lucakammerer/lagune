@@ -9,7 +9,10 @@ use core::iter;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Content, FileId, Kind, Node, Op, RULE_FILES, Tree, plan::is_detour};
+use crate::{
+    Content, FileId, Kind, Node, Op, RULE_FILES, Tree,
+    plan::{detour_id, is_detour},
+};
 
 /// What this device and the server last agreed on, for every file and folder on its own.
 ///
@@ -159,6 +162,38 @@ impl Synced {
     /// one may be ignored since the server deleted it, and then another device brought it back.
     pub(crate) fn is_shared(&self, id: FileId) -> bool {
         self.nodes.contains_key(&id) || self.expected.contains(&id)
+    }
+
+    /// The file on a detour that `id` was saved instead of, if it is new and called `name`. The old
+    /// one can still be there with another name, as a backup.
+    pub(crate) fn replaced(&self, id: FileId, name: &str) -> Option<FileId> {
+        let old = detour_id(name)?;
+        let is_on_detour = self.left.contains(&old)
+            || [id, old].iter().any(|id| self.names.contains_key(id));
+        (old != id && self.get(id).is_none() && is_on_detour).then_some(old)
+    }
+
+    /// Whether the server has rules for what `op` creates there that this device does not have yet. Then
+    /// it must not be sent before, because they may forbid it, and nobody can take it back.
+    pub fn waits_for_rules(&self, op: &Op, remote: &Tree, local: &Tree) -> bool {
+        let Op::Create {
+            id, parent, name, ..
+        } = op
+        else {
+            return false;
+        };
+        let is_missing = |folder: FileId, name: &str| {
+            let rules = remote.at(folder, name);
+            let rules = rules.and_then(|id| Some((id, remote.get(id)?)));
+            rules.is_some_and(|(id, node)| {
+                !is_folder(node) && (self.get(id) != Some(node) || self.left.contains(&id))
+            })
+        };
+        let above = |&id: &FileId| Some(remote.get(id).or(local.get(id))?.parent);
+        let mut folders = iter::successors(Some(*parent), above);
+        // What replaced something synced, and what a conflict keeps, is sent whatever they say.
+        self.exception(*id, *parent, name) != Some(false)
+            && folders.any(|folder| RULE_FILES.iter().any(|name| is_missing(folder, name)))
     }
 
     /// Whether `id` in this place is ignored, if the rules do not decide that.
@@ -404,7 +439,8 @@ impl FromIterator<(FileId, Record)> for Synced {
     }
 }
 
-/// The local tree, in which everything on a detour still has the name from before.
+/// The local tree, in which everything on a detour, and what replaced it there, still has the name
+/// from before.
 struct Local<'a> {
     tree: &'a Tree,
     on_detour: BTreeMap<FileId, Node>,
@@ -415,10 +451,14 @@ impl<'a> Local<'a> {
     fn new(synced: &mut Synced, tree: &'a Tree, ignored: &'a BTreeSet<FileId>) -> Self {
         let on_detour: BTreeMap<_, _> = tree
             .iter()
-            .filter(|(id, node)| is_detour(*id, &node.name))
             .filter_map(|(id, node)| {
-                let old_name = synced.get(id).map(|old| &old.name);
-                let name = synced.names.get(&id).or(old_name)?.clone();
+                let old = if is_detour(id, &node.name) {
+                    id
+                } else {
+                    synced.replaced(id, &node.name)?
+                };
+                let names = [id, old].iter().find_map(|id| synced.names.get(id));
+                let name = names.or(synced.get(old).map(|old| &old.name))?.clone();
                 Some((id, Node { name, ..*node }))
             })
             .collect();

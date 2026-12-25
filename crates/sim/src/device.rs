@@ -69,6 +69,8 @@ pub struct Device {
     left_out: bool,
     /// The same disk as a real folder, if there is one.
     pub real: Option<Real>,
+    /// There is no space on the disk until this changes.
+    pub is_full: bool,
 }
 
 type Place = (FileId, String);
@@ -110,6 +112,7 @@ impl Device {
             uploads: VecDeque::new(),
             left_out: false,
             real: None,
+            is_full: false,
         }
     }
 
@@ -306,10 +309,24 @@ impl Device {
     /// alike, but only until the user changes that file, so it has to look at once. The first scan
     /// did not know that yet, so it can take something new for a new version of what was moved away.
     pub fn restart(&mut self, disk: &mut Disk) -> Result<(), String> {
+        self.restart_halfway(disk)?;
+        self.scan(disk)
+    }
+
+    /// Stops when `merge` has changed what is stored, but nothing else is done.
+    pub fn restart_halfway(&mut self, disk: &mut Disk) -> Result<(), String> {
         self.scan(disk)?;
         self.synced.restarted(&self.remote, &self.local);
-        self.plan(disk)?;
-        self.scan(disk)
+        self.plan(disk)
+    }
+
+    /// Makes a plan if there is none, but does nothing of it.
+    pub fn prepare(&mut self, disk: &mut Disk) -> Result<(), String> {
+        if self.asides.is_empty() && self.downloads.is_empty() && self.uploads.is_empty() {
+            self.forget_plans();
+            self.plan(disk)?;
+        }
+        Ok(())
     }
 
     fn plan(&mut self, disk: &mut Disk) -> Result<(), String> {
@@ -530,11 +547,8 @@ impl Device {
         rng: &mut Rand64,
         fault: Option<Fault>,
     ) -> Result<bool, String> {
-        if self.asides.is_empty() && self.downloads.is_empty() && self.uploads.is_empty() {
-            self.forget_plans();
-            self.plan(disk)?;
-        }
-        let is_full = fault == Some(Fault::DiskFull);
+        self.prepare(disk)?;
+        let is_full = self.is_full || fault == Some(Fault::DiskFull);
         let fits = |op: &Op| !is_full || !matches!(op, Op::Create { .. } | Op::Edit { .. });
         while let Some(aside) = self.asides.pop_front() {
             // If an ignored folder gets another id, that needs no space.
@@ -547,22 +561,45 @@ impl Device {
                 self.plan(disk)?;
             }
         }
-        // Neither side waits for the other.
-        let is_download = self.uploads.is_empty() || rng.rand_range(0..2) == 0;
-        while is_download && let Some(op) = self.downloads.pop_front() {
-            // Something further back may make room.
-            let is_held = self.held.contains(&op.id()) && !matches!(op, Op::Move { .. });
-            if is_held || !fits(&op) {
-                self.left_out = true;
-            } else if self.download(&op, disk, server, kept, fault)? {
+        // Neither side waits for the other, except for rules.
+        while !self.downloads.is_empty() || !self.uploads.is_empty() {
+            let is_download = self.uploads.is_empty() || rng.rand_range(0..2) == 0;
+            while is_download && let Some(op) = self.downloads.pop_front() {
+                // Something further back may make room.
+                let is_held = self.held.contains(&op.id()) && !matches!(op, Op::Move { .. });
+                if is_held || !fits(&op) {
+                    self.left_out = true;
+                } else if self.download(&op, disk, server, kept, fault)? {
+                    return Ok(true);
+                }
+            }
+            self.leave_out_waiting();
+            if !self.uploads.is_empty() {
+                self.upload(disk, server, kept, fault)?;
                 return Ok(true);
             }
         }
-        if self.uploads.is_empty() {
-            return Ok(false);
+        Ok(false)
+    }
+
+    /// Drops what must not be sent yet from the plan, and what relies on that.
+    fn leave_out_waiting(&mut self) {
+        while !self.uploads.is_empty() {
+            let len = engine::batch_len(&self.uploads);
+            let mut ops = self.uploads.iter().take(len);
+            let is_waiting = ops.clone().any(|op| {
+                (self.engine.waits_for_rules)(&self.synced, op, &self.remote, &self.local)
+            });
+            let mut is_possible = || {
+                let mut remote = self.remote.clone();
+                ops.all(|op| remote.apply(op).is_ok())
+            };
+            if !is_waiting && (!self.left_out || is_possible()) {
+                break;
+            }
+            self.left_out = true;
+            self.uploads.drain(..len);
         }
-        self.upload(disk, server, kept, fault)?;
-        Ok(true)
     }
 
     /// Copies or renames something on the disk only, as if the user had done it.

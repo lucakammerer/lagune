@@ -763,8 +763,7 @@ fn a_change_is_found_by_reading_only_its_folder() {
         (write_in_it, &[]),
         (rename, &["a/deep", "b"]),
         (delete, &["a"]),
-        // The first one creates the folder for what is unfinished.
-        (download, &["", "b"]),
+        (download, &["b"]),
     ] {
         change(&mut device);
         device.scan();

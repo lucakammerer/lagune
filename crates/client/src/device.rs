@@ -58,8 +58,8 @@ impl Device {
     /// folder.
     ///
     /// # Errors
-    /// If another process uses this state, or if the folder is not the one that was synced with it
-    /// before, for example because its disk is not mounted.
+    /// If another process uses this state or this folder, or if the folder is not the one that was
+    /// synced with this state before, for example because its disk is not mounted.
     pub fn open(state: &Path, folder: &Path, server: Remote, number: i64) -> io::Result<Self> {
         let (state, loaded) = State::open(state)?;
         let folder = match loaded.mark {

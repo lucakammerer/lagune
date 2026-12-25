@@ -20,7 +20,8 @@ use engine::{
 use name_to_handle_at::{AT_EMPTY_PATH, MountId, name_to_handle_at};
 use rustix::{
     fs::{
-        AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, Stat, fchmod, fstat, fsync,
+        AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat, fchmod, flock,
+        fstat, fsync,
         inotify::{self, CreateFlags, ReadFlags, WatchFlags},
         mkdirat, openat, renameat_with, statat, syncfs, unlinkat,
     },
@@ -126,9 +127,23 @@ struct Found {
 }
 
 impl Folder {
-    /// Fails if the folder does not exist or its file system cannot say which file is which.
+    /// Fails if the folder does not exist or its file system cannot do what is needed here: say which
+    /// file is which, and swap two of them. Fails with [`ErrorKind::WouldBlock`] if it is open already.
     pub fn open(path: &Path) -> io::Result<Self> {
+        let folder = Self::lock(path)?;
+        try_swap(&folder.root)?;
+        Ok(folder)
+    }
+
+    /// Opens the folder without trying to swap anything in it.
+    fn lock(path: &Path) -> io::Result<Self> {
         let root = open_folder(CWD, path)?;
+        // Two devices would take what the other one downloads for new files of the user. The lock is
+        // from the system, so it leaves nothing behind and ends with the process.
+        flock(&root, FlockOperation::NonBlockingLockExclusive).map_err(|error| {
+            let message = format!("cannot lock {path:?}, maybe another program syncs it: {error}");
+            io::Error::new(error.kind(), message)
+        })?;
         let (_, mount) = name_to_handle_at(&root, Path::new(""), AT_EMPTY_PATH)?;
         Ok(Self {
             disk: fstat(&root)?.st_dev,
@@ -157,7 +172,7 @@ impl Folder {
         mark: Key,
         known: impl IntoIterator<Item = ((FileId, Key), bool)>,
     ) -> io::Result<Self> {
-        let mut folder = Self::open(path)?;
+        let mut folder = Self::lock(path)?;
         let found = match open_folder(&folder.root, UNFINISHED) {
             Err(Errno::NOENT) => None,
             unfinished => Some(key_of(&unfinished?)?),
@@ -1177,6 +1192,27 @@ fn make_folder(folder: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
         Ok(()) | Err(Errno::EXIST) => Ok(open_folder(folder, name)?),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Fails if the file system cannot swap two files, such as NTFS and network drives. No other way to put a
+/// new version in the place of a file keeps what its user saves at that moment, also after a kill.
+fn try_swap(root: &OwnedFd) -> io::Result<()> {
+    let unfinished = make_folder(root, UNFINISHED)?;
+    let names = ["swapped", "swapped too"];
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let create = |name| openat(&unfinished, name, flags, Mode::RUSR | Mode::WUSR).map(drop);
+    let result = names.into_iter().try_for_each(create).and_then(|()| {
+        let [one, other] = names;
+        renameat_with(&unfinished, one, &unfinished, other, RenameFlags::EXCHANGE)
+    });
+    for name in names {
+        // If this fails or the process is killed, they are still where nothing is ever synced.
+        let _ = unlinkat(&unfinished, name, AtFlags::empty());
+    }
+    result.map_err(|error| {
+        let message = format!("two files cannot swap places here, so no new version could: {error}");
+        io::Error::new(error.kind(), message)
+    })
 }
 
 /// `None` if there is no file, but maybe something else.

@@ -9,13 +9,13 @@ use std::{
     collections::BTreeMap,
     env, fs,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::atomic::{AtomicUsize, Ordering},
 };
 
 use blake3::Hash;
 use client::{Device, Remote};
-use common::{PASSWORD, Process, create_account, empty_folder};
+use common::{PASSWORD, Process, STARTING, create_account, empty_folder, spawn};
 
 /// Set in the process that is killed: the folder of the device, the address of the server, the number
 /// of the device and its token, and then the names of files that its user creates later.
@@ -28,6 +28,8 @@ type Files = BTreeMap<String, Option<String>>;
 
 fn open(folder: &Path, url: &str, (number, token): &Login) -> Device {
     let server = Remote::new(url, token);
+    // Otherwise a new process may still have a copy of the lock from the last time.
+    let _starting = STARTING.lock();
     Device::open(
         &folder.join("state"),
         &folder.join("synced"),
@@ -95,16 +97,17 @@ fn files(folder: &Path) -> Files {
     files
 }
 
+fn copy(from: &Path, to: &Path) {
+    let copied = spawn(Command::new("cp").arg("-r").args([from, to])).wait();
+    assert!(copied.unwrap().success());
+}
+
 /// Two devices have the same files, and then both users change some. The first one syncs with these
 /// arguments for strace. Returns whether that succeeded, and what both have in the end.
 fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
     let _ = fs::remove_dir_all(folder);
     let template = folder.with_file_name("template");
-    let copied = Command::new("cp")
-        .arg("-r")
-        .args([&template, folder])
-        .status();
-    assert!(copied.unwrap().success());
+    copy(&template, folder);
     let process = Process::start(folder);
     let url = process.url();
     let folders: [PathBuf; 2] = ["first", "second"].map(|name| folder.join(name));
@@ -157,7 +160,10 @@ fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
     let device = format!("{} {url} {} {token}", first.display(), logins[0].0);
     let trace = folder.with_extension("trace");
     let calls = format!("{},?sendto", strace::WRITES);
-    let is_done = strace::strace(&trace, &calls, args, DEVICE, device.as_ref());
+    let mut command = strace::command(&trace, &calls, args, DEVICE, device.as_ref());
+    // What it says when it is killed is no news.
+    let mut process = spawn(command.stdout(Stdio::null()).stderr(Stdio::null()));
+    let is_done = process.wait().unwrap().success();
 
     let mut device = open(first, &url, &logins[0]);
     device.sync().unwrap();
@@ -194,11 +200,7 @@ fn main() {
     drop(process);
 
     let safe = folder.join("safe");
-    let copied = Command::new("cp")
-        .arg("-r")
-        .args([&template, &safe])
-        .status();
-    assert!(copied.unwrap().success());
+    copy(&template, &safe);
     let process = Process::start(&safe);
     check_files_are_safe_before_they_count(&safe.join("first"), &process.url(), &logins[0]);
     drop(process);

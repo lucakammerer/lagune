@@ -17,7 +17,7 @@ use std::{
 };
 
 use client::{Device, Error, Remote};
-use common::{PASSWORD, Process, create_account, empty_folder, spawn};
+use common::{PASSWORD, Process, STARTING, create_account, empty_folder, spawn};
 use engine::Op;
 use oorandom::Rand64;
 
@@ -54,6 +54,8 @@ impl Computer {
     fn open(&self) -> io::Result<Device> {
         let [state, synced] = ["state", "synced"].map(|name| self.folder.join(name));
         let server = Remote::new(&self.url, &self.token);
+        // Otherwise a new process may still have a copy of the lock from the last time.
+        let _starting = STARTING.lock();
         Device::open(&state, &synced, server, self.number)
     }
 

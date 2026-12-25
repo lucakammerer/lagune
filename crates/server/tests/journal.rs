@@ -137,13 +137,38 @@ fn an_overtaken_request_changes_nothing_even_after_a_restart() {
     assert_eq!(entries.unwrap().len(), 1);
 }
 
+/// The device had an answer to the later request, so it gave up on the first one, whatever that answer
+/// was. That chunks are missing is the usual one, and sending them takes time.
+#[test]
+fn a_refused_request_overtakes_too() {
+    let path = empty_folder("refused");
+    let mut server = Server::open(&path).unwrap();
+    let mut missing = request(1, 2, 0, &[file(2, "b", b"some bytes")]);
+    missing.batch[0].1 = vec![blake3::hash(b"some bytes")];
+    let refused = [
+        missing,
+        request(1, 4, 0, &[file(2, "b", b"some bytes")]),
+        request(1, 6, 0, &[Op::Delete { id: FileId(2) }]),
+        request(1, 8, 1, &[]),
+    ];
+    for later in refused {
+        server.handle(&later).unwrap_err();
+        drop(server);
+        server = Server::open(&path).unwrap();
+        let late = request(1, later.number - 1, 0, &[folder(1, "a")]);
+        assert_eq!(server.handle(&late).unwrap(), [], "{}", later.number);
+    }
+}
+
 #[test]
 fn a_file_counts_only_when_all_its_chunks_are_verified() {
     let path = empty_folder("verified");
     let mut server = Server::open(&path).unwrap();
     let [first, second] = [b"some ", b"bytes"].map(|half| blake3::hash(half));
-    let upload = |server: &mut Server, chunks: &[Hash]| {
-        let mut request = request(1, 1, 0, &[file(1, "a", b"some bytes")]);
+    let mut number = 0;
+    let mut upload = |server: &mut Server, chunks: &[Hash]| {
+        number += 1;
+        let mut request = request(1, number, 0, &[file(1, "a", b"some bytes")]);
         request.batch[0].1 = chunks.to_vec();
         server.handle(&request)
     };

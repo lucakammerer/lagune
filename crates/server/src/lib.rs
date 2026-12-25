@@ -20,8 +20,8 @@ pub struct Request {
     pub batch: Vec<(Op, Vec<Hash>)>,
 }
 
-/// Why a request was refused. Unless it is [`Error::Database`], nothing of it was done. After that
-/// one, the next answer shows whether it was.
+/// Why a request was refused. Unless it is [`Error::Database`], nothing of it was done, but its
+/// number counts. After that one, the next answer shows whether it was.
 #[derive(Debug)]
 pub enum Error {
     /// The device has to send these chunks first. They are not there, or damaged.
@@ -99,14 +99,23 @@ impl Server {
     /// Everything that happened after entry `seen` of the journal, and which device did it.
     ///
     /// Applies the batch first, unless the device has not seen the whole journal: it may be about to
-    /// undo what it does not know. Nor if a later request was faster: the device gave up on this one,
-    /// and its user may have taken the change back.
+    /// undo what it does not know. Nor if a later request was faster, even one that was refused: the
+    /// device gave up on this one, and its user may have taken the change back.
     pub fn handle(&mut self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
+        let result = self.answer(request);
+        if result.is_err() {
+            // What failed took the number back with it.
+            is_latest(&self.database, request)?;
+        }
+        result
+    }
+
+    fn answer(&mut self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
         let Request {
             device,
-            number,
             seen,
             ref batch,
+            ..
         } = *request;
         self.verify(batch)?;
         let (mut tree, mut len) = match self.current.take() {
@@ -119,14 +128,7 @@ impl Server {
         }
 
         let transaction = self.database.transaction()?;
-        let is_latest = transaction
-            .prepare_cached(
-                "INSERT INTO devices VALUES (?1, ?2) ON CONFLICT DO UPDATE
-                 SET latest = excluded.latest WHERE excluded.latest > latest",
-            )?
-            .execute((device, number))?
-            == 1;
-        if is_latest && seen == len {
+        if is_latest(&transaction, request)? && seen == len {
             for (op, chunks) in batch {
                 tree.apply(op).map_err(Error::Refused)?;
                 if let Some(Content(content)) = op.content() {
@@ -205,6 +207,17 @@ fn replay(database: &Connection) -> Result<(Tree, i64), Error> {
         len += 1;
     }
     Ok((tree, len))
+}
+
+/// Whether the device sent no later request before. Notes the number of this one.
+fn is_latest(database: &Connection, request: &Request) -> rusqlite::Result<bool> {
+    let changed = database
+        .prepare_cached(
+            "INSERT INTO devices VALUES (?1, ?2) ON CONFLICT DO UPDATE
+             SET latest = excluded.latest WHERE excluded.latest > latest",
+        )?
+        .execute((request.device, request.number))?;
+    Ok(changed == 1)
 }
 
 fn append(database: &Connection, entry: i64, device: i64, op: &Op) -> rusqlite::Result<usize> {

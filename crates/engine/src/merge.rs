@@ -215,10 +215,21 @@ impl Synced {
         !exception.until.is_empty() && exception.until.iter().all(is_there)
     }
 
-    /// The places of everything that is synced, and whether it is a folder.
-    pub(crate) fn places(&self, remote: &Tree) -> impl Iterator<Item = (FileId, &str, bool)> {
+    /// The places of everything that is synced, whether it is a folder, and its id.
+    pub(crate) fn places(
+        &self,
+        remote: &Tree,
+    ) -> impl Iterator<Item = ((FileId, &str, bool), FileId)> {
         let ids = self.nodes.keys();
-        ids.filter_map(|&id| self.place(id, remote))
+        ids.filter_map(|&id| Some((self.place(id, remote)?, id)))
+    }
+
+    /// The places of everything that is ignored, whatever the rules say. What takes one is no new file
+    /// either.
+    pub(crate) fn ignored_places(&self) -> impl Iterator<Item = (FileId, &str)> {
+        let exceptions = self.exceptions.values().chain(self.asides.values());
+        let ignored = exceptions.filter(|it| it.is_ignored && !self.is_over(it));
+        ignored.map(|it| (it.parent, &*it.name))
     }
 
     /// Where `id` was synced last, and whether it is a folder. What takes its place is no new file,
@@ -234,6 +245,25 @@ impl Synced {
             None => (node.parent, &node.name),
         };
         Some((parent, name, is_folder(node)))
+    }
+
+    /// The folder that is now where `id` was: itself, or a new one with the same name if its user
+    /// deleted it and made it again.
+    fn folder_now(&self, id: FileId, remote: &Tree, local: &Local) -> Option<FileId> {
+        let mut names = Vec::new();
+        let mut gone = BTreeSet::new();
+        let mut above = id;
+        while above != FileId::ROOT && local.get(above).is_none() {
+            // The places can form a circle, see [`Synced`].
+            if !gone.insert(above) {
+                return None;
+            }
+            let (parent, name, _) = self.place(above, remote)?;
+            names.push(name);
+            above = parent;
+        }
+        let mut names = names.into_iter().rev();
+        names.try_fold(above, |folder, name| local.tree.at(folder, name))
     }
 
     /// Records that a folder on the local side has another id now, see [`Aside`]. Otherwise what is
@@ -374,18 +404,43 @@ impl Synced {
 
     /// If the user moved something, the rules decide about it, also if it comes back later. What is
     /// not on the disk any more may be in an ignored folder. If it was synced, that means it was
-    /// moved there. What got out of the way has its new place from now on.
-    fn update_exceptions(&mut self, local: &Local) {
+    /// moved there. What got out of the way has its new place from now on. If something ignored was
+    /// saved as a new file, that one stays ignored instead.
+    fn update_exceptions(&mut self, remote: &Tree, local: &Local) {
         let node = |id| local.on_detour.get(&id).or_else(|| local.tree.get(id));
         let is_in = |node: &Node, exception: &Exception| {
             (node.parent, &node.name) == (exception.parent, &exception.name)
         };
+        let mut replaced = Vec::new();
+        for (&id, exception) in self.exceptions.iter().chain(&self.asides) {
+            // What is still about to get out of the way has not had its new place yet.
+            let is_left = node(id).is_none_or(|node| {
+                !self.asides.contains_key(&id) && !is_in(node, exception)
+            });
+            if is_left
+                && exception.is_ignored
+                && let Some(parent) = self.folder_now(exception.parent, remote, local)
+                && let Some(new) = local.tree.at(parent, &exception.name)
+            {
+                let exception = exception.clone();
+                replaced.push((id, new, Exception { parent, ..exception }));
+            }
+        }
         let mut done = core::mem::take(&mut self.asides);
         done.retain(|&id, exception| node(id).is_some_and(|node| is_in(node, exception)));
         self.exceptions.append(&mut done);
         self.exceptions.retain(|&id, exception| {
             node(id).map_or(exception.is_ignored, |node| is_in(node, exception))
         });
+        // All of them first, because one can have taken the place of another, as with old logs.
+        for (old, ..) in &replaced {
+            self.exceptions.remove(old);
+        }
+        for (_, new, exception) in replaced {
+            if local.ignored.contains(&new) {
+                self.exceptions.entry(new).or_insert(exception);
+            }
+        }
     }
 
     /// If the user moved or deleted something after its move was undone, that is a new change, so
@@ -526,13 +581,14 @@ pub fn merge(
     let local = &Local::new(synced, local, ignored);
     synced.note_new_names(local);
     synced.restore_old_places(local);
-    synced.update_exceptions(local);
+    synced.update_exceptions(remote, local);
     let mut nodes = BTreeMap::new();
     let mut overruled = Vec::new();
     let mut conflicts = Vec::new();
     for id in ids {
         if local.get(id).is_none()
             && let Some((parent, name, was_folder)) = synced.place(id, remote)
+            && let Some(parent) = synced.folder_now(parent, remote, local)
             && let Some(new) = local.tree.at(parent, name)
             && !ignored.contains(&new)
             && local.tree.get(new).map(is_folder) == Some(was_folder)

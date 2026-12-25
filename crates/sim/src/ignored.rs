@@ -1358,6 +1358,55 @@ fn what_stays_ignored_does_so_when_it_is_saved_as_a_new_file() {
     }
 }
 
+/// The same if one of them takes the place of another one, as with old logs. Which one the engine looks
+/// at first depends on the ids, so on the seed.
+#[test]
+fn what_stays_ignored_does_so_when_it_takes_the_place_of_another() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=a*"]);
+        sync(&mut world);
+        add(&mut world, 1, &["a=1", "a.1=0"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        for bytes in ["2", "3"] {
+            assert!(world.disks[1].remove("a.1").is_some());
+            world.disks[1].relocate("a", "a.1");
+            add(&mut world, 1, &[&format!("a={bytes}")]);
+            sync(&mut world);
+        }
+        assert_eq!(on_disk(&world, 1), paths(&["a=3", "a.1=2"]));
+        assert_eq!(on_server(&world), paths(&[]));
+    }
+}
+
+/// The same if the folder is made again with it, or if it is a folder itself, as `npm ci` does. After
+/// its user has moved it, the rules decide as before.
+#[test]
+fn what_stays_ignored_does_so_when_its_folder_is_made_again() {
+    let cases = [("web/.env", "web"), ("node_modules/x", "node_modules")];
+    for ((path, folder), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env\nnode_modules", "web/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &[&format!("{path}=old")]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        for bytes in ["secret", "newer"] {
+            remove(&mut world.disks[1], folder);
+            add(&mut world, 1, &["web/x=0", &format!("{path}={bytes}")]);
+            sync(&mut world);
+            assert_eq!(on_server(&world), paths(&["web/", "web/x=0"]));
+            assert!(world.disks[1].has(bytes.as_bytes()));
+        }
+        world.disks[1].relocate(path, "notes");
+        sync(&mut world);
+        assert!(world.disks[0].has(b"newer"));
+    }
+}
+
 /// Both users create the folder `web`, so that of the second one makes room. The rule does not match
 /// its new name, but it was not its user who moved it.
 #[test]

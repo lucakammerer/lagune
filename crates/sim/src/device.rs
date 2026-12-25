@@ -10,7 +10,7 @@ use oorandom::Rand64;
 
 use crate::{
     DETOUR, Engine,
-    disk::{Disk, Entry},
+    disk::{Disk, Entry, Items},
     path,
     real::Real,
     server,
@@ -122,6 +122,7 @@ impl Device {
         self.ignored.clear();
         if !self.stays.is_empty() {
             let items = disk.items();
+            self.note_replaced_stays(&items);
             let files = items.values().filter(|item| item.bytes.is_some());
             let files: BTreeSet<_> = files.map(|item| &item.place).collect();
             for (id, stay) in &mut self.stays {
@@ -172,6 +173,51 @@ impl Device {
         Ok(())
     }
 
+    /// What takes the place of something that stays ignored does so too, also if the folder was made
+    /// again.
+    fn note_replaced_stays(&mut self, items: &Items) {
+        let ids = items.iter().map(|(id, item)| (&item.place, *id));
+        let ids: BTreeMap<_, _> = ids.collect();
+        let folder_now = |mut id: FileId| {
+            let mut names = Vec::new();
+            while id != FileId::ROOT && !items.contains_key(&id) {
+                self.remote.get(id)?;
+                let (parent, name) = self.shared.get(&id)?.as_ref()?;
+                names.push(name.clone());
+                if names.len() > self.shared.len() {
+                    return None; // They form a circle.
+                }
+                id = *parent;
+            }
+            let mut names = names.into_iter().rev();
+            names.try_fold(id, |folder, name| ids.get(&(folder, name)).copied())
+        };
+        let mut new = Vec::new();
+        for (id, stay) in &self.stays {
+            let Some(parent) = folder_now(stay.place.0) else {
+                continue;
+            };
+            let place = (parent, stay.place.1.clone());
+            if let Some(&other) = ids.get(&place).filter(|other| *other != id) {
+                let rules = stay.rules.clone();
+                let stay = Stay {
+                    place,
+                    rules,
+                    // After a kill, nobody knows whether it is the same folder.
+                    must_stay: stay.must_stay && parent == stay.place.0,
+                };
+                new.push((other, stay));
+            }
+        }
+        for (id, stay) in new {
+            let is_in = |old: &Stay| items.get(&id).is_some_and(|item| item.place == old.place);
+            // It can have left the place of another one.
+            if !self.shared.contains_key(&id) && !self.stays.get(&id).is_some_and(is_in) {
+                self.stays.insert(id, stay);
+            }
+        }
+    }
+
     /// What the rules on `disk` leave out, and everything in it. `is_synced` says what they do not
     /// apply to, because it was synced before, and `stays` what is left out without them.
     pub fn ignored_on(
@@ -209,7 +255,7 @@ impl Device {
         self.ignored_on(
             disk,
             |id, _| server.has(id),
-            |id, place| self.stays(id, place),
+            |_, place| self.stays(place),
         )
     }
 
@@ -219,9 +265,10 @@ impl Device {
         node.is_some_and(|node| (node.parent, &node.name) == (place.0, &place.1))
     }
 
-    /// Whether `id` may stay ignored in this place without a rule.
-    pub fn stays(&self, id: FileId, place: &Place) -> bool {
-        self.stays.get(&id).is_some_and(|stay| stay.place == *place)
+    /// Whether something may stay ignored in this place without a rule. Many programs save by replacing
+    /// a file with a new one, so it does not matter which one that is.
+    pub fn stays(&self, place: &Place) -> bool {
+        self.stays.values().any(|stay| stay.place == *place)
     }
 
     /// What must be ignored. That does not go for what is `shared` or `exempt`.
@@ -372,9 +419,11 @@ impl Device {
             self.give_new_id(id, disk);
         }
         self.update_shared()?;
-        self.stays.retain(|&id, stay| {
-            let node = self.local.get(id);
-            node.is_none_or(|node| (node.parent, &node.name) == (stay.place.0, &stay.place.1))
+        let taken: BTreeSet<_> = self.local.iter().map(|(_, node)| place(node)).collect();
+        self.stays.retain(|&id, stay| match self.local.get(id) {
+            Some(node) => place(node) == stay.place,
+            // Something else is there now.
+            None => !taken.contains(&stay.place),
         });
         let asides = self.asides.iter().map(|aside| &aside.op);
         for op in asides.chain(&self.downloads) {
@@ -390,15 +439,35 @@ impl Device {
     }
 
     /// Many programs save by replacing a file with a new one. As soon as the old one is deleted,
-    /// nothing else knows its place.
+    /// nothing else knows its place. The same goes for what is in a folder that was made again.
     fn exempt_replacements(&mut self) {
-        let places: BTreeSet<_> = self.shared.values().flatten().collect();
+        let places = self.shared.iter();
+        let places = places.filter_map(|(id, place)| Some((place.clone()?, *id)));
+        let places: BTreeMap<_, _> = places.collect();
+        // What was in the place of `id` before.
+        let replaced = |id: FileId| {
+            let mut above = id;
+            let mut names = Vec::new();
+            while above != FileId::ROOT && !self.shared.contains_key(&above) {
+                let node = self.local.get(above)?;
+                names.push(node.name.clone());
+                above = node.parent;
+            }
+            let mut names = names.into_iter().rev();
+            names.try_fold(above, |folder, name| {
+                // A deleted folder has no place any more.
+                let is_there = folder == above || self.remote.get(folder).is_some();
+                places.get(&(folder, name)).copied().filter(|_| is_there)
+            })
+        };
         let new = self.local.iter().filter(|(id, _)| {
             let is_shared = self.shared.contains_key(id);
             !is_shared && !self.ignored.contains(id)
         });
         let new = new.map(|(id, node)| (id, place(node)));
-        let new: Vec<_> = new.filter(|(_, place)| places.contains(place)).collect();
+        let is_replacement =
+            |(id, place): &(FileId, Place)| places.contains_key(place) || replaced(*id).is_some();
+        let new: Vec<_> = new.filter(is_replacement).collect();
         for (id, place) in new {
             self.exempt.entry(id).or_default().push(place);
         }

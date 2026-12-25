@@ -292,7 +292,7 @@ impl World {
             let is_there = old.get(&id).is_some_and(|item| item.place == *place);
             is_there && server.has(id) && !ignored.contains(&id)
         };
-        let now = this.ignored_on(&changed, stays_synced, |id, place| this.stays(id, place))?;
+        let now = this.ignored_on(&changed, stays_synced, |_, place| this.stays(place))?;
         let switched = &now ^ &ignored;
         let is_deleted = |id: &FileId| server.had(*id) && !server.has(*id) && !ignored.contains(id);
         let deleted = old.keys().copied().filter(is_deleted).collect();

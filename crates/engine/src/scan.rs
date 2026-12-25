@@ -1,4 +1,5 @@
-use alloc::collections::BTreeSet;
+use alloc::collections::{BTreeMap, BTreeSet};
+use core::cell::RefCell;
 
 use crate::{FileId, Rules, Synced, Tree};
 
@@ -8,18 +9,29 @@ use crate::{FileId, Rules, Synced, Tree};
 /// Otherwise it would look deleted.
 pub struct Scan<'a> {
     synced: &'a Synced,
-    /// Many programs save by replacing a file with a new one, which has another id.
-    places: BTreeSet<(FileId, &'a str, bool)>,
+    /// Many programs save by replacing a file with a new one, which has another id. With the id that
+    /// was there.
+    places: BTreeMap<(FileId, &'a str, bool), FileId>,
+    /// The same for what is ignored without a rule.
+    ignored_places: BTreeSet<(FileId, &'a str)>,
+    /// The new folders in the place of synced ones, and the id of those. A build deletes its folder
+    /// and makes it again, for example.
+    made_again: RefCell<BTreeMap<FileId, FileId>>,
 }
 
 impl<'a> Scan<'a> {
     pub fn new(synced: &'a Synced, remote: &'a Tree) -> Self {
-        let places = synced.places(remote).collect();
-        Self { synced, places }
+        Self {
+            synced,
+            places: synced.places(remote).collect(),
+            ignored_places: synced.ignored_places().collect(),
+            made_again: RefCell::default(),
+        }
     }
 
     /// Whether `id`, which is called `name` in `parent`, is not synced. If it is a folder, neither
-    /// is anything in it, and the scan must not enter it. `rules` are those of `parent`.
+    /// is anything in it, and the scan must not enter it. `rules` are those of `parent`, and the
+    /// scan has to ask about that one first.
     pub fn is_ignored(
         &self,
         rules: &Rules,
@@ -35,13 +47,20 @@ impl<'a> Scan<'a> {
         if self.synced.is_shared(id) {
             return false;
         }
+        let old_parent = self.made_again.borrow().get(&parent).copied();
+        let old_parent = old_parent.unwrap_or(parent);
+        let old = self.places.get(&(old_parent, name, is_folder));
+        if is_folder && let Some(&old) = old {
+            self.made_again.borrow_mut().insert(id, old);
+        }
         let exception = self.synced.exception(id, parent, name);
         exception.unwrap_or_else(|| {
             // The rules know the name that the file had, and not the one of its detour.
             let is_saved_on_detour = !is_folder && self.synced.replaced(id, name).is_some();
-            rules.is_ignored(name, is_folder)
+            let stays_ignored = self.ignored_places.contains(&(old_parent, name));
+            old.is_none()
                 && !is_saved_on_detour
-                && !self.places.contains(&(parent, name, is_folder))
+                && (stays_ignored || rules.is_ignored(name, is_folder))
         })
     }
 }

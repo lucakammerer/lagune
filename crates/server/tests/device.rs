@@ -300,6 +300,32 @@ fn a_download_does_not_replace_what_lost_its_copy_meanwhile() {
     assert!(has_mine, "{:?}", files.keys());
 }
 
+/// The user sees what the first sync of a large folder sends and writes a rule against it. What was
+/// sent until then stays synced, but the rest must not follow, because nobody can take it back.
+#[test]
+fn a_rule_that_is_written_during_a_sync_counts_for_what_was_not_sent_yet() {
+    const FILES: usize = 200;
+    let (process, folder) = start("rule-meanwhile");
+    let mut first = Computer::new(&process, &folder, "first");
+    for number in 0..FILES {
+        first.write(&number.to_string(), "x");
+    }
+    let rules = first.path(".cloudignore");
+    let observer = Observer::new(&process);
+    let sent = thread::scope(|scope| {
+        let user = scope.spawn(move || {
+            while observer.journal().is_empty() {
+                thread::yield_now();
+            }
+            fs::write(rules, "*").unwrap();
+            observer
+        });
+        first.sync();
+        user.join().unwrap().journal().len()
+    });
+    assert!(sent < FILES, "it sent everything");
+}
+
 /// The file system takes the name, but not with the remark that it needs after a conflict.
 #[test]
 fn a_conflict_about_a_long_name_holds_up_nothing() {

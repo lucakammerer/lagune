@@ -1,9 +1,9 @@
 //! Tests of the simulator itself: it is only worth something if a broken engine cannot pass.
 
-use std::{process::Command, thread};
+use std::{path::Path, process::Command, thread};
 
 use engine::{Aside, FileId, Kind, Node, Op, Tree};
-use sim::{Engine, Merge, Plan, check};
+use sim::{Engine, Merge, Plan, check, check_on_disk};
 
 const SEEDS: std::ops::Range<u64> = 0..2000;
 
@@ -365,7 +365,21 @@ fn command_line() {
     let histories = text.split(' ').next().and_then(|n| n.parse::<u64>().ok());
     assert!(success && histories > Some(1), "{text}");
     // A typo in a gate must not turn into a run that checks almost nothing.
-    for wrong in [&["--second", "60"][..], &["--seconds"], &["--seed", "x"]] {
+    for wrong in [
+        &["--second", "60"][..],
+        &["--seconds"],
+        &["--seed", "x"],
+        &["--folder"],
+    ] {
         assert_eq!(run(wrong), (false, String::new()), "{wrong:?}");
+    }
+}
+
+/// The same histories, but the devices scan and change a real folder.
+#[test]
+fn the_engine_passes_on_real_folders() {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    for seed in 0..100 {
+        assert_eq!(check_on_disk(seed, folder), Ok(()));
     }
 }

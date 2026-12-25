@@ -755,6 +755,7 @@ name = "sim"
 version = "0.0.0"
 dependencies = [
  "blake3",
+ "client",
  "engine",
  "oorandom",
 ]

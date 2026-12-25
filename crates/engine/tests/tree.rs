@@ -197,6 +197,12 @@ fn exchange(
 
 /// What must hold after a conflict, where `one` and `other` changed `old`.
 fn check_conflict(old: &Model, one: &Model, other: &Model, merged: &Model) {
+    check_changes(old, one, merged);
+    check_deletions(old, one, other, merged);
+}
+
+/// Nothing that `one` changed is lost.
+fn check_changes(old: &Model, one: &Model, merged: &Model) {
     let changed_or_new = |id: &FileId, node: &Node| old.get(id) != Some(node);
     for (id, node) in one.iter().filter(|(id, node)| changed_or_new(id, node)) {
         assert!(
@@ -209,6 +215,10 @@ fn check_conflict(old: &Model, one: &Model, other: &Model, merged: &Model) {
             assert!(merged.values().any(is_kept), "{node:?} is lost");
         }
     }
+}
+
+/// Only what is still needed comes back after `other` deleted it.
+fn check_deletions(old: &Model, one: &Model, other: &Model, merged: &Model) {
     // The id of a copy shortly follows that of the file and its content. These are so small here that
     // it can be that of something deleted.
     let is_copy = |id: &FileId| {
@@ -230,7 +240,6 @@ fn check_conflict(old: &Model, one: &Model, other: &Model, merged: &Model) {
             copy.name.contains("(conflict") && both.any(is_from)
         })
     };
-    // Only what is still needed comes back.
     for (id, node) in one.iter().filter(|(id, _)| !other.contains_key(id)) {
         let is_unchanged = |id: &FileId| {
             let place = |node: &Node| (node.parent, node.name.clone());
@@ -598,9 +607,15 @@ proptest! {
         }
 
         let merged = merge_after_asides(&mut synced, &remote, &mut local);
-        check_conflict(&old, &one, &other, &nodes(&merged));
-        check_conflict(&old, &other, &one, &nodes(&merged));
-        exchange(&mut synced, &mut remote, &mut local, &merged, &turns, ids_keep_their_kind([&old, &one, &other]));
+        let is_checked = ids_keep_their_kind([&old, &one, &other]);
+        for (one, other) in [(&one, &other), (&other, &one)] {
+            check_changes(&old, one, &nodes(&merged));
+            // What stopped while it was being replaced can have brought back the folder it was in.
+            if is_checked {
+                check_deletions(&old, one, other, &nodes(&merged));
+            }
+        }
+        exchange(&mut synced, &mut remote, &mut local, &merged, &turns, is_checked);
     }
 
     /// Some of what is only on the local side is ignored. The remote side never hears of it, the

@@ -59,7 +59,13 @@ async fn login(State(accounts): Shared, body: Bytes) -> Answer {
 }
 
 async fn sync(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
+    // Verifying files can take hours. There are 512 threads, and the others are for what is quick, such
+    // as revoking the device that asked for this.
+    static HALF: Semaphore = Semaphore::const_new(256);
+    let permit = HALF.acquire().await;
     answer(body, move |(number, seen, batch)| {
+        // As above, not released before this is done.
+        let _permit = permit;
         let (device, server) = accounts.enter(&token)?;
         server.handle(&Request {
             device,

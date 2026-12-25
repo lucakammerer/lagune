@@ -229,17 +229,25 @@ fn strangers_lock_nobody_out() {
     drop(strangers);
 }
 
-/// How long processors have worked for it, all of them together.
-fn work(process: &Process) -> Duration {
-    let stat = fs::read_to_string(format!("/proc/{}/stat", process.child.id())).unwrap();
-    // The name is in brackets. Linux counts in hundredths of a second.
-    let fields = stat.rsplit_once(") ").unwrap().1.split(' ');
-    let ticks = fields.skip(11).take(2).map(|field| field.parse::<u64>());
-    Duration::from_millis(ticks.map(|ticks| 10 * ticks.unwrap()).sum())
+/// Replaces the only chunk of the only account by a pipe. Whoever reads it waits until somebody
+/// writes into it. So a test knows how far the server is, and nothing takes long.
+fn make_pipe(folder: &Path, chunk: &Hash) -> impl AsRef<Path> {
+    let name = chunk.to_string();
+    let mut entries = fs::read_dir(folder).unwrap();
+    let account = entries.find_map(|entry| {
+        let path = entry.unwrap().path();
+        path.is_dir().then_some(path)
+    });
+    let pipe = account.unwrap().join(&name[..2]).join(name);
+    fs::remove_file(&pipe).unwrap();
+    let mut command = Command::new("mkfifo");
+    assert!(spawn(command.arg(&pipe)).wait().unwrap().success());
+    pipe
 }
 
-/// A laptop was stolen, and the thief sent a file that has the same chunk again and again. Each one
-/// takes 32 bytes to send, but the server reads 4 MiB. With enough of them, no thread is left.
+/// A thief can send a file that has the same chunk any number of times. To name it takes 32 bytes, to
+/// read it again up to 4 MiB. So they could keep the server busy for hours, also after the owner has
+/// revoked the device.
 #[test]
 fn the_work_for_a_device_ends_when_it_is_revoked() {
     let folder = empty_folder("endless");
@@ -248,29 +256,69 @@ fn the_work_for_a_device_ends_when_it_is_revoked() {
     let url = process.url();
     let [(_, phone), (stolen, token)] =
         ["phone", "laptop"].map(|device| client::login(&url, "ada", PASSWORD, device).unwrap());
-    let laptop = Remote::new(&url, &token);
-    let hash = laptop.put(&vec![7; 4 * 1024 * 1024]).unwrap();
+    let [phone, laptop] = [phone, token].map(|token| Remote::new(&url, &token));
+    let chunk = laptop.put(b"bytes").unwrap();
+    let pipe = make_pipe(&folder, &chunk);
     let op = Op::Create {
         id: FileId(1),
         parent: FileId::ROOT,
         name: "endless".into(),
-        kind: Kind::File(Content([0; 32])),
+        kind: Kind::File(Content(blake3::hash(b"bytesbytes").into())),
     };
-    let (start, before) = (Instant::now(), work(&process));
-    thread::spawn(move || laptop.sync(1, 0, &vec![(op, vec![hash; 1 << 17])]));
-    // To understand the request takes less, so after that it reads the chunks.
-    let limit = Duration::from_secs(60);
-    while work(&process) - before < Duration::from_secs(3) && start.elapsed() < limit {
-        thread::sleep(Duration::from_millis(50));
-    }
-    Remote::new(&url, &phone).revoke(stolen).unwrap();
+    let (sender, answer) = mpsc::channel();
+    thread::spawn(move || sender.send(laptop.sync(1, 0, &vec![(op, vec![chunk; 2])])));
 
-    // It may finish the chunk that it is reading.
-    thread::sleep(Duration::from_secs(2));
-    let before = work(&process);
-    thread::sleep(Duration::from_secs(2));
-    let later = work(&process) - before;
-    assert!(later < Duration::from_millis(100), "{later:?} in 2 s");
+    // Waits until the server reads the first one.
+    let mut writer = fs::File::options().write(true).open(pipe).unwrap();
+    phone.revoke(stolen).unwrap();
+    writer.write_all(b"bytes").unwrap();
+    drop(writer);
+    // Nobody writes the second one.
+    let answer = answer.recv_timeout(Duration::from_secs(20));
+    assert!(answer.is_ok(), "the server still reads");
+    assert_eq!(phone.sync(1, 0, &Vec::new()).unwrap(), []);
+}
+
+/// Each request holds one of the threads that wait for the disk, and to revoke the device needs one
+/// too.
+#[test]
+fn a_device_that_keeps_the_server_busy_can_be_revoked() {
+    let folder = empty_folder("busy");
+    create_account(&folder, "ada");
+    // Each request is one, and the pipe that it waits for is another one.
+    let process = start_with_files(&folder, 2048);
+    let url = process.url();
+    let [(_, phone), (stolen, token)] =
+        ["phone", "laptop"].map(|device| client::login(&url, "ada", PASSWORD, device).unwrap());
+    let chunk = Remote::new(&url, &token).put(b"bytes").unwrap();
+    make_pipe(&folder, &chunk);
+    let op = Op::Edit {
+        id: FileId(1),
+        content: Content(chunk.into()),
+    };
+    let question = protocol::encode(&(1i64, 0i64, vec![(op, vec![chunk])]));
+    let head = format!(
+        "POST /sync HTTP/1.1\r\nHost: cloud\r\nAuthorization: Bearer {}\r\n\
+         Content-Length: {}\r\n\r\n",
+        Hash::from_bytes(token),
+        question.len()
+    );
+    // There are 512 threads.
+    let requests = (0..600).map(|_| {
+        let mut stream = TcpStream::connect(&process.address).unwrap();
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&question).unwrap();
+        stream
+    });
+    let requests: Vec<_> = requests.collect();
+    // Until as many of them as possible wait for the pipe.
+    thread::sleep(Duration::from_secs(3));
+
+    let (sender, answer) = mpsc::channel();
+    thread::spawn(move || sender.send(Remote::new(&url, &phone).revoke(stolen)));
+    let answer = answer.recv_timeout(Duration::from_secs(20));
+    assert!(matches!(answer, Ok(Ok(()))), "{answer:?}");
+    drop(requests);
 }
 
 /// Whether this is the process in which the test `name` should happen. If not, runs it in one of its

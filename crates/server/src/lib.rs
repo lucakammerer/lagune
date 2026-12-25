@@ -111,7 +111,7 @@ impl Server {
     /// device gave up on this one, and its user may have taken the change back.
     pub fn handle(&self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
         // This can take minutes, so others must not wait for it.
-        let verified = self.verify(&request.batch);
+        let verified = self.verify(&request.batch, request.device, request.number);
         let mut journal = lock(&self.journal);
         let result = verified.and_then(|()| journal.answer(request));
         if result.is_err() {
@@ -141,7 +141,11 @@ impl Server {
     }
 
     /// Reads all chunks of the batch, because what the journal names must be there.
-    fn verify(&self, batch: &Batch) -> Result<(), Error> {
+    ///
+    /// Stops if a later request was faster or the device was revoked, because then the journal does not
+    /// take the batch. This could go on for hours otherwise: a file can name the same chunk any number
+    /// of times.
+    fn verify(&self, batch: &Batch, device: i64, number: i64) -> Result<(), Error> {
         let mut missing = Vec::new();
         for (op, chunks) in batch {
             let Some(Content(content)) = op.content() else {
@@ -149,6 +153,9 @@ impl Server {
             };
             let mut hasher = Hasher::new();
             for hash in chunks {
+                if is_overtaken(&lock(&self.journal).database, device, number)? {
+                    return Ok(());
+                }
                 match self.store.secure(hash) {
                     Ok(bytes) => {
                         hasher.update(&bytes);
@@ -245,6 +252,13 @@ fn replay(database: &Connection) -> Result<(Tree, i64), Error> {
         len += 1;
     }
     Ok((tree, len))
+}
+
+/// Whether [`is_latest`] would say no.
+fn is_overtaken(database: &Connection, device: i64, number: i64) -> rusqlite::Result<bool> {
+    database
+        .prepare_cached("SELECT 1 FROM devices WHERE device = ?1 AND latest >= ?2")?
+        .exists((device, number))
 }
 
 /// Whether the device sent no later request before. Notes the number of this one.

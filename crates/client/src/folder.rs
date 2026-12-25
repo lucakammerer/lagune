@@ -1,6 +1,7 @@
 //! The synced folder on a disk of Linux.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::File,
@@ -246,6 +247,60 @@ impl Folder {
     /// What of that is not synced although no rule says so.
     pub fn left_out(&self) -> &BTreeMap<FileId, Reason> {
         &self.found.left_out
+    }
+
+    /// [`Folder::local`] and [`Folder::ignored`], but without what is closed where the server has
+    /// something else. Merging would move that away, or make it one with a folder of the server. It
+    /// stays, and only what the server has there has to wait, see [`Folder::in_the_way`].
+    pub(crate) fn without_closed(
+        &self,
+        remote: &Tree,
+    ) -> (Cow<'_, Tree>, Cow<'_, BTreeSet<FileId>>) {
+        let mut local = Cow::Borrowed(self.local());
+        let mut ignored = Cow::Borrowed(self.ignored());
+        for &id in self.ignored() {
+            let node = self.local().get(id);
+            let other = node.and_then(|node| remote.at(node.parent, &node.name));
+            if other.is_some_and(|other| other != id)
+                && self.closed(id).is_some()
+                && local.to_mut().apply(&Op::Delete { id }).is_ok()
+            {
+                ignored.to_mut().remove(&id);
+            }
+        }
+        (local, ignored)
+    }
+
+    /// Why nothing gets the place that `op` needs, if something closed is there.
+    pub(crate) fn in_the_way(&self, op: &Op) -> Option<Reason> {
+        let (Op::Create { parent, name, .. } | Op::Move { parent, name, .. }) = op else {
+            return None;
+        };
+        let id = self.local().at(*parent, name)?;
+        let reason = self.ignored().contains(&id).then(|| self.closed(id))??;
+        // The name that it has in the tree is not really taken.
+        (!matches!(reason, Reason::Name(_))).then_some(reason)
+    }
+
+    /// Why `id`, which is ignored, can neither become one with a folder of the server nor make room:
+    /// nobody can say what is in that folder, or it is mounted.
+    fn closed(&self, id: FileId) -> Option<Reason> {
+        let is_folder = self.local().get(id)?.kind == Kind::Folder;
+        if self.keys.get(&id)?.starts_with(MOUNTED) {
+            return Some(Reason::OtherDisk);
+        }
+        if let Some(reason) = self.left_out().get(&id) {
+            return is_folder.then(|| reason.clone());
+        }
+        // There is a rule for it, so no scan looked into it.
+        let read = || {
+            if let Some(folder) = self.folder(self.local(), id).map_err(unreadable)? {
+                read_rules(&folder, None, None)?;
+                entries(&folder).map_err(unreadable)?;
+            }
+            Ok(())
+        };
+        is_folder.then(read)?.err()
     }
 
     /// Records that something has the id `new` now, see [`engine::merge`]. A new scan is needed if
@@ -1104,12 +1159,13 @@ impl Found {
         id: FileId,
         reason: Reason,
     ) -> io::Result<()> {
-        let place = |node: &Node| (node.parent, node.name.clone());
-        let old_place = self.local.get(id).map(place);
         let is_hidden = !matches!(reason, Reason::Name(_) | Reason::Link | Reason::Special);
-        let is_there = |(_, node)| Some(place(node)) == old_place;
+        let node = self.local.get(id);
+        let other = node.and_then(|node| remote.at(node.parent, &node.name));
+        // What only the server has does not look deleted. If it is `id`, this device has it from there.
+        let is_synced = |other: FileId| other == id || synced.get(other).is_some();
         if id == FileId::ROOT
-            || is_hidden && (synced.get(id).is_some() || remote.iter().any(is_there))
+            || is_hidden && (synced.get(id).is_some() || other.is_some_and(is_synced))
         {
             let path = names(&self.local, id).join("/");
             let message = format!("{path:?} is synced, but not readable any more: {reason:?}");

@@ -167,7 +167,8 @@ impl Device {
             self.scan()?;
         }
         self.left_out = false;
-        let (local, ignored) = (self.folder.local(), self.folder.ignored());
+        let (local, ignored) = self.folder.without_closed(&self.remote);
+        let (local, ignored) = (&*local, &*ignored);
         match engine::merge(&mut self.synced, &self.remote, local, ignored, &self.held) {
             Ok(merged) => {
                 let on_disk = engine::with_ignored(&self.synced, &merged, local, ignored);
@@ -421,6 +422,11 @@ impl Device {
             || self.left_out && self.folder.local().check(&op).is_err()
         {
             return Ok(false);
+        }
+        if let Some(reason) = self.folder.in_the_way(&op) {
+            let message = format!("what is not synced here has its place: {reason:?}");
+            let error = io::Error::new(ErrorKind::AlreadyExists, message);
+            return Ok(self.leave_out(id, Error::Disk(error)));
         }
         let has_rules = |this: &Self| this.folder.local().get(id).is_some_and(has_rules);
         let had_rules = has_rules(self);

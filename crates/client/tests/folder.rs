@@ -605,6 +605,22 @@ fn what_is_synced_and_cannot_be_read_is_not_deleted() {
     device.scan();
 }
 
+/// Many programs save a file by replacing it with a new one. Nobody has synced that one yet, but if it
+/// were only left out, the old one would look deleted.
+#[test]
+fn a_new_version_that_cannot_be_read_is_not_a_deletion() {
+    let mut device = Device::new("unreadable-version");
+    device.write("a", "old");
+    device.sync();
+    device.write("new", "new");
+    device.set_mode("new", 0);
+    fs::rename(device.path.join("new"), device.path.join("a")).unwrap();
+    let result = device.try_scan();
+    device.set_mode("a", 0o600);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("\"a\""), "{error}");
+}
+
 /// The user moved a folder away and left a link to it, or made a new one with the same name.
 #[test]
 fn a_download_changes_nothing_in_the_place_of_another_folder() {

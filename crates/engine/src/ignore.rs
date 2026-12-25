@@ -1,6 +1,12 @@
 use alloc::{boxed::Box, collections::BTreeSet, format, string::String, sync::Arc, vec, vec::Vec};
 use core::iter;
 
+/// Whether nothing with this `name` is ever synced. Git accepts it in no case either, because some
+/// disks do not tell `.GIT` from `.git`.
+pub(crate) fn is_git_folder(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".git")
+}
+
 /// The files with rules. When one of them changes on the disk, a new scan is needed.
 pub const RULE_FILES: [&str; 2] = [".gitignore", ".cloudignore"];
 
@@ -80,7 +86,7 @@ impl Rules {
     }
 
     fn ignored_by(&self, name: &str, is_folder: bool) -> Option<Source> {
-        if name == ".git" {
+        if is_git_folder(name) {
             return Some(Source::Cloud);
         }
         let above = self.0.ignored_by;

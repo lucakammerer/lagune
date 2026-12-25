@@ -340,6 +340,20 @@ fn a_repository_in_a_folder_left_out_of_a_sparse_checkout_has_its_own_rules() {
     assert_eq!(synced(&folder), paths(&["in/a", "out/inner/.gitignore"]));
 }
 
+/// Where names do not differ by case, it is the same folder. Git accepts no such path on any system.
+#[test]
+fn a_git_folder_is_not_synced_in_any_case() {
+    let rules = Rules::new(IgnoreFiles {
+        cloudignore: b"!.GIT\n",
+        ..IgnoreFiles::default()
+    });
+    for name in [".git", ".GIT", ".Git"] {
+        assert!(rules.is_ignored(name, true), "{name}");
+        assert!(rules.is_ignored(name, false), "{name}");
+    }
+    assert!(!rules.is_ignored(".gitx", true));
+}
+
 /// Matching must not take forever, however many ways there are to do it.
 #[test]
 fn many_stars_are_fast() {

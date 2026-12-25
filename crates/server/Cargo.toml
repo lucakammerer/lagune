@@ -1,0 +1,20 @@
+[package]
+name = "server"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
+engine = { path = "../engine" }
+rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }
+storage = { path = "../storage" }
+
+# It starts itself again to be killed. The threads and the output of a test harness would be in the
+# way there.
+[[test]]
+name = "kills"
+harness = false

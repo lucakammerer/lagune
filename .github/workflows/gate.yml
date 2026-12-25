@@ -18,11 +18,13 @@ concurrency:
 jobs:
   gate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 10
     env:
       # Only useful for building again in the same place, and large in the cache.
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
+      # The tests take most of the time. Overflow checks and debug assertions stay on.
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -34,7 +36,7 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             target
-          key: gate-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml') }}
+          key: gate-${{ runner.os }}-${{ hashFiles('.github/workflows/gate.yml', 'rust-toolchain.toml', 'Cargo.lock', '**/Cargo.toml') }}
       # The Git of the image is newer than 2.52, which matches `a**/b` in another way than the engine.
       - name: Install strace and the Git of Ubuntu
         run: |

@@ -1032,14 +1032,13 @@ mod tests {
     }
 
     /// Many programs save by replacing a file with a new one. If they do that with a file on a detour,
-    /// nobody chose that name either.
+    /// nobody chose that name either. Some keep the old one beside it, with a longer name.
     #[test]
     fn what_replaces_a_file_on_a_detour_gets_its_name_back() {
         // Whether the device uploads or downloads first depends on the seed.
-        for (steps, seed) in [1, 2]
-            .into_iter()
-            .flat_map(|n| (0..8).map(move |seed| (n, seed)))
-        {
+        for (case, seed) in (0..6).flat_map(|case| (0..8).map(move |seed| (case, seed))) {
+            let steps = 1 + case % 2;
+            let backup = [None, Some("~"), Some(".bak")][case / 2];
             let mut world = world_with_swapped_files(seed);
             world.catch_up(0).unwrap();
             world.pull(1, None).unwrap();
@@ -1048,12 +1047,15 @@ mod tests {
             }
             let detour = format!("{DETOUR}{:032x}", 1);
             let old = world.disks[1].items();
-            assert!(world.disks[1].remove(&detour).is_some());
+            match backup {
+                Some(end) => world.disks[1].relocate(&detour, &format!("{detour}{end}")),
+                None => assert!(world.disks[1].remove(&detour).is_some()),
+            }
             let bytes = Some(b"saved".to_vec());
             world.disks[1].create(detour, bytes, &mut world.rng);
             world.users.record(&old, &world.disks[1].items());
             world.users.contradicted = true;
-            assert_eq!(world.settle(), Ok(()), "{steps} steps, seed {seed}");
+            assert_eq!(world.settle(), Ok(()), "{steps} steps, {backup:?}, seed {seed}");
         }
     }
 

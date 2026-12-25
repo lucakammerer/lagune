@@ -164,6 +164,15 @@ impl Synced {
         self.nodes.contains_key(&id) || self.expected.contains(&id)
     }
 
+    /// The file on a detour that `id` was saved instead of, if it is new and called `name`. The old
+    /// one can still be there with another name, as a backup.
+    pub(crate) fn replaced(&self, id: FileId, name: &str) -> Option<FileId> {
+        let old = detour_id(name)?;
+        let is_on_detour = self.left.contains(&old)
+            || [id, old].iter().any(|id| self.names.contains_key(id));
+        (old != id && self.get(id).is_none() && is_on_detour).then_some(old)
+    }
+
     /// Whether `id` in this place is ignored, if the rules do not decide that.
     pub(crate) fn exception(&self, id: FileId, parent: FileId, name: &str) -> Option<bool> {
         let mut exceptions = [&self.asides, &self.exceptions].into_iter();
@@ -420,12 +429,11 @@ impl<'a> Local<'a> {
         let on_detour: BTreeMap<_, _> = tree
             .iter()
             .filter_map(|(id, node)| {
-                // Or a new file that a program saved in its place.
-                let old = detour_id(&node.name)?;
-                let is_new = synced.get(id).is_none() && tree.get(old).is_none();
-                if old != id && !is_new {
-                    return None;
-                }
+                let old = if is_detour(id, &node.name) {
+                    id
+                } else {
+                    synced.replaced(id, &node.name)?
+                };
                 let names = [id, old].iter().find_map(|id| synced.names.get(id));
                 let name = names.or(synced.get(old).map(|old| &old.name))?.clone();
                 Some((id, Node { name, ..*node }))

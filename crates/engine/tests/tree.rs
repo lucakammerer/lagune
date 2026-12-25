@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use engine::{
-    Aside, Content, FileId, Kind, Node, Op, Record, Synced, Tree, batch_len, merge, plan,
-    with_ignored,
+    Aside, Content, FileId, IgnoreFiles, Kind, Node, Op, Record, Rules, Scan, Synced, Tree,
+    batch_len, merge, plan, with_ignored,
 };
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
@@ -862,6 +862,50 @@ fn a_detour_is_still_known_after_a_deletion_that_lost() {
         let result = merge(&mut synced, &Tree::default(), &local, &NONE, &NONE);
         assert_eq!(result, Err(vec![back.clone()]));
     }
+}
+
+/// The rules leave out everything but `a`. The user saves it by replacing it while it is on a detour.
+/// If the new file was ignored, the others would lose `a`, and nobody would say why.
+#[test]
+fn what_replaces_a_file_on_a_detour_is_not_ignored() {
+    let [old_id, new_id] = [FileId(1), FileId(3)];
+    let file = |id, name: &str, byte| Op::Create {
+        id,
+        parent: FileId::ROOT,
+        name: name.into(),
+        kind: Kind::File(Content([byte; 32])),
+    };
+    let detour = format!(".cloud-{:032x}", old_id.0);
+    let move_to = |name: &str| Op::Move {
+        id: old_id,
+        parent: FileId::ROOT,
+        name: name.into(),
+    };
+    let old = changed(&Tree::default(), &[file(old_id, "a", 1)]);
+    let remote = changed(&old, &[move_to("b")]);
+    let rules = Rules::new(IgnoreFiles {
+        gitignore: b"*\n!a\n",
+        cloudignore: b"",
+        repository: None,
+    });
+    let mut synced = synced_with(&old);
+    synced.apply(&move_to(&detour));
+    let is_ignored = |synced: &Synced, id, name: &str| {
+        let scan = Scan::new(synced, &remote);
+        scan.is_ignored(&rules, id, FileId::ROOT, name, false)
+    };
+    assert!(!is_ignored(&synced, new_id, &detour));
+    assert!(is_ignored(&synced, new_id, ".cloud-x"));
+    let mut local = changed(&Tree::default(), &[file(new_id, &detour, 2)]);
+    let asides = merge(&mut synced, &remote, &local, &NONE, &NONE).unwrap_err();
+    // Also if the device is killed before it has its name back, and after that.
+    assert!(!is_ignored(&synced, new_id, &detour));
+    for aside in asides {
+        assert_eq!(local.apply(&aside.op), Ok(()));
+    }
+    let name = &local.get(new_id).unwrap().name;
+    assert_eq!(name, "a");
+    assert!(!is_ignored(&synced, new_id, name));
 }
 
 /// The user changes the copy of a conflict, so there is a second one, and then deletes the first.

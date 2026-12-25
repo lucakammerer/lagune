@@ -163,8 +163,9 @@ fn exchange(
 ) {
     let mut downloads = plan(local, merged).into_iter();
     let mut uploads = plan(remote, merged);
-    // Long enough for both to finish. No plan needs more than three operations per node.
-    let rest = [true, false].into_iter().cycle().take(100);
+    // Long enough for both to finish.
+    let longest = downloads.len().max(uploads.len());
+    let rest = [true, false].into_iter().cycle().take(2 * longest);
     for is_download in turns.iter().copied().chain(rest) {
         let (side, ops): (_, Vec<Op>) = if is_download {
             (&mut *local, downloads.next().into_iter().collect())
@@ -262,6 +263,95 @@ fn op() -> impl Strategy<Value = Op> {
     ]
 }
 
+/// What the users of a large tree do at once.
+#[derive(Clone, Debug)]
+enum Step {
+    One(Op),
+    /// Each takes the place of the next one, which no list of legal operations does by chance.
+    Rotate(Vec<FileId>),
+}
+
+/// More files than names, and names that the engine gives itself.
+fn step() -> impl Strategy<Value = Step> {
+    let id = || (0..LARGE).prop_map(FileId);
+    let name = prop::sample::select(vec![
+        "a".to_string(),
+        "b.x".into(),
+        "a (conflict)".into(),
+        "a (conflict 2)".into(),
+        "b (conflict).x".into(),
+        ".a".into(),
+        "a.".into(),
+        format!(".cloud-{:032x}", 1),
+    ]);
+    let kind = prop_oneof![2 => Just(Kind::Folder), 1 => content().prop_map(Kind::File)];
+    let op = prop_oneof![
+        3 => (id(), id(), name.clone(), kind).prop_map(|(id, parent, name, kind)| Op::Create { id, parent, name, kind }),
+        1 => (id(), content()).prop_map(|(id, content)| Op::Edit { id, content }),
+        3 => (id(), id(), name).prop_map(|(id, parent, name)| Op::Move { id, parent, name }),
+        1 => id().prop_map(|id| Op::Delete { id }),
+    ];
+    prop_oneof![
+        6 => op.prop_map(Step::One),
+        2 => prop::collection::vec(id(), 2..5).prop_map(Step::Rotate),
+    ]
+}
+const LARGE: u128 = 24;
+
+/// Those of `steps` that are possible, done to `tree`. No id changes its kind, and only the file
+/// itself has the name of its detour.
+fn stepped(tree: &Tree, steps: &[Step], kinds: &mut BTreeMap<FileId, bool>) -> Tree {
+    let mut tree = tree.clone();
+    for step in steps {
+        let mut next = tree.clone();
+        let is_possible = match step {
+            Step::One(Op::Create { id, name, kind, .. }) => {
+                let is_folder = *kind == Kind::Folder;
+                let is_same_kind = *kinds.get(id).unwrap_or(&is_folder) == is_folder;
+                is_same_kind && !(*id == FileId(1) && name.starts_with(".cloud-")) && {
+                    let Step::One(op) = step else { unreachable!() };
+                    let is_ok = next.apply(op).is_ok();
+                    if is_ok {
+                        kinds.insert(*id, is_folder);
+                    }
+                    is_ok
+                }
+            }
+            Step::One(Op::Move { id, name, .. })
+                if *id == FileId(1) && name.starts_with(".cloud-") =>
+            {
+                false
+            }
+            Step::One(op) => next.apply(op).is_ok(),
+            Step::Rotate(ids) => {
+                let places: Option<Vec<_>> = ids.iter().map(|&id| tree.get(id).cloned()).collect();
+                places.is_some_and(|places| {
+                    let away = ids.iter().zip(0..).map(|(&id, n)| Op::Move {
+                        id,
+                        parent: FileId::ROOT,
+                        name: format!("away {n}"),
+                    });
+                    let to = ids.iter().zip(places.iter().cycle().skip(1));
+                    let to = to.map(|(&id, node)| Op::Move {
+                        id,
+                        parent: node.parent,
+                        name: node.name.clone(),
+                    });
+                    let ops: Vec<_> = away.chain(to).collect();
+                    let is_detour = |(id, node): (FileId, &Node)| {
+                        id == FileId(1) && node.name.starts_with(".cloud-")
+                    };
+                    ops.iter().all(|op| next.apply(op).is_ok()) && !next.iter().any(is_detour)
+                })
+            }
+        };
+        if is_possible {
+            tree = next;
+        }
+    }
+    tree
+}
+
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: 2000,
@@ -327,6 +417,36 @@ proptest! {
         // What was taken over is settled: changing it again is no conflict.
         let local = changed(&local, &later);
         prop_assert_eq!(merge(&mut synced, &remote, &local, &NONE, &NONE), Ok(local));
+    }
+
+    /// Many circles of names and folders at once, deep folders and names like those of the engine.
+    #[test]
+    fn large_trees_become_alike(
+        before in prop::collection::vec(step(), 20..150),
+        remote_steps in prop::collection::vec(step(), 0..40),
+        local_steps in prop::collection::vec(step(), 0..40),
+        turns in prop::collection::vec(any::<bool>(), 0..60),
+    ) {
+        let kinds = &mut BTreeMap::new();
+        let old = stepped(&Tree::default(), &before, kinds);
+        let mut remote = stepped(&old, &remote_steps, kinds);
+        let mut local = stepped(&old, &local_steps, kinds);
+        for target in [&remote, &local] {
+            let mut tree = old.clone();
+            let ops = plan(&tree, target);
+            prop_assert!(ops.len() <= 3 * LARGE as usize, "{} operations", ops.len());
+            for op in ops {
+                prop_assert_eq!(tree.apply(&op), Ok(()), "{:?}", op);
+            }
+            prop_assert_eq!(&tree, target);
+        }
+        let mut synced = synced_with(&old);
+        let [old, one, other] = [&old, &remote, &local].map(nodes);
+        let merged = merge_after_asides(&mut synced, &remote, &mut local);
+        prop_assert!(is_tree(&nodes(&merged)));
+        check_conflict(&old, &one, &other, &nodes(&merged));
+        check_conflict(&old, &other, &one, &nodes(&merged));
+        exchange(&mut synced, &mut remote, &mut local, &merged, &turns, true);
     }
 
     /// The local side stops while something is on a detour, and both change more. That counts as if
@@ -820,4 +940,43 @@ fn a_held_file_does_not_hide_the_conflict_of_another_one() {
     let asides = merge(&mut synced_with(&old), &remote, &local, &NONE, &held).unwrap_err();
     let copied: Vec<_> = asides.iter().map(|aside| aside.id).collect();
     assert_eq!(copied, [ids[1]]);
+}
+
+/// 255 bytes are the most that Linux allows. Otherwise the device could not rename the file as `merge`
+/// wants, and without that there is no tree.
+#[test]
+fn a_conflict_name_is_no_longer_than_a_disk_allows() {
+    let old_names = [
+        format!("{}.txt", "a".repeat(251)),
+        // The extension does not fit either, and no cut may split a character.
+        format!("a.{}", "ä".repeat(126)),
+        format!(".{}", "€".repeat(84)),
+    ];
+    for old_name in old_names {
+        // The second one has to be told apart although the end of the name is cut.
+        let file = |id: u8, name: &str| Op::Create {
+            id: FileId(id.into()),
+            parent: FileId::ROOT,
+            name: name.into(),
+            kind: Kind::File(Content([id; 32])),
+        };
+        let mut remote = changed(&Tree::default(), &[file(1, &old_name)]);
+        for id in 2..5 {
+            let mut local = Tree::default();
+            assert_eq!(local.apply(&file(id, &old_name)), Ok(()));
+            let asides = merge(&mut Synced::default(), &remote, &local, &NONE, &NONE).unwrap_err();
+            let [
+                Aside {
+                    op: Op::Move { name, .. },
+                    ..
+                },
+            ] = &asides[..]
+            else {
+                panic!("{asides:?}")
+            };
+            assert!(name.len() <= 255, "{} bytes", name.len());
+            assert!(name.contains("(conflict"), "{name}");
+            assert_eq!(remote.apply(&file(id, name)), Ok(()));
+        }
+    }
 }

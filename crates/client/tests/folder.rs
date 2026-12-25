@@ -1002,6 +1002,24 @@ fn git(folder: &Path, args: &[&str]) {
     assert!(output.status.success(), "{output:?}");
 }
 
+/// Git follows the link. A repository whose index nobody finds must not count as one without any.
+#[test]
+fn an_index_that_is_a_link_says_what_git_tracks_too() {
+    let mut device = Device::new("linked_index");
+    git(&device.path, &["init", "-q"]);
+    device.write(".gitignore", "*.log\n");
+    device.write("tracked.log", "1");
+    git(&device.path, &["add", "-f", "tracked.log"]);
+    let [index, real] = [".git/index", ".git/real"].map(|path| device.path.join(path));
+    fs::rename(&index, &real).unwrap();
+    symlink("real", &index).unwrap();
+    let ls_files = ["ls-files", "--error-unmatch", "tracked.log"];
+    git(&device.path, &ls_files);
+    device.scan();
+    let tracked = device.id("tracked.log");
+    assert!(!device.folder.ignored().contains(&tracked));
+}
+
 /// Also in a second worktree, whose index is somewhere else.
 #[test]
 fn what_git_tracks_is_not_ignored() {

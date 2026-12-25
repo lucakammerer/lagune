@@ -712,17 +712,23 @@ impl Folder {
     /// The folder in which `id` is, and its name there. `None` if it is not where and as it was at
     /// the last scan.
     fn find(&mut self, id: FileId) -> io::Result<Option<(OwnedFd, String)>> {
-        if let Some(node) = self.local().get(id)
-            && let Some(folder) = self.folder(self.local(), node.parent)?
+        if let Some((folder, name)) = self.place(id)?
+            && self.is_at(&folder, &name, id)?
         {
-            let name = node.name.clone();
-            if self.is_at(&folder, &name, id)? {
-                return Ok(Some((folder, name)));
-            }
+            return Ok(Some((folder, name)));
         }
         // There may have been no event, but the next scan has to notice it.
         self.found.distrust(id);
         Ok(None)
+    }
+
+    /// The folder in which `id` was at the last scan if that is still there, and its name then.
+    fn place(&self, id: FileId) -> io::Result<Option<(OwnedFd, String)>> {
+        let Some(node) = self.local().get(id) else {
+            return Ok(None);
+        };
+        let folder = self.folder(self.local(), node.parent)?;
+        Ok(folder.map(|folder| (folder, node.name.clone())))
     }
 
     /// Whether `name` in `folder` is `id`, as it was at the last scan.
@@ -846,14 +852,12 @@ impl Folder {
         let Some((folder, name)) = self.find(id)? else {
             return Ok(false);
         };
-        let old = self.look(&folder, name.as_ref())?;
-        let mode = old.map(|(_, stat)| Mode::from_raw_mode(stat.st_mode));
+        let mode = self.mode(&folder, &name);
         let unfinished = self.prepare(id, Kind::File(content), bytes, mode, store)?;
         // As in `create`.
-        let parent = self.local().get(id).map(|node| node.parent);
-        let folder = parent.map_or(Ok(None), |parent| self.folder(self.local(), parent))?;
-        let Some(folder) = folder else {
+        let Some((folder, _)) = self.place(id)? else {
             clear(&unfinished)?;
+            self.found.distrust(id);
             return Ok(false);
         };
         // What is about to be there may be the only version of its user, unlike what is `PARTIAL`.
@@ -866,14 +870,11 @@ impl Folder {
         }
         // From here on, the next scan has to find out what is there if something goes wrong.
         let is_same = self.is_at(&complete, &name, id);
-        match is_same.and_then(|is_same| Ok(is_same && (is_sent || self.has_copy(id)?))) {
-            Ok(true) => {}
-            Ok(false) => {
-                // The user saved it during the download, or changed the only copy.
-                let _ = exchange();
-                return Ok(false);
-            }
-            Err(_) => return Ok(false),
+        let is_same = is_same.and_then(|is_same| Ok(is_same && (is_sent || self.has_copy(id)?)));
+        if !is_same.unwrap_or(false) || self.mode(&complete, &name) != mode {
+            // The user saved it during the download, changed the only copy or decided who may read it.
+            let _ = exchange();
+            return Ok(false);
         }
         let is_removed = fsync(&folder).and_then(|()| unlinkat(&complete, &name, AtFlags::empty()));
         if !self.is_safe(is_removed) {
@@ -931,6 +932,12 @@ impl Folder {
     fn is_safe(&mut self, result: Result<(), Errno>) -> bool {
         self.is_unsafe |= result.is_err();
         result.is_ok()
+    }
+
+    /// The permissions of `name` in `folder`. `None` if nobody can say.
+    fn mode(&self, folder: &OwnedFd, name: &str) -> Option<Mode> {
+        let found = self.look(folder, name.as_ref()).ok().flatten();
+        found.map(|(_, stat)| Mode::from_raw_mode(stat.st_mode))
     }
 
     /// The folder `parent` if there is no `name` in it.

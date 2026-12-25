@@ -422,6 +422,107 @@ fn a_download_changes_nothing_in_a_folder_that_left_meanwhile() {
     }
 }
 
+/// The new version must not be readable for more people than the user wants by now.
+#[test]
+fn a_download_keeps_the_permissions_that_a_file_got_meanwhile() {
+    let mut device = Device::new("meanwhile-private");
+    device.write("a", "old");
+    device.set_mode("a", 0o644);
+    device.sync();
+    let (id, content) = (device.id("a"), content("new"));
+    let op = Op::Edit { id, content };
+    let path = device.path.join("a");
+    let make_private = || fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut bytes = Meanwhile(b"new", make_private);
+    if !device.folder.apply(&op, &mut bytes).unwrap() {
+        device.remote.apply(&op).unwrap();
+        device.scan();
+        assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+    }
+    assert_eq!(device.read("a"), "new");
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+}
+
+/// Nobody can say then whether it is still the old one, so it has to stay where it is.
+#[test]
+fn a_file_that_becomes_unreadable_during_a_download_stays() {
+    let mut device = Device::new("meanwhile-unreadable");
+    device.write("a", "old");
+    device.sync();
+    let (id, content) = (device.id("a"), content("new"));
+    let op = Op::Edit { id, content };
+    let path = device.path.join("a");
+    let lock = || fs::set_permissions(&path, fs::Permissions::from_mode(0o0)).unwrap();
+    let _ = device.folder.apply(&op, &mut Meanwhile(b"new", lock));
+    device.remote.apply(&op).unwrap();
+    let error = device.try_scan().unwrap_err();
+    assert!(error.to_string().contains("\"a\" is synced"), "{error}");
+    device.set_mode("a", 0o600);
+    assert_eq!(device.read("a"), "old");
+    device.scan();
+    assert_eq!(device.contents(), BTreeSet::from(["old".into()]));
+}
+
+/// The user saves at the very moment at which a new version replaces the file.
+#[test]
+fn a_new_version_does_not_replace_what_is_saved_at_that_moment() {
+    let mut device = Device::new("moment-of-edit");
+    let new = device.path.join("../outside/new");
+    let path = device.path.join("a");
+    for number in 0..300 {
+        device.write("a", "old");
+        device.sync();
+        let (id, content) = (device.id("a"), content("new"));
+        let op = Op::Edit { id, content };
+        let start = Barrier::new(2);
+        let is_over = AtomicBool::new(false);
+        let last = thread::scope(|scope| {
+            let user = scope.spawn(|| {
+                start.wait();
+                for save in 0.. {
+                    let mine = format!("mine {number} {save}");
+                    fs::write(&new, &mine).unwrap();
+                    fs::rename(&new, &path).unwrap();
+                    if is_over.load(Ordering::Relaxed) {
+                        return mine;
+                    }
+                }
+                unreachable!()
+            });
+            start.wait();
+            device.folder.apply(&op, &mut &b"new"[..]).unwrap();
+            is_over.store(true, Ordering::Relaxed);
+            user.join().unwrap()
+        });
+        device.remote.apply(&op).unwrap();
+        device.scan();
+        assert!(device.contents().contains(&last), "{number}: {last}");
+        fs::remove_dir_all(&device.path).unwrap();
+        fs::create_dir(&device.path).unwrap();
+        device.folder = Folder::open(&device.path).unwrap();
+    }
+}
+
+/// Such as a database or a virtual machine.
+#[test]
+#[ignore = "only a lease (F_SETLEASE) shows that a file is still open, and rustix has none"]
+fn a_program_that_keeps_a_file_open_loses_nothing() {
+    let mut device = Device::new("kept-open");
+    device.write("a", "old");
+    device.sync();
+    let mut program = fs::File::options()
+        .append(true)
+        .open(device.path.join("a"))
+        .unwrap();
+    let (id, content) = (device.id("a"), content("new"));
+    let op = Op::Edit { id, content };
+    device.folder.apply(&op, &mut &b"new"[..]).unwrap();
+    program.write_all(b" and mine").unwrap();
+    let contents = device.contents();
+    let is_kept = contents.iter().any(|bytes| bytes.contains("mine"));
+    assert!(is_kept, "{contents:?}");
+}
+
 /// The user saves at the very moment at which the file is deleted or moved.
 #[test]
 fn a_deletion_or_move_does_not_lose_what_is_saved_at_that_moment() {

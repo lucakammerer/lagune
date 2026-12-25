@@ -9,7 +9,10 @@ use core::iter;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Content, FileId, Kind, Node, Op, RULE_FILES, Tree, plan::is_detour};
+use crate::{
+    Content, FileId, Kind, Node, Op, RULE_FILES, Tree,
+    plan::{detour_id, is_detour},
+};
 
 /// What this device and the server last agreed on, for every file and folder on its own.
 ///
@@ -401,7 +404,8 @@ impl FromIterator<(FileId, Record)> for Synced {
     }
 }
 
-/// The local tree, in which everything on a detour still has the name from before.
+/// The local tree, in which everything on a detour, and what replaced it there, still has the name
+/// from before.
 struct Local<'a> {
     tree: &'a Tree,
     on_detour: BTreeMap<FileId, Node>,
@@ -412,10 +416,15 @@ impl<'a> Local<'a> {
     fn new(synced: &mut Synced, tree: &'a Tree, ignored: &'a BTreeSet<FileId>) -> Self {
         let on_detour: BTreeMap<_, _> = tree
             .iter()
-            .filter(|(id, node)| is_detour(*id, &node.name))
             .filter_map(|(id, node)| {
-                let old_name = synced.get(id).map(|old| &old.name);
-                let name = synced.names.get(&id).or(old_name)?.clone();
+                // Or a new file that a program saved in its place.
+                let old = detour_id(&node.name)?;
+                let is_new = synced.get(id).is_none() && tree.get(old).is_none();
+                if old != id && !is_new {
+                    return None;
+                }
+                let names = [id, old].iter().find_map(|id| synced.names.get(id));
+                let name = names.or(synced.get(old).map(|old| &old.name))?.clone();
                 Some((id, Node { name, ..*node }))
             })
             .collect();

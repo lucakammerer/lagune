@@ -844,6 +844,32 @@ mod tests {
         }
     }
 
+    /// Many programs save by replacing a file with a new one. If they do that with a file on a detour,
+    /// nobody chose that name either.
+    #[test]
+    fn what_replaces_a_file_on_a_detour_gets_its_name_back() {
+        // Whether the device uploads or downloads first depends on the seed.
+        for (steps, seed) in [1, 2]
+            .into_iter()
+            .flat_map(|n| (0..8).map(move |seed| (n, seed)))
+        {
+            let mut world = world_with_swapped_files(seed);
+            world.catch_up(0).unwrap();
+            world.pull(1, None).unwrap();
+            for _ in 0..steps {
+                world.sync_one(1).unwrap();
+            }
+            let detour = format!("{DETOUR}{:032x}", 1);
+            let old = world.disks[1].items();
+            assert!(world.disks[1].remove(&detour).is_some());
+            let bytes = Some(b"saved".to_vec());
+            world.disks[1].create(detour, bytes, &mut world.rng);
+            world.users.record(&old, &world.disks[1].items());
+            world.users.contradicted = true;
+            assert_eq!(world.settle(), Ok(()), "{steps} steps, seed {seed}");
+        }
+    }
+
     /// The user deletes the conflict copy while the original still has the same content. That one
     /// must not be replaced by the version of the other user before there is a copy again.
     #[test]

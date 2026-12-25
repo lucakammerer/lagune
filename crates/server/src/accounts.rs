@@ -3,7 +3,9 @@
 
 use std::{
     collections::{HashMap, hash_map::Entry},
-    fs, io,
+    fs::{self, DirBuilder, OpenOptions},
+    io::{self, ErrorKind},
+    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
@@ -45,9 +47,32 @@ const TABLES: &str = "
 impl Accounts {
     /// The folder has to exist.
     pub fn open(folder: &Path) -> Result<Self, Error> {
+        let database = folder.join("accounts.sqlite");
+        // Only for the user who runs the server. SQLite does the same with the files beside it.
+        let mut only_ours = OpenOptions::new();
+        only_ours.write(true).create_new(true).mode(0o600);
+        match only_ours.open(&database) {
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error.into()),
+            _ => {}
+        }
+        // They may be from a backup that was copied back. A killed server leaves all three.
+        for name in [
+            "accounts.sqlite",
+            "accounts.sqlite-wal",
+            "accounts.sqlite-shm",
+        ] {
+            close_to_others(&folder.join(name))?;
+        }
+        let database = open_database(&database, TABLES)?;
+        for id in database
+            .prepare("SELECT id FROM accounts")?
+            .query_map((), |row| row.get::<_, String>(0))?
+        {
+            close_to_others(&folder.join(id?))?;
+        }
         Ok(Self {
             folder: folder.into(),
-            database: open_database(&folder.join("accounts.sqlite"), TABLES)?.into(),
+            database: database.into(),
             servers: Mutex::default(),
         })
     }
@@ -63,7 +88,8 @@ impl Accounts {
             (&id, name, password),
         )?;
         // If this process is killed now, an empty folder stays, but never an account without one.
-        fs::create_dir(self.folder.join(id))?;
+        // Nobody else on this computer can look into it, whatever is allowed for the files in it.
+        DirBuilder::new().mode(0o700).create(self.folder.join(id))?;
         storage::sync_folder(&self.folder)?;
         Ok(transaction.commit()?)
     }
@@ -125,24 +151,49 @@ impl Accounts {
     /// When this returns, the token of that device is worth nothing. Does nothing if the account of
     /// `token` has no such device.
     pub fn revoke(&self, token: &Token, device: i64) -> Result<(), Error> {
-        let (_, account) = self.find(token)?;
         let (_, server) = self.enter(token)?;
-        lock(&self.database).execute(
-            "DELETE FROM devices WHERE device = ?1 AND account = ?2",
-            (device, account),
-        )?;
+        {
+            // Asked again, because that can take a while and this device may be revoked by now.
+            let database = lock(&self.database);
+            let (_, account) = find(&database, token)?;
+            database.execute(
+                "DELETE FROM devices WHERE device = ?1 AND account = ?2",
+                (device, account),
+            )?;
+        }
         server.retire(device)?;
         Ok(())
     }
 
     /// The number of the device and the id of its account.
     pub(crate) fn find(&self, token: &Token) -> Result<(i64, String), Error> {
-        lock(&self.database)
-            .prepare_cached("SELECT device, account FROM devices WHERE token = ?1")?
-            .query_row([key(token)], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?
-            .ok_or(Refusal::Denied.into())
+        find(&lock(&self.database), token)
     }
+}
+
+/// Changes nothing if it is so already, because it may belong to somebody else then. It may also not
+/// be there.
+fn close_to_others(path: &Path) -> io::Result<()> {
+    let closed = fs::metadata(path).and_then(|metadata| {
+        let mut permissions = metadata.permissions();
+        if permissions.mode() & 0o077 == 0 {
+            return Ok(());
+        }
+        permissions.set_mode(permissions.mode() & 0o700);
+        fs::set_permissions(path, permissions)
+    });
+    match closed {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
+fn find(database: &Connection, token: &Token) -> Result<(i64, String), Error> {
+    database
+        .prepare_cached("SELECT device, account FROM devices WHERE token = ?1")?
+        .query_row([key(token)], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?
+        .ok_or(Refusal::Denied.into())
 }
 
 /// What the database knows of a token. It is random, so unlike a password it needs no slow hash.

@@ -15,7 +15,7 @@ pub type Token = [u8; 32];
 /// What the server should do all at once, each with the chunks of its content in order.
 pub type Batch = Vec<(Op, Vec<Hash>)>;
 
-/// Why the server did not do what a device asked for.
+/// Why the server did not do what a device asked for, or does not say what came of it.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Refusal {
     /// The device has to send these chunks first. They are not there, or damaged.
@@ -25,7 +25,8 @@ pub enum Refusal {
     Op(engine::Error),
     /// The device has seen more than the journal has.
     Ahead,
-    /// The name, the password or the token is wrong, or the token was revoked.
+    /// The name, the password or the token is wrong, or the token was revoked. If that happened during
+    /// a `sync`, its batch may have been accepted just before.
     Denied,
 }
 

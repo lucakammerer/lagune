@@ -179,6 +179,21 @@ fn only_a_device_that_is_logged_in_gets_an_answer() {
     assert_eq!(phone.get(&hash).unwrap(), b"bytes");
 }
 
+/// The server hangs up after that, because it does not read what was sent. If it did so without a word,
+/// the next request could come just before, and get no answer.
+#[test]
+fn a_denied_device_learns_the_reason_every_time() {
+    let process = Process::start(&empty_folder("denied-again"));
+    let stranger = Remote::new(&process.url(), &[0; 32]);
+    for number in 0..2000 {
+        let result = stranger.revoke(1);
+        assert!(
+            matches!(result, Err(Error::Refused(Refusal::Denied))),
+            "{number} {result:?}"
+        );
+    }
+}
+
 /// Otherwise anybody could fill the memory of the server.
 #[test]
 fn a_stranger_is_denied_before_the_server_reads_what_they_send() {

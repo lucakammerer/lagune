@@ -162,6 +162,37 @@ fn if_the_folder_is_another_one_nothing_is_deleted() {
     assert_eq!([first.files(), second.files()], [files.clone(), files]);
 }
 
+/// One bit of what the device knows has changed on the disk, and hides some entries. If a file is missing
+/// there on the side of the server, it looks as if another device had deleted it.
+#[test]
+fn a_device_with_a_damaged_state_deletes_nothing() {
+    let (process, folder) = start("damaged-state");
+    let mut first = Computer::new(&process, &folder, "first");
+    for number in 0..200 {
+        first.write(&format!("file {number}"), "bytes");
+    }
+    first.sync();
+    first.device = None;
+    let files = first.files();
+    let path = first.folder.join("state");
+    let state = fs::read(&path).unwrap();
+    let is_leaf = |page: &[u8]| page[0] == 10;
+    let pages = state.chunks(4096).enumerate();
+    let pages: Vec<_> = pages.filter(|(_, page)| is_leaf(page)).collect();
+    assert!(pages.len() > 9, "{} pages", pages.len());
+    for (number, page) in pages {
+        let mut damaged = state.clone();
+        // The number of entries in this page.
+        damaged[number * 4096 + 4] = page[4] & (page[4] - 1);
+        fs::write(&path, damaged).unwrap();
+        if let Ok(mut device) = first.open() {
+            let result = device.sync();
+            let len = first.files().len();
+            assert_eq!(len, files.len(), "page {number}: {result:?}");
+        }
+    }
+}
+
 /// What the user does while nothing runs is no less than what they do later.
 #[test]
 fn a_device_that_starts_again_recognises_its_files() {

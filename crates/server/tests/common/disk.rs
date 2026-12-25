@@ -9,10 +9,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// By path in the folder of the server. A folder has no number.
+/// By path in the folder. A folder has no number.
 type Names = BTreeMap<PathBuf, Option<usize>>;
 
-/// The folder of the server as `strace -y -xx` saw it change.
+/// A folder as `strace -y -xx` saw it change.
 #[derive(Default)]
 pub struct Disk {
     files: Vec<Bytes>,

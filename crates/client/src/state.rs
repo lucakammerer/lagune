@@ -8,7 +8,7 @@ use std::{
 
 use engine::{FileId, Kind, Node, Op, Record, Synced, Tree};
 use protocol::{decode, encode};
-use rusqlite::Connection;
+use rusqlite::{Connection, types::Value};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::folder::{Changes, Key};
@@ -78,6 +78,10 @@ impl State {
             database: open().map_err(failed)?,
             changes: BTreeMap::new(),
         };
+        state.check()?;
+        // SQLite does this too, but goes on if it fails. Then a power failure could take the whole WAL.
+        let folder = path.canonicalize()?;
+        storage::sync_folder(folder.parent().expect("it is a file"))?;
         let mut nodes = BTreeMap::<_, Vec<_>>::new();
         for (key, value) in state.read(Part::Remote)? {
             let node: Node = decode(&value)?;
@@ -102,6 +106,23 @@ impl State {
             keys: keys.collect::<io::Result<_>>()?,
         };
         Ok((state, loaded))
+    }
+
+    /// Fails if SQLite did not switch to the WAL, which it does not say, or if entries are missing. One
+    /// without which a file is not on the server would delete that file here.
+    fn check(&self) -> io::Result<()> {
+        let ask = |pragma, column| {
+            let answer = self.database.query_row(pragma, (), |row| row.get(column));
+            answer.map_err(failed)
+        };
+        let frames: Value = ask("PRAGMA wal_checkpoint", 1)?;
+        if frames == Value::Integer(-1) {
+            return Err(io::Error::other("the state of the device has no WAL"));
+        }
+        match ask("PRAGMA quick_check(1)", 0)? {
+            Value::Text(answer) if answer == "ok" => Ok(()),
+            _ => Err(damaged()),
+        }
     }
 
     fn read(&self, part: Part) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {

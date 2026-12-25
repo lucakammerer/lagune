@@ -1,6 +1,7 @@
 //! Kills the server at each of its writes, or lets the write fail, and starts it again. Also cuts the
 //! power, but only on a copy: [`Disk`] makes one from what `strace` saw, without what was not synced.
 
+#[path = "common/disk.rs"]
 mod disk;
 #[path = "common/strace.rs"]
 mod strace;

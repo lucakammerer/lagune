@@ -456,6 +456,37 @@ fn a_closed_folder_holds_up_nothing_if_others_have_one_with_its_name() {
     assert!(second.path("mine").exists(), "nothing is sent any more");
 }
 
+/// Such as a second disk in the computer. What is on it is not synced, but as long as it is not
+/// mounted, its place is a folder like any other.
+#[test]
+fn a_disk_that_is_not_always_mounted_holds_up_nothing() {
+    if !may_mount("a_disk_that_is_not_always_mounted_holds_up_nothing") {
+        return;
+    }
+    let (process, folder) = start("sometimes-mounted");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    let disk = first.path("disk");
+    fs::create_dir(&disk).unwrap();
+    let disk = disk.to_str().unwrap();
+    let mount = || run("mount", &["-t", "tmpfs", "none", disk]);
+    mount();
+    first.sync();
+    run("umount", &[disk]);
+    first.sync();
+    mount();
+    first.write("mine", "1");
+    // It may say that something is not possible.
+    for _ in 0..2 {
+        let _ = first.device.as_mut().unwrap().sync();
+    }
+    second.sync();
+    assert!(second.path("mine").exists(), "nothing is sent any more");
+    let journal = Observer::new(&process).journal();
+    let is_deletion = |op: &&Op| matches!(op, Op::Delete { .. });
+    assert_eq!(journal.iter().find(is_deletion), None);
+}
+
 /// Users of three devices do anything at any time, also while their device does not run.
 #[test]
 fn devices_have_the_same_files_in_the_end() {

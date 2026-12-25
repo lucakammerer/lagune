@@ -9,7 +9,9 @@ use core::iter;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Content, FileId, Kind, Node, Op, RULE_FILES, Tree, plan::is_detour};
+use crate::{
+    Content, FileId, Kind, Node, Op, RULE_FILES, Tree, foreign::without_foreign, plan::is_detour,
+};
 
 /// What this device and the server last agreed on, for every file and folder on its own.
 ///
@@ -467,6 +469,8 @@ pub struct Aside {
 /// has the id of something that will be created on the local side needs a new one too. It is in an
 /// ignored folder, so it is not in `local`.
 ///
+/// What is never synced counts as deleted in `remote`, see [`is_never_synced`](crate::is_never_synced).
+///
 /// `held` are the files whose copy does not fit on the disk now. The tree does without these copies,
 /// so until there is one, nothing but moves may be done to these files on the local side.
 ///
@@ -479,6 +483,7 @@ pub fn merge(
     ignored: &BTreeSet<FileId>,
     held: &BTreeSet<FileId>,
 ) -> Result<Tree, Vec<Aside>> {
+    let remote: &Tree = &without_foreign(remote);
     let mut ids: Vec<FileId> = synced.nodes.keys().copied().collect();
     ids.extend(remote.iter().chain(local.iter()).map(|(id, _)| id));
     ids.sort_unstable();

@@ -16,6 +16,7 @@ use std::{
 
 use engine::{
     Content, FileId, IgnoreFiles, Kind, Node, Op, RULE_FILES, Rules, Scan, Synced, Tracked, Tree,
+    UNFINISHED,
 };
 use name_to_handle_at::{AT_EMPTY_PATH, name_to_handle_at};
 use rustix::{
@@ -28,9 +29,7 @@ use rustix::{
     path::Arg,
 };
 
-/// What has no place yet, or was just taken out of it. It is never synced.
-const UNFINISHED: &str = ".cloud-unfinished";
-/// What this program is still making, in that folder. Its user has never seen it.
+/// What this program is still making, in [`UNFINISHED`]. Its user has never seen it.
 const PARTIAL: &str = "partial";
 /// Where the old version of a file is until it is deleted, in that folder too. It has its name.
 const COMPLETE: &str = "complete";

@@ -14,7 +14,8 @@ use std::{
 use blake3::Hash;
 use client::{Device, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
-use engine::{Content, FileId, Kind, Op};
+use engine::{Content, FileId, Kind, Op, Tree};
+use rusqlite::Connection;
 
 /// A server, the stolen device, and the folder of another one with a repository in it.
 fn start(test: &str) -> (Process, Remote, PathBuf) {
@@ -48,8 +49,8 @@ fn create(
     (op, chunk.into_iter().collect())
 }
 
-/// Syncs the folder of the other device.
-fn sync(process: &Process, folder: &Path) {
+/// Syncs the folder of the other device. The result may say what it left out.
+fn sync(process: &Process, folder: &Path) -> Result<(), client::Error> {
     let (url, folder) = (process.url(), folder.to_owned());
     let (done, is_done) = mpsc::channel();
     // If it never ends, it does so together with this process.
@@ -58,12 +59,10 @@ fn sync(process: &Process, folder: &Path) {
         let [state, synced] = ["state", "synced"].map(|name| folder.join(name));
         let server = Remote::new(&url, &token);
         let mut laptop = Device::open(&state, &synced, server, number).unwrap();
-        // It may say what it left out.
-        let _ = laptop.sync();
-        done.send(()).unwrap();
+        done.send(laptop.sync()).unwrap();
     });
     let result = is_done.recv_timeout(Duration::from_secs(60));
-    result.expect("the sync ends");
+    result.expect("the sync ends")
 }
 
 fn read(folder: &Path, path: &str) -> Option<String> {
@@ -80,7 +79,7 @@ fn a_git_folder_from_another_device_does_not_hold_up_the_sync() {
     let config = create(&stolen, 3, FileId(2), "config", Some("stolen"));
     let _ = stolen.sync(2, 1, &vec![git, config]);
 
-    sync(&process, &folder);
+    let _ = sync(&process, &folder);
     assert_eq!(read(&folder, ".git/config").as_deref(), Some("own"));
     assert_eq!(read(&folder, "note").as_deref(), Some("note"));
 }
@@ -93,8 +92,54 @@ fn a_git_file_from_another_device_does_not_replace_the_repository() {
     let git = create(&stolen, 1, FileId::ROOT, ".git", Some("gitdir: stolen"));
     let _ = stolen.sync(1, 0, &vec![git]);
 
-    sync(&process, &folder);
+    let _ = sync(&process, &folder);
     assert_eq!(read(&folder, ".git/config").as_deref(), Some("own"));
+}
+
+/// The server can have both from before it refused them, or it is not ours. The device does not rely on
+/// it, whether it has a repository there or not, and nobody has to clear that up.
+#[test]
+fn a_repository_that_is_on_the_server_already_gets_to_no_disk() {
+    for has_repository in [true, false] {
+        let (process, stolen, folder) = start(&format!("git-in-journal-{has_repository}"));
+        if !has_repository {
+            fs::remove_dir_all(folder.join("synced/.git")).unwrap();
+        }
+        let batch = vec![
+            create(&stolen, 1, FileId::ROOT, "sub", None),
+            create(&stolen, 2, FileId(1), "note", Some("note")),
+            create(&stolen, 3, FileId::ROOT, "old.git", None),
+            create(&stolen, 4, FileId(3), "config", Some("stolen")),
+            create(&stolen, 5, FileId(1), "old.Git", Some("gitdir: stolen")),
+            create(&stolen, 6, FileId::ROOT, "old.cloud-unfinished", None),
+        ];
+        stolen.sync(1, 0, &batch).unwrap();
+        drop(process);
+        let server = folder.join("server");
+        let mut paths = fs::read_dir(&server).unwrap().map(|it| it.unwrap().path());
+        let account = paths.find(|path| path.is_dir()).unwrap();
+        let journal = Connection::open(account.join("journal.sqlite")).unwrap();
+        let rename = "UPDATE journal SET name = substr(name, 4) WHERE name LIKE 'old.%'";
+        assert_eq!(journal.execute(rename, ()).unwrap(), 3);
+        drop(journal);
+
+        let process = Process::start(&server);
+        sync(&process, &folder).unwrap();
+        let own = has_repository.then_some("own");
+        assert_eq!(read(&folder, ".git/config").as_deref(), own);
+        assert_eq!(read(&folder, "sub/note").as_deref(), Some("note"));
+        assert!(!folder.join("synced/sub/.Git").exists());
+        assert_eq!(folder.join("synced/.git").exists(), has_repository);
+
+        let (_, token) = client::login(&process.url(), "ada", PASSWORD, "observer").unwrap();
+        let observer = Remote::new(&process.url(), &token);
+        let mut tree = Tree::default();
+        for (_, op) in observer.sync(1, 0, &Vec::new()).unwrap() {
+            tree.apply(&op).unwrap();
+        }
+        let names: Vec<_> = tree.iter().map(|(_, node)| &*node.name).collect();
+        assert_eq!(names, ["sub", "note"]);
+    }
 }
 
 /// The program of a thief can look for new devices all the time. It does not know the password, so

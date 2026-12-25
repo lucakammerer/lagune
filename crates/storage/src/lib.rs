@@ -33,6 +33,9 @@ pub struct Store {
 /// Here a chunk is written before it gets its name, so that nothing incomplete ever has one.
 const UNFINISHED: &str = "unfinished";
 
+/// What Unix says if the disk cannot read a place any more. [`ErrorKind`] has no stable name for it.
+const EIO: i32 = 5;
+
 impl Store {
     /// The folder has to exist. Fails with [`ErrorKind::WouldBlock`] if the store is open already.
     pub fn open(folder: impl Into<PathBuf>) -> io::Result<Self> {
@@ -79,10 +82,13 @@ impl Store {
     /// and with [`ErrorKind::NotFound`] if there is none.
     pub fn get(&self, hash: &Hash) -> io::Result<Vec<u8>> {
         let (folder, name) = self.place(hash);
-        let bytes = fs::read(folder.join(name))?;
+        let damaged = || io::Error::new(ErrorKind::InvalidData, format!("chunk {hash} is damaged"));
+        let bytes = fs::read(folder.join(name)).map_err(|error| match error.raw_os_error() {
+            Some(EIO) => damaged(),
+            _ => error,
+        })?;
         if blake3::hash(&bytes) != *hash {
-            let message = format!("chunk {hash} is damaged");
-            return Err(io::Error::new(ErrorKind::InvalidData, message));
+            return Err(damaged());
         }
         Ok(bytes)
     }

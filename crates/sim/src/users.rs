@@ -98,6 +98,27 @@ impl Users {
         self.arrived[device] = self.sent.clone();
     }
 
+    /// `device` sent something that was ignored there until another user changed the rules. Its own user
+    /// may have created it long ago, but for the others it is new.
+    pub fn sent_new(&mut self, device: usize, id: FileId, item: &Item) {
+        let since_last = &self.log[self.sent[device]..];
+        let is_logged = since_last.iter().any(|touch| {
+            touch.device == device && touch.is_write && touch.part == Part::Existence(id)
+        });
+        if is_logged {
+            return;
+        }
+        let change = self.changes.len();
+        self.changes.push(Ids::from([id]));
+        let touches = all_parts(id, item).map(|part| Touch {
+            device,
+            change,
+            part,
+            is_write: true,
+        });
+        self.log.extend(touches);
+    }
+
     /// The user of `device` wants to change `old` to `new`. False if that would contradict a
     /// change that has not arrived there yet, unless they may. Otherwise it is wanted everywhere
     /// from now on.

@@ -1,5 +1,7 @@
 //! The server: what every device has to know, in the order in which it happened.
 
+mod accounts;
+
 use std::{
     io::{self, ErrorKind},
     path::Path,
@@ -10,8 +12,11 @@ use engine::{Content, FileId, Kind, Op, Tree};
 use rusqlite::{Connection, OptionalExtension, Row, types::Type};
 use storage::Store;
 
+pub use accounts::{Accounts, Token};
+
 /// Asks what happened since the device knew `seen` entries of the journal.
 pub struct Request {
+    /// From [`Accounts::enter`], never from the device itself.
     pub device: i64,
     /// Higher than that of every earlier request of this device.
     pub number: i64,
@@ -31,6 +36,8 @@ pub enum Error {
     Refused(engine::Error),
     /// The device has seen more than the journal has.
     Ahead,
+    /// The name, the password or the token is wrong, or the token was revoked.
+    Denied,
     Storage(io::Error),
     Database(rusqlite::Error),
 }
@@ -47,6 +54,7 @@ impl From<rusqlite::Error> for Error {
     }
 }
 
+/// The files of one account.
 pub struct Server {
     // Closed before the store, whose lock is also that of the journal.
     database: Connection,
@@ -84,13 +92,7 @@ impl Server {
     /// The folder has to exist. The chunks are in it too, and their lock is also that of the journal.
     pub fn open(folder: &Path) -> Result<Self, Error> {
         let store = Store::open(folder)?;
-        let database = Connection::open(folder.join("journal.sqlite"))?;
-        database.pragma_update(None, "journal_mode", "WAL")?;
-        // What a device was told must survive a power failure.
-        database.pragma_update(None, "synchronous", "FULL")?;
-        database.execute_batch(TABLES)?;
-        // The last commit may be from a process that was killed before it was safe.
-        database.execute_batch("PRAGMA wal_checkpoint")?;
+        let database = open_database(&folder.join("journal.sqlite"), TABLES)?;
         let current = Some(replay(&database)?);
         Ok(Self {
             database,
@@ -198,6 +200,17 @@ impl Server {
             Err(Error::Missing(missing))
         }
     }
+}
+
+fn open_database(path: &Path, tables: &str) -> rusqlite::Result<Connection> {
+    let database = Connection::open(path)?;
+    database.pragma_update(None, "journal_mode", "WAL")?;
+    // What a device was told must survive a power failure.
+    database.pragma_update(None, "synchronous", "FULL")?;
+    database.execute_batch(tables)?;
+    // The last commit may be from a process that was killed before it was safe.
+    database.execute_batch("PRAGMA wal_checkpoint")?;
+    Ok(database)
 }
 
 /// What the whole journal leads to, and its length.

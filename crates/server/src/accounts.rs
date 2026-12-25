@@ -1,0 +1,162 @@
+//! Who may use the server. Every account has a folder of its own with its journal and its chunks, so
+//! no request can reach those of another one, whatever it names.
+
+use std::{
+    collections::{HashMap, hash_map::Entry},
+    fs, io,
+    path::{Path, PathBuf},
+};
+
+use argon2::{
+    Argon2,
+    password_hash::{self, PasswordHasher, PasswordVerifier, phc::PasswordHash},
+};
+use rusqlite::{Connection, OptionalExtension};
+
+use crate::{Error, Server, open_database};
+
+/// What a device shows instead of the password.
+pub type Token = [u8; 32];
+
+pub struct Accounts {
+    folder: PathBuf,
+    database: Connection,
+    /// The accounts that were used since the start.
+    servers: HashMap<String, Server>,
+}
+
+const TABLES: &str = "
+    BEGIN;
+    -- The id is also the name of the folder.
+    CREATE TABLE IF NOT EXISTS accounts (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        password TEXT NOT NULL
+    ) STRICT;
+    -- Only the hash of the token, so that a backup of the server lets nobody in.
+    CREATE TABLE IF NOT EXISTS devices (
+        device INTEGER PRIMARY KEY,
+        account TEXT NOT NULL REFERENCES accounts,
+        name TEXT NOT NULL,
+        token BLOB NOT NULL UNIQUE
+    ) STRICT;
+    COMMIT;
+";
+
+impl Accounts {
+    /// The folder has to exist.
+    pub fn open(folder: &Path) -> Result<Self, Error> {
+        Ok(Self {
+            folder: folder.into(),
+            database: open_database(&folder.join("accounts.sqlite"), TABLES)?,
+            servers: HashMap::new(),
+        })
+    }
+
+    /// Fails if there is an account with this name.
+    pub fn create(&mut self, name: &str, password: &str) -> Result<(), Error> {
+        let id = format!("{:032x}", u128::from_ne_bytes(random()?));
+        let password = hash(password)?.to_string();
+        let transaction = self.database.transaction()?;
+        transaction.execute(
+            "INSERT INTO accounts VALUES (?1, ?2, ?3)",
+            (&id, name, password),
+        )?;
+        // If this process is killed now, an empty folder stays, but never an account without one.
+        fs::create_dir(self.folder.join(id))?;
+        storage::sync_folder(&self.folder)?;
+        Ok(transaction.commit()?)
+    }
+
+    /// Adds a device to the account. Its user knows it by the name `device`.
+    pub fn login(&self, name: &str, password: &str, device: &str) -> Result<Token, Error> {
+        let account: Option<(String, String)> = self
+            .database
+            .query_row(
+                "SELECT id, password FROM accounts WHERE name = ?1",
+                [name],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let Some((account, expected)) = account else {
+            // Takes as long as a wrong password, so that nobody learns which accounts there are.
+            hash(password)?;
+            return Err(Error::Denied);
+        };
+        let expected = PasswordHash::new(&expected).map_err(io::Error::other)?;
+        match Argon2::default().verify_password(password.as_bytes(), &expected) {
+            Err(password_hash::Error::PasswordInvalid) => return Err(Error::Denied),
+            result => result.map_err(io::Error::other)?,
+        }
+
+        let token = random()?;
+        // Random and not the next one: the journal still knows the number of a revoked device, and
+        // that of one that a restored backup of the accounts has forgotten.
+        let number = i64::from_ne_bytes(random()?);
+        self.database.execute(
+            "INSERT INTO devices VALUES (?1, ?2, ?3, ?4)",
+            (number, account, device, key(&token)),
+        )?;
+        Ok(token)
+    }
+
+    /// The number of the device with this token, and the files of its account.
+    pub fn enter(&mut self, token: &Token) -> Result<(i64, &mut Server), Error> {
+        let (device, account) = self.find(token)?;
+        let server = match self.servers.entry(account) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let server = Server::open(&self.folder.join(entry.key()))?;
+                entry.insert(server)
+            }
+        };
+        Ok((device, server))
+    }
+
+    /// The number and the name of every device of the account.
+    pub fn devices(&self, token: &Token) -> Result<Vec<(i64, String)>, Error> {
+        let (_, account) = self.find(token)?;
+        let mut devices = self
+            .database
+            .prepare_cached("SELECT device, name FROM devices WHERE account = ?1 ORDER BY name")?;
+        let devices = devices.query_map([account], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(devices.collect::<Result<_, _>>()?)
+    }
+
+    /// When this returns, the token of that device is worth nothing. Does nothing if the account of
+    /// `token` has no such device.
+    pub fn revoke(&self, token: &Token, device: i64) -> Result<(), Error> {
+        let (_, account) = self.find(token)?;
+        self.database.execute(
+            "DELETE FROM devices WHERE device = ?1 AND account = ?2",
+            (device, account),
+        )?;
+        Ok(())
+    }
+
+    /// The number of the device and the id of its account.
+    fn find(&self, token: &Token) -> Result<(i64, String), Error> {
+        self.database
+            .prepare_cached("SELECT device, account FROM devices WHERE token = ?1")?
+            .query_row([key(token)], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?
+            .ok_or(Error::Denied)
+    }
+}
+
+/// What the database knows of a token. It is random, so unlike a password it needs no slow hash.
+fn key(token: &Token) -> [u8; 32] {
+    blake3::hash(token).into()
+}
+
+/// The parameters and the salt are in the result, so other ones later do not lock anyone out.
+fn hash(password: &str) -> io::Result<PasswordHash> {
+    let hash = Argon2::default().hash_password(password.as_bytes());
+    hash.map_err(io::Error::other)
+}
+
+fn random<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes)?;
+    Ok(bytes)
+}

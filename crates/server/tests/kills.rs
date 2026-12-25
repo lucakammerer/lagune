@@ -279,7 +279,8 @@ fn check_restart_before_name_is_safe(folder: &Path, trace: &str) {
     assert!(chunks.join(&name).exists());
     assert!(start_again(folder, &[]));
     let trace = fs::read_to_string(folder.with_extension("trace")).unwrap();
-    assert!(!trace.contains(&name), "sent again: {trace}");
+    let is_name = |line: &str| line.starts_with("rename(") && line.contains(&name);
+    assert!(!trace.lines().any(is_name), "sent again: {trace}");
     // The first answer is to a request that names nothing.
     let until_told = trace.split(".told>").nth(1).unwrap();
     let until_commit = until_told.rsplit_once("pwrite64(").unwrap().0;

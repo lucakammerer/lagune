@@ -1312,3 +1312,133 @@ fn a_restart_does_not_forget_the_old_place_of_an_undone_move() {
         assert_eq!(on_disk(&world, 1), expected);
     }
 }
+
+/// The second user deletes a synced folder and makes it again, as every build does, or puts a copy in
+/// its place. What was synced in it is there again, so nobody may lose it.
+#[test]
+fn what_is_synced_in_a_folder_stays_so_when_that_is_made_again() {
+    let rules = [".gitignore=out/", ".cloudignore=out/", ".gitignore=*.log"];
+    for (rules, seed) in with_seeds(rules) {
+        let mut world = world(seed);
+        add(&mut world, 0, &["out/a.log=0"]);
+        sync(&mut world);
+        add(&mut world, 0, &[rules]);
+        sync(&mut world);
+        remove(&mut world.disks[1], "out");
+        add(&mut world, 1, &["out/a.log=1"]);
+        sync(&mut world);
+        let expected = paths(&["out/", "out/a.log=1", rules]);
+        assert_eq!(on_server(&world), expected);
+        assert_eq!(on_disk(&world, 0), expected);
+    }
+}
+
+/// `.env` stays ignored without a rule, because another user deleted that or because it made room. Then
+/// a program saves it as a new file, as many do. Its user has moved nothing, so nothing may be sent.
+#[test]
+fn what_stays_ignored_does_so_when_it_is_saved_as_a_new_file() {
+    for (path, seed) in with_seeds([".env", ".env (conflict)"]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=old"]);
+        world.catch_up(1).unwrap();
+        if path == ".env" {
+            world.disks[0].remove(".gitignore");
+        } else {
+            add(&mut world, 0, &[".env=shared", ".git/index"]);
+            let (id, bytes) = (FileId(1), Some(index(&[".env"])));
+            world.disks[0].put(".git/index".into(), Entry { id, bytes });
+        }
+        sync(&mut world);
+        assert!(world.disks[1].remove(path).is_some());
+        add(&mut world, 1, &[&format!("{path}=secret")]);
+        sync(&mut world);
+        assert!(!world.kept.contains(&b"secret"[..]), "{path:?} was sent");
+    }
+}
+
+/// The same if one of them takes the place of another one, as with old logs. Which one the engine looks
+/// at first depends on the ids, so on the seed.
+#[test]
+fn what_stays_ignored_does_so_when_it_takes_the_place_of_another() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=a*"]);
+        sync(&mut world);
+        add(&mut world, 1, &["a=1", "a.1=0"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        for bytes in ["2", "3"] {
+            assert!(world.disks[1].remove("a.1").is_some());
+            world.disks[1].relocate("a", "a.1");
+            add(&mut world, 1, &[&format!("a={bytes}")]);
+            sync(&mut world);
+        }
+        assert_eq!(on_disk(&world, 1), paths(&["a=3", "a.1=2"]));
+        assert_eq!(on_server(&world), paths(&[]));
+    }
+}
+
+/// The same if the folder is made again with it, or if it is a folder itself, as `npm ci` does. After
+/// its user has moved it, the rules decide as before.
+#[test]
+fn what_stays_ignored_does_so_when_its_folder_is_made_again() {
+    let cases = [("web/.env", "web"), ("node_modules/x", "node_modules")];
+    for ((path, folder), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env\nnode_modules", "web/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &[&format!("{path}=old")]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        for bytes in ["secret", "newer"] {
+            remove(&mut world.disks[1], folder);
+            add(&mut world, 1, &["web/x=0", &format!("{path}={bytes}")]);
+            sync(&mut world);
+            assert_eq!(on_server(&world), paths(&["web/", "web/x=0"]));
+            assert!(world.disks[1].has(bytes.as_bytes()));
+        }
+        world.disks[1].relocate(path, "notes");
+        sync(&mut world);
+        assert!(world.disks[0].has(b"newer"));
+    }
+}
+
+/// Both users create the folder `web`, so that of the second one makes room. The rule does not match
+/// its new name, but it was not its user who moved it.
+#[test]
+fn what_is_ignored_in_a_folder_that_makes_room_is_not_sent() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=/web/.env"]);
+        sync(&mut world);
+        add(&mut world, 0, &["web/x=0"]);
+        add(&mut world, 1, &["web/x=1", "web/.env=secret"]);
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        assert!(!world.kept.contains(&b"secret"[..]));
+    }
+}
+
+/// The first user renames a folder and changes the rule to its new name. Both arrive one by one, and
+/// the rule can be the first. It matches the `.env` of the second user before and after that, so this
+/// must not be sent.
+#[test]
+fn what_is_ignored_stays_so_when_its_folder_is_renamed_together_with_the_rule() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=/web/.env", "web/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=secret"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].relocate("web", "www");
+        add(&mut world, 0, &[".gitignore=/www/.env"]);
+        world.catch_up(0).unwrap();
+        world.catch_up(1).unwrap();
+        assert!(world.disks[1].has(b"secret"));
+        assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
+    }
+}

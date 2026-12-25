@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeSet, HashSet, VecDeque},
     fs::File,
     io::{self, ErrorKind, Read, Seek},
+    iter,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
     vec,
@@ -35,6 +36,8 @@ pub struct Device {
     is_restarted: bool,
     /// Something in the folder counted as synced at the last scan, but does not any more.
     is_outdated: bool,
+    /// What moved in the folder since the last scan. Other rules may match what is new in it.
+    moved: BTreeSet<FileId>,
     /// What is left to get out of the way before anything is planned.
     asides: VecDeque<Aside>,
     /// The files that could not be copied. The plan does without the copies, but must not replace them.
@@ -79,6 +82,7 @@ impl Device {
             pending: loaded.pending,
             is_restarted: true,
             is_outdated: false,
+            moved: BTreeSet::new(),
             asides: VecDeque::new(),
             held: BTreeSet::new(),
             downloads: VecDeque::new(),
@@ -120,6 +124,7 @@ impl Device {
     fn scan(&mut self) -> Result<(), Error> {
         self.forget_plans();
         self.is_outdated = false;
+        self.moved.clear();
         let scanned = self
             .folder
             .scan(&self.synced, &self.remote, &mut |_| new_id());
@@ -353,15 +358,32 @@ impl Device {
             // Nothing can be planned as long as it is in the way.
             return Err(self.problem.take().expect("it was left out"));
         }
+        if !is_copy {
+            self.moved.insert(*id);
+        }
         Ok(is_done)
     }
 
-    /// Sends the next operation, or all of a detour at once. False if that is left out.
+    /// Sends the next operation, or all of a detour at once. False if that is left out, for example
+    /// until this device has the rules for it.
     fn upload(&mut self) -> Result<bool, Error> {
         let len = engine::batch_len(&self.uploads);
         let ops: Vec<_> = self.uploads.iter().take(len).cloned().collect();
-        let is_sent = if self.left_out && !is_possible(&self.remote, &ops) {
+        let (remote, local) = (&self.remote, self.folder.local());
+        let is_waiting = |op: &Op| self.synced.waits_for_rules(op, remote, local);
+        let is_new = |op: &Op| matches!(op, Op::Create { .. });
+        let has_moved = |op: &Op| {
+            let above = |id: &FileId| Some(local.get(*id)?.parent);
+            let mut folders = iter::successors(local.get(op.id()).map(|node| node.parent), above);
+            is_new(op) && folders.any(|id| self.moved.contains(&id))
+        };
+        let is_sent = if ops.iter().any(is_waiting) || self.left_out && !is_possible(remote, &ops) {
             false
+        } else if ops.iter().any(has_moved)
+            || ops.iter().any(is_new) && self.folder.has_new_rules().map_err(Error::Disk)?
+        {
+            // The rules may forbid it by now, and nobody can take back what is sent.
+            return self.scan().map(|()| true);
         } else {
             self.send_ops(ops)?
         };
@@ -456,6 +478,9 @@ impl Device {
             (None, Ok(true)) => {
                 self.synced.apply(&op);
                 self.state.set_synced(id, &self.synced);
+                if let Op::Move { .. } = op {
+                    self.moved.insert(id);
+                }
                 if had_rules || has_rules(self) {
                     self.scan()?;
                 }

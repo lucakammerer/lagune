@@ -158,6 +158,8 @@ pub struct Folder {
     events: Option<OwnedFd>,
     /// The folder that each of these is about.
     watches: BTreeMap<i32, FileId>,
+    /// One of them said that a file with rules changed after the last scan began to read.
+    has_new_rules: bool,
 }
 
 /// What the last scan found, with what was done since.
@@ -189,6 +191,7 @@ impl Folder {
             mark: None,
             events: inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok(),
             watches: BTreeMap::new(),
+            has_new_rules: false,
         })
     }
 
@@ -349,6 +352,7 @@ impl Folder {
     ) -> io::Result<()> {
         self.recover(synced, remote)?;
         self.receive(&BTreeSet::new())?;
+        self.has_new_rules = false;
         let (now, is_complete) = self.walk(synced, remote, new_id)?;
         let mut before = mem::replace(&mut self.found, now);
         let is_synced = |id: &FileId| synced.get(*id).is_some() || remote.get(*id).is_some();
@@ -407,9 +411,18 @@ impl Folder {
                     return Ok(());
                 }
             }
+            self.has_new_rules = false;
             (self.found, is_complete) = self.walk(synced, remote, new_id)?;
             is_second = true;
         }
+    }
+
+    /// Whether the rules may be other ones than at the last scan. Without events nobody knows.
+    pub(crate) fn has_new_rules(&mut self) -> io::Result<bool> {
+        // One about rules can be among the lost ones. Those lost in the last look of a scan do not count:
+        // if a program writes all the time, that can happen in every scan, and nothing would be sent.
+        let (_, is_dropped) = self.receive(&BTreeSet::new())?;
+        Ok(self.has_new_rules || is_dropped)
     }
 
     /// Every folder that is synced.
@@ -463,7 +476,9 @@ impl Folder {
             let name = event
                 .file_name()
                 .map(|name| OsStr::from_bytes(name.to_bytes()));
-            has_come |= name.is_some_and(|name| RULE_FILES.iter().any(|file| name == *file));
+            let is_rules = name.is_some_and(|name| RULE_FILES.iter().any(|file| name == *file));
+            has_come |= is_rules;
+            self.has_new_rules |= is_rules;
             // One is enough. Otherwise this may never catch up with something that moves all the time.
             if !missing.is_empty()
                 && !has_come
@@ -1195,13 +1210,16 @@ impl Found {
     ) -> io::Result<()> {
         let place = |node: &Node| (node.parent, node.name.clone());
         let old_place = self.local.get(id).map(place);
-        let is_hidden = !matches!(reason, Reason::Name(_) | Reason::Link | Reason::Special);
         let is_there = |(_, node)| Some(place(node)) == old_place;
-        if id == FileId::ROOT
-            || is_hidden && (synced.get(id).is_some() || remote.iter().any(is_there))
-        {
+        let may_be_same = match reason {
+            Reason::Link | Reason::Special => false,
+            // It has only got another name, and the one in the tree is not the real one.
+            Reason::Name(_) => synced.get(id).is_some(),
+            _ => synced.get(id).is_some() || remote.iter().any(is_there),
+        };
+        if id == FileId::ROOT || may_be_same {
             let path = names(&self.local, id).join("/");
-            let message = format!("{path:?} is synced, but not readable any more: {reason:?}");
+            let message = format!("{path:?} is synced, but that is not possible any more: {reason:?}");
             return Err(io::Error::other(message));
         }
         self.left_out.insert(id, reason);
@@ -1228,14 +1246,15 @@ fn read_rules(
     above: Option<Rules>,
     node: Option<&Node>,
 ) -> Result<Rules, Reason> {
-    let read = |path: &Path| -> io::Result<Option<Vec<u8>>> {
-        let Some(mut file) = open_file(folder, path.as_ref())? else {
+    let read_with = |path: &Path, flags| -> io::Result<Option<Vec<u8>>> {
+        let Some(mut file) = open_file_with(folder, path.as_ref(), flags)? else {
             return Ok(None);
         };
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         Ok(Some(bytes))
     };
+    let read = |path: &Path| read_with(path, OFlags::NOFOLLOW);
     let [gitignore, cloudignore] = RULE_FILES.map(|name| read(name.as_ref()));
     let gitignore = gitignore.map_err(unreadable)?.unwrap_or_default();
     let cloudignore = cloudignore.map_err(unreadable)?.unwrap_or_default();
@@ -1249,7 +1268,9 @@ fn read_rules(
             git = OsStr::from_bytes(path.trim_ascii_end()).into();
             open_folder(folder, &*git).map_err(|_| Reason::Repository)?;
         }
-        let index = read(&git.join("index")).map_err(|_| Reason::Repository)?;
+        // Git follows a link here, and the index can be outside of the synced folder anyway.
+        let index = read_with(&git.join("index"), OFlags::empty());
+        let index = index.map_err(|_| Reason::Repository)?;
         let tracked = index.map_or(Some(Tracked::default()), |index| Tracked::parse(&index));
         repository = Some(tracked.ok_or(Reason::Repository)?);
     }
@@ -1285,8 +1306,12 @@ fn make_folder(folder: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
 
 /// `None` if there is no file, but maybe something else.
 fn open_file(folder: &OwnedFd, name: &OsStr) -> io::Result<Option<File>> {
+    open_file_with(folder, name, OFlags::NOFOLLOW)
+}
+
+fn open_file_with(folder: &OwnedFd, name: &OsStr, flags: OFlags) -> io::Result<Option<File>> {
     // Without `NONBLOCK`, a pipe would wait for somebody who writes to it.
-    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let flags = flags | OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
     match openat(folder, name, flags, Mode::empty()) {
         Ok(file) => {
             let file = File::from(file);

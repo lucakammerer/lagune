@@ -827,6 +827,27 @@ fn what_cannot_be_synced_is_left_out_and_says_why() {
     assert!(device.path.join("link (conflict)").is_symlink());
 }
 
+/// It is the same folder or file as before, and its user has deleted nothing.
+#[test]
+fn what_is_synced_and_gets_a_name_that_is_not_unicode_does_not_look_deleted() {
+    let mut device = Device::with_three_folders("renamed-without-unicode");
+    let paths = device.paths_on_disk();
+    for (path, new) in [("d", &b"caf\xe9"[..]), ("d/x", &b"d/caf\xe9"[..])] {
+        let [old, new] = [OsStr::new(path), OsStr::from_bytes(new)].map(|it| device.path.join(it));
+        fs::rename(&old, &new).unwrap();
+        for _ in 0..2 {
+            let error = device.try_scan().unwrap_err();
+            assert!(error.to_string().contains("caf"), "{error}");
+            assert_eq!(device.folder.local().iter().count(), paths.len());
+            assert!(device.folder.ignored().is_empty());
+        }
+        // Another name is enough.
+        fs::rename(&new, &old).unwrap();
+        device.scan();
+        assert_eq!(device.paths_on_disk(), paths);
+    }
+}
+
 /// If it only disappeared from the scan, it would be deleted on all other devices.
 #[test]
 fn what_is_synced_and_cannot_be_read_is_not_deleted() {
@@ -1500,6 +1521,24 @@ fn git(folder: &Path, args: &[&str]) {
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
+}
+
+/// Git follows the link. A repository whose index nobody finds must not count as one without any.
+#[test]
+fn an_index_that_is_a_link_says_what_git_tracks_too() {
+    let mut device = Device::new("linked_index");
+    git(&device.path, &["init", "-q"]);
+    device.write(".gitignore", "*.log\n");
+    device.write("tracked.log", "1");
+    git(&device.path, &["add", "-f", "tracked.log"]);
+    let [index, real] = [".git/index", ".git/real"].map(|path| device.path.join(path));
+    fs::rename(&index, &real).unwrap();
+    symlink("real", &index).unwrap();
+    let ls_files = ["ls-files", "--error-unmatch", "tracked.log"];
+    git(&device.path, &ls_files);
+    device.scan();
+    let tracked = device.id("tracked.log");
+    assert!(!device.folder.ignored().contains(&tracked));
 }
 
 /// Also in a second worktree, whose index is somewhere else.

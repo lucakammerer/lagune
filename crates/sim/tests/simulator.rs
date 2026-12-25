@@ -49,6 +49,27 @@ fn the_engine_passes() {
     }
 }
 
+/// More devices, long times without a connection, names like those of conflict copies and so on. These
+/// seeds are large because the smaller ones keep the histories they always had.
+#[test]
+fn wide_histories_pass() {
+    let first = 1u64 << 32;
+    for seed in (first..first + 2000).filter(|seed| seed / 2 % 4 == 2) {
+        assert_eq!(check(seed, Engine::default()), Ok(()));
+    }
+}
+
+/// These seeds were found before new files waited for rules, and only without that they still have the
+/// rare histories that they are here for. The real engine has to pass with them too.
+fn check_also_hasty(seed: u64) -> Result<(), String> {
+    let hasty = Engine {
+        waits_for_rules: |_, _, _, _| false,
+        ..Engine::default()
+    };
+    check(seed, hasty)?;
+    check(seed, Engine::default())
+}
+
 /// Two files with rules went away one after the other, and only one came back, or something new in the
 /// place of only one. Too rare for `SEEDS`.
 #[test]
@@ -56,7 +77,7 @@ fn rules_that_go_away_one_by_one_are_all_missed() {
     for seed in [
         200031194, 200033659, 200072151, 200086603, 200133302, 5009346,
     ] {
-        assert_eq!(check(seed, Engine::default()), Ok(()));
+        assert_eq!(check_also_hasty(seed), Ok(()));
     }
 }
 
@@ -64,7 +85,7 @@ fn rules_that_go_away_one_by_one_are_all_missed() {
 #[test]
 fn rules_that_went_away_from_two_places_are_both_missed() {
     for seed in [700074322, 700380803] {
-        assert_eq!(check(seed, Engine::default()), Ok(()));
+        assert_eq!(check_also_hasty(seed), Ok(()));
     }
 }
 
@@ -74,11 +95,27 @@ fn rules_that_went_away_from_two_places_are_both_missed() {
 #[test]
 fn rare_histories_with_ignored_files_pass() {
     for seed in [
-        200134126, 300008526, 300251346, 300266463, 300282731, 300376839, 300464362, 300574358,
-        300702959, 300839487, 300883694, 300946703, 300949935, 301686442, 700059910, 700104582,
-        20006342, 60054691,
+        200134126,
+        300008526,
+        300251346,
+        300266463,
+        300282731,
+        300376839,
+        300464362,
+        300574358,
+        300702959,
+        300839487,
+        300883694,
+        300946703,
+        300949935,
+        301686442,
+        700059910,
+        700104582,
+        20006342,
+        60054691,
+        17901146643082470811,
     ] {
-        assert_eq!(check(seed, Engine::default()), Ok(()));
+        assert_eq!(check_also_hasty(seed), Ok(()));
     }
 }
 
@@ -264,6 +301,34 @@ fn catches_an_engine_that_deletes_what_another_user_edited() {
     assert!(failure.contains("nobody replaced"), "{failure}");
 }
 
+/// When the conflict copy of another device arrives, it takes back what its own user moved. All devices
+/// agree on that and every version is there, so only what nobody disputes shows it.
+#[test]
+fn catches_an_engine_that_forgets_other_changes_after_a_conflict() {
+    let failure = caught_merge(|synced, remote, local, ignored, held| {
+        let old: Vec<_> = remote
+            .iter()
+            .map(|(id, _)| (id, synced.get(id).cloned()))
+            .collect();
+        let is_new = |(id, node): (FileId, &Node)| {
+            synced.get(id).is_none() && node.name.contains("(conflict")
+        };
+        let has_new_copy = remote.iter().any(is_new);
+        let mut merged = engine::merge(synced, remote, local, ignored, held)?;
+        if has_new_copy {
+            for (id, node) in old {
+                let Some(node) = node.filter(|node| Some(node) == remote.get(id)) else {
+                    continue;
+                };
+                let (parent, name) = (node.parent, node.name);
+                let _ = merged.apply(&Op::Move { id, parent, name });
+            }
+        }
+        Ok(merged)
+    });
+    assert!(failure.contains("nobody disputes"), "{failure}");
+}
+
 /// Each device prefers its own changes, so both versions change places forever or never agree.
 #[test]
 fn catches_an_engine_that_prefers_its_own_side() {
@@ -284,6 +349,16 @@ fn catches_an_engine_that_sends_ignored_files() {
         ..Engine::default()
     });
     assert!(failure.contains("which is ignored"), "{failure}");
+}
+
+/// A new file may wait for rules, but not for ever.
+#[test]
+fn catches_an_engine_that_never_stops_waiting_for_rules() {
+    let failure = caught_engine(Engine {
+        waits_for_rules: |_, op, _, _| matches!(op, Op::Create { .. }),
+        ..Engine::default()
+    });
+    assert!(failure.contains("does not sync"), "{failure}");
 }
 
 /// The server never had them, so they look deleted there.

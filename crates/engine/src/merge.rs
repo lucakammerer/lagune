@@ -9,7 +9,10 @@ use core::iter;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{Content, FileId, Kind, Node, Op, RULE_FILES, Tree, plan::is_detour};
+use crate::{
+    Content, FileId, Kind, Node, Op, RULE_FILES, Tree,
+    plan::{detour_id, is_detour},
+};
 
 /// What this device and the server last agreed on, for every file and folder on its own.
 ///
@@ -161,6 +164,49 @@ impl Synced {
         self.nodes.contains_key(&id) || self.expected.contains(&id)
     }
 
+    /// The file on a detour that `id` was saved instead of, if it is new and called `name`. The old
+    /// one can still be there with another name, as a backup.
+    pub(crate) fn replaced(&self, id: FileId, name: &str) -> Option<FileId> {
+        let old = detour_id(name)?;
+        let is_on_detour = self.left.contains(&old)
+            || [id, old].iter().any(|id| self.names.contains_key(id));
+        (old != id && self.get(id).is_none() && is_on_detour).then_some(old)
+    }
+
+    /// Whether the server has rules for what `op` creates there that this device does not have yet, or
+    /// a folder above in another place, where other rules match. Then it must not be sent before,
+    /// because they may forbid it, and nobody can take it back. After that, a new scan is needed.
+    pub fn waits_for_rules(&self, op: &Op, remote: &Tree, local: &Tree) -> bool {
+        let Op::Create {
+            id, parent, name, ..
+        } = op
+        else {
+            return false;
+        };
+        let is_missing = |folder: FileId, name: &str| {
+            let rules = remote.at(folder, name);
+            let rules = rules.and_then(|id| Some((id, remote.get(id)?)));
+            rules.is_some_and(|(id, node)| {
+                !is_folder(node) && (self.get(id) != Some(node) || self.left.contains(&id))
+            })
+        };
+        // Also on a detour. Only downloads end that, so nothing waits for an upload here.
+        let is_elsewhere = |folder: FileId| {
+            let places = remote.get(folder).zip(self.get(folder));
+            let has_moved = places
+                .is_some_and(|(new, old)| (new.parent, &new.name) != (old.parent, &old.name));
+            let node = local.get(folder);
+            has_moved || node.is_some_and(|node| is_detour(folder, &node.name))
+        };
+        let above = |&id: &FileId| Some(remote.get(id).or(local.get(id))?.parent);
+        let mut folders = iter::successors(Some(*parent), above);
+        // What replaced something synced, and what a conflict keeps, is sent whatever they say.
+        self.exception(*id, *parent, name) != Some(false)
+            && folders.any(|folder| {
+                is_elsewhere(folder) || RULE_FILES.iter().any(|name| is_missing(folder, name))
+            })
+    }
+
     /// Whether `id` in this place is ignored, if the rules do not decide that.
     pub(crate) fn exception(&self, id: FileId, parent: FileId, name: &str) -> Option<bool> {
         let mut exceptions = [&self.asides, &self.exceptions].into_iter();
@@ -180,10 +226,21 @@ impl Synced {
         !exception.until.is_empty() && exception.until.iter().all(is_there)
     }
 
-    /// The places of everything that is synced, and whether it is a folder.
-    pub(crate) fn places(&self, remote: &Tree) -> impl Iterator<Item = (FileId, &str, bool)> {
+    /// The places of everything that is synced, whether it is a folder, and its id.
+    pub(crate) fn places(
+        &self,
+        remote: &Tree,
+    ) -> impl Iterator<Item = ((FileId, &str, bool), FileId)> {
         let ids = self.nodes.keys();
-        ids.filter_map(|&id| self.place(id, remote))
+        ids.filter_map(|&id| Some((self.place(id, remote)?, id)))
+    }
+
+    /// The places of everything that is ignored, whatever the rules say. What takes one is no new file
+    /// either.
+    pub(crate) fn ignored_places(&self) -> impl Iterator<Item = (FileId, &str)> {
+        let exceptions = self.exceptions.values().chain(self.asides.values());
+        let ignored = exceptions.filter(|it| it.is_ignored && !self.is_over(it));
+        ignored.map(|it| (it.parent, &*it.name))
     }
 
     /// Where `id` was synced last, and whether it is a folder. What takes its place is no new file,
@@ -199,6 +256,25 @@ impl Synced {
             None => (node.parent, &node.name),
         };
         Some((parent, name, is_folder(node)))
+    }
+
+    /// The folder that is now where `id` was: itself, or a new one with the same name if its user
+    /// deleted it and made it again.
+    fn folder_now(&self, id: FileId, remote: &Tree, local: &Local) -> Option<FileId> {
+        let mut names = Vec::new();
+        let mut gone = BTreeSet::new();
+        let mut above = id;
+        while above != FileId::ROOT && local.get(above).is_none() {
+            // The places can form a circle, see [`Synced`].
+            if !gone.insert(above) {
+                return None;
+            }
+            let (parent, name, _) = self.place(above, remote)?;
+            names.push(name);
+            above = parent;
+        }
+        let mut names = names.into_iter().rev();
+        names.try_fold(above, |folder, name| local.tree.at(folder, name))
     }
 
     /// Records that a folder on the local side has another id now, see [`Aside`]. Otherwise what is
@@ -339,18 +415,43 @@ impl Synced {
 
     /// If the user moved something, the rules decide about it, also if it comes back later. What is
     /// not on the disk any more may be in an ignored folder. If it was synced, that means it was
-    /// moved there. What got out of the way has its new place from now on.
-    fn update_exceptions(&mut self, local: &Local) {
+    /// moved there. What got out of the way has its new place from now on. If something ignored was
+    /// saved as a new file, that one stays ignored instead.
+    fn update_exceptions(&mut self, remote: &Tree, local: &Local) {
         let node = |id| local.on_detour.get(&id).or_else(|| local.tree.get(id));
         let is_in = |node: &Node, exception: &Exception| {
             (node.parent, &node.name) == (exception.parent, &exception.name)
         };
+        let mut replaced = Vec::new();
+        for (&id, exception) in self.exceptions.iter().chain(&self.asides) {
+            // What is still about to get out of the way has not had its new place yet.
+            let is_left = node(id).is_none_or(|node| {
+                !self.asides.contains_key(&id) && !is_in(node, exception)
+            });
+            if is_left
+                && exception.is_ignored
+                && let Some(parent) = self.folder_now(exception.parent, remote, local)
+                && let Some(new) = local.tree.at(parent, &exception.name)
+            {
+                let exception = exception.clone();
+                replaced.push((id, new, Exception { parent, ..exception }));
+            }
+        }
         let mut done = core::mem::take(&mut self.asides);
         done.retain(|&id, exception| node(id).is_some_and(|node| is_in(node, exception)));
         self.exceptions.append(&mut done);
         self.exceptions.retain(|&id, exception| {
             node(id).map_or(exception.is_ignored, |node| is_in(node, exception))
         });
+        // All of them first, because one can have taken the place of another, as with old logs.
+        for (old, ..) in &replaced {
+            self.exceptions.remove(old);
+        }
+        for (_, new, exception) in replaced {
+            if local.ignored.contains(&new) {
+                self.exceptions.entry(new).or_insert(exception);
+            }
+        }
     }
 
     /// If the user moved or deleted something after its move was undone, that is a new change, so
@@ -404,7 +505,8 @@ impl FromIterator<(FileId, Record)> for Synced {
     }
 }
 
-/// The local tree, in which everything on a detour still has the name from before.
+/// The local tree, in which everything on a detour, and what replaced it there, still has the name
+/// from before.
 struct Local<'a> {
     tree: &'a Tree,
     on_detour: BTreeMap<FileId, Node>,
@@ -415,10 +517,14 @@ impl<'a> Local<'a> {
     fn new(synced: &mut Synced, tree: &'a Tree, ignored: &'a BTreeSet<FileId>) -> Self {
         let on_detour: BTreeMap<_, _> = tree
             .iter()
-            .filter(|(id, node)| is_detour(*id, &node.name))
             .filter_map(|(id, node)| {
-                let old_name = synced.get(id).map(|old| &old.name);
-                let name = synced.names.get(&id).or(old_name)?.clone();
+                let old = if is_detour(id, &node.name) {
+                    id
+                } else {
+                    synced.replaced(id, &node.name)?
+                };
+                let names = [id, old].iter().find_map(|id| synced.names.get(id));
+                let name = names.or(synced.get(old).map(|old| &old.name))?.clone();
                 Some((id, Node { name, ..*node }))
             })
             .collect();
@@ -486,13 +592,14 @@ pub fn merge(
     let local = &Local::new(synced, local, ignored);
     synced.note_new_names(local);
     synced.restore_old_places(local);
-    synced.update_exceptions(local);
+    synced.update_exceptions(remote, local);
     let mut nodes = BTreeMap::new();
     let mut overruled = Vec::new();
     let mut conflicts = Vec::new();
     for id in ids {
         if local.get(id).is_none()
             && let Some((parent, name, was_folder)) = synced.place(id, remote)
+            && let Some(parent) = synced.folder_now(parent, remote, local)
             && let Some(new) = local.tree.at(parent, name)
             && !ignored.contains(&new)
             && local.tree.get(new).map(is_folder) == Some(was_folder)
@@ -554,6 +661,7 @@ pub fn merge(
             asides = in_the_way;
         }
         keep_ignored(synced, &merged, local, &asides);
+        keep_ignored_within(synced, local, &asides);
         if asides.is_empty() {
             Ok(merged)
         } else {
@@ -672,6 +780,29 @@ fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local, asides: &[Asi
             ..Exception::new(node.parent, &node.name, true)
         };
         synced.exceptions.insert(id, exception);
+    }
+}
+
+/// Notes what is ignored in a folder that has to make room. A rule like `/web/.env` does not match
+/// `web (conflict)/.env`, but its user has not moved it.
+fn keep_ignored_within(synced: &mut Synced, local: &Local, asides: &[Aside]) {
+    // Not those that get their old name back after a detour.
+    let renamed = asides.iter().filter_map(|aside| match &aside.op {
+        Op::Move { id, name, .. } => (local.get(*id)?.name != *name).then_some(*id),
+        _ => None,
+    });
+    let renamed: BTreeSet<FileId> = renamed.collect();
+    if renamed.is_empty() {
+        return;
+    }
+    for &id in local.ignored {
+        let above = |id: &FileId| Some(local.tree.get(*id)?.parent);
+        if let Some(node) = local.tree.get(id)
+            && iter::successors(Some(node.parent), above).any(|id| renamed.contains(&id))
+        {
+            let exception = Exception::new(node.parent, &node.name, true);
+            synced.exceptions.insert(id, exception);
+        }
     }
 }
 

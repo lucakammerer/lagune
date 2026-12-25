@@ -5,9 +5,10 @@ mod common;
 use std::{
     cell::Cell,
     collections::BTreeMap,
-    fs::{self, File},
+    fs::{self, File, Permissions},
     io::{self, ErrorKind, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::Command,
@@ -548,6 +549,32 @@ fn a_download_does_not_replace_what_lost_its_copy_meanwhile() {
     assert!(has_mine, "{:?}", files.keys());
 }
 
+/// The user sees what the first sync of a large folder sends and writes a rule against it. What was
+/// sent until then stays synced, but the rest must not follow, because nobody can take it back.
+#[test]
+fn a_rule_that_is_written_during_a_sync_counts_for_what_was_not_sent_yet() {
+    const FILES: usize = 200;
+    let (process, folder) = start("rule-meanwhile");
+    let mut first = Computer::new(&process, &folder, "first");
+    for number in 0..FILES {
+        first.write(&number.to_string(), "x");
+    }
+    let rules = first.path(".cloudignore");
+    let observer = Observer::new(&process);
+    let sent = thread::scope(|scope| {
+        let user = scope.spawn(move || {
+            while observer.journal().is_empty() {
+                thread::yield_now();
+            }
+            fs::write(rules, "*").unwrap();
+            observer
+        });
+        first.sync();
+        user.join().unwrap().journal().len()
+    });
+    assert!(sent < FILES, "it sent everything");
+}
+
 /// The file system takes the name, but not with the remark that it needs after a conflict.
 #[test]
 fn a_conflict_about_a_long_name_holds_up_nothing() {
@@ -569,6 +596,93 @@ fn a_conflict_about_a_long_name_holds_up_nothing() {
     assert_eq!(files, second.files());
     let count = |bytes| files.values().flatten().filter(|it| *it == bytes).count();
     assert_eq!([count("first"), count("second")], [3, 3], "{files:?}");
+}
+
+/// A new device already has a file that the rules on the server forbid to send. They arrive with all
+/// the other files, in any order.
+#[test]
+fn a_new_device_sends_nothing_before_it_has_the_rules() {
+    let (process, folder) = start("rules");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write(".cloudignore", "secret\n");
+    for number in 0..20 {
+        first.write(&number.to_string(), "text");
+    }
+    first.sync();
+    let mut second = Computer::new(&process, &folder, "second");
+    second.write("secret", "password");
+    second.write("public", "hello");
+    second.sync();
+    assert_eq!(second.files().len(), 23);
+    let journal = Observer::new(&process).journal();
+    let is_sent = |file: &str| {
+        let mut ops = journal.iter();
+        ops.any(|op| matches!(op, Op::Create { name, .. } if name == file))
+    };
+    assert_eq!([is_sent("public"), is_sent("secret")], [true, false]);
+}
+
+/// One user renames folders and changes the rules for what is in them. The other device gets that one
+/// after the other, in any order, and in between no rule matches what must stay there.
+#[test]
+fn what_is_ignored_stays_so_while_its_folder_and_its_rule_move() {
+    let (process, folder) = start("rules-move");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    let rules = |names: &[String]| {
+        let lines = names.iter().map(|name| format!("/{name}/.env\n"));
+        lines.collect::<String>()
+    };
+    let eight = [0, 1, 2, 3, 4, 5, 6, 7];
+    let [old, new] = ["web", "www"].map(|name| eight.map(|number| format!("{name}{number}")));
+    first.write(".gitignore", &rules(&old));
+    old.iter().for_each(|name| fs::create_dir(first.path(name)).unwrap());
+    first.sync();
+    second.sync();
+    for (old, new) in old.iter().zip(&new) {
+        second.write(&format!("{old}/.env"), "password");
+        fs::rename(first.path(old), first.path(new)).unwrap();
+    }
+    first.write(".gitignore", &rules(&new));
+    first.sync();
+    second.sync();
+    let files = second.files();
+    let are_there = new.iter().all(|name| files.contains_key(&format!("{name}/.env")));
+    assert!(are_there, "{:?}", files.keys());
+    let journal = Observer::new(&process).journal();
+    let is_secret = |op: &&Op| matches!(op, Op::Create { name, .. } if name == ".env");
+    assert_eq!(journal.iter().filter(is_secret).count(), 0);
+}
+
+/// As long as the rules cannot get to the disk, what they may forbid is not sent. The user learns why,
+/// and it is sent as soon as they are there.
+#[test]
+fn what_waits_for_rules_says_why() {
+    let (process, folder) = start("waiting");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    fs::create_dir(first.path("closed")).unwrap();
+    first.sync();
+    second.sync();
+    first.write("closed/.cloudignore", "secret\n");
+    first.sync();
+    for file in ["closed/public", "closed/secret", "open"] {
+        second.write(file, "text");
+    }
+    let closed = second.path("closed");
+    let set_mode = |mode| fs::set_permissions(&closed, Permissions::from_mode(mode)).unwrap();
+    set_mode(0o555);
+    let result = second.device.as_mut().unwrap().sync();
+    set_mode(0o755);
+    let error = format!("{:?}", result.unwrap_err());
+    assert!(error.contains(".cloudignore"), "{error}");
+    let files = |computer: &Computer| computer.files().into_keys().collect::<Vec<_>>();
+    first.sync();
+    assert_eq!(files(&first), ["closed", "closed/.cloudignore", "open"]);
+    second.sync();
+    first.sync();
+    let expected = ["closed", "closed/.cloudignore", "closed/public", "open"];
+    assert_eq!(files(&first), expected);
 }
 
 /// For example the log of another program. It never is what the scan has just seen.

@@ -422,6 +422,35 @@ fn a_download_changes_nothing_in_a_folder_that_left_meanwhile() {
     }
 }
 
+/// Otherwise a large file arrives again with every sync, only to find out each time that its folder may
+/// not be changed.
+#[test]
+fn nothing_is_downloaded_that_cannot_get_its_place() {
+    let mut device = Device::new("no-place");
+    fs::create_dir(device.path.join("d")).unwrap();
+    device.write("d/x", "x");
+    device.sync();
+    let folder = device.id("d");
+    let file = {
+        let mut nodes = device.folder.local().iter();
+        nodes.find(|(id, _)| *id != folder).unwrap().0
+    };
+    let content = content("new");
+    let ops = [
+        create(9, folder, "new", Some("new")),
+        Op::Edit { id: file, content },
+    ];
+    device.set_mode("d", 0o500);
+    let results = ops.map(|op| {
+        let mut is_read = false;
+        let mut bytes = Meanwhile(b"new", || is_read = true);
+        let is_done = device.folder.apply(&op, &mut bytes).unwrap_or(false);
+        (is_done, is_read)
+    });
+    device.set_mode("d", 0o700);
+    assert_eq!(results, [(false, false); 2]);
+}
+
 /// The user saves at the very moment at which the file is deleted or moved.
 #[test]
 fn a_deletion_or_move_does_not_lose_what_is_saved_at_that_moment() {

@@ -159,7 +159,7 @@ fn fill(process: &Process) {
         (13, 10, " a.txt", b"harmless".into()),
         (14, 10, "line\nbreak.txt", b"harmless".into()),
         (15, 10, "שלום.txt", b"harmless".into()),
-        (16, 10, &long, b"harmless".into()),
+        (16, 10, &*long, b"harmless".into()),
         (17, 10, "   ", b"harmless".into()),
         (18, 10, "\u{3164}", b"harmless".into()),
     ]

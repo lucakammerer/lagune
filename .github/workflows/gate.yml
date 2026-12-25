@@ -5,7 +5,10 @@ on:
   push:
     # work/ci* is for changes to this file. For other branches: gh workflow run gate --ref <branch>
     branches: [main, "work/ci*"]
+    # No test reads these. Those in other folders could be files of a test, so they count.
+    paths-ignore: ["*.md"]
   pull_request:
+    paths-ignore: ["*.md"]
   workflow_dispatch:
 
 permissions:

@@ -9,7 +9,7 @@ The plan asks for a green gate without defining one. It is formatting, clippy wi
 - **On main a run that has started is never cancelled.** If several pushes wait, only the newest one is checked, which contains the others.
 - **The tests are built with `opt-level = 1` there**, which saves over a minute and a half. Overflow checks and debug assertions stay on. `./gate.sh` on the server still runs them without.
 - **The files of the tests are on an `ext4` in memory there**, which saves another 40 seconds, because the tests sync all the time. The system calls and the file system are the same, and no test can notice whether something survives a power failure.
-- **A run is not left out when only `*.md` changed.** Each of the last 17 pushes to main had code in it too, so that would save nothing.
+- **There is no run if only `*.md` files in the root changed**, because no test reads them. That is rare, one of the first 36 pushes to main. Such a commit has no result of its own; that of the last one with code counts.
 - **It uses the Git of Ubuntu 24.04, 2.43, like the server.** Since 2.52, `foo**/bar` no longer matches `foobar`, because that was a bug, but the engine still does what Git did before. The Git on GitHub's computers is newer, so `ignores_what_git_ignores` fails with it. Whoever has a new Git and such a rule therefore has files that Git shows and that are not synced, until the engine does the same as the new one.
 - **The computer with one core costs a third, but does not work**: its file system has no file handles, which the client needs.
 

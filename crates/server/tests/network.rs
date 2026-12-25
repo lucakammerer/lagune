@@ -218,6 +218,50 @@ fn strangers_who_say_nothing_more_lock_nobody_out() {
     drop(strangers);
 }
 
+/// How long processors have worked for it, all of them together.
+fn work(process: &Process) -> Duration {
+    let stat = fs::read_to_string(format!("/proc/{}/stat", process.child.id())).unwrap();
+    // The name is in brackets. Linux counts in hundredths of a second.
+    let fields = stat.rsplit_once(") ").unwrap().1.split(' ');
+    let ticks = fields.skip(11).take(2).map(|field| field.parse::<u64>());
+    Duration::from_millis(ticks.map(|ticks| 10 * ticks.unwrap()).sum())
+}
+
+/// A laptop was stolen, and the thief sent a file that has the same chunk again and again. Each one
+/// takes 32 bytes to send, but the server reads 4 MiB. With enough of them, no thread is left.
+#[test]
+fn the_work_for_a_device_ends_when_it_is_revoked() {
+    let folder = empty_folder("endless");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let url = process.url();
+    let [(_, phone), (stolen, token)] =
+        ["phone", "laptop"].map(|device| client::login(&url, "ada", PASSWORD, device).unwrap());
+    let laptop = Remote::new(&url, &token);
+    let hash = laptop.put(&vec![7; 4 * 1024 * 1024]).unwrap();
+    let op = Op::Create {
+        id: FileId(1),
+        parent: FileId::ROOT,
+        name: "endless".into(),
+        kind: Kind::File(Content([0; 32])),
+    };
+    let (start, before) = (Instant::now(), work(&process));
+    thread::spawn(move || laptop.sync(1, 0, &vec![(op, vec![hash; 1 << 17])]));
+    // To understand the request takes less, so after that it reads the chunks.
+    let limit = Duration::from_secs(60);
+    while work(&process) - before < Duration::from_secs(3) && start.elapsed() < limit {
+        thread::sleep(Duration::from_millis(50));
+    }
+    Remote::new(&url, &phone).revoke(stolen).unwrap();
+
+    // It may finish the chunk that it is reading.
+    thread::sleep(Duration::from_secs(2));
+    let before = work(&process);
+    thread::sleep(Duration::from_secs(2));
+    let later = work(&process) - before;
+    assert!(later < Duration::from_millis(100), "{later:?} in 2 s");
+}
+
 /// Whether this is the process in which the test `name` should happen. If not, runs it in one of its
 /// own with that variable, because those of this one cannot change while other tests run.
 fn is_run_with(variable: &str, value: &OsStr, name: &str) -> bool {

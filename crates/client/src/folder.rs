@@ -986,8 +986,12 @@ impl Folder {
         let complete = make_folder(&unfinished, COMPLETE)?;
         for name in entries(&complete)? {
             let Some(content) = read_hash(&complete, &name)? else {
-                // Files are all that is ever here.
-                unlinkat(&complete, &*name, AtFlags::REMOVEDIR)?;
+                // Files are all that this program puts here. Anything else is from its user, who put it
+                // in the place of a file at that very moment. See [`Folder::give_back`].
+                match unlinkat(&complete, &*name, AtFlags::REMOVEDIR) {
+                    Ok(()) | Err(Errno::NOTEMPTY | Errno::NOTDIR) => {}
+                    Err(error) => return Err(error.into()),
+                }
                 continue;
             };
             let key = self.look(&complete, &name)?.map(|(key, _)| key);

@@ -1,0 +1,15 @@
+[package]
+name = "storage"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
+fastcdc = "5.0.0"
+
+[dev-dependencies]
+oorandom = "11.1.5"

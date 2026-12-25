@@ -216,6 +216,8 @@ struct World {
     users: Users,
     /// All bytes the server ever accepted.
     kept: BTreeSet<Vec<u8>>,
+    /// How much of the journal [`World::note_sent`] has seen.
+    noted: usize,
     /// See [`wide_history`].
     is_wide: bool,
 }
@@ -229,6 +231,7 @@ impl World {
             disks: vec![Disk::default(); devices],
             users: Users::new(devices),
             kept: BTreeSet::new(),
+            noted: 0,
             is_wide: false,
         }
     }
@@ -245,7 +248,27 @@ impl World {
         Ok(())
     }
 
+    /// Without rules, everything is sent because its user just created it.
+    fn note_sent(&mut self) {
+        if !self.users.have_rules {
+            return;
+        }
+        let new = self.server.since(self.noted);
+        self.noted += new.len();
+        for (device, op) in new {
+            if let Op::Create {
+                id, parent, name, ..
+            } = op
+            {
+                let place = (*parent, name.clone());
+                let item = Item { place, bytes: None };
+                self.users.sent_new(*device, *id, &item);
+            }
+        }
+    }
+
     fn change(&mut self, device: usize) -> Result<(), String> {
+        self.note_sent();
         let disk = &mut self.disks[device];
         let mut changed = disk.clone();
         let names = match self.users.have_rules {
@@ -369,6 +392,7 @@ impl World {
                 return Err(format!("no end after {operations} operations"));
             }
         }
+        self.note_sent();
         self.users.synced(device);
         Ok(operations)
     }

@@ -141,6 +141,11 @@ impl Server {
         self.tree.get(id).is_some()
     }
 
+    /// What happened after the first `seen` entries of the journal, and which device did it.
+    pub fn since(&self, seen: usize) -> &[(usize, Op)] {
+        &self.journal[seen..]
+    }
+
     pub fn had(&self, id: FileId) -> bool {
         let mut ops = self.journal.iter().map(|(_, op)| op);
         ops.any(|op| op.id() == id)

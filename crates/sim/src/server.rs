@@ -137,6 +137,11 @@ impl Server {
         })
     }
 
+    /// From now on no request of this device has an effect, not even one that is under way.
+    pub fn retire(&mut self, device: usize) {
+        self.latest.insert(device, u64::MAX);
+    }
+
     pub fn has(&self, id: FileId) -> bool {
         self.tree.get(id).is_some()
     }

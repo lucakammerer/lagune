@@ -1,10 +1,10 @@
 //! Syncs a folder with the server.
 
 use std::{
-    collections::{BTreeSet, HashSet, VecDeque},
+    collections::{BTreeSet, HashMap, HashSet, VecDeque},
     fs::File,
-    io::{self, ErrorKind, Read, Seek},
-    iter,
+    io::{self, ErrorKind, Read, Seek, SeekFrom},
+    iter, mem,
     path::Path,
     time::{SystemTime, UNIX_EPOCH},
     vec,
@@ -221,18 +221,17 @@ impl Device {
         }
         self.commit()?;
         let entries = self.server.sync(self.sent, self.seen, batch)?;
-        let own = entries.iter().filter(|(device, _)| *device == self.number);
-        let own: Vec<_> = own.map(|(_, op)| op).collect();
-        if !own.is_empty() && !own.into_iter().eq(&self.pending) {
-            // What it did is not in the folder either, or has other ids, and would look deleted.
-            let message = "the server knows more about this device than the device itself, maybe \
-                           because it was restored from a backup. It has to log in as a new one";
+        let mut own = entries.iter().filter(|(device, _)| *device == self.number);
+        if self.seen == 0 && self.pending.is_empty() && own.next().is_some() {
+            // All that is left in the folder would look new, and be there twice.
+            let message = "the server knows this device, but what the device had stored is gone. It \
+                           has to log in as a new one";
             return Err(Error::Disk(io::Error::new(ErrorKind::InvalidData, message)));
         }
         if !self.pending.is_empty() {
-            self.pending.clear();
-            self.state.set_pending(&self.pending);
+            self.state.set_pending(&Vec::new());
         }
+        let mut pending = mem::take(&mut self.pending).into_iter();
         for (device, op) in entries {
             self.remote.apply(&op).map_err(|error| {
                 let message = format!("the server did what is not possible: {op:?}, {error:?}");
@@ -240,7 +239,9 @@ impl Device {
             })?;
             self.seen += 1;
             self.state.set_remote(op.id(), &self.remote, self.seen);
-            if device == self.number {
+            // If it did not ask for that, its state is older, for example because the whole disk was
+            // restored from a backup. Then the folder never had it, as if another device had done it.
+            if device == self.number && pending.next().as_ref() == Some(&op) {
                 // Not known yet if the answer to the upload got lost. The folder has or had it, so
                 // from here on only what the user does later counts as a change.
                 self.synced.apply(&op);
@@ -463,6 +464,14 @@ impl Device {
                 Err(error) => return Err(error),
             }
         }
+        // If it has only one chunk, that is nearly always new.
+        if chunks.hashes.len() > 1
+            && let Op::Edit { .. } = op
+            && let Ok(Some(file)) = self.folder.read(id)
+            && let Ok(places) = places(&file)
+        {
+            chunks.old = Some((file, places));
+        }
         let mut read = Download {
             server: &self.server,
             chunks: &mut chunks,
@@ -526,13 +535,41 @@ fn cut(file: &File, content: Content) -> io::Result<Option<Vec<Hash>>> {
     Ok((hasher.finalize() == content.0).then_some(hashes))
 }
 
+/// Where the chunks of a file are, and how long.
+fn places(file: &File) -> io::Result<HashMap<Hash, (u64, usize)>> {
+    let mut end = 0;
+    let places = storage::chunks(file).map(|chunk| {
+        let chunk = chunk?;
+        let place = (end, chunk.len());
+        end += chunk.len() as u64;
+        Ok((blake3::hash(&chunk), place))
+    });
+    places.collect()
+}
+
 /// What is left of a download.
 #[derive(Default)]
 struct Chunks {
     hashes: vec::IntoIter<Hash>,
     current: io::Cursor<Vec<u8>>,
+    /// Which one `current` is.
+    last: Option<Hash>,
+    /// The version that is replaced, and where its chunks are. Those do not have to travel.
+    old: Option<(File, HashMap<Hash, (u64, usize)>)>,
     /// Why it stopped.
     error: Option<Error>,
+}
+
+impl Chunks {
+    /// The chunk `hash` from the old version. `None` if that does not have it, or not any more.
+    fn find(&self, hash: &Hash) -> Option<Vec<u8>> {
+        let (file, places) = self.old.as_ref()?;
+        let &(start, len) = places.get(hash)?;
+        let (mut file, mut bytes) = (file, vec![0; len]);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        (blake3::hash(&bytes) == *hash).then_some(bytes)
+    }
 }
 
 struct Download<'a> {
@@ -550,7 +587,13 @@ impl Read for Download<'_> {
             let Some(hash) = self.chunks.hashes.next() else {
                 return Ok(0);
             };
-            match self.server.get(&hash) {
+            if self.chunks.last.replace(hash) == Some(hash) {
+                // For example the empty parts in the image of a disk.
+                self.chunks.current.set_position(0);
+                continue;
+            }
+            let old = self.chunks.find(&hash);
+            match old.map_or_else(|| self.server.get(&hash), Ok) {
                 Ok(bytes) => self.chunks.current = io::Cursor::new(bytes),
                 Err(error) => {
                     self.chunks.error = Some(error);

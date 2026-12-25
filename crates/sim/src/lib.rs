@@ -127,8 +127,18 @@ fn usual_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(),
     // The same goes for rules, in half of either kind.
     world.users.have_rules = seed / 2 % 2 == 1;
     let mut faults = Rand64::new(!u128::from(seed));
+    // And for computers that go back to a snapshot, in one of 13 without rules. A real folder cannot.
+    let may_go_back = seed / 4 % 13 == 12 && !world.users.have_rules && folder.is_none();
+    let mut snapshots = Rand64::new(u128::from(seed) << 32);
     for _ in 0..events {
         let device = world.rng.rand_range(0..devices as u64) as usize;
+        if may_go_back {
+            match snapshots.rand_range(0..20) {
+                0 | 1 => world.take_snapshot(device),
+                2 => world.go_back(device)?,
+                _ => {}
+            }
+        }
         let mut fault = None;
         if may_fail {
             fault = FAULTS.get(faults.rand_range(0..12) as usize).copied();
@@ -224,10 +234,16 @@ struct World {
     noted: usize,
     /// See [`wide_history`].
     is_wide: bool,
+    /// What every computer goes back to.
+    snapshots: Vec<(Device, Disk)>,
+    /// One did since the last pause. So what its user did before that may be gone, whether somebody
+    /// disputes it or not.
+    has_gone_back: bool,
 }
 
 impl World {
     fn new(engine: Engine, devices: usize, rng: Rand64) -> Self {
+        let empty = |id| (Device::new(id, engine), Disk::default());
         Self {
             rng,
             server: Server::default(),
@@ -237,6 +253,8 @@ impl World {
             kept: BTreeSet::new(),
             noted: 0,
             is_wide: false,
+            snapshots: (0..devices).map(empty).collect(),
+            has_gone_back: false,
         }
     }
 
@@ -269,6 +287,31 @@ impl World {
                 self.users.sent_new(*device, *id, &item);
             }
         }
+    }
+
+    fn take_snapshot(&mut self, device: usize) {
+        let (this, disk) = (&self.devices[device], &self.disks[device]);
+        self.snapshots[device] = (this.stored(this.id), disk.clone());
+    }
+
+    /// The whole computer is as it was at its last snapshot, for example a virtual machine, or before
+    /// its first sync if there is none. Then its user logs in again. So what the device sent since the
+    /// snapshot counts as sent by another one.
+    fn go_back(&mut self, device: usize) -> Result<(), String> {
+        let old = self.devices[device].id;
+        self.server.retire(old);
+        let (stored, disk) = &self.snapshots[device];
+        self.devices[device] = stored.stored(old + self.devices.len());
+        self.disks[device] = disk.clone();
+        // What was only on this disk is gone.
+        let (kept, disks) = (&self.kept, &self.disks);
+        let is_left = |bytes: &Vec<u8>| disks.iter().any(|disk| disk.has(bytes));
+        let latest = &mut self.users.latest;
+        latest.retain(|bytes| kept.contains(bytes) || is_left(bytes));
+        self.users.contradicted = true;
+        self.has_gone_back = true;
+        self.devices[device].restart(&mut self.disks[device])?;
+        self.change_ids(device)
     }
 
     fn change(&mut self, device: usize) -> Result<(), String> {
@@ -379,7 +422,10 @@ impl World {
     fn deliver_late(&mut self) -> Result<(), String> {
         let answer = self.server.deliver_late(&mut self.kept, &mut self.rng)?;
         answer.map_or(Ok(()), |answer| {
-            self.devices[answer.device].receive(&answer)
+            // Nobody waits for it if that device has logged in again since.
+            let mut devices = self.devices.iter_mut();
+            let device = devices.find(|device| device.id == answer.device);
+            device.map_or(Ok(()), |device| device.receive(&answer))
         })
     }
 
@@ -451,9 +497,10 @@ impl World {
         }
         let (now, left) = self.check_devices()?;
         // How a conflict ends is up to the engine, but all devices have to agree on it.
+        let has_gone_back = std::mem::take(&mut self.has_gone_back);
         if !std::mem::take(&mut self.users.contradicted) {
             self.check_wanted(&now)?;
-        } else if self.users.may_contradict && !self.users.have_rules {
+        } else if self.users.may_contradict && !self.users.have_rules && !has_gone_back {
             self.check_undisputed(&now)?;
         }
         self.users.disputed.clear();

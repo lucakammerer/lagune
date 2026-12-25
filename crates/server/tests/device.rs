@@ -4,7 +4,7 @@ mod common;
 
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File, Permissions},
     io::{self, ErrorKind, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -24,6 +24,7 @@ use client::{Device, Error, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
 use engine::{Content, FileId, Kind, Op};
 use oorandom::Rand64;
+use protocol::Refusal;
 use rusqlite::Connection;
 
 /// A device that can be stopped and started again.
@@ -144,6 +145,8 @@ struct Line {
     url: String,
     /// How many bytes came from the devices.
     sent: Arc<AtomicUsize>,
+    /// And how many from the server.
+    received: Arc<AtomicUsize>,
     /// After so many bytes it breaks, no matter who sent them.
     left: Arc<AtomicI64>,
 }
@@ -154,17 +157,19 @@ impl Line {
         let line = Self {
             url: format!("http://{}", listener.local_addr().unwrap()),
             sent: Arc::default(),
+            received: Arc::default(),
             left: Arc::new(i64::MAX.into()),
         };
         let address = process.address.clone();
-        let (sent, left) = (line.sent.clone(), line.left.clone());
+        let [sent, received] = [&line.sent, &line.received].map(Arc::clone);
+        let left = line.left.clone();
         thread::spawn(move || {
             for device in listener.incoming() {
                 let device = Arc::new(device.unwrap());
                 let server = Arc::new(TcpStream::connect(&address).unwrap());
                 for (from, to, passed) in [
                     (device.clone(), server.clone(), sent.clone()),
-                    (server, device, Arc::default()),
+                    (server, device, received.clone()),
                 ] {
                     let left = left.clone();
                     thread::spawn(move || pass(&from, &to, &passed, &left));
@@ -172,6 +177,11 @@ impl Line {
             }
         });
         line
+    }
+
+    /// The bytes that went to the server, and those that came from it. Starts to count again.
+    fn take(&self) -> [usize; 2] {
+        [&self.sent, &self.received].map(|count| count.swap(0, Ordering::Relaxed))
     }
 }
 
@@ -187,6 +197,29 @@ fn pass(mut from: &TcpStream, mut to: &TcpStream, passed: &AtomicUsize, left: &A
     }
     let _ = from.shutdown(Shutdown::Both);
     let _ = to.shutdown(Shutdown::Both);
+}
+
+/// Two devices, each with a line of its own.
+fn with_lines(process: &Process, folder: &Path) -> [(Computer, Line); 2] {
+    ["first", "second"].map(|name| {
+        let line = Line::new(process);
+        let mut computer = Computer::new(process, folder, name);
+        computer.url.clone_from(&line.url);
+        computer.start();
+        (computer, line)
+    })
+}
+
+/// Writes a file on the first device, and syncs both. The bytes that the first one sent for it, and
+/// those that the second one received.
+fn travel(devices: &mut [(Computer, Line); 2], bytes: &[u8]) -> [usize; 2] {
+    fs::write(devices[0].0.path("a"), bytes).unwrap();
+    for (computer, _) in &mut *devices {
+        computer.sync();
+    }
+    assert!(fs::read(devices[1].0.path("a")).unwrap() == bytes);
+    let [[sent, _], [_, received]] = devices.each_ref().map(|(_, line)| line.take());
+    [sent, received]
 }
 
 /// A server with an account for a test, and the folder for its devices.
@@ -467,32 +500,70 @@ fn a_file_that_moves_while_a_device_starts_never_looks_deleted() {
     assert_eq!(journal.iter().find(is_deletion), None);
 }
 
-/// The disk of the computer is restored from a backup, or what the device stored is lost. The server
-/// still has what this device did since. Its user never deleted that.
+/// A virtual machine goes back to a snapshot, or the disk of a computer to a backup. Or only what the
+/// device stored is from there. The server still has what this device did since, and its user never
+/// took that back.
 #[test]
-fn a_device_that_forgot_what_it_did_deletes_nothing() {
-    let (process, folder) = start("forgotten");
-    let mut second = Computer::new(&process, &folder, "second");
-    for has_backup in [true, false] {
-        let mut first = Computer::new(&process, &folder, &format!("first {has_backup}"));
-        let [state, backup] = ["state", "backup"].map(|name| first.folder.join(name));
-        first.write("old", "old");
+fn a_device_that_forgot_what_it_did_undoes_nothing() {
+    for is_whole_disk in [true, false] {
+        let (process, folder) = start(&format!("forgotten-{is_whole_disk}"));
+        let mut first = Computer::new(&process, &folder, "first");
+        let mut second = Computer::new(&process, &folder, "second");
+        // Moved out and back, because the file that comes back is the same one and not a new one.
+        let [state, backup, out] = ["state", "backup", "out"].map(|name| first.folder.join(name));
+        first.write("edited", "old");
+        first.write("deleted", "deleted");
         first.sync();
         first.device = None;
         fs::copy(&state, &backup).unwrap();
         first.start();
+        first.write("edited", "new");
         first.write("new", "new");
+        fs::rename(first.path("deleted"), &out).unwrap();
         first.sync();
         second.sync();
         let files = second.files();
 
         first.device = None;
-        fs::remove_file(first.path("new")).unwrap();
-        if has_backup {
-            fs::copy(&backup, &state).unwrap();
-        } else {
-            fs::remove_file(&state).unwrap();
-            fs::remove_file(first.path("old")).unwrap();
+        fs::copy(&backup, &state).unwrap();
+        if is_whole_disk {
+            first.write("edited", "old");
+            fs::remove_file(first.path("new")).unwrap();
+            fs::rename(&out, first.path("deleted")).unwrap();
+        }
+        first.start();
+        first.sync();
+        second.sync();
+        let mut now = second.files();
+        assert_eq!(first.files(), now);
+        if !is_whole_disk {
+            // The device cannot know that it is the same file.
+            let copy = now.remove("new (conflict)");
+            assert_eq!(copy.flatten().as_deref(), Some("new"));
+        }
+        assert_eq!(now, files);
+
+        first.write("later", "later");
+        first.sync();
+        second.sync();
+        assert!(second.files().contains_key("later"));
+    }
+}
+
+/// All files would be new, or look deleted.
+#[test]
+fn a_device_that_lost_its_state_does_nothing() {
+    let (process, folder) = start("lost-state");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("a", "a");
+    first.sync();
+    let observer = Observer::new(&process);
+    let journal = observer.journal();
+    first.device = None;
+    fs::remove_file(first.folder.join("state")).unwrap();
+    for is_empty in [false, true] {
+        if is_empty {
+            fs::remove_file(first.path("a")).unwrap();
         }
         // However often it tries.
         for _ in 0..10 {
@@ -500,8 +571,7 @@ fn a_device_that_forgot_what_it_did_deletes_nothing() {
             let result = first.device.as_mut().unwrap().sync();
             assert!(matches!(result, Err(Error::Disk(_))), "{result:?}");
         }
-        second.sync();
-        assert_eq!(second.files(), files);
+        assert_eq!(observer.journal(), journal);
     }
 }
 
@@ -865,6 +935,78 @@ fn what_replaces_a_file_leaves_the_old_one_until_it_is_sent() {
     first.sync();
     second.sync();
     assert_eq!(first.files(), second.files());
+}
+
+/// The other device has all other chunks already, in the old file.
+#[test]
+fn only_what_changed_in_a_file_travels_to_either_side() {
+    let (process, folder) = start("changed-chunks");
+    let mut devices = with_lines(&process, &folder);
+    let mut rng = Rand64::new(1);
+    let mut bytes: Vec<_> = (0..16 << 20).map(|_| rng.rand_u64() as u8).collect();
+    travel(&mut devices, &bytes);
+    bytes.insert(bytes.len() / 2, 7);
+    let [sent, received] = travel(&mut devices, &bytes);
+    assert!(sent < bytes.len() / 2, "{sent} sent");
+    assert!(received < bytes.len() / 2, "{received} received");
+}
+
+/// Like the empty parts in the image of a disk.
+#[test]
+fn a_chunk_that_is_in_a_file_many_times_is_fetched_once() {
+    let (process, folder) = start("equal-chunks");
+    let mut devices = with_lines(&process, &folder);
+    // Four times the largest chunk.
+    let bytes = vec![0; 16 << 20];
+    let [_, received] = travel(&mut devices, &bytes);
+    assert!(received < bytes.len() / 2, "{received} received");
+}
+
+/// Then half of the new version is put together already.
+#[test]
+fn a_damaged_chunk_is_noticed_although_the_old_file_has_all_others() {
+    fn find(folder: &Path, name: &str) -> Option<PathBuf> {
+        let mut paths = fs::read_dir(folder).unwrap().map(|it| it.unwrap().path());
+        paths.find_map(|path| match path.is_dir() {
+            true => find(&path, name),
+            false => path.ends_with(name).then_some(path),
+        })
+    }
+    fn names(bytes: &[u8]) -> BTreeSet<String> {
+        let chunks = storage::chunks(bytes).map(Result::unwrap);
+        chunks.map(|it| blake3::hash(&it).to_string()).collect()
+    }
+    let (process, folder) = start("damaged-chunk");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    let mut rng = Rand64::new(1);
+    let old: Vec<_> = (0..16 << 20).map(|_| rng.rand_u64() as u8).collect();
+    let mut new = old.clone();
+    new.insert(old.len() / 2, 7);
+    fs::write(first.path("a"), &old).unwrap();
+    first.sync();
+    second.sync();
+    fs::write(first.path("a"), &new).unwrap();
+    first.sync();
+
+    let added = (&names(&new) - &names(&old)).pop_first().unwrap();
+    let chunk = find(&folder.join("server"), &added).unwrap();
+    let bytes = fs::read(&chunk).unwrap();
+    for is_there in [true, false] {
+        if is_there {
+            fs::write(&chunk, "damaged").unwrap();
+        } else {
+            fs::remove_file(&chunk).unwrap();
+        }
+        let result = second.device.as_mut().unwrap().sync();
+        let is_missing = matches!(result, Err(Error::Refused(Refusal::Missing(_))));
+        assert!(is_missing, "{result:?}");
+        assert!(fs::read(second.path("a")).unwrap() == old);
+        assert!(!second.path(".cloud-unfinished/partial").exists());
+    }
+    fs::write(&chunk, bytes).unwrap();
+    second.sync();
+    assert!(fs::read(second.path("a")).unwrap() == new);
 }
 
 /// Users of three devices do anything at any time, also while their device does not run.

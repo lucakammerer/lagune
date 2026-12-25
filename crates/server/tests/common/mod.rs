@@ -12,7 +12,7 @@ use std::{
 /// open in this one, and with that the lock of every store. So nobody may open one again meanwhile.
 pub static STARTING: Mutex<()> = Mutex::new(());
 
-fn spawn(command: &mut Command) -> Child {
+pub fn spawn(command: &mut Command) -> Child {
     let _starting = STARTING.lock();
     command.spawn().unwrap()
 }

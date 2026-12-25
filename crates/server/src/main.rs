@@ -7,7 +7,8 @@ usage: server create <folder> <account>
            Reads the password from the standard input.
        server serve <folder> <address>
            The address is for example 127.0.0.1:8000. Passwords and files are not encrypted on the
-           way, so let nobody but a proxy with TLS on the same computer reach it.";
+           way, so let nobody but a proxy with TLS on the same computer reach it. That one must not
+           limit the size of a request or the time until an answer.";
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();

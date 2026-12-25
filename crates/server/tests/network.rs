@@ -1,17 +1,29 @@
 mod common;
 
 use std::{
-    io::{Read, Write},
-    net::TcpStream,
+    env,
+    ffi::OsStr,
+    fs,
+    io::{BufRead, BufReader, Read, Write},
+    net::{TcpListener, TcpStream},
+    path::Path,
+    process::{Command, Stdio},
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
 use blake3::{Hash, Hasher};
 use client::{Error, Remote};
-use common::{PASSWORD, Process, create_account, empty_folder};
+use common::{PASSWORD, Process, create_account, empty_folder, spawn};
 use engine::{Content, FileId, Kind, Op};
 use protocol::Refusal;
+use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
+use tokio::{io::copy_bidirectional, net, runtime::Runtime};
+use tokio_rustls::{
+    TlsAcceptor,
+    rustls::{ServerConfig, crypto::aws_lc_rs, pki_types::PrivateKeyDer},
+};
 
 fn is_denied<T>(result: Result<T, Error>) -> bool {
     matches!(result, Err(Error::Refused(Refusal::Denied)))
@@ -140,7 +152,7 @@ fn a_stranger_is_denied_before_the_server_reads_what_they_send() {
 /// answer.
 #[test]
 fn only_the_server_can_answer() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let pages = [
         "200 OK\r\nContent-Length: 0\r\n\r\n",
@@ -168,4 +180,232 @@ fn only_the_server_can_answer() {
         assert!(matches!(result, Err(Error::Failed(_))), "{page} {result:?}");
     }
     hotel.join().unwrap();
+}
+
+/// Whether this is the process in which the test `name` should happen. If not, runs it in one of its
+/// own with that variable, because those of this one cannot change while other tests run.
+fn is_run_with(variable: &str, value: &OsStr, name: &str) -> bool {
+    const INNER: &str = "NETWORK_TEST_INNER";
+    if env::var_os(INNER).is_some() {
+        return true;
+    }
+    let mut command = Command::new(env::current_exe().unwrap());
+    command.args(["--exact", name, "--nocapture"]);
+    let mut process = spawn(command.env(variable, value).env(INNER, "1"));
+    assert!(process.wait().unwrap().success());
+    false
+}
+
+/// Passes everything on to `address`, as Caddy does. Returns its own port.
+fn start_tls_proxy(
+    address: &str,
+    CertifiedKey { cert, signing_key }: CertifiedKey<KeyPair>,
+) -> u16 {
+    let key = PrivateKeyDer::Pkcs8(signing_key.serialize_der().into());
+    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], key)
+        .unwrap();
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    let address = address.to_owned();
+    let runtime = Runtime::new().unwrap();
+    let listener = runtime.block_on(net::TcpListener::bind("127.0.0.1:0"));
+    let listener = listener.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        runtime.block_on(async {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (acceptor, address) = (acceptor.clone(), address.clone());
+                tokio::spawn(async move {
+                    // Fails if the device does not trust the certificate.
+                    let mut device = acceptor.accept(stream).await?;
+                    let mut server = net::TcpStream::connect(address).await?;
+                    copy_bidirectional(&mut device, &mut server).await
+                });
+            }
+        })
+    });
+    port
+}
+
+/// The user has added one certificate to those that the system trusts, as for an authority of their
+/// own. Anybody else could be between the device and the server.
+#[test]
+fn a_device_reaches_the_server_through_a_proxy_that_the_system_trusts() {
+    let trusted = Path::new(env!("CARGO_TARGET_TMPDIR")).join("trusted.pem");
+    let name = "a_device_reaches_the_server_through_a_proxy_that_the_system_trusts";
+    if !is_run_with("SSL_CERT_FILE", trusted.as_ref(), name) {
+        return;
+    }
+    let certificate = || generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+    let folder = empty_folder("proxy");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let ours = certificate();
+    fs::write(trusted, ours.cert.pem()).unwrap();
+    let port = start_tls_proxy(&process.address, ours);
+    let other = start_tls_proxy(&process.address, certificate());
+
+    let url = format!("https://localhost:{port}");
+    let (number, token) = client::login(&url, "ada", PASSWORD, "laptop").unwrap();
+    for wrong in [
+        format!("https://localhost:{other}"),
+        format!("https://127.0.0.1:{port}"),
+    ] {
+        let result = client::login(&wrong, "ada", PASSWORD, "wrong");
+        assert!(
+            matches!(result, Err(Error::Failed(_))),
+            "{wrong} {result:?}"
+        );
+    }
+    let laptop = Remote::new(&url, &token);
+    let chunk = vec![7; 4 * 1024 * 1024];
+    let hash = laptop.put(&chunk).unwrap();
+    assert!(laptop.get(&hash).unwrap() == chunk);
+    assert_eq!(laptop.devices().unwrap(), [(number, "laptop".into())]);
+}
+
+/// The system takes 0.0.0.0 for this computer, but it is no address of it. So it can stand for
+/// another one here, which could not tell whether something was sent.
+#[test]
+fn nothing_is_sent_to_another_computer_without_tls() {
+    let listener = TcpListener::bind("0.0.0.0:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (sender, connections) = mpsc::channel();
+    thread::spawn(move || listener.incoming().try_for_each(|_| sender.send(())));
+    // Many systems have this variable for all programs. The proxy would get the password even if the
+    // server is on this computer.
+    let proxy = format!("http://0.0.0.0:{port}");
+    let name = "nothing_is_sent_to_another_computer_without_tls";
+    if is_run_with("ALL_PROXY", proxy.as_ref(), name) {
+        for result in [
+            client::login(&proxy, "ada", PASSWORD, "laptop").map(drop),
+            Remote::new(&proxy, &[0; 32]).revoke(1),
+        ] {
+            assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
+        }
+        let folder = empty_folder("plain");
+        create_account(&folder, "ada");
+        let process = Process::start(&folder);
+        client::login(&process.url(), "ada", PASSWORD, "laptop").unwrap();
+    }
+    assert!(connections.try_recv().is_err());
+}
+
+/// Another computer that is gone from one moment on, without a word. With the option `IP_MINTTL`, its
+/// system drops everything that may have come over a router, and that includes what is sent here. In
+/// Python, because our own code may not be `unsafe`.
+const VANISHING: &str = r#"
+import socket, sys
+def vanish(socket_):
+    socket_.setsockopt(socket.IPPROTO_IP, 21, 255)
+when = sys.argv[1]
+listener = socket.create_server(("127.0.0.1", 0))
+if when == "connecting":
+    vanish(listener)
+print(listener.getsockname()[1], flush=True)
+if when in ["sending", "waiting"]:
+    stream, _ = listener.accept()
+    request = stream.recv(4096)
+    while when == "waiting" and not request.endswith(b"\r\n\r\n\x02"):
+        request += stream.recv(4096)
+    vanish(stream)
+sys.stdin.read()
+"#;
+
+#[test]
+fn a_device_gives_up_on_a_dead_connection() {
+    let gives_up = |when: &str| {
+        let mut command = Command::new("python3");
+        command.args(["-c", VANISHING, when]);
+        let mut other = spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()));
+        let mut port = String::new();
+        let mut stdout = BufReader::new(other.stdout.take().unwrap());
+        stdout.read_line(&mut port).unwrap();
+        // The other one accepts connections, but never says anything about a key.
+        let scheme = if when == "agreeing on a key" {
+            "https"
+        } else {
+            "http"
+        };
+        let remote = Remote::new(
+            &format!("{scheme}://127.0.0.1:{}", port.trim_end()),
+            &[0; 32],
+        );
+        let start = Instant::now();
+        let result = if when == "sending" {
+            remote.put(&vec![0; 1 << 26]).map(drop)
+        } else {
+            remote.revoke(1)
+        };
+        let time = start.elapsed();
+        assert!(matches!(result, Err(Error::Failed(_))), "{when} {result:?}");
+        // If it is faster, there was another reason.
+        assert!(
+            (20..60).contains(&time.as_secs()),
+            "{when} {time:?} {result:?}"
+        );
+        drop(other.stdin.take());
+        assert!(other.wait().unwrap().success());
+    };
+    thread::scope(|scope| {
+        for when in ["connecting", "agreeing on a key", "sending", "waiting"] {
+            scope.spawn(move || gives_up(when));
+        }
+    });
+}
+
+const DONE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n\0";
+
+/// Accepts a connection and reads the request [`Remote::revoke`] of device 1.
+fn accept_revoke(listener: &TcpListener) -> TcpStream {
+    let (mut stream, _) = listener.accept().unwrap();
+    let mut request = Vec::new();
+    while !request.ends_with(b"\r\n\r\n\x02") {
+        let mut bytes = [0; 4096];
+        let len = stream.read(&mut bytes).unwrap();
+        assert!(len > 0, "{request:?}");
+        request.extend(&bytes[..len]);
+    }
+    stream
+}
+
+/// For example because the server was started again. The device cannot see that as an answer to its
+/// next request, so it has to look before.
+#[test]
+fn a_device_connects_again_if_the_server_hung_up_between_two_requests() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let (sender, hung_up) = mpsc::channel();
+    let server = thread::spawn(move || {
+        for _ in 0..2 {
+            accept_revoke(&listener).write_all(DONE).unwrap();
+            sender.send(()).unwrap();
+        }
+    });
+    let remote = Remote::new(&url, &[0; 32]);
+    for _ in 0..2 {
+        remote.revoke(1).unwrap();
+        hung_up.recv().unwrap();
+    }
+    server.join().unwrap();
+}
+
+/// It has to read all of a large file again before it answers, which can take minutes. The device
+/// would send the same request again and again if it gave up.
+#[test]
+fn a_device_waits_for_a_server_that_takes_its_time() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let mut stream = accept_revoke(&listener);
+        // Longer than it may take until a dead connection is noticed.
+        thread::sleep(Duration::from_secs(65));
+        stream.write_all(DONE).unwrap();
+    });
+    Remote::new(&url, &[0; 32]).revoke(1).unwrap();
+    server.join().unwrap();
 }

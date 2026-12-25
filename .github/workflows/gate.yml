@@ -4,7 +4,7 @@ name: gate
 on:
   push:
     # work/ci* is for changes to this file. For other branches: gh workflow run gate --ref <branch>
-    branches: [main, "work/ci*"]
+    branches: [main, "work/ci*", work/review-ci]
   pull_request:
   workflow_dispatch:
 
@@ -20,7 +20,7 @@ concurrency:
 jobs:
   gate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     env:
       # Only useful for building again in the same place, and large in the cache.
       CARGO_INCREMENTAL: 0
@@ -43,12 +43,20 @@ jobs:
           key: gate-${{ hashFiles('.github/workflows/gate.yml', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
           restore-keys: gate-${{ hashFiles('.github/workflows/gate.yml', 'rust-toolchain.toml') }}-
       # The Git of the image is newer than 2.52, which matches `a**/b` in another way than the engine.
-      - name: Install strace and the Git of Ubuntu
+      - name: Install strace, the Git of Ubuntu and the toolchain
         run: |
+          rustup toolchain install &
           sudo apt-get update -qq
           sudo apt-get install -qq --no-install-recommends --allow-downgrades strace git/noble-updates
-      - name: Install the toolchain
-        run: rustup toolchain install
+          wait $!
+      # They sync thousands of times, and each time wait for the disk. It is the same file system there.
+      - name: Keep the files of the tests in memory
+        run: |
+          truncate -s 2G /dev/shm/tests
+          mkfs.ext4 -q -E root_owner="$(id -u):$(id -g)" /dev/shm/tests
+          mkdir -p target/tmp
+          sudo mount /dev/shm/tests target/tmp
       - run: ./gate.sh
+      - run: bash probe.sh
       # Our own crates are built anew every time, so they do not belong in the cache.
       - run: cargo clean --workspace

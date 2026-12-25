@@ -25,7 +25,14 @@ use std::{
 
 use client::{Folder, Reason};
 use engine::{Content, FileId, Kind, Node, Op, Synced, Tree};
-use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+use rustix::{
+    fs::{
+        XattrFlags, getxattr,
+        inotify::{self, CreateFlags, WatchFlags},
+        setxattr,
+    },
+    io::Errno,
+};
 
 const FOLDERS: [&str; 3] = ["d", "e", "f"];
 
@@ -659,7 +666,9 @@ fn whatever_a_killed_process_took_out_is_given_back() {
     symlink("nowhere", complete.join("link")).unwrap();
     fs::write(complete.join("private"), "secret").unwrap();
     fs::set_permissions(complete.join("private"), fs::Permissions::from_mode(0o0)).unwrap();
+    fs::create_dir(complete.join("empty")).unwrap();
     device.scan();
+    assert!(!device.path.join("recovered/empty").exists());
     device.set_mode("recovered/private", 0o600);
     assert!(device.path.join("recovered/link").is_symlink());
     fs::remove_file(device.path.join("recovered/link")).unwrap();
@@ -1314,6 +1323,57 @@ fn a_new_version_keeps_the_permissions() {
         assert_eq!(unfinished.mode() & 0o777, 0o700);
         device.scan();
         assert_eq!(device.id(name), id);
+    }
+}
+
+/// With such a list, the permissions of the group are only the most that the list can give. Without it,
+/// they would let the whole group read what only one other user may.
+#[test]
+fn a_new_version_keeps_the_access_control_list() {
+    const ACL: &str = "system.posix_acl_access";
+    // The kind, the permissions and the id of each: the owner, one user, the group, the most that
+    // these two can get, and all others.
+    let list = |owner: u16| {
+        let entries: [(u16, u16, u32); 5] = [
+            (0x01, owner, u32::MAX),
+            (0x02, 4, 12345),
+            (0x04, 0, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ];
+        let mut list = 2_u32.to_le_bytes().to_vec();
+        for (kind, permissions, id) in entries {
+            list.extend(kind.to_le_bytes());
+            list.extend(permissions.to_le_bytes());
+            list.extend(id.to_le_bytes());
+        }
+        list
+    };
+    let mut device = Device::new("acl");
+    device.write("with", "old");
+    device.write("without", "old");
+    device.set_mode("without", 0o640);
+    let set = |path: &Path, name: &str, list: &[u8]| {
+        setxattr(path, name, list, XattrFlags::empty()).unwrap();
+    };
+    set(&device.path.join("with"), ACL, &list(6));
+    // What is created in the folder from now on starts with this.
+    set(&device.path, "system.posix_acl_default", &list(7));
+    device.sync();
+    for name in ["with", "without"] {
+        let (id, content) = (device.id(name), content("new"));
+        let op = Op::Edit { id, content };
+        assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+        assert_eq!(device.read(name), "new");
+        let path = device.path.join(name);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o640);
+        let mut found = [0; 100];
+        let found = getxattr(&path, ACL, &mut found[..]).map(|len| found[..len].to_vec());
+        let expected = match name {
+            "with" => Ok(list(6)),
+            _ => Err(Errno::NODATA),
+        };
+        assert_eq!(found, expected, "{name}");
     }
 }
 

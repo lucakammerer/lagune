@@ -193,6 +193,38 @@ fn a_device_that_starts_again_recognises_its_files() {
     assert_eq!(later.len(), 4, "{later:?}");
 }
 
+/// No other platform can have all of these beside each other. On Linux they are names like any other.
+#[test]
+fn names_that_only_linux_can_have_are_synced() {
+    let (process, folder) = start("names");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    let long = "x".repeat(255);
+    let names = [
+        "a", "A", "caf\u{e9}", "cafe\u{301}", "back\\slash", "..\\up", "a:stream", "CON", "nul.txt", "dot.",
+        "space ", "new\nline", "Icon\r", "what?", "*", "\"", "~$open.docx", &long,
+    ];
+    for name in names {
+        first.write(name, name);
+        fs::create_dir(first.path(&format!("{}+", &name[..name.len().min(200)]))).unwrap();
+    }
+    first.sync();
+    second.sync();
+    assert_eq!(second.files().len(), 2 * names.len());
+    assert_eq!(second.files(), first.files());
+    // Only the case or the Unicode form changes, or two files swap names that differ in no more.
+    fs::rename(second.path("CON"), second.path("con")).unwrap();
+    for [one, other] in [["a", "A"], ["caf\u{e9}", "cafe\u{301}"]] {
+        fs::rename(second.path(one), second.path("swap")).unwrap();
+        fs::rename(second.path(other), second.path(one)).unwrap();
+        fs::rename(second.path("swap"), second.path(other)).unwrap();
+    }
+    second.sync();
+    first.sync();
+    assert_eq!(first.files(), second.files());
+    assert_eq!(first.files()["a"].as_deref(), Some("A"));
+}
+
 /// After a restart, only the last sync says which name of a hard link had which id. An ignored one must
 /// not get that of the synced one. It would be sent as if that had been renamed.
 #[test]

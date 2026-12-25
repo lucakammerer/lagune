@@ -20,7 +20,8 @@ use engine::{
 use name_to_handle_at::{AT_EMPTY_PATH, name_to_handle_at};
 use rustix::{
     fs::{
-        AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, Stat, fchmod, fstat, fsync,
+        AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, Stat, XattrFlags, fchmod,
+        fgetxattr, fremovexattr, fsetxattr, fstat, fsync,
         inotify::{self, CreateFlags, ReadFlags, WatchFlags},
         mkdirat, openat, renameat_with, statat, syncfs, unlinkat,
     },
@@ -81,6 +82,46 @@ impl Stamp {
             modified: (stat.st_mtime, stat.st_mtime_nsec),
             changed: (stat.st_ctime, stat.st_ctime_nsec),
         }
+    }
+}
+
+/// Where Linux has the rights of single users and groups.
+const ACL: &str = "system.posix_acl_access";
+
+/// Who may read and write a file.
+#[derive(PartialEq, Eq)]
+struct Rights {
+    /// With an ACL, what this says about the group is only the most that the ACL can give.
+    mode: Mode,
+    /// Empty if there is none.
+    acl: Vec<u8>,
+}
+
+impl Rights {
+    /// `None` if nobody can say.
+    fn of(folder: &OwnedFd, name: &str) -> Option<Self> {
+        let file = open_file(folder, name.as_ref()).ok()??;
+        let mode = Mode::from_raw_mode(fstat(&file).ok()?.st_mode);
+        let mut acl = vec![0; 1 << 16]; // It cannot be larger.
+        let len = match fgetxattr(&file, ACL, &mut acl[..]) {
+            Err(Errno::NODATA | Errno::OPNOTSUPP) => 0,
+            len => len.ok()?,
+        };
+        acl.truncate(len);
+        Some(Self { mode, acl })
+    }
+
+    fn give(&self, file: &File) -> Result<(), Errno> {
+        if self.acl.is_empty() {
+            // It may have got one from the folder in which it was created.
+            match fremovexattr(file, ACL) {
+                Ok(()) | Err(Errno::NODATA | Errno::OPNOTSUPP) => {}
+                Err(error) => return Err(error),
+            }
+        } else {
+            fsetxattr(file, ACL, &self.acl, XattrFlags::empty())?;
+        }
+        fchmod(file, self.mode)
     }
 }
 
@@ -894,8 +935,11 @@ impl Folder {
         let Some((folder, name)) = self.find(id)? else {
             return Ok(false);
         };
-        let mode = self.mode(&folder, &name);
-        let unfinished = self.prepare(id, Kind::File(content), bytes, mode, store)?;
+        let Some(rights) = Rights::of(&folder, &name) else {
+            return Ok(false);
+        };
+        let kind = Kind::File(content);
+        let unfinished = self.prepare(id, kind, bytes, Some(&rights), store)?;
         // As in `create`.
         let Some((folder, _)) = self.place(id)? else {
             clear(&unfinished)?;
@@ -913,7 +957,7 @@ impl Folder {
         // From here on, the next scan has to find out what is there if something goes wrong.
         let is_same = self.is_at(&complete, &name, id);
         let is_same = is_same.and_then(|is_same| Ok(is_same && (is_sent || self.has_copy(id)?)));
-        if !is_same.unwrap_or(false) || self.mode(&complete, &name) != mode {
+        if !is_same.unwrap_or(false) || Rights::of(&complete, &name) != Some(rights) {
             // The user saved it during the download, changed the only copy or decided who may read it.
             let _ = exchange();
             return Ok(false);
@@ -976,12 +1020,6 @@ impl Folder {
         result.is_ok()
     }
 
-    /// The permissions of `name` in `folder`. `None` if nobody can say.
-    fn mode(&self, folder: &OwnedFd, name: &str) -> Option<Mode> {
-        let found = self.look(folder, name.as_ref()).ok().flatten();
-        found.map(|(_, stat)| Mode::from_raw_mode(stat.st_mode))
-    }
-
     /// The folder `parent` if there is no `name` in it.
     fn free_place(&mut self, parent: FileId, name: &str) -> io::Result<Option<OwnedFd>> {
         let Some(folder) = self.folder(self.local(), parent)? else {
@@ -1000,13 +1038,13 @@ impl Folder {
         id: FileId,
         kind: Kind,
         bytes: &mut dyn Read,
-        mode: Option<Mode>,
+        rights: Option<&Rights>,
         store: &mut dyn FnMut(Changes) -> io::Result<()>,
     ) -> io::Result<OwnedFd> {
         let unfinished = make_folder(&self.root, UNFINISHED)?;
         let mut prepare = || {
             match kind {
-                Kind::File(content) => download(&unfinished, content, bytes, mode)?,
+                Kind::File(content) => download(&unfinished, content, bytes, rights)?,
                 Kind::Folder => mkdirat(&unfinished, PARTIAL, Mode::from_raw_mode(0o777))?,
             }
             self.settle(id, false);
@@ -1040,6 +1078,9 @@ impl Folder {
         for name in entries(&complete)? {
             // `None` for what the user had put in the place of a file, or made unreadable.
             let content = read_hash(&complete, &name).unwrap_or(None);
+            if content.is_none() && unlinkat(&complete, &*name, AtFlags::REMOVEDIR).is_ok() {
+                continue; // An empty folder.
+            }
             let key = self.look(&complete, &name)?.map(|(key, _)| key);
             let ids = key.as_ref().and_then(|key| self.ids.get(key));
             let ids: Vec<_> = ids.into_iter().flatten().copied().collect();
@@ -1282,7 +1323,7 @@ fn download(
     unfinished: &OwnedFd,
     content: Content,
     bytes: &mut dyn Read,
-    mode: Option<Mode>,
+    rights: Option<&Rights>,
 ) -> io::Result<()> {
     let flags = OFlags::RDWR | OFlags::CREATE | OFlags::TRUNC;
     let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -1294,8 +1335,8 @@ fn download(
         let message = "other bytes than expected";
         return Err(io::Error::new(ErrorKind::InvalidData, message));
     }
-    if let Some(mode) = mode {
-        fchmod(&file, mode)?;
+    if let Some(rights) = rights {
+        rights.give(&file)?;
     }
     file.sync_all()
 }

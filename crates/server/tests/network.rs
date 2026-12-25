@@ -8,7 +8,11 @@ use std::{
     net::{TcpListener, TcpStream},
     path::Path,
     process::{Command, Stdio},
-    sync::{Arc, mpsc},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -86,6 +90,60 @@ fn others_get_answers_while_one_sends_a_large_file() {
     let whole = sending.join().unwrap();
     assert!(longest < whole / 4, "waited {longest:?} of {whole:?}");
     drop(half);
+}
+
+/// Verifying a large file takes longer than it takes another device to send a small one. A server that
+/// refuses the large one because of that, each time after reading all of it again, never gets it.
+#[test]
+#[ignore = "the journal is not locked while a file is verified, so the device has never seen all of it"]
+fn a_large_file_is_accepted_while_another_device_sends_small_ones() {
+    let folder = empty_folder("starved");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let url = process.url();
+    let [(large, token), (_, other)] =
+        ["laptop", "phone"].map(|device| client::login(&url, "ada", PASSWORD, device).unwrap());
+    let [sender, other] = [token, other].map(|token| Remote::new(&url, &token));
+
+    let chunk = vec![7; 4 * 1024 * 1024];
+    let chunks = vec![sender.put(&chunk).unwrap(); 32];
+    let content = Content(blake3::hash(&chunk.repeat(chunks.len())).into());
+    let op = Op::Create {
+        id: FileId(1),
+        parent: FileId::ROOT,
+        name: "large".into(),
+        kind: Kind::File(content),
+    };
+    let batch = vec![(op, chunks)];
+    let is_done = AtomicBool::new(false);
+    let accepted = thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut seen = 0;
+            for number in 1.. {
+                if is_done.load(Ordering::Relaxed) {
+                    break;
+                }
+                let op = Op::Create {
+                    id: FileId(1 + number as u128),
+                    parent: FileId::ROOT,
+                    name: format!("small {number}"),
+                    kind: Kind::Folder,
+                };
+                let entries = other.sync(number, seen, &vec![(op, Vec::new())]).unwrap();
+                seen += entries.len() as i64;
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+        let mut seen = 0;
+        let accepted = (1..=5).find(|&number| {
+            let entries = sender.sync(number, seen, &batch).unwrap();
+            seen += entries.len() as i64;
+            entries.iter().any(|(by, _)| *by == large)
+        });
+        is_done.store(true, Ordering::Relaxed);
+        accepted
+    });
+    assert!(accepted.is_some(), "refused 5 times");
 }
 
 #[test]

@@ -151,6 +151,13 @@ fn ids_keep_their_kind(models: [&Model; 3]) -> bool {
     })
 }
 
+/// Whether there is a file in the place of `node`, no matter which one.
+fn has_file(tree: &Tree, node: &Node) -> bool {
+    let place = |node: &Node| (node.parent, node.name.clone());
+    let mut files = tree.iter().filter(|(_, it)| it.kind != Kind::Folder);
+    files.any(|(_, file)| place(file) == place(node))
+}
+
 /// Both sides become `merged`, each at its own pace. If `is_checked`, merging anew after every step
 /// has to lead there too.
 fn exchange(
@@ -170,7 +177,7 @@ fn exchange(
             (&mut *local, downloads.next().into_iter().collect())
         } else {
             // The server has the whole detour or nothing of it.
-            let len = batch_len(&uploads);
+            let len = batch_len(remote, &uploads);
             (&mut *remote, uploads.drain(..len).collect())
         };
         for op in ops {
@@ -279,6 +286,34 @@ proptest! {
         let (mut tree, target) = (changed(&empty, &before), changed(&empty, &after));
         for op in plan(&tree, &target) {
             prop_assert_eq!(tree.apply(&op), Ok(()), "{:?}", op);
+        }
+        prop_assert_eq!(tree, target);
+    }
+
+    /// Many programs save a file as a new one. If the server has a file before and after the plan, it
+    /// has one between any two batches too.
+    #[test]
+    fn no_file_is_missing_between_two_batches(
+        before in prop::collection::vec(op(), 20..60),
+        after in prop::collection::vec(op(), 1..25),
+    ) {
+        let mut tree = changed(&Tree::default(), &before);
+        let target = changed(&tree, &after);
+        let (old, new) = (nodes(&tree), nodes(&target));
+        if !ids_keep_their_kind([&old, &new, &new]) {
+            return Ok(());
+        }
+        let mut always: Vec<&Node> = old.values().collect();
+        always.retain(|node| has_file(&tree, node) && has_file(&target, node));
+        let mut ops = plan(&tree, &target);
+        while !ops.is_empty() {
+            let len = batch_len(&tree, &ops);
+            for op in ops.drain(..len) {
+                prop_assert_eq!(tree.apply(&op), Ok(()), "{:?}", op);
+            }
+            for node in &always {
+                prop_assert!(has_file(&tree, node), "{:?} is away", node);
+            }
         }
         prop_assert_eq!(tree, target);
     }
@@ -410,7 +445,7 @@ proptest! {
         let stop = stop[1].index(uploads.len() + 1);
         let mut sent = 0;
         while sent < stop {
-            let len = batch_len(&uploads);
+            let len = batch_len(&remote, &uploads);
             for op in uploads.drain(..len) {
                 prop_assert_eq!(remote.apply(&op), Ok(()), "{:?}", op);
                 synced.apply(&op);

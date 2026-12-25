@@ -351,9 +351,9 @@ impl Device {
         Ok(is_done)
     }
 
-    /// Sends the next operation, or all of a detour at once. False if that is left out.
+    /// Sends the next operation, or all that belong together at once. False if that is left out.
     fn upload(&mut self) -> Result<bool, Error> {
-        let len = engine::batch_len(&self.uploads);
+        let len = engine::batch_len(&self.remote, &self.uploads);
         let ops: Vec<_> = self.uploads.iter().take(len).cloned().collect();
         let is_sent = if self.left_out && !is_possible(&self.remote, &ops) {
             false

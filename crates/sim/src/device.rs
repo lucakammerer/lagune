@@ -666,7 +666,7 @@ impl Device {
         })
     }
 
-    /// Sends the next operation, or all of a detour at once.
+    /// Sends the next operation, or all that belong together at once.
     fn upload(
         &mut self,
         disk: &Disk,
@@ -675,7 +675,7 @@ impl Device {
         fault: Option<Fault>,
     ) -> Result<(), String> {
         self.find_private()?;
-        let len = engine::batch_len(&self.uploads);
+        let len = engine::batch_len(&self.remote, &self.uploads);
         let mut batch = Vec::new();
         for op in self.uploads.iter().take(len) {
             let content = op.content();

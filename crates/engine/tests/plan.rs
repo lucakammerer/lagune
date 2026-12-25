@@ -91,16 +91,69 @@ fn only_a_detour_is_applied_at_once() {
     ];
     target.extend((2..=FILES).map(|id| create(id, 0, &id.to_string(), file)));
 
-    let ops = plan(&from, &tree(target));
-    let mut rest = &ops[..];
-    let mut batches = Vec::new();
-    while !rest.is_empty() {
-        let (batch, after) = rest.split_at(batch_len(rest));
-        batches.push(batch.len());
-        rest = after;
-    }
     // The detour and one move for each of the four.
     let mut expected = vec![1; FILES as usize];
     expected[0] = 5;
-    assert_eq!(batches, expected);
+    assert_eq!(batches(from, &tree(target)), expected);
+}
+
+/// The file `1` could not leave its place, so `3` cannot have it. `2` has nothing to do with that.
+#[test]
+fn what_is_left_out_holds_up_nothing_else() {
+    let rename = |id, name: &str| Op::Move {
+        id: FileId(id),
+        parent: FileId::ROOT,
+        name: name.into(),
+    };
+    let ops = [rename(2, "free"), rename(3, "1")];
+    assert_eq!(batch_len(&files(|id| id), &ops), 1);
+}
+
+/// How many operations the server has to apply at once, one batch after the other.
+fn batches(mut tree: Tree, target: &Tree) -> Vec<usize> {
+    let start = Instant::now();
+    let ops = plan(&tree, target);
+    let elapsed = start.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
+    let mut rest = &ops[..];
+    let mut batches = Vec::new();
+    while !rest.is_empty() {
+        let (batch, after) = rest.split_at(batch_len(&tree, rest));
+        for op in batch {
+            assert_eq!(tree.apply(op), Ok(()), "{op:?}");
+        }
+        batches.push(batch.len());
+        rest = after;
+    }
+    assert!(tree == *target, "the plan does not reach its target");
+    batches
+}
+
+/// A program saves many files as new ones, and every second time it keeps the old one with another
+/// name. The server gets each together with the old one, but does not have to apply all of them at
+/// once.
+#[test]
+fn what_replaces_a_file_is_applied_with_what_leaves() {
+    let from = files(|id| id);
+    let mut target = from.clone();
+    for old in 1..=FILES / 2 {
+        let id = FileId(old);
+        let leave = if old % 2 == 0 {
+            let (parent, name) = (FileId::ROOT, format!("{old}~"));
+            Op::Move { id, parent, name }
+        } else {
+            Op::Delete { id }
+        };
+        // Ids are random, so the new ones have another order.
+        let create = Op::Create {
+            id: FileId(FILES + 1 + old * 7 % FILES),
+            parent: FileId::ROOT,
+            name: old.to_string(),
+            kind: Kind::File(Content([1; 32])),
+        };
+        for op in [leave, create] {
+            target.apply(&op).unwrap();
+        }
+    }
+    assert_eq!(batches(from, &target), vec![2; FILES as usize / 2]);
 }

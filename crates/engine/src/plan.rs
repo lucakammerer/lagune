@@ -14,8 +14,9 @@ use crate::{FileId, Kind, Op, Tree};
 ///
 /// Whatever blocks an operation is changed first. Things that wait for each other in a circle
 /// include one that waits for a name, for example if two files swapped theirs. The one that has
-/// the name makes room with a detour: it gets a temporary name until its place is free. See
-/// [`batch_len`] for how to hide that from others.
+/// the name makes room with a detour: it gets a temporary name until its place is free. What takes
+/// the place of a file comes right after that has left it. See [`batch_len`] for how to hide both
+/// from others.
 pub fn plan(from: &Tree, target: &Tree) -> Vec<Op> {
     let mut now = from.clone();
     let mut ops = Vec::new();
@@ -28,8 +29,9 @@ pub fn plan(from: &Tree, target: &Tree) -> Vec<Op> {
         while next_step(&now, target, id).is_some() {
             // Each one waits for the next. A step may free the one before, so that one is tried
             // again after every step. This way the work grows with the steps only.
-            let mut waiting = vec![id];
-            let mut positions = BTreeMap::from([(id, 0)]);
+            let last = last_in_line(&now, target, id);
+            let mut waiting = vec![last];
+            let mut positions = BTreeMap::from([(last, 0)]);
             while let Some(op) = waiting
                 .last()
                 .and_then(|&last| next_step(&now, target, last))
@@ -57,6 +59,24 @@ pub fn plan(from: &Tree, target: &Tree) -> Vec<Op> {
         }
     }
     ops
+}
+
+/// Something wants the place of `id`, something else the place of that, and so on. The last of them
+/// waits for all others, so if it is done first, nothing comes between them. `id` if nothing wants its
+/// place, or if they form a circle.
+fn last_in_line(now: &Tree, target: &Tree, id: FileId) -> FileId {
+    let mut last = id;
+    while let Some(node) = now.get(last)
+        && let Some(next) = target.at(node.parent, &node.name)
+        && next != last
+    {
+        // Each place is wanted only once, so no other circle is possible.
+        if next == id {
+            return id;
+        }
+        last = next;
+    }
+    last
 }
 
 /// What has to change before the refused `op` is possible.
@@ -153,13 +173,31 @@ pub(crate) fn is_detour(id: FileId, name: &str) -> bool {
     name.starts_with(".cloud-") && name.trim_end_matches('~') == detour_name(id)
 }
 
-/// How many of the first `ops` of a plan the server has to apply at once, with all or none of
-/// them in its journal. More than one only for a detour, which ends with the last of them.
-pub fn batch_len<'a>(ops: impl IntoIterator<Item = &'a Op>) -> usize {
+/// How many of the first `ops` of a plan the server, which has `tree` now, has to apply at once, with
+/// all or none of them in its journal. More than one only for a detour, which ends with the last of
+/// them, and for what takes the place of something else. Many programs save a file as a new one, and
+/// between the two others would find none.
+pub fn batch_len<'a>(tree: &Tree, ops: impl IntoIterator<Item = &'a Op>) -> usize {
     let mut on_detour = BTreeSet::new();
+    let mut gone = BTreeSet::new();
     let mut len = 0;
     for op in ops {
+        // If something else still has the place, because its operation was left out, only this one has
+        // to wait for that.
+        let takes_place = match op {
+            Op::Create { parent, name, .. } | Op::Move { parent, name, .. } => {
+                let old = tree.at(*parent, name);
+                old.is_some_and(|old| gone.contains(&old))
+            }
+            Op::Edit { .. } | Op::Delete { .. } => false,
+        };
+        if len > 0 && on_detour.is_empty() && !takes_place {
+            break;
+        }
         len += 1;
+        if let Op::Move { id, .. } | Op::Delete { id } = op {
+            gone.insert(*id);
+        }
         match op {
             Op::Move { id, name, .. } if is_detour(*id, name) => {
                 on_detour.insert(*id);
@@ -168,9 +206,6 @@ pub fn batch_len<'a>(ops: impl IntoIterator<Item = &'a Op>) -> usize {
                 on_detour.remove(id);
             }
             Op::Create { .. } | Op::Edit { .. } => {}
-        }
-        if on_detour.is_empty() {
-            break;
         }
     }
     len

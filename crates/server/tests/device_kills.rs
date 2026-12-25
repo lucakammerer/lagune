@@ -95,6 +95,12 @@ fn files(folder: &Path) -> Files {
     files
 }
 
+/// As many programs save, so that nobody ever finds half a file.
+fn save_as_new_file(folder: &Path, path: &str, bytes: &str) {
+    write(folder, "unfinished", bytes);
+    rename(folder, "unfinished", path);
+}
+
 /// Two devices have the same files, and then both users change some. The first one syncs with these
 /// arguments for strace. Returns whether that succeeded, and what both have in the end.
 fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
@@ -123,6 +129,9 @@ fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
         "deleted there",
         "swapped",
         "swapped too",
+        "saved here",
+        "saved there",
+        "saved with a backup",
         "d/in a folder",
     ] {
         write(first, name, name);
@@ -138,6 +147,7 @@ fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
     fs::create_dir(second.join("synced/cache")).unwrap();
     write(second, "cache/there", "new there");
     write(second, "new", "second new");
+    save_as_new_file(second, "saved there", "4");
     other.sync().unwrap();
 
     write(first, "edited here", "1");
@@ -147,6 +157,9 @@ fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
     rename(first, "swapped", "x");
     rename(first, "swapped too", "swapped");
     rename(first, "x", "swapped too");
+    save_as_new_file(first, "saved here", "3");
+    rename(first, "saved with a backup", "backup");
+    write(first, "saved with a backup", "5");
     // The folder of the others becomes the same as this one, but what is in here stays ignored.
     write(first, ".gitignore", "cache");
     fs::create_dir(first.join("synced/cache")).unwrap();
@@ -209,6 +222,7 @@ fn main() {
         (".cloud-unfinished", None),
         (".cloud-unfinished/complete", None),
         (".gitignore", Some("cache")),
+        ("backup", Some("saved with a backup")),
         ("cache", None),
         ("cache/there", Some("new there")),
         ("d", None),
@@ -221,6 +235,9 @@ fn main() {
         ("edited.both", Some("second")),
         ("new", Some("second new")),
         ("new (conflict)", Some("first new")),
+        ("saved here", Some("3")),
+        ("saved there", Some("4")),
+        ("saved with a backup", Some("5")),
         ("swapped", Some("swapped too")),
         ("swapped too", Some("swapped")),
     ];

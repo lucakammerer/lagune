@@ -5,6 +5,7 @@ mod common;
 use std::{
     cell::Cell,
     collections::BTreeMap,
+    env,
     fs::{self, File},
     io::{self, ErrorKind, Write},
     panic::{self, AssertUnwindSafe},
@@ -160,6 +161,67 @@ fn if_the_folder_is_another_one_nothing_is_deleted() {
     first.sync();
     second.sync();
     assert_eq!([first.files(), second.files()], [files.clone(), files]);
+}
+
+/// Whether this is the process in which the test `name` should happen: one that may mount something,
+/// which nobody else sees. If not, runs it in such a process.
+fn may_mount(name: &str) -> bool {
+    const INNER: &str = "DEVICE_TEST_INNER";
+    if env::var_os(INNER).is_some() {
+        return true;
+    }
+    // Only root needs no user namespace for that, and not every system allows one.
+    let is_possible = |flags: &&str| {
+        let output = Command::new("unshare").args([*flags, "true"]).output();
+        output.is_ok_and(|output| output.status.success())
+    };
+    let Some(flags) = ["-m", "-Urm"].into_iter().find(is_possible) else {
+        println!("{name} is skipped, because this user may not mount anything");
+        return false;
+    };
+    let status = Command::new("unshare")
+        .arg(flags)
+        .arg(env::current_exe().unwrap())
+        .args(["--exact", name, "--nocapture"])
+        .env(INNER, "1")
+        .status();
+    assert!(status.unwrap().success());
+    false
+}
+
+fn run(program: &str, args: &[&str]) {
+    let status = Command::new(program).args(args).status();
+    assert!(status.unwrap().success(), "{program} {args:?}");
+}
+
+/// Links are not synced, so its user mounted a folder here that is elsewhere on the same disk. After a
+/// restart of the computer the device can be faster than that, and then there is only the empty folder
+/// below. Nobody deleted anything.
+#[test]
+fn a_mounted_folder_that_is_missing_after_a_restart_is_not_deleted() {
+    if !may_mount("a_mounted_folder_that_is_missing_after_a_restart_is_not_deleted") {
+        return;
+    }
+    let (process, folder) = start("mounted-folder");
+    let mut first = Computer::new(&process, &folder, "first");
+    let [photos, elsewhere] = [first.path("photos"), folder.join("elsewhere")];
+    fs::create_dir(&photos).unwrap();
+    fs::create_dir(&elsewhere).unwrap();
+    fs::write(elsewhere.join("x"), "x").unwrap();
+    let [photos, elsewhere] = [&photos, &elsewhere].map(|path| path.to_str().unwrap());
+    run("mount", &["--bind", elsewhere, photos]);
+    first.sync();
+
+    first.device = None;
+    run("umount", &[photos]);
+    // It may also refuse to go on. What counts is what the others have.
+    first.device = first.open().ok();
+    if let Some(device) = &mut first.device {
+        let _ = device.sync();
+    }
+    let journal = Observer::new(&process).journal();
+    let is_deletion = |op: &&Op| matches!(op, Op::Delete { .. });
+    assert_eq!(journal.iter().find(is_deletion), None);
 }
 
 /// What the user does while nothing runs is no less than what they do later.

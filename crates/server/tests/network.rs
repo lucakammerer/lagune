@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use blake3::Hash;
+use blake3::{Hash, Hasher};
 use client::{Error, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
 use engine::{Content, FileId, Kind, Op};
@@ -46,8 +46,16 @@ fn others_get_answers_while_one_sends_a_large_file() {
     let half = start_sending(&process.address, &hex, &chunk[..1024 * 1024], chunk.len());
 
     let sender = Remote::new(&url, &token);
-    let chunks = vec![sender.put(&chunk).unwrap(); 32];
-    let content = Content(blake3::hash(&chunk.repeat(chunks.len())).into());
+    // An optimized build verifies 32 chunks too fast to tell who waits for whom.
+    let mut hasher = Hasher::new();
+    let mut len = 0;
+    let start = Instant::now();
+    while len < 32 || start.elapsed() < Duration::from_secs(1) {
+        hasher.update(&chunk);
+        len += 1;
+    }
+    let chunks = vec![sender.put(&chunk).unwrap(); len];
+    let content = Content(hasher.finalize().into());
     let op = Op::Create {
         id: FileId(1),
         parent: FileId::ROOT,

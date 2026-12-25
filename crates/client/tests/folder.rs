@@ -1056,3 +1056,43 @@ fn a_git_folder_that_git_does_not_accept_does_not_end_the_rules() {
     let mut sent = secrets.filter(|(id, _)| !device.folder.ignored().contains(id));
     assert_eq!(sent.next(), None);
 }
+
+/// Adding a file to Git changes nothing in its folder, so there is no event about it. The index of a
+/// worktree is not even in the synced folder here.
+#[test]
+fn what_git_tracks_later_is_not_ignored_any_more() {
+    let mut device = Device::new("tracked_later");
+    let repository = device.path.with_file_name("outside");
+    git(&repository, &["init", "-q"]);
+    git(&repository, &["commit", "-qm", "a", "--allow-empty"]);
+    git(&repository, &["worktree", "add", "-q", "../synced/worktree"]);
+    let worktree = device.path.join("worktree");
+    fs::create_dir_all(worktree.join("dist/deep")).unwrap();
+    device.write("worktree/.gitignore", "dist\n");
+    device.write("worktree/dist/deep/x", "x");
+    device.scan();
+    assert!(!device.folder.ignored().contains(&device.id("worktree")));
+    let ignored = |device: &Device, name: &str| {
+        let mut nodes = device.folder.local().iter();
+        let found = nodes.find(|(_, node)| node.name == name);
+        found.is_none_or(|(id, _)| device.folder.ignored().contains(&id))
+    };
+    assert!(ignored(&device, "dist") && ignored(&device, "x"));
+    git(&worktree, &["add", "-f", "dist/deep/x"]);
+    device.scan();
+    assert!(!ignored(&device, "dist") && !ignored(&device, "x"));
+}
+
+/// The user syncs only a part of a repository. Git reads the rules above it too.
+#[test]
+#[ignore = "nobody looks above the synced folder"]
+fn rules_above_the_synced_folder_count() {
+    let mut device = Device::new("above");
+    let repository = device.path.parent().unwrap();
+    git(repository, &["init", "-q"]);
+    fs::write(repository.join(".gitignore"), ".env\n").unwrap();
+    device.write(".env", "password");
+    git(&device.path, &["check-ignore", ".env"]);
+    device.scan();
+    assert!(device.folder.ignored().contains(&device.id(".env")));
+}

@@ -562,3 +562,43 @@ proptest! {
         }
     }
 }
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 200,
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("regressions"))),
+        ..ProptestConfig::default()
+    })]
+
+    /// Git has no such file, but its rules on the command line also decide before every `.gitignore`.
+    /// The simulator cannot judge this, because it asks the engine what is ignored.
+    #[test]
+    fn cloudignore_decides_like_rules_on_the_command_line(
+        lines in prop::collection::vec(line(), 0..4),
+        outer in rules(),
+        inner in rules(),
+    ) {
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command_line");
+        if !folder.exists() {
+            fs::create_dir_all(&folder).unwrap();
+            git(&folder, &["init", "-q"]);
+            for name in NAMES {
+                write(&folder, &format!("{name}/x/{name}"), "");
+                write(&folder, &format!("{name}/{name}"), "");
+                write(&folder, &format!("x/{name}"), "");
+            }
+        }
+        // These are only different in a file.
+        let is_plain = |line: &String| {
+            let in_file = line.contains(['\0', '\r', '\u{feff}']) || line.ends_with(' ');
+            !line.is_empty() && !line.starts_with('#') && !in_file
+        };
+        let lines: Vec<_> = lines.into_iter().filter(is_plain).collect();
+        write(&folder, ".cloudignore", &lines.join("\n"));
+        write(&folder, ".gitignore", &outer);
+        write(&folder, "a/.gitignore", &inner);
+        let mut args = vec!["ls-files", "-zo", "--exclude-per-directory=.gitignore"];
+        args.extend(lines.iter().flat_map(|line| ["-x", line]));
+        prop_assert_eq!(synced(&folder), git(&folder, &args));
+    }
+}

@@ -1312,3 +1312,23 @@ fn a_restart_does_not_forget_the_old_place_of_an_undone_move() {
         assert_eq!(on_disk(&world, 1), expected);
     }
 }
+
+/// The second user deletes a synced folder and makes it again, as every build does, or puts a copy in
+/// its place. What was synced in it is there again, so nobody may lose it.
+#[test]
+fn what_is_synced_in_a_folder_stays_so_when_that_is_made_again() {
+    let rules = [".gitignore=out/", ".cloudignore=out/", ".gitignore=*.log"];
+    for (rules, seed) in with_seeds(rules) {
+        let mut world = world(seed);
+        add(&mut world, 0, &["out/a.log=0"]);
+        sync(&mut world);
+        add(&mut world, 0, &[rules]);
+        sync(&mut world);
+        remove(&mut world.disks[1], "out");
+        add(&mut world, 1, &["out/a.log=1"]);
+        sync(&mut world);
+        let expected = paths(&["out/", "out/a.log=1", rules]);
+        assert_eq!(on_server(&world), expected);
+        assert_eq!(on_disk(&world, 0), expected);
+    }
+}

@@ -1136,14 +1136,15 @@ fn read_rules(
     above: Option<Rules>,
     node: Option<&Node>,
 ) -> Result<Rules, Reason> {
-    let read = |path: &Path| -> io::Result<Option<Vec<u8>>> {
-        let Some(mut file) = open_file(folder, path.as_ref())? else {
+    let read_with = |path: &Path, flags| -> io::Result<Option<Vec<u8>>> {
+        let Some(mut file) = open_file_with(folder, path.as_ref(), flags)? else {
             return Ok(None);
         };
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
         Ok(Some(bytes))
     };
+    let read = |path: &Path| read_with(path, OFlags::NOFOLLOW);
     let [gitignore, cloudignore] = RULE_FILES.map(|name| read(name.as_ref()));
     let gitignore = gitignore.map_err(unreadable)?.unwrap_or_default();
     let cloudignore = cloudignore.map_err(unreadable)?.unwrap_or_default();
@@ -1157,7 +1158,9 @@ fn read_rules(
             git = OsStr::from_bytes(path.trim_ascii_end()).into();
             open_folder(folder, &*git).map_err(|_| Reason::Repository)?;
         }
-        let index = read(&git.join("index")).map_err(|_| Reason::Repository)?;
+        // Git follows a link here, and the index can be outside of the synced folder anyway.
+        let index = read_with(&git.join("index"), OFlags::empty());
+        let index = index.map_err(|_| Reason::Repository)?;
         let tracked = index.map_or(Some(Tracked::default()), |index| Tracked::parse(&index));
         repository = Some(tracked.ok_or(Reason::Repository)?);
     }
@@ -1193,8 +1196,12 @@ fn make_folder(folder: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
 
 /// `None` if there is no file, but maybe something else.
 fn open_file(folder: &OwnedFd, name: &OsStr) -> io::Result<Option<File>> {
+    open_file_with(folder, name, OFlags::NOFOLLOW)
+}
+
+fn open_file_with(folder: &OwnedFd, name: &OsStr, flags: OFlags) -> io::Result<Option<File>> {
     // Without `NONBLOCK`, a pipe would wait for somebody who writes to it.
-    let flags = OFlags::RDONLY | OFlags::NONBLOCK | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let flags = flags | OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
     match openat(folder, name, flags, Mode::empty()) {
         Ok(file) => {
             let file = File::from(file);

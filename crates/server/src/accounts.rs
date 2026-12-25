@@ -47,7 +47,7 @@ impl Accounts {
     pub fn open(folder: &Path) -> Result<Self, Error> {
         Ok(Self {
             folder: folder.into(),
-            database: open_database(&folder.join("accounts.sqlite"), TABLES)?.into(),
+            database: open_database(folder, "accounts.sqlite", TABLES)?.into(),
             servers: Mutex::default(),
         })
     }

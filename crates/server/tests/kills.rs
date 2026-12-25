@@ -1,5 +1,7 @@
-//! Kills the server at each of its writes, or lets the write fail, and starts it again.
+//! Kills the server at each of its writes, or lets the write fail, and starts it again. Also cuts the
+//! power, but only on a copy: [`Disk`] makes one from what `strace` saw, without what was not synced.
 
+mod disk;
 #[path = "common/strace.rs"]
 mod strace;
 
@@ -7,11 +9,15 @@ use std::{
     env,
     fs::{self, File},
     io::{self, Write},
+    panic,
     path::Path,
+    thread,
 };
 
-use blake3::Hash;
+use blake3::{Hash, Hasher};
+use disk::Disk;
 use engine::{Content, FileId, Kind, Op, Tree};
+use protocol::Refusal;
 use server::{Error, Request, Server};
 
 /// Set in the process that is killed: the folder of the server.
@@ -68,7 +74,8 @@ fn batches() -> Vec<Batch> {
     ]
 }
 
-/// Sends what the server does not have yet, as a device does that got no answer. Calls `told` with
+/// Sends what the server does not have yet, as a device does that got no answer. It sends only the
+/// chunks that the server asks for, so some can be from a process that was killed. Calls `told` with
 /// the length of the journal and the number of the request after every answer.
 fn sync(
     server: &mut Server,
@@ -96,26 +103,39 @@ fn sync(
             continue;
         }
         assert_eq!(known.max(start), start, "half of a batch");
-        let mut sent = Vec::new();
-        for (op, chunks) in batch {
-            let hashes = chunks.iter().map(|chunk| server.store.put(chunk));
-            sent.push((op, hashes.collect::<Result<_, _>>()?));
+        let hashes = |chunks: &[&[u8]]| chunks.iter().map(|chunk| blake3::hash(chunk)).collect();
+        let ops = batch
+            .iter()
+            .map(|(op, chunks)| (op.clone(), hashes(chunks)));
+        let ops: protocol::Batch = ops.collect();
+        let mut result = send(server, start, ops.clone());
+        if let Err(Error::Refused(Refusal::Missing(missing))) = &result {
+            for chunk in batch.iter().flat_map(|(_, chunks)| chunks) {
+                if missing.contains(&blake3::hash(chunk)) {
+                    server.store.put(chunk)?;
+                }
+            }
+            result = send(server, start, ops);
         }
-        assert_eq!(send(server, start, sent)?, end - start);
+        assert_eq!(result?, end - start);
     }
     Ok(())
 }
 
 /// The process that is killed. It notes everything that a device was told.
 fn run(folder: &Path) {
+    let is_restarted = folder.join("journal.sqlite").exists();
     let mut told = File::create(folder.with_extension("told")).unwrap();
     let mut server = Server::open(folder).unwrap();
     let mut number = 0;
-    let mut try_once = || {
-        sync(&mut server, &mut number, |len, number| {
-            told.write_all(format!("{len} {number}\n").as_bytes())
-        })
-    };
+    let mut told = |len, number| told.write_all(format!("{len} {number}\n").as_bytes());
+    if is_restarted {
+        // The server had this request already, so answering it writes nothing.
+        told(pull(&mut server, DEVICE).len(), 1).unwrap();
+        // More than the killed process can have used.
+        number = 1000;
+    }
+    let mut try_once = || sync(&mut server, &mut number, &mut told);
     // The same process goes on after an error, for example when the disk is no longer full.
     try_once().or_else(|_| try_once()).unwrap();
 }
@@ -148,7 +168,7 @@ fn check(folder: &Path) -> bool {
     });
     let next_end = ends.find(|&end| end > told).unwrap_or(told);
     let all: Vec<_> = batches().into_iter().flatten().collect();
-    let entries = pull(&mut server);
+    let entries = pull(&mut server, DEVICE + 1);
     assert!(
         [told, next_end].contains(&entries.len()),
         "{} entries, but the device knows {told}",
@@ -173,18 +193,18 @@ fn check(folder: &Path) -> bool {
         assert_eq!(server.handle(&late).unwrap(), []);
     }
 
-    // More than the killed process can have used.
-    sync(&mut server, &mut 1000, |_, _| Ok(())).unwrap();
-    let entries = pull(&mut server);
+    // More than the killed processes can have used.
+    sync(&mut server, &mut 2000, |_, _| Ok(())).unwrap();
+    let entries = pull(&mut server, DEVICE + 1);
     assert_eq!(entries.len(), all.len());
     assert_consistent(&server, &entries, &all);
     number > 0
 }
 
 /// As a device that knows nothing yet.
-fn pull(server: &mut Server) -> Vec<(i64, Op)> {
+fn pull(server: &mut Server, device: i64) -> Vec<(i64, Op)> {
     let request = Request {
-        device: DEVICE + 1,
+        device,
         number: 1,
         seen: 0,
         batch: Vec::new(),
@@ -219,10 +239,96 @@ fn check_restart_before_sync(folder: &Path, trace: &str) {
 
     assert!(start_again(folder, &[]));
     let told = fs::read_to_string(folder.with_extension("told")).unwrap();
-    assert_eq!(told, format!("{} 1\n", batches().concat().len()));
+    let len = batches().concat().len();
+    assert_eq!(told, format!("{len} 1\n{len} 1001\n"));
     let trace = fs::read_to_string(folder.with_extension("trace")).unwrap();
     let until_told = trace.split_once(".told>").unwrap().0;
     assert!(until_told.lines().any(|line| is_sync(&line)), "{trace}");
+}
+
+/// Like [`start_again`], but the trace is what [`Disk`] needs. Adds it to `trace`.
+fn record(folder: &Path, args: &[&str], trace: &mut String) -> bool {
+    let file = folder.with_extension("trace");
+    let calls = format!("openat,{}", strace::WRITES);
+    let args = [&["-xx", "-s", "1000000"], args].concat();
+    let is_done = strace::strace(&file, &calls, &args, FOLDER, folder.as_ref());
+    *trace += &fs::read_to_string(file).unwrap();
+    is_done
+}
+
+/// The power fails after any step, and of what was not synced, nothing or any part is on the disk.
+fn check_power_failures(folder: &Path, trace: &str, thread: usize, threads: usize) {
+    let copy = folder.with_file_name(format!("power-{thread}"));
+    let mut disk = Disk::default();
+    for (step, line) in trace.lines().enumerate() {
+        disk.follow(folder, line);
+        // The first 256 folders are all alike.
+        let is_same = line.starts_with("mkdir(") || line.starts_with("openat(");
+        if is_same || step % threads != thread {
+            continue;
+        }
+        for seed in 0..4 {
+            let mut random = Hasher::new().update(&[seed]).finalize_xof();
+            let mut byte = [0];
+            disk.after_power_failure(&copy, || {
+                random.fill(&mut byte);
+                seed > 0 && byte[0] % 2 == 0
+            });
+            let result = panic::catch_unwind(|| check(&copy));
+            assert!(
+                result.is_ok(),
+                "power failure {seed} at step {step}: {line}"
+            );
+        }
+    }
+}
+
+/// A sync does not happen, because the process is killed or the disk has an error. If that ends the
+/// process, it is started again and finds what is not safe. Then the power fails after an answer.
+fn check_power_failure_after(folder: &Path, fault: &str) {
+    let _ = fs::remove_dir_all(folder);
+    fs::create_dir(folder).unwrap();
+    let mut trace = String::new();
+    if !record(folder, &["-e", fault], &mut trace) {
+        assert!(record(folder, &[], &mut trace));
+    }
+    let copy = folder.with_extension("copy");
+    let mut disk = Disk::default();
+    for line in trace.lines() {
+        if disk.follow(folder, line) {
+            disk.after_power_failure(&copy, || false);
+            assert!(check(&copy));
+        }
+    }
+}
+
+/// `syncs` is how often the process syncs something.
+fn check_power(folder: &Path, syncs: usize) {
+    let _ = fs::remove_dir_all(folder);
+    fs::create_dir(folder).unwrap();
+    let mut trace = String::new();
+    assert!(record(folder, &[], &mut trace));
+    let faults: Vec<_> = (1..=syncs)
+        .flat_map(|step| {
+            ["signal=KILL", "error=EIO"].map(|fault| format!("inject=fsync:{fault}:when={step}"))
+        })
+        .collect();
+
+    let threads = 4;
+    thread::scope(|scope| {
+        for thread in 0..threads {
+            let trace = &trace;
+            let faults = faults.iter().skip(thread).step_by(threads);
+            scope.spawn(move || {
+                check_power_failures(folder, trace, thread, threads);
+                let folder = folder.with_file_name(format!("kills-sync-{thread}"));
+                for fault in faults {
+                    let result = panic::catch_unwind(|| check_power_failure_after(&folder, fault));
+                    assert!(result.is_ok(), "failed with a power failure after {fault}");
+                }
+            });
+        }
+    });
 }
 
 fn main() {
@@ -250,6 +356,8 @@ fn main() {
     }
 
     check_restart_before_sync(&folder, &trace);
+
+    check_power(&folder.with_file_name("kills-recorded"), counts["fsync"]);
 
     strace::try_all(&counts, |thread, fault| {
         let folder = folder.with_file_name(format!("kills-{thread}"));

@@ -140,11 +140,46 @@ button:hover,
   text-decoration: none;
 }
 
+/* Always in sight, so nobody has to go through 1,000 rows for the next page. */
+#pages {
+  position: sticky;
+  z-index: 1;
+  top: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1rem;
+  margin-top: 1rem;
+  background: var(--back);
+}
+
+#pages a,
+#range {
+  padding: 0.625rem 0;
+}
+
+#range {
+  color: var(--quiet);
+}
+
+/* What has the focus must not be behind it. */
+:root:has(#pages:not([hidden])) {
+  scroll-padding-top: 6rem;
+}
+
 #entries {
   margin: 1.5rem 0;
   padding: 0;
   border-top: 1px solid var(--line);
   list-style: none;
+}
+
+/* Spaces at the beginning or several in a row are part of a name. */
+#entries a,
+#entries button,
+#heading,
+#path a,
+#preview-name {
+  white-space: pre-wrap;
 }
 
 /* The whole row can be clicked, not only the name. */
@@ -154,6 +189,8 @@ button:hover,
   align-items: center;
   justify-content: space-between;
   gap: 1rem;
+  /* Marks piled up on a letter would cover the names above and below. */
+  overflow: clip;
   border-bottom: 1px solid var(--line);
 }
 

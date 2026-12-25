@@ -16,7 +16,13 @@
         <label for="login-name">Name</label>
         <input id="login-name" autocomplete="username" autocapitalize="none" required />
         <label for="login-password">Password</label>
-        <input id="login-password" type="password" autocomplete="current-password" required />
+        <input
+          id="login-password"
+          type="password"
+          autocomplete="current-password"
+          aria-describedby="login-error"
+          required
+        />
         <p id="login-error" role="alert"></p>
         <button>Sign in</button>
       </form>
@@ -29,9 +35,14 @@
         <button id="logout" type="button">Sign out</button>
       </header>
       <main>
-        <h1 id="heading" tabindex="-1"></h1>
+        <h1 id="heading" tabindex="-1" aria-describedby="range"></h1>
         <button id="upload" type="button">Upload files</button>
         <input id="chosen" type="file" multiple hidden />
+        <nav id="pages" aria-label="Pages" hidden>
+          <a id="previous">Previous</a>
+          <span id="range"></span>
+          <a id="next">Next</a>
+        </nav>
         <ul id="entries" role="list" aria-labelledby="heading"></ul>
         <p id="empty" hidden>This folder is empty.</p>
       </main>

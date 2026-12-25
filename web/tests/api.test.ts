@@ -25,10 +25,11 @@ test("reads folders as the server writes them", () => {
       [id(7), "drawing.svg"],
       [id(8), "fake.png"],
       [id(9), "invoice\u202egnp.exe"],
+      [id(10), "Names"],
     ]),
   );
   const folders = root.entries.filter((entry) => entry.folder);
-  assert.deepEqual(folders.map((entry) => entry.id).sort(), [id(1), id(2)]);
+  assert.deepEqual(folders.map((entry) => entry.id).sort(), [id(1), id(2), id(10)]);
   assert.deepEqual(folder(id(1)), {
     path: [{ id: id(1), name: "Documents", folder: true }],
     entries: [{ id: id(3), name: "hello.txt", folder: false }],

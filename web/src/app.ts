@@ -7,6 +7,18 @@ import * as api from "./api.ts";
 const TEXT_LIMIT = 1024 * 1024;
 const IMAGE_LIMIT = 32 * 1024 * 1024;
 
+/** No file system has longer names, so only somebody who wants to do harm sends one. */
+const LONGEST_NAME = 255;
+
+/** Not the two joiners (U+200C and U+200D), which some languages and emojis need. */
+const HIDDEN =
+  /[\p{Cc}\p{Zl}\p{Zp}\u00ad\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff]/gu;
+
+const EMPTY = /^[\p{Z}\p{M}\u115f\u1160\u200c\u200d\u2800\u3164\uffa0]*$/u;
+
+/** More rows are too slow for the browser, and too many for a keyboard. */
+const PAGE_LENGTH = 1000;
+
 /** An SVG is shown as text. It can have scripts, which run if somebody opens it in a tab of its own. */
 const IMAGES = new Map([
   ["avif", "image/avif"],
@@ -28,6 +40,10 @@ const path = element("path", HTMLElement);
 const heading = element("heading", HTMLElement);
 const upload = element("upload", HTMLButtonElement);
 const chosen = element("chosen", HTMLInputElement);
+const pages = element("pages", HTMLElement);
+const previous = element("previous", HTMLAnchorElement);
+const range = element("range", HTMLElement);
+const next = element("next", HTMLAnchorElement);
 const entries = element("entries", HTMLElement);
 const empty = element("empty", HTMLElement);
 const preview = element("preview", HTMLDialogElement);
@@ -40,6 +56,14 @@ const download = element("download", HTMLAnchorElement);
 /** Whoever goes elsewhere does not want the last answer any more. */
 let looking = new AbortController();
 let reading = new AbortController();
+let sending = new AbortController();
+
+/** The whole folder, also what is on other pages. */
+let shown: { id: string; folder: api.Folder } | undefined;
+let isSigningIn = false;
+
+/** Why an upload ends if its user wanted that, so nobody has to be told. */
+const SIGN_OUT = "sign out";
 
 function element<T extends HTMLElement>(id: string, type: new () => T): T {
   const found = document.getElementById(id);
@@ -57,30 +81,56 @@ function create<K extends keyof HTMLElementTagNameMap>(
   return created;
 }
 
-/** Some characters change the order of the others, so `exe.png` could be a program. */
+/**
+ * What a name looks like in the app. Some characters change the order of the others, so a program
+ * could look like `exe.png`. Others cannot be seen, so two names could look the same, or a name could
+ * look like several lines. Both ends of a very long one stay, because the last one says what it is.
+ */
 function visible(name: string): string {
-  return name.replace(/[\p{Cc}\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069]/gu, "\ufffd");
+  if (EMPTY.test(name)) return "Name without visible characters";
+  const characters = Array.from(name.replace(HIDDEN, "\ufffd"));
+  if (characters.length <= LONGEST_NAME) return characters.join("");
+  return [...characters.slice(0, 200), " … ", ...characters.slice(-50)].join("");
 }
 
-function here(): string {
-  const id = location.hash.slice(1);
-  return api.isId(id) ? id : api.ROOT;
+/** A name in a sentence. The quotes and the isolation keep it from looking like the rest of it. */
+function quoted(name: string): string {
+  return `“\u2068${visible(name)}\u2069”`;
 }
 
-/** Shows the folder that the address names. */
+/** The folder and the page that the address names, for example `#<id>/2`. */
+function here(): { id: string; page: number } {
+  const [id, page = ""] = location.hash.slice(1).split("/");
+  return { id: api.isId(id) ? id : api.ROOT, page: /^[1-9]\d{0,5}$/.test(page) ? Number(page) : 1 };
+}
+
 async function show(): Promise<void> {
   looking.abort();
   looking = new AbortController();
   const { signal } = looking;
   try {
-    const folder = await api.folder(here(), signal);
-    if (!signal.aborted) showFolder(folder);
+    const { id } = here();
+    const folder = await api.folder(id, signal);
+    if (!signal.aborted) showFolder(id, folder);
   } catch (error) {
-    if (!signal.aborted) failed(error, "This folder cannot be shown");
+    if (signal.aborted) return;
+    failed(error, "This folder cannot be shown");
+    if (!isSignedOut(error)) showNothing();
   }
 }
 
-function showFolder(folder: api.Folder): void {
+/** Without the folder there is still a way to the others. */
+function showNothing(): void {
+  showFolder(api.ROOT, { path: [], entries: [] });
+  shown = undefined;
+  heading.textContent = "Not available";
+  document.title = "Not available – Cloud";
+  path.querySelector("a")?.removeAttribute("aria-current");
+  empty.hidden = true;
+  upload.hidden = true;
+}
+
+function showFolder(id: string, folder: api.Folder): void {
   const way = [{ id: api.ROOT, name: "Files" }, ...folder.path];
   const last = way.length - 1;
   path.replaceChildren(
@@ -95,14 +145,36 @@ function showFolder(folder: api.Folder): void {
   document.title = `${name} – Cloud`;
 
   const { compare } = new Intl.Collator(undefined, { numeric: true });
-  const sorted = folder.entries.toSorted(
+  folder.entries.sort(
     (a, b) => Number(b.folder) - Number(a.folder) || compare(a.name, b.name),
   );
-  entries.replaceChildren(...sorted.map(row));
-  entries.hidden = sorted.length === 0;
-  empty.hidden = sorted.length > 0;
+  shown = { id, folder };
+  showPage();
+  entries.hidden = folder.entries.length === 0;
+  empty.hidden = folder.entries.length > 0;
+  upload.hidden = false;
   login.hidden = true;
   files.hidden = false;
+}
+
+/** One part of a long list. The pages are links, so going back and bookmarks work. */
+function showPage(): void {
+  if (!shown) return;
+  const { id, folder } = shown;
+  const { length } = folder.entries;
+  const last = Math.max(1, Math.ceil(length / PAGE_LENGTH));
+  const page = Math.min(here().page, last);
+  const start = (page - 1) * PAGE_LENGTH;
+  const end = Math.min(start + PAGE_LENGTH, length);
+  entries.replaceChildren(...folder.entries.slice(start, end).map(row));
+  pages.hidden = last === 1;
+  previous.hidden = page === 1;
+  previous.href = `#${id}/${page - 1}`;
+  next.hidden = page === last;
+  next.href = `#${id}/${page + 1}`;
+  const [from, to, all] = [start + 1, end, length].map((number) => number.toLocaleString("en"));
+  // It also describes the heading, so it has to be empty if there is only one page.
+  range.textContent = last === 1 ? "" : `${from} to ${to} of ${all}`;
 }
 
 function row(entry: api.Entry): HTMLElement {
@@ -122,7 +194,8 @@ async function showFile(entry: api.Entry): Promise<void> {
   previewName.textContent = visible(entry.name);
   previewNote.textContent = "Loading…";
   download.href = api.fileUrl(entry.id);
-  download.download = entry.name;
+  // Where it is saved, it should not look like something else either.
+  download.download = visible(entry.name);
   preview.showModal();
   try {
     const type = IMAGES.get(entry.name.split(".").at(-1)?.toLowerCase() ?? "");
@@ -138,7 +211,7 @@ async function showFile(entry: api.Entry): Promise<void> {
     }
   } catch (error) {
     if (signal.aborted) return;
-    if (error instanceof api.Refused && error.status === 401) preview.close();
+    if (isSignedOut(error)) preview.close();
     failed(error, "This file cannot be shown");
     previewNote.textContent = status.textContent;
   }
@@ -179,13 +252,19 @@ async function showImage(image: Blob, name: string, signal: AbortSignal): Promis
   previewNote.textContent = "";
 }
 
-/** Also shows the login again if the browser was logged out meanwhile. */
+function isSignedOut(error: unknown): boolean {
+  return error instanceof api.Refused && error.status === 401;
+}
+
+/** Also shows the login again if somebody signed this browser out meanwhile. */
 function failed(error: unknown, what: string): void {
-  if (error instanceof api.Refused && error.status === 401) {
-    showLogin();
-  } else {
+  if (!isSignedOut(error)) {
     status.textContent = `${what}: ${reason(error)}`;
+    return;
   }
+  // Who only opens the page does not need to be told.
+  if (!files.hidden) status.textContent = "You were signed out. Please sign in again.";
+  showLogin();
 }
 
 function reason(error: unknown): string {
@@ -193,6 +272,8 @@ function reason(error: unknown): string {
   switch (error.status) {
     case 400:
       return "the server does not accept this name.";
+    case 401:
+      return "you were signed out.";
     case 404:
       return "it does not exist any more.";
     case 409:
@@ -202,28 +283,51 @@ function reason(error: unknown): string {
   }
 }
 
+/** Nothing of what was there before may stay in the page, or come later. */
 function showLogin(): void {
+  looking.abort();
+  // The next one to sign in here may be somebody else, who must not get the rest of the files.
+  sending.abort();
+  preview.close();
   files.hidden = true;
+  shown = undefined;
   entries.replaceChildren();
   path.replaceChildren();
+  heading.textContent = "";
+  range.textContent = "";
   login.hidden = false;
   document.title = "Sign in – Cloud";
   loginName.focus();
 }
 
 async function uploadAll(all: File[]): Promise<void> {
-  const parent = here();
+  const parent = here().id;
+  const taken = new Set(shown?.folder.entries.map((entry) => entry.name));
   const failures: string[] = [];
   let done = 0;
+  sending = new AbortController();
+  const { signal } = sending;
   upload.disabled = true;
-  for (const file of all) {
-    status.textContent = `Uploading ${done + failures.length + 1} of ${all.length}: ${visible(file.name)}`;
+  for (const [index, file] of all.entries()) {
+    status.textContent = `Uploading ${index + 1} of ${all.length}: ${quoted(file.name)}`;
     try {
-      await api.upload(parent, file);
+      // The server would refuse it too, but only after all of it was sent.
+      if (taken.has(file.name)) throw new api.Refused(409);
+      await api.upload(parent, file, signal);
       done += 1;
-    } catch (error) {
-      failures.push(`${visible(file.name)} was not uploaded: ${reason(error)}`);
-      if (error instanceof api.Refused && error.status === 401) break;
+    } catch (caught) {
+      const error = signal.aborted ? new api.Refused(401) : caught;
+      if (error instanceof api.Unsure) {
+        failures.push(
+          `The connection broke while ${quoted(file.name)} was sent. It may still arrive, so look into the folder before you try again.`,
+        );
+        continue;
+      }
+      failures.push(`${quoted(file.name)} was not uploaded: ${reason(error)}`);
+      if (!isSignedOut(error)) continue;
+      const others = all.slice(index + 1).map((other) => quoted(other.name));
+      if (others.length > 0) failures.push(`Nor were ${others.join(", ")}.`);
+      break;
     }
   }
   upload.disabled = false;
@@ -232,21 +336,30 @@ async function uploadAll(all: File[]): Promise<void> {
   // The browser took the focus away. Give it back, unless it is somewhere else by now.
   if (document.activeElement === document.body) upload.focus();
   const success = done === 1 ? "1 file uploaded." : `${done} files uploaded.`;
-  await show();
+  if (signal.reason === SIGN_OUT) return;
+  if (!signal.aborted) await show();
   status.textContent = [success, ...failures].join("\n");
 }
 
 loginForm.addEventListener("submit", async (event) => {
   event.preventDefault();
+  // Every login adds a device, so pressing Enter twice must not add two.
+  if (isSigningIn) return;
+  isSigningIn = true;
   loginError.textContent = "";
+  loginPassword.ariaInvalid = null;
+  status.textContent = "Signing in…";
   try {
     await api.login(loginName.value, loginPassword.value);
   } catch (error) {
-    const isWrong = error instanceof api.Refused && error.status === 401;
-    loginError.textContent = isWrong
+    status.textContent = "";
+    if (isSignedOut(error)) loginPassword.ariaInvalid = "true";
+    loginError.textContent = isSignedOut(error)
       ? "The name or the password is wrong."
       : `You are not signed in: ${reason(error)}`;
     return;
+  } finally {
+    isSigningIn = false;
   }
   loginForm.reset();
   status.textContent = "";
@@ -257,6 +370,7 @@ loginForm.addEventListener("submit", async (event) => {
 element("logout", HTMLButtonElement).addEventListener("click", async () => {
   try {
     await api.logout();
+    sending.abort(SIGN_OUT);
     status.textContent = "";
     showLogin();
   } catch (error) {
@@ -271,9 +385,15 @@ chosen.addEventListener("change", () => void uploadAll([...(chosen.files ?? [])]
 addEventListener("hashchange", async () => {
   preview.close();
   status.textContent = "";
-  await show();
+  // Another page of the same folder is here already.
+  if (shown?.id === here().id) showPage();
+  else await show();
   // A screen reader says where we are now.
   if (!files.hidden) heading.focus();
+});
+
+addEventListener("beforeunload", (event) => {
+  if (upload.disabled) event.preventDefault();
 });
 
 element("close", HTMLButtonElement).addEventListener("click", () => preview.close());
@@ -285,6 +405,9 @@ preview.addEventListener("close", () => {
   previewImage.hidden = true;
   previewText.textContent = "";
   previewText.hidden = true;
+  previewName.textContent = "";
+  download.removeAttribute("download");
+  download.removeAttribute("href");
 });
 
 await show();

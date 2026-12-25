@@ -23,7 +23,8 @@ concurrency:
 jobs:
   gate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    # A run without the cache has to fit, because only a green one saves it.
+    timeout-minutes: 15
     env:
       # Only useful for building again in the same place, and large in the cache.
       CARGO_INCREMENTAL: 0

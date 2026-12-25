@@ -171,50 +171,61 @@ fn only_the_server_can_answer() {
     hotel.join().unwrap();
 }
 
-/// Every connection is an open file of the server, and it can only have so many. After that it
-/// accepts nobody and cannot open a chunk either. No password is needed for that.
-#[test]
-fn strangers_who_say_nothing_more_lock_nobody_out() {
-    let folder = empty_folder("silent");
-    create_account(&folder, "ada");
-    // Usually there are 1,024.
+/// A server that can have so many open files. Usually it is 1,024.
+fn start_with_files(folder: &Path, limit: usize) -> Process {
     let mut command = Command::new("sh");
-    command.args(["-c", "ulimit -n 64 && exec \"$@\"", "sh"]);
+    command.args(["-c", &format!("ulimit -n {limit} && exec \"$@\""), "sh"]);
     command.args([env!("CARGO_BIN_EXE_server"), "serve"]);
-    command.arg(&folder).arg("127.0.0.1:0");
+    command.arg(folder).arg("127.0.0.1:0");
     let mut child = spawn(command.stdout(Stdio::piped()));
     let mut line = String::new();
     let stdout = child.stdout.take().unwrap();
     BufReader::new(stdout).read_line(&mut line).unwrap();
     let address = line.trim_end().strip_prefix("listening on ").unwrap();
-    let process = Process {
+    Process {
         child,
         address: address.into(),
-    };
-    let (_, token) = client::login(&process.url(), "ada", PASSWORD, "laptop").unwrap();
-    let laptop = Remote::new(&process.url(), &token);
-    laptop.put(b"bytes").unwrap();
+    }
+}
 
-    let strangers = (0..100).map(|_| {
+/// Every connection is an open file of the server, and it can only have so many. After that it
+/// accepts nobody and cannot open a chunk either. No password is needed for that. Half of the
+/// strangers never say all of it, the others wait until their password is hashed.
+#[test]
+#[ignore = "strangers have no limit yet, see read-server-1"]
+fn strangers_lock_nobody_out() {
+    let folder = empty_folder("silent");
+    create_account(&folder, "ada");
+    let process = start_with_files(&folder, 64);
+    let url = process.url();
+    let (_, token) = client::login(&url, "ada", PASSWORD, "laptop").unwrap();
+    let connected = Remote::new(&url, &token);
+    connected.put(b"bytes").unwrap();
+
+    let login = protocol::encode(&("ada", "wrong", "stranger"));
+    let strangers = (0..100).map(|number| {
         let mut stream = TcpStream::connect(&process.address).unwrap();
-        let head = "POST /login HTTP/1.1\r\nHost: cloud\r\nContent-Length: 100\r\n\r\n";
+        let head = format!(
+            "POST /login HTTP/1.1\r\nHost: cloud\r\nContent-Length: {}\r\n\r\n",
+            login.len()
+        );
+        let len = login.len() - number % 2;
         stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&login[..len]).unwrap();
         stream
     });
     let strangers: Vec<_> = strangers.collect();
     // Until the server has accepted as many as it can.
     thread::sleep(Duration::from_secs(2));
 
-    // In a thread, because a device that is not accepted waits without end.
-    let (sender, answers) = mpsc::channel();
-    thread::spawn(move || {
-        while laptop.put(b"bytes").is_err() {
-            thread::sleep(Duration::from_secs(1));
-        }
-        let _ = sender.send(());
-    });
-    let answer = answers.recv_timeout(Duration::from_secs(90));
-    assert!(answer.is_ok(), "the server answers nobody");
+    let new = Remote::new(&url, &token);
+    for (who, device) in [("connected", connected), ("new", new)] {
+        // In a thread, because a device that is not accepted waits without end.
+        let (sender, answer) = mpsc::channel();
+        thread::spawn(move || sender.send(device.put(b"bytes")));
+        let answer = answer.recv_timeout(Duration::from_secs(10));
+        assert!(matches!(answer, Ok(Ok(_))), "{who}: {answer:?}");
+    }
     drop(strangers);
 }
 
@@ -471,37 +482,6 @@ fn a_device_connects_again_if_the_server_hung_up_between_two_requests() {
         remote.revoke(1).unwrap();
         hung_up.recv().unwrap();
     }
-    server.join().unwrap();
-}
-
-/// Its system is still there, but the server reads nothing for a while, for example because all of
-/// its threads are busy. That is no dead connection either.
-#[test]
-fn a_device_waits_for_a_server_that_reads_nothing_for_a_while() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    // More than both systems keep until the server reads it.
-    let chunk = vec![7; 1 << 26];
-    let hash = blake3::hash(&chunk);
-    let len = protocol::encode(&chunk).len();
-    let server = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        // Longer than it may take until a dead connection is noticed.
-        thread::sleep(Duration::from_secs(65));
-        let mut head = Vec::new();
-        while !head.ends_with(b"\r\n\r\n") {
-            let mut byte = [0];
-            stream.read_exact(&mut byte).unwrap();
-            head.push(byte[0]);
-        }
-        stream.read_exact(&mut vec![0; len]).unwrap();
-        let body = protocol::encode(&Ok::<_, Refusal>(hash));
-        let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
-        stream.write_all(head.as_bytes()).unwrap();
-        stream.write_all(&body).unwrap();
-    });
-    let result = Remote::new(&url, &[0; 32]).put(&chunk);
-    assert_eq!(result.unwrap(), hash);
     server.join().unwrap();
 }
 

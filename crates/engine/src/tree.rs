@@ -108,10 +108,15 @@ impl Tree {
         self.places.get(&(parent, String::from(name))).copied()
     }
 
+    /// What is directly in the folder `id`, by name.
+    pub fn children(&self, id: FileId) -> impl Iterator<Item = (FileId, &Node)> {
+        let from_first_child = self.places.range((id, String::new())..);
+        let children = from_first_child.take_while(move |((parent, _), _)| *parent == id);
+        children.filter_map(|(_, &child)| Some((child, self.nodes.get(&child)?)))
+    }
+
     pub(crate) fn first_child(&self, id: FileId) -> Option<FileId> {
-        let mut from_first_child = self.places.range((id, String::new())..);
-        let ((parent, _), &child) = from_first_child.next()?;
-        (*parent == id).then_some(child)
+        self.children(id).next().map(|(child, _)| child)
     }
 
     pub fn apply(&mut self, op: &Op) -> Result<(), Error> {

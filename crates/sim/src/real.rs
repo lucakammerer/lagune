@@ -17,6 +17,7 @@ pub struct Real {
     /// Everything that the folder ever knew. If it asks for the id of one of these, it did not
     /// recognise it.
     known: BTreeSet<FileId>,
+    scans: u32,
 }
 
 impl Real {
@@ -33,6 +34,7 @@ impl Real {
             folder: Folder::open(&synced)?,
             path: synced,
             known: BTreeSet::new(),
+            scans: 0,
         })
     }
 
@@ -79,7 +81,8 @@ impl Real {
         Ok(())
     }
 
-    /// Scans the folder, which must find the same as the simulated device did on `disk`.
+    /// Scans the folder, which must find the same as the simulated device did on `disk`. Sometimes
+    /// it reads everything.
     pub fn scan(
         &mut self,
         disk: &Disk,
@@ -96,6 +99,10 @@ impl Real {
             }
             id
         };
+        self.scans += 1;
+        if self.scans.is_multiple_of(4) {
+            self.folder.verify();
+        }
         let result = self.folder.scan(synced, remote, new_id);
         result.map_err(|error| format!("the scan fails: {error}"))?;
         if !unknown.is_empty() {
@@ -132,8 +139,8 @@ impl Real {
     }
 
     /// `bytes` is what the file `id` has if it is still as it was at the last scan.
-    pub fn read(&self, id: FileId, bytes: Option<&[u8]>) -> Result<(), String> {
-        let read = || {
+    pub fn read(&mut self, id: FileId, bytes: Option<&[u8]>) -> Result<(), String> {
+        let mut read = || {
             let file = self.folder.read(id)?;
             file.map(io::read_to_string).transpose()
         };

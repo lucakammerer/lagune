@@ -606,7 +606,7 @@ impl Device {
             // The user was faster.
             if is_current || id == aside.id && !self.ignored.contains(&id) {
                 self.do_for_real(&aside.op, bytes.as_deref(), false, disk)?;
-            } else if let Some(real) = &self.real
+            } else if let Some(real) = &mut self.real
                 && id != aside.id
             {
                 // There is nothing to copy any more.
@@ -684,8 +684,9 @@ impl Device {
                 let id = server::id(op);
                 let entry = disk.get(&path(&self.local, id));
                 bytes = entry.and_then(|entry| entry.bytes.as_deref());
-                if let Some(real) = &self.real {
-                    real.read(id, bytes.filter(|_| self.is_current(id, disk)))?;
+                let is_current = self.real.is_some() && self.is_current(id, disk);
+                if let Some(real) = &mut self.real {
+                    real.read(id, bytes.filter(|_| is_current))?;
                 }
                 if bytes.map(server::hash) != content {
                     // Changed, moved or gone since the scan.

@@ -305,32 +305,70 @@ fn a_file_that_moves_while_a_device_starts_never_looks_deleted() {
     assert_eq!(journal.iter().find(is_deletion), None);
 }
 
-/// The disk of the computer is restored from a backup, or what the device stored is lost. The server
-/// still has what this device did since. Its user never deleted that.
+/// A virtual machine goes back to a snapshot, or the disk of a computer to a backup. Or only what the
+/// device stored is from there. The server still has what this device did since, and its user never
+/// took that back.
 #[test]
-fn a_device_that_forgot_what_it_did_deletes_nothing() {
-    let (process, folder) = start("forgotten");
-    let mut second = Computer::new(&process, &folder, "second");
-    for has_backup in [true, false] {
-        let mut first = Computer::new(&process, &folder, &format!("first {has_backup}"));
-        let [state, backup] = ["state", "backup"].map(|name| first.folder.join(name));
-        first.write("old", "old");
+fn a_device_that_forgot_what_it_did_undoes_nothing() {
+    for is_whole_disk in [true, false] {
+        let (process, folder) = start(&format!("forgotten-{is_whole_disk}"));
+        let mut first = Computer::new(&process, &folder, "first");
+        let mut second = Computer::new(&process, &folder, "second");
+        // Moved out and back, because the file that comes back is the same one and not a new one.
+        let [state, backup, out] = ["state", "backup", "out"].map(|name| first.folder.join(name));
+        first.write("edited", "old");
+        first.write("deleted", "deleted");
         first.sync();
         first.device = None;
         fs::copy(&state, &backup).unwrap();
         first.start();
+        first.write("edited", "new");
         first.write("new", "new");
+        fs::rename(first.path("deleted"), &out).unwrap();
         first.sync();
         second.sync();
         let files = second.files();
 
         first.device = None;
-        fs::remove_file(first.path("new")).unwrap();
-        if has_backup {
-            fs::copy(&backup, &state).unwrap();
-        } else {
-            fs::remove_file(&state).unwrap();
-            fs::remove_file(first.path("old")).unwrap();
+        fs::copy(&backup, &state).unwrap();
+        if is_whole_disk {
+            first.write("edited", "old");
+            fs::remove_file(first.path("new")).unwrap();
+            fs::rename(&out, first.path("deleted")).unwrap();
+        }
+        first.start();
+        first.sync();
+        second.sync();
+        let mut now = second.files();
+        assert_eq!(first.files(), now);
+        if !is_whole_disk {
+            // The device cannot know that it is the same file.
+            let copy = now.remove("new (conflict)");
+            assert_eq!(copy.flatten().as_deref(), Some("new"));
+        }
+        assert_eq!(now, files);
+
+        first.write("later", "later");
+        first.sync();
+        second.sync();
+        assert!(second.files().contains_key("later"));
+    }
+}
+
+/// All files would be new, or look deleted.
+#[test]
+fn a_device_that_lost_its_state_does_nothing() {
+    let (process, folder) = start("lost-state");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("a", "a");
+    first.sync();
+    let observer = Observer::new(&process);
+    let journal = observer.journal();
+    first.device = None;
+    fs::remove_file(first.folder.join("state")).unwrap();
+    for is_empty in [false, true] {
+        if is_empty {
+            fs::remove_file(first.path("a")).unwrap();
         }
         // However often it tries.
         for _ in 0..10 {
@@ -338,8 +376,7 @@ fn a_device_that_forgot_what_it_did_deletes_nothing() {
             let result = first.device.as_mut().unwrap().sync();
             assert!(matches!(result, Err(Error::Disk(_))), "{result:?}");
         }
-        second.sync();
-        assert_eq!(second.files(), files);
+        assert_eq!(observer.journal(), journal);
     }
 }
 

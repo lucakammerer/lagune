@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeSet, HashMap, VecDeque},
     fs::File,
     io::{self, ErrorKind, Read, Seek, SeekFrom},
+    mem,
     path::Path,
     vec,
 };
@@ -211,18 +212,17 @@ impl Device {
         }
         self.commit()?;
         let entries = self.server.sync(self.sent, self.seen, batch)?;
-        let own = entries.iter().filter(|(device, _)| *device == self.number);
-        let own: Vec<_> = own.map(|(_, op)| op).collect();
-        if !own.is_empty() && !own.into_iter().eq(&self.pending) {
-            // What it did is not in the folder either, or has other ids, and would look deleted.
-            let message = "the server knows more about this device than the device itself, maybe \
-                           because it was restored from a backup. It has to log in as a new one";
+        let mut own = entries.iter().filter(|(device, _)| *device == self.number);
+        if self.seen == 0 && self.pending.is_empty() && own.next().is_some() {
+            // All that is left in the folder would look new, and be there twice.
+            let message = "the server knows this device, but what the device had stored is gone. It \
+                           has to log in as a new one";
             return Err(Error::Disk(io::Error::new(ErrorKind::InvalidData, message)));
         }
         if !self.pending.is_empty() {
-            self.pending.clear();
-            self.state.set_pending(&self.pending);
+            self.state.set_pending(&Vec::new());
         }
+        let mut pending = mem::take(&mut self.pending).into_iter();
         for (device, op) in entries {
             self.remote.apply(&op).map_err(|error| {
                 let message = format!("the server did what is not possible: {op:?}, {error:?}");
@@ -230,7 +230,9 @@ impl Device {
             })?;
             self.seen += 1;
             self.state.set_remote(op.id(), &self.remote, self.seen);
-            if device == self.number {
+            // If it did not ask for that, its state is older, for example because the whole disk was
+            // restored from a backup. Then the folder never had it, as if another device had done it.
+            if device == self.number && pending.next().as_ref() == Some(&op) {
                 // Not known yet if the answer to the upload got lost. The folder has or had it, so
                 // from here on only what the user does later counts as a change.
                 self.synced.apply(&op);

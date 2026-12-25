@@ -15,9 +15,9 @@ use protocol::{Refusal, Token, decode, encode};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{net::TcpListener, runtime::Runtime, sync::Semaphore, task::spawn_blocking};
 
-use crate::{Accounts, Error, Request, is_missing};
+use crate::{Accounts, Error, Request, is_missing, web};
 
-type Shared = State<Arc<Accounts>>;
+pub type Shared = State<Arc<Accounts>>;
 type Answer = Result<Response, Error>;
 
 /// Answers devices for ever. Prints the address when it is ready, because with port 0 the system
@@ -33,6 +33,7 @@ pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
         // A batch can be large, and only devices that are logged in get this far.
         .layer(DefaultBodyLimit::disable())
         .route("/login", post(login))
+        .merge(web::routes())
         .with_state(Arc::new(accounts));
     Runtime::new()?.block_on(async {
         let listener = TcpListener::bind(address).await?;
@@ -41,10 +42,11 @@ pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
     })
 }
 
+/// Hashing a password needs a lot of memory, so that guessing is slow. Many at once would need all of
+/// it, and all the threads that devices with a token are waiting for.
+pub static ONE_AT_A_TIME: Semaphore = Semaphore::const_new(1);
+
 async fn login(State(accounts): Shared, body: Bytes) -> Answer {
-    // Hashing a password needs a lot of memory, so that guessing is slow. Many at once would need
-    // all of it, and all the threads that devices with a token are waiting for.
-    static ONE_AT_A_TIME: Semaphore = Semaphore::const_new(1);
     let permit = ONE_AT_A_TIME.acquire().await;
     answer(
         body,
@@ -125,7 +127,7 @@ where
 }
 
 /// Works on a thread that may wait for the disk, so that others get answers meanwhile.
-async fn aside<T: Send + 'static>(
+pub async fn aside<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
     spawn_blocking(work).await.map_err(io::Error::from)?

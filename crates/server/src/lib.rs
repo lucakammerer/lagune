@@ -2,6 +2,7 @@
 
 mod accounts;
 mod network;
+mod web;
 
 use std::{
     io::{self, ErrorKind},
@@ -140,6 +141,34 @@ impl Server {
         Ok(chunks.map(hashes))
     }
 
+    /// The tree as it is now. Everybody else waits meanwhile.
+    fn look<T>(&self, look: impl FnOnce(&Tree) -> T) -> Result<T, Error> {
+        Ok(look(&lock(&self.journal).current()?.0))
+    }
+
+    /// Creates something for a device that has not seen the journal. That undoes nothing that it does
+    /// not know: the id is new, and a name that is taken is refused.
+    fn create(&self, device: i64, op: Op, chunks: Vec<Hash>) -> Result<(), Error> {
+        let batch = vec![(op, chunks)];
+        self.verify(&batch)?;
+        let mut journal = lock(&self.journal);
+        let seen = journal.current()?.1;
+        let latest: Option<i64> = journal
+            .database
+            .prepare_cached("SELECT latest FROM devices WHERE device = ?1")?
+            .query_row([device], |row| row.get(0))
+            .optional()?;
+        // There is no higher one if the device was revoked meanwhile, see `retire`.
+        let number = latest.unwrap_or(0).checked_add(1);
+        journal.answer(&Request {
+            device,
+            number: number.ok_or(Refusal::Denied)?,
+            seen,
+            batch,
+        })?;
+        Ok(())
+    }
+
     /// Reads all chunks of the batch, because what the journal names must be there.
     fn verify(&self, batch: &Batch) -> Result<(), Error> {
         let mut missing = Vec::new();
@@ -170,6 +199,14 @@ impl Server {
 }
 
 impl Journal {
+    fn current(&mut self) -> Result<&(Tree, i64), Error> {
+        let current = match self.current.take() {
+            Some(current) => current,
+            None => replay(&self.database)?,
+        };
+        Ok(self.current.insert(current))
+    }
+
     fn answer(&mut self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
         let Request {
             device,

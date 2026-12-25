@@ -25,6 +25,8 @@ enum Part {
 
 struct Touch {
     device: usize,
+    /// Which change this belongs to.
+    change: usize,
     part: Part,
     is_write: bool,
 }
@@ -40,6 +42,15 @@ pub struct Users {
     pub have_rules: bool,
     /// They did since the last pause, so `wanted` is only one of many good outcomes.
     pub contradicted: bool,
+    /// What the changes were about that contradicted each other since the last pause. How the rest
+    /// has to end is still known.
+    pub disputed: Ids,
+    /// Everything a user ever wanted. What else there is comes from the engine.
+    pub known: Ids,
+    /// What everybody had after the last pause.
+    pub settled: Items,
+    /// What every change was about.
+    changes: Vec<Ids>,
     /// The bytes that no user replaced or deleted after seeing them. Bytes that were written
     /// twice are left out, because it is not known which of the two a user meant.
     pub latest: BTreeSet<Vec<u8>>,
@@ -69,6 +80,10 @@ impl Users {
             collided: Ids::new(),
             names: BTreeSet::new(),
             contradicted: false,
+            disputed: Ids::new(),
+            known: Ids::new(),
+            settled: Items::new(),
+            changes: Vec::new(),
             latest: BTreeSet::new(),
             written: BTreeSet::new(),
             log: Vec::new(),
@@ -110,9 +125,11 @@ impl Users {
             writes.extend(all_parts(id, item));
             reads.push(Part::Existence(item.place.0));
         }
+        let change = self.changes.len();
         let touch = |is_write| {
             move |part| Touch {
                 device,
+                change,
                 part,
                 is_write,
             }
@@ -126,12 +143,25 @@ impl Users {
                     .iter()
                     .any(|touch| touch.part == earlier.part && (touch.is_write || earlier.is_write))
         };
-        if self.log.iter().enumerate().any(contradicts) {
+        let earlier = self.log.iter().enumerate().filter(|&it| contradicts(it));
+        let earlier: BTreeSet<_> = earlier.map(|(_, touch)| touch.change).collect();
+        let ids: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
+        let about = ids.into_iter().filter(|id| old.get(id) != new.get(id));
+        let about: Ids = about.collect();
+        // A conflict copy is not known yet. Another device can have made the same one.
+        let copies = about.iter().filter(|id| old.contains_key(id));
+        let copies = copies.filter(|id| !self.known.contains(id));
+        self.disputed.extend(copies);
+        if !earlier.is_empty() {
             if !self.may_contradict {
                 return false;
             }
             self.contradicted = true;
+            self.disputed.extend(&about);
+            let earlier = earlier.iter().flat_map(|&change| &self.changes[change]);
+            self.disputed.extend(earlier);
         }
+        self.changes.push(about);
         self.log.extend(touches);
         self.record(old, new);
         self.wanted
@@ -158,6 +188,7 @@ impl Users {
                 wanted.bytes = new.bytes.clone();
             }
         }
+        self.known.extend(self.wanted.keys());
         self.returned.extend(returning);
         self.note_collisions();
         true

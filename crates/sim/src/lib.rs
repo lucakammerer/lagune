@@ -18,7 +18,7 @@ use std::{
 };
 
 use device::Device;
-use disk::{Disk, Item, Items, NAMES, NAMES_WITH_RULES};
+use disk::{CHOSEN_DETOUR, Disk, Item, Items, NAMES, NAMES_WITH_RULES};
 use engine::{Aside, FileId, Op, Rules, Scan, Synced, Tree};
 use oorandom::Rand64;
 use real::Real;
@@ -99,16 +99,23 @@ fn check_with(seed: u64, engine: Engine, folder: Option<PathBuf>) -> Result<(), 
 }
 
 fn history(seed: u64, engine: Engine, folder: Option<PathBuf>) -> Result<(), String> {
+    // Smaller seeds are in tests and in DECISIONS.md, so they keep their histories.
+    let run = if seed >= 1 << 32 && seed / 2 % 4 == 2 {
+        wide_history
+    } else {
+        usual_history
+    };
+    run(seed, engine, folder.as_deref())?;
+    let removed = folder.map_or(Ok(()), fs::remove_dir_all);
+    removed.map_err(|error| format!("cannot clear up: {error}"))
+}
+
+fn usual_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(), String> {
     let mut rng = Rand64::new(seed.into());
     let devices = rng.rand_range(1..4) as usize;
     let events = rng.rand_range(1..100 * devices as u64);
     let mut world = World::new(engine, devices, rng);
-    if let Some(folder) = &folder {
-        for (id, device) in world.devices.iter_mut().enumerate() {
-            let real = Real::new(&folder.join(id.to_string()));
-            device.real = Some(real.map_err(|error| format!("no folder: {error}"))?);
-        }
-    }
+    world.use_folders(folder)?;
     world.users.may_contradict = world.rng.rand_range(0..2) == 0;
     // Odd seeds have faults. They have a generator of their own, so that the history of an even seed
     // does not depend on them.
@@ -138,9 +145,66 @@ fn history(seed: u64, engine: Engine, folder: Option<PathBuf>) -> Result<(), Str
             _ => world.change(device)?,
         }
     }
-    world.settle()?;
-    let removed = folder.map_or(Ok(()), fs::remove_dir_all);
-    removed.map_err(|error| format!("cannot clear up: {error}"))
+    world.settle()
+}
+
+/// What [`usual_history`] has never or hardly ever: up to six devices, some of them offline for long, pauses
+/// that are far apart, names like those of conflict copies, deep folders, a disk that stays full,
+/// and kills before anything of a plan is done or while the device starts again.
+fn wide_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(), String> {
+    let mut rng = Rand64::new(seed.into());
+    let devices = rng.rand_range(2..7) as usize;
+    let events = rng.rand_range(1..50 * devices as u64);
+    // One in so many steps is a pause.
+    let pause = [30, 100, 1000][rng.rand_range(0..3) as usize];
+    let mut world = World::new(engine, devices, rng);
+    world.use_folders(folder)?;
+    world.is_wide = true;
+    world.users.names.insert(CHOSEN_DETOUR.into());
+    world.users.may_contradict = world.rng.rand_range(0..4) != 0;
+    let may_fail = seed % 2 == 1;
+    let mut is_offline = vec![false; devices];
+    for _ in 0..events {
+        if world.rng.rand_range(0..pause) == 0 {
+            world.settle()?;
+        }
+        let device = world.rng.rand_range(0..devices as u64) as usize;
+        if world.rng.rand_range(0..30) == 0 {
+            is_offline[device] ^= true;
+        }
+        let mut fault = None;
+        if may_fail {
+            fault = FAULTS.get(world.rng.rand_range(0..12) as usize).copied();
+            if world.rng.rand_range(0..10) == 0 {
+                world.deliver_late()?;
+            }
+            if world.rng.rand_range(0..20) == 0 {
+                world.devices[device].is_full ^= true;
+            }
+            if world.rng.rand_range(0..20) == 0 {
+                world.devices[device].prepare(&mut world.disks[device])?;
+                world.change_ids(device)?;
+                world.kill(device)?;
+            }
+        }
+        match world.rng.rand_range(0..20) {
+            0 | 1 if !is_offline[device] => {
+                world.catch_up(device)?;
+            }
+            2 | 3 => world.devices[device].scan(&world.disks[device])?,
+            4 | 5 if !is_offline[device] => world.pull(device, fault)?,
+            6..13 => {
+                // Without a connection it still does what it knows, and every request is lost.
+                let fault = match is_offline[device] {
+                    true => Some(Fault::RequestLost),
+                    false => fault,
+                };
+                world.step(device, fault)?;
+            }
+            _ => world.change(device)?,
+        }
+    }
+    world.settle()
 }
 
 /// Every device has its own disk and user.
@@ -152,6 +216,8 @@ struct World {
     users: Users,
     /// All bytes the server ever accepted.
     kept: BTreeSet<Vec<u8>>,
+    /// See [`wide_history`].
+    is_wide: bool,
 }
 
 impl World {
@@ -163,7 +229,20 @@ impl World {
             disks: vec![Disk::default(); devices],
             users: Users::new(devices),
             kept: BTreeSet::new(),
+            is_wide: false,
         }
+    }
+
+    /// Every device also has a real folder in `folder`.
+    fn use_folders(&mut self, folder: Option<&Path>) -> Result<(), String> {
+        let Some(folder) = folder else {
+            return Ok(());
+        };
+        for (id, device) in self.devices.iter_mut().enumerate() {
+            let real = Real::new(&folder.join(id.to_string()));
+            device.real = Some(real.map_err(|error| format!("no folder: {error}"))?);
+        }
+        Ok(())
     }
 
     fn change(&mut self, device: usize) -> Result<(), String> {
@@ -173,7 +252,11 @@ impl World {
             true => &NAMES_WITH_RULES[..],
             false => &NAMES,
         };
-        changed.change(names, &mut self.rng);
+        if self.is_wide {
+            changed.change_widely(&mut self.rng);
+        } else {
+            changed.change(names, &mut self.rng);
+        }
         let (old, new) = (disk.items(), changed.items());
         let (this, server) = (&self.devices[device], &self.server);
         let ignored = this.may_ignore(disk, server)?;
@@ -227,14 +310,26 @@ impl World {
         )?;
         self.change_ids(device)?;
         if fault == Some(Fault::Killed) {
-            // The user goes on while nothing runs.
-            for _ in 0..self.rng.rand_range(0..4) {
-                self.change(device)?;
-            }
-            self.devices[device].restart(&mut self.disks[device])?;
-            self.change_ids(device)?;
+            self.kill(device)?;
         }
         Ok(is_done)
+    }
+
+    fn kill(&mut self, device: usize) -> Result<(), String> {
+        while self.is_wide && self.rng.rand_range(0..3) == 0 {
+            // It is killed again before it is done with starting.
+            for _ in 0..self.rng.rand_range(0..3) {
+                self.change(device)?;
+            }
+            self.devices[device].restart_halfway(&mut self.disks[device])?;
+            self.change_ids(device)?;
+        }
+        // The user goes on while nothing runs.
+        for _ in 0..self.rng.rand_range(0..4) {
+            self.change(device)?;
+        }
+        self.devices[device].restart(&mut self.disks[device])?;
+        self.change_ids(device)
     }
 
     fn change_ids(&mut self, device: usize) -> Result<(), String> {
@@ -263,6 +358,7 @@ impl World {
 
     /// One device syncs until it has nothing left to do. Returns how many operations it did.
     fn catch_up(&mut self, device: usize) -> Result<usize, String> {
+        self.devices[device].is_full = false;
         self.devices[device].scan(&self.disks[device])?;
         self.pull(device, None)?;
         let files = self.disks[device].iter().count() + self.server.paths().len();
@@ -329,7 +425,12 @@ impl World {
         // How a conflict ends is up to the engine, but all devices have to agree on it.
         if !std::mem::take(&mut self.users.contradicted) {
             self.check_wanted(&now)?;
+        } else if self.users.may_contradict && !self.users.have_rules {
+            self.check_undisputed(&now)?;
         }
+        self.users.disputed.clear();
+        self.users.known.extend(now.keys());
+        self.users.settled.clone_from(&now);
         self.users.wanted = now;
         self.users.returned = left;
         self.users.collided.clear();
@@ -449,6 +550,68 @@ impl World {
             }
             None => Ok(()),
         }
+    }
+
+    /// Users who contradict each other about one file still agree on all others.
+    fn check_undisputed(&self, now: &Items) -> Result<(), String> {
+        let Users {
+            wanted,
+            disputed,
+            known,
+            ..
+        } = &self.users;
+        for (id, wanted) in wanted.iter().filter(|(id, _)| !disputed.contains(id)) {
+            let is_same = now.get(id).is_some_and(|now| {
+                // What is disputed can have its name.
+                let made_room = now.place.0 == wanted.place.0 && now.place.1.contains("(conflict");
+                now.bytes == wanted.bytes && (now.place == wanted.place || made_room)
+            });
+            if !is_same {
+                let now = now.get(id);
+                return Err(format!(
+                    "nobody disputes {id:?}: disks have {now:?}, users want {wanted:?}"
+                ));
+            }
+        }
+        // If a deleted folder stays because somebody moved it, so does everything in it. No device can
+        // know that a user had deleted some of that before.
+        let place = |id: &FileId| now.get(id).map(|item| &item.place);
+        let is_moved = |id: &FileId| {
+            let is_new_place = place(id) != self.users.settled.get(id).map(|item| &item.place);
+            place(id).is_some() && disputed.contains(id) && is_new_place
+        };
+        let above =
+            |id: &FileId| iter::successors(place(id).map(|it| it.0), |id| Some(place(id)?.0));
+        // It also comes back if something in it stays.
+        let is_deleted = |id: &FileId| known.contains(id) && !wanted.contains_key(id);
+        let stays = now
+            .keys()
+            .filter(|id| !is_deleted(id) || disputed.contains(id));
+        let needed: Ids = stays.flat_map(above).collect();
+        let mut back = now.iter().filter(|&(id, _)| {
+            let is_reason_known = disputed.contains(id) || needed.contains(id);
+            is_deleted(id) && !is_reason_known && !above(id).any(|id| is_moved(&id))
+        });
+        if let Some((id, item)) = back.next() {
+            return Err(format!("{id:?} came back, nobody disputes it: {item:?}"));
+        }
+        // The id of a copy shortly follows that of the file and its content.
+        for (copy, item) in now.iter().filter(|(id, _)| !known.contains(id)) {
+            let Some(bytes) = &item.bytes else {
+                continue;
+            };
+            let [half, _] = *server::hash(bytes).0.as_chunks::<16>().0 else {
+                continue;
+            };
+            let first = copy.0.wrapping_sub(u128::from_le_bytes(half));
+            let range = FileId(first.saturating_sub(1 << 32))..=FileId(first);
+            if let Some(id) = known.range(range).find(|id| !disputed.contains(id)) {
+                return Err(format!(
+                    "nobody disputes {id:?}, but {item:?} is a copy of it"
+                ));
+            }
+        }
+        Ok(())
     }
 }
 

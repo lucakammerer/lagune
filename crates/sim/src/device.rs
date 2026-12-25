@@ -69,6 +69,8 @@ pub struct Device {
     left_out: bool,
     /// The same disk as a real folder, if there is one.
     pub real: Option<Real>,
+    /// There is no space on the disk until this changes.
+    pub is_full: bool,
 }
 
 type Place = (FileId, String);
@@ -110,6 +112,7 @@ impl Device {
             uploads: VecDeque::new(),
             left_out: false,
             real: None,
+            is_full: false,
         }
     }
 
@@ -306,10 +309,24 @@ impl Device {
     /// alike, but only until the user changes that file, so it has to look at once. The first scan
     /// did not know that yet, so it can take something new for a new version of what was moved away.
     pub fn restart(&mut self, disk: &mut Disk) -> Result<(), String> {
+        self.restart_halfway(disk)?;
+        self.scan(disk)
+    }
+
+    /// Stops when `merge` has changed what is stored, but nothing else is done.
+    pub fn restart_halfway(&mut self, disk: &mut Disk) -> Result<(), String> {
         self.scan(disk)?;
         self.synced.restarted(&self.remote, &self.local);
-        self.plan(disk)?;
-        self.scan(disk)
+        self.plan(disk)
+    }
+
+    /// Makes a plan if there is none, but does nothing of it.
+    pub fn prepare(&mut self, disk: &mut Disk) -> Result<(), String> {
+        if self.asides.is_empty() && self.downloads.is_empty() && self.uploads.is_empty() {
+            self.forget_plans();
+            self.plan(disk)?;
+        }
+        Ok(())
     }
 
     fn plan(&mut self, disk: &mut Disk) -> Result<(), String> {
@@ -530,11 +547,8 @@ impl Device {
         rng: &mut Rand64,
         fault: Option<Fault>,
     ) -> Result<bool, String> {
-        if self.asides.is_empty() && self.downloads.is_empty() && self.uploads.is_empty() {
-            self.forget_plans();
-            self.plan(disk)?;
-        }
-        let is_full = fault == Some(Fault::DiskFull);
+        self.prepare(disk)?;
+        let is_full = self.is_full || fault == Some(Fault::DiskFull);
         let fits = |op: &Op| !is_full || !matches!(op, Op::Create { .. } | Op::Edit { .. });
         while let Some(aside) = self.asides.pop_front() {
             // If an ignored folder gets another id, that needs no space.

@@ -520,6 +520,7 @@ impl Folder {
             self.is_unsafe = true;
             // Names that only look similar must not take the place of real ones.
             entries.sort_by_key(|name| name.to_str().is_none());
+            let mut look_alikes = 0;
             for name in entries {
                 if parent == FileId::ROOT && name == UNFINISHED {
                     continue;
@@ -572,8 +573,15 @@ impl Folder {
                     Ok(Some(content)) => Kind::File(*content),
                     _ => Kind::File(Content([0; 32])),
                 };
+                let len = shown.len();
                 while now.create(id, parent, &shown, kind).is_err() {
+                    shown.truncate(len);
                     shown.push(char::REPLACEMENT_CHARACTER);
+                    // Counted for the whole folder, so that nobody tries again what is taken already.
+                    if look_alikes > 0 {
+                        shown.push_str(&look_alikes.to_string());
+                    }
+                    look_alikes += 1;
                 }
                 if is_ignored {
                     now.ignored.insert(id);

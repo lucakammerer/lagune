@@ -21,7 +21,8 @@ use server::{Answer, Fault, Request, Server};
 /// the engine plans.
 pub struct Device {
     engine: Engine,
-    id: usize,
+    /// What the server calls it.
+    pub id: usize,
     synced: Synced,
     /// The server, up to the entry `seen` of its journal.
     remote: Tree,
@@ -74,6 +75,7 @@ pub struct Device {
 type Place = (FileId, String);
 
 /// Something ignored that made room for something else, or lost its rules.
+#[derive(Clone)]
 pub struct Stay {
     /// Where it is. If the user moves it, only the rules count again.
     place: Place,
@@ -110,6 +112,19 @@ impl Device {
             uploads: VecDeque::new(),
             left_out: false,
             real: None,
+        }
+    }
+
+    /// What it has stored, for a process that starts later, after a new login with the number `id`.
+    pub fn stored(&self, id: usize) -> Self {
+        Self {
+            synced: self.synced.clone(),
+            remote: self.remote.clone(),
+            seen: self.seen,
+            shared: self.shared.clone(),
+            stays: self.stays.clone(),
+            exempt: self.exempt.clone(),
+            ..Self::new(id, self.engine)
         }
     }
 

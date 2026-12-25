@@ -437,7 +437,7 @@ impl Device {
                 Err(error) => return Err(error),
             }
         }
-        // A file with one chunk has nothing in common with its old version.
+        // If it has only one chunk, that is nearly always new.
         if chunks.hashes.len() > 1
             && let Op::Edit { .. } = op
             && let Ok(Some(file)) = self.folder.read(id)

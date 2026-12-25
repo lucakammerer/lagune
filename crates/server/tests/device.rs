@@ -4,7 +4,7 @@ mod common;
 
 use std::{
     cell::Cell,
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, File},
     io::{self, ErrorKind, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
@@ -22,6 +22,7 @@ use client::{Device, Error, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
 use engine::Op;
 use oorandom::Rand64;
+use protocol::Refusal;
 
 /// A device that can be stopped and started again.
 struct Computer {
@@ -492,6 +493,53 @@ fn a_chunk_that_is_in_a_file_many_times_is_fetched_once() {
     let bytes = vec![0; 16 << 20];
     let [_, received] = travel(&mut devices, &bytes);
     assert!(received < bytes.len() / 2, "{received} received");
+}
+
+/// Then half of the new version is put together already.
+#[test]
+fn a_damaged_chunk_is_noticed_although_the_old_file_has_all_others() {
+    fn find(folder: &Path, name: &str) -> Option<PathBuf> {
+        let mut paths = fs::read_dir(folder).unwrap().map(|it| it.unwrap().path());
+        paths.find_map(|path| match path.is_dir() {
+            true => find(&path, name),
+            false => path.ends_with(name).then_some(path),
+        })
+    }
+    fn names(bytes: &[u8]) -> BTreeSet<String> {
+        let chunks = storage::chunks(bytes).map(Result::unwrap);
+        chunks.map(|it| blake3::hash(&it).to_string()).collect()
+    }
+    let (process, folder) = start("damaged-chunk");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    let mut rng = Rand64::new(1);
+    let old: Vec<_> = (0..16 << 20).map(|_| rng.rand_u64() as u8).collect();
+    let mut new = old.clone();
+    new.insert(old.len() / 2, 7);
+    fs::write(first.path("a"), &old).unwrap();
+    first.sync();
+    second.sync();
+    fs::write(first.path("a"), &new).unwrap();
+    first.sync();
+
+    let added = (&names(&new) - &names(&old)).pop_first().unwrap();
+    let chunk = find(&folder.join("server"), &added).unwrap();
+    let bytes = fs::read(&chunk).unwrap();
+    for is_there in [true, false] {
+        if is_there {
+            fs::write(&chunk, "damaged").unwrap();
+        } else {
+            fs::remove_file(&chunk).unwrap();
+        }
+        let result = second.device.as_mut().unwrap().sync();
+        let is_missing = matches!(result, Err(Error::Refused(Refusal::Missing(_))));
+        assert!(is_missing, "{result:?}");
+        assert!(fs::read(second.path("a")).unwrap() == old);
+        assert!(!second.path(".cloud-unfinished/partial").exists());
+    }
+    fs::write(&chunk, bytes).unwrap();
+    second.sync();
+    assert!(fs::read(second.path("a")).unwrap() == new);
 }
 
 /// Users of three devices do anything at any time, also while their device does not run.

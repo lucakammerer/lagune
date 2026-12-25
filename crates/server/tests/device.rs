@@ -323,6 +323,30 @@ fn a_conflict_about_a_long_name_holds_up_nothing() {
     assert_eq!([count("first"), count("second")], [3, 3], "{files:?}");
 }
 
+/// A new device already has a file that the rules on the server forbid to send. They arrive with all
+/// the other files, in any order.
+#[test]
+fn a_new_device_sends_nothing_before_it_has_the_rules() {
+    let (process, folder) = start("rules");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write(".cloudignore", "secret\n");
+    for number in 0..20 {
+        first.write(&number.to_string(), "text");
+    }
+    first.sync();
+    let mut second = Computer::new(&process, &folder, "second");
+    second.write("secret", "password");
+    second.write("public", "hello");
+    second.sync();
+    assert_eq!(second.files().len(), 23);
+    let journal = Observer::new(&process).journal();
+    let is_sent = |file: &str| {
+        let mut ops = journal.iter();
+        ops.any(|op| matches!(op, Op::Create { name, .. } if name == file))
+    };
+    assert_eq!([is_sent("public"), is_sent("secret")], [true, false]);
+}
+
 /// For example the log of another program. It never is what the scan has just seen.
 #[test]
 fn a_file_that_changes_all_the_time_holds_up_no_other_one() {

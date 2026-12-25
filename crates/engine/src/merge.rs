@@ -173,6 +173,29 @@ impl Synced {
         (old != id && self.get(id).is_none() && is_on_detour).then_some(old)
     }
 
+    /// Whether the server has rules for what `op` creates there that this device does not have yet. Then
+    /// it must not be sent before, because they may forbid it, and nobody can take it back.
+    pub fn waits_for_rules(&self, op: &Op, remote: &Tree, local: &Tree) -> bool {
+        let Op::Create {
+            id, parent, name, ..
+        } = op
+        else {
+            return false;
+        };
+        let is_missing = |folder: FileId, name: &str| {
+            let rules = remote.at(folder, name);
+            let rules = rules.and_then(|id| Some((id, remote.get(id)?)));
+            rules.is_some_and(|(id, node)| {
+                !is_folder(node) && (self.get(id) != Some(node) || self.left.contains(&id))
+            })
+        };
+        let above = |&id: &FileId| Some(remote.get(id).or(local.get(id))?.parent);
+        let mut folders = iter::successors(Some(*parent), above);
+        // What replaced something synced, and what a conflict keeps, is sent whatever they say.
+        self.exception(*id, *parent, name) != Some(false)
+            && folders.any(|folder| RULE_FILES.iter().any(|name| is_missing(folder, name)))
+    }
+
     /// Whether `id` in this place is ignored, if the rules do not decide that.
     pub(crate) fn exception(&self, id: FileId, parent: FileId, name: &str) -> Option<bool> {
         let mut exceptions = [&self.asides, &self.exceptions].into_iter();

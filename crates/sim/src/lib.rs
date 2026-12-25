@@ -34,6 +34,8 @@ pub type Merge = fn(&mut Synced, &Tree, &Tree, &Ids, &Ids) -> Result<Tree, Vec<A
 pub type IsIgnored = fn(&Scan, &Tree, &Rules, FileId, FileId, &str, bool) -> bool;
 /// The second tree together with what is ignored in the third one.
 pub type WithIgnored = fn(&Synced, &Tree, &Tree, &Ids) -> Tree;
+/// Whether an operation must not be sent yet. The trees are the remote and the local one.
+pub type WaitsForRules = fn(&Synced, &Op, &Tree, &Tree) -> bool;
 /// How the first tree becomes the second one.
 pub type Plan = fn(&Tree, &Tree) -> Vec<Op>;
 
@@ -43,6 +45,7 @@ pub struct Engine {
     pub is_ignored: IsIgnored,
     pub merge: Merge,
     pub with_ignored: WithIgnored,
+    pub waits_for_rules: WaitsForRules,
     pub plan: Plan,
 }
 
@@ -54,6 +57,7 @@ impl Default for Engine {
             },
             merge: engine::merge,
             with_ignored: engine::with_ignored,
+            waits_for_rules: Synced::waits_for_rules,
             plan: engine::plan,
         }
     }
@@ -1115,7 +1119,6 @@ mod tests {
     /// The first user replaces the file with the rules, or swaps its name with that of another one. The
     /// other device took the old rules away and the new ones do not fit on its disk yet, or it was
     /// stopped there. Both forbid to send the new file, and nobody can take it back.
-    #[ignore = "how a device knows that new rules are about to come is not decided"]
     #[test]
     fn a_new_file_is_not_sent_while_the_rules_are_away() {
         let swap: fn(&mut Disk, &mut Rand64) = |disk, _| disk.swap(".gitignore", "old");
@@ -1123,17 +1126,24 @@ mod tests {
             disk.remove(".gitignore");
             disk.create(".gitignore".into(), Some(b"secret\n#new\n".into()), rng);
         };
-        let mut sent = Vec::new();
-        for (name, replace_rules) in [("swap", swap), ("replace", replace)] {
+        let hasty = Engine {
+            waits_for_rules: |_, _, _, _| false,
+            ..Engine::default()
+        };
+        let has = |world: &World, name: &str| world.server.paths().contains_key(name);
+        let engines = [(Engine::default(), false), (hasty, true)];
+        let cases = [swap, replace].into_iter();
+        let cases = cases.flat_map(|replace_rules| engines.map(|engine| (replace_rules, engine)));
+        for (replace_rules, (engine, sends)) in cases {
+            let mut is_sent = false;
             // Whether the device uploads or downloads first depends on the seed.
             for seed in 0..8 {
-                let mut world = World::new(Engine::default(), 2, Rand64::new(seed));
+                let mut world = World::new(engine, 2, Rand64::new(seed));
                 change(&mut world, |disk, _| {
                     for (id, path, bytes) in
                         [(1, ".gitignore", "secret\n"), (2, "old", "secret\n#\n")]
                     {
-                        let (id, bytes) = (FileId(id), Some(bytes.into()));
-                        disk.put(path.into(), Entry { id, bytes });
+                        put(disk, id, path, Some(bytes));
                     }
                 });
                 world.settle().unwrap();
@@ -1144,15 +1154,17 @@ mod tests {
                 while world.disks[1].get(".gitignore").is_some() {
                     assert_eq!(world.sync_one(1), Ok(true));
                 }
-                world.disks[1].create("secret".into(), Some(b"password".into()), &mut world.rng);
+                put(&mut world.disks[1], 3, "secret", Some("password"));
+                put(&mut world.disks[1], 4, "public", Some("hello"));
                 world.devices[1].scan(&world.disks[1]).unwrap();
                 while world.sync_one(1).unwrap() {}
-                if world.server.paths().contains_key("secret") {
-                    sent.push((name, seed));
-                }
+                is_sent |= has(&world, "secret");
+                world.users.contradicted = true;
+                world.settle().unwrap();
+                assert!(has(&world, "public"));
             }
+            assert_eq!(is_sent, sends);
         }
-        assert!(sent.is_empty(), "{sent:?}");
     }
 
     /// The user deletes the conflict copy while the original still has the same content. That one

@@ -561,22 +561,45 @@ impl Device {
                 self.plan(disk)?;
             }
         }
-        // Neither side waits for the other.
-        let is_download = self.uploads.is_empty() || rng.rand_range(0..2) == 0;
-        while is_download && let Some(op) = self.downloads.pop_front() {
-            // Something further back may make room.
-            let is_held = self.held.contains(&op.id()) && !matches!(op, Op::Move { .. });
-            if is_held || !fits(&op) {
-                self.left_out = true;
-            } else if self.download(&op, disk, server, kept, fault)? {
+        // Neither side waits for the other, except for rules.
+        while !self.downloads.is_empty() || !self.uploads.is_empty() {
+            let is_download = self.uploads.is_empty() || rng.rand_range(0..2) == 0;
+            while is_download && let Some(op) = self.downloads.pop_front() {
+                // Something further back may make room.
+                let is_held = self.held.contains(&op.id()) && !matches!(op, Op::Move { .. });
+                if is_held || !fits(&op) {
+                    self.left_out = true;
+                } else if self.download(&op, disk, server, kept, fault)? {
+                    return Ok(true);
+                }
+            }
+            self.leave_out_waiting();
+            if !self.uploads.is_empty() {
+                self.upload(disk, server, kept, fault)?;
                 return Ok(true);
             }
         }
-        if self.uploads.is_empty() {
-            return Ok(false);
+        Ok(false)
+    }
+
+    /// Drops what must not be sent yet from the plan, and what relies on that.
+    fn leave_out_waiting(&mut self) {
+        while !self.uploads.is_empty() {
+            let len = engine::batch_len(&self.uploads);
+            let mut ops = self.uploads.iter().take(len);
+            let is_waiting = ops.clone().any(|op| {
+                (self.engine.waits_for_rules)(&self.synced, op, &self.remote, &self.local)
+            });
+            let mut is_possible = || {
+                let mut remote = self.remote.clone();
+                ops.all(|op| remote.apply(op).is_ok())
+            };
+            if !is_waiting && (!self.left_out || is_possible()) {
+                break;
+            }
+            self.left_out = true;
+            self.uploads.drain(..len);
         }
-        self.upload(disk, server, kept, fault)?;
-        Ok(true)
     }
 
     /// Copies or renames something on the disk only, as if the user had done it.

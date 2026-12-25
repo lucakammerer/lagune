@@ -1,0 +1,22 @@
+// The server has the compiled files in it, and it is built where there is no Node. So they are in the
+// repository, and this checks that they are those of today.
+
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { test } from "node:test";
+
+test("dist is up to date, otherwise run `npm run build`", (t) => {
+  const web = fileURLToPath(new URL("..", import.meta.url));
+  const fresh = mkdtempSync(join(tmpdir(), "web-"));
+  t.after(() => rmSync(fresh, { recursive: true }));
+  execFileSync(join(web, "node_modules/.bin/tsc"), ["-p", web, "--outDir", fresh]);
+  const dist = join(web, "dist");
+  assert.deepEqual(readdirSync(dist), readdirSync(fresh));
+  for (const file of readdirSync(fresh)) {
+    assert.equal(readFileSync(join(dist, file), "utf8"), readFileSync(join(fresh, file), "utf8"));
+  }
+});

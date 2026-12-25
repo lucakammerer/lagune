@@ -1226,7 +1226,8 @@ impl Found {
         };
         if id == FileId::ROOT || may_be_same {
             let path = names(&self.local, id).join("/");
-            let message = format!("{path:?} is synced, but that is not possible any more: {reason:?}");
+            let message =
+                format!("{path:?} is synced, but that is not possible any more: {reason:?}");
             return Err(io::Error::other(message));
         }
         self.left_out.insert(id, reason);

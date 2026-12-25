@@ -13,7 +13,7 @@ use std::{
     process::Command,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
     },
     thread,
 };
@@ -115,28 +115,54 @@ impl Observer {
     }
 }
 
-/// Passes everything on to `address` and counts what goes there. Returns its own address.
-fn start_counting(address: &str) -> (String, Arc<AtomicUsize>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let sent = Arc::new(AtomicUsize::new(0));
-    let (address, counter) = (address.to_owned(), sent.clone());
-    thread::spawn(move || {
-        for device in listener.incoming() {
-            let device = device.unwrap();
-            let server = TcpStream::connect(&address).unwrap();
-            thread::scope(|scope| {
-                scope.spawn(|| io::copy(&mut &server, &mut &device));
-                let mut buffer = vec![0; 1 << 16];
-                while let Ok(len @ 1..) = (&device).read(&mut buffer) {
-                    counter.fetch_add(len, Ordering::Relaxed);
-                    (&server).write_all(&buffer[..len]).unwrap();
+/// What is between the devices and the server.
+struct Line {
+    url: String,
+    /// How many bytes came from the devices.
+    sent: Arc<AtomicUsize>,
+    /// After so many bytes it breaks, no matter who sent them.
+    left: Arc<AtomicI64>,
+}
+
+impl Line {
+    fn new(process: &Process) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let line = Self {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            sent: Arc::default(),
+            left: Arc::new(i64::MAX.into()),
+        };
+        let address = process.address.clone();
+        let (sent, left) = (line.sent.clone(), line.left.clone());
+        thread::spawn(move || {
+            for device in listener.incoming() {
+                let device = Arc::new(device.unwrap());
+                let server = Arc::new(TcpStream::connect(&address).unwrap());
+                for (from, to, passed) in [
+                    (device.clone(), server.clone(), sent.clone()),
+                    (server, device, Arc::default()),
+                ] {
+                    let left = left.clone();
+                    thread::spawn(move || pass(&from, &to, &passed, &left));
                 }
-                let _ = server.shutdown(Shutdown::Both);
-            });
+            }
+        });
+        line
+    }
+}
+
+fn pass(mut from: &TcpStream, mut to: &TcpStream, passed: &AtomicUsize, left: &AtomicI64) {
+    let mut buffer = vec![0; 1 << 16];
+    while let Ok(len @ 1..) = from.read(&mut buffer) {
+        let left = left.fetch_sub(len as i64, Ordering::Relaxed);
+        let bytes = &buffer[..len.min(left.max(0) as usize)];
+        passed.fetch_add(bytes.len(), Ordering::Relaxed);
+        if to.write_all(bytes).is_err() || bytes.len() < len {
+            break;
         }
-    });
-    (url, sent)
+    }
+    let _ = from.shutdown(Shutdown::Both);
+    let _ = to.shutdown(Shutdown::Both);
 }
 
 /// A server with an account for a test, and the folder for its devices.
@@ -153,13 +179,13 @@ fn start(test: &str) -> (Process, PathBuf) {
 fn a_chunk_that_a_file_has_many_times_is_sent_once() {
     let (process, folder) = start("same-chunks");
     let mut computer = Computer::new(&process, &folder, "first");
-    let (url, sent) = start_counting(&process.address);
-    computer.url = url;
+    let line = Line::new(&process);
+    computer.url = line.url.clone();
     computer.start();
     // The largest chunk has 4 MiB.
     fs::write(computer.path("disk"), vec![0; 24 << 20]).unwrap();
     computer.sync();
-    let sent = sent.load(Ordering::Relaxed);
+    let sent = line.sent.load(Ordering::Relaxed);
     assert!((4 << 20..6 << 20).contains(&sent), "{sent} bytes");
 }
 
@@ -432,6 +458,63 @@ fn devices_have_the_same_files_in_the_end() {
         assert_eq!(observer.journal(), journal, "seed {seed}");
         assert!(!one.keys().any(|path| path.contains(".cloud-")), "{one:?}");
     }
+}
+
+/// A request can get lost, or its answer, or only the end of one. Nobody knows then what the server did,
+/// and the user goes on meanwhile.
+#[test]
+fn a_line_that_breaks_at_any_moment_does_no_harm() {
+    let (process, folder) = start("breaking");
+    let observer = Observer::new(&process);
+    let line = Line::new(&process);
+    let mut broken = 0;
+    for seed in 0..12 {
+        let mut rng = Rand64::new(seed);
+        let folder = folder.join(seed.to_string());
+        let mut computers = ["one", "two"].map(|name| Computer::new(&process, &folder, name));
+        for computer in &mut computers {
+            computer.url = line.url.clone();
+            computer.start();
+            computer.sync();
+        }
+        // If only one has a user, nothing may ever change there without them.
+        let is_alone = seed % 2 == 0;
+        for _ in 0..60 {
+            let number = rng.rand_range(0..2) as usize;
+            let computer = &mut computers[number];
+            match rng.rand_range(0..12) {
+                0..4 => {
+                    let before = computer.files();
+                    let left = rng.rand_range(0..2000) as i64;
+                    line.left.store(left, Ordering::Relaxed);
+                    let result = computer.device.as_mut().unwrap().sync();
+                    line.left.store(i64::MAX, Ordering::Relaxed);
+                    match result {
+                        Ok(()) => {}
+                        Err(Error::Failed(_)) => broken += 1,
+                        result => panic!("seed {seed} {result:?}"),
+                    }
+                    if is_alone && number == 0 {
+                        assert_eq!(computer.files(), before, "seed {seed}");
+                    }
+                }
+                4 => computer.start(),
+                _ if is_alone && number == 1 => {}
+                _ => change(computer, &mut rng),
+            }
+        }
+        let before = computers[0].files();
+        for _ in 0..2 {
+            computers.iter_mut().for_each(Computer::sync);
+        }
+        let journal = observer.journal();
+        computers.iter_mut().for_each(Computer::sync);
+        let [one, two] = computers.each_ref().map(Computer::files);
+        assert_eq!(one, two, "seed {seed}");
+        assert!(!is_alone || one == before, "seed {seed} {one:?} {before:?}");
+        assert_eq!(observer.journal(), journal, "seed {seed}");
+    }
+    assert!(broken > 50, "only {broken} times");
 }
 
 /// Creates, edits, moves or deletes something, if that is possible.

@@ -167,10 +167,13 @@ version = "0.0.0"
 dependencies = [
  "blake3",
  "engine",
+ "getrandom",
  "name-to-handle-at",
  "protocol",
+ "rusqlite",
  "rustix",
  "serde",
+ "storage",
  "ureq",
 ]
 
@@ -737,6 +740,7 @@ dependencies = [
  "client",
  "engine",
  "getrandom",
+ "oorandom",
  "protocol",
  "rusqlite",
  "serde",

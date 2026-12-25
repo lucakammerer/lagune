@@ -292,10 +292,12 @@ impl Device {
     /// The process was killed and starts again. `synced`, `remote`, `seen` and `sent` were stored.
     ///
     /// The last change of the disk may not be in `synced`. The engine notices that both sides are
-    /// alike, but only until the user changes that file, so it has to look at once.
+    /// alike, but only until the user changes that file, so it has to look at once. The first scan
+    /// did not know that yet, so it can take something new for a new version of what was moved away.
     pub fn restart(&mut self, disk: &mut Disk) -> Result<(), String> {
         self.scan(disk)?;
-        self.plan(disk)
+        self.plan(disk)?;
+        self.scan(disk)
     }
 
     fn plan(&mut self, disk: &mut Disk) -> Result<(), String> {

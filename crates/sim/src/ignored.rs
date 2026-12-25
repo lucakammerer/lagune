@@ -1050,6 +1050,46 @@ fn rules_that_make_room_for_others_are_missed_until_those_are_there() {
     }
 }
 
+/// The first user gives a synced file that a rule matches another name. The second device renames it
+/// too, but is killed before it records that. What its user puts in the old place then is no new
+/// version of that file.
+#[test]
+fn what_takes_the_place_of_an_unrecorded_move_is_not_sent() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".env=0"]);
+        sync(&mut world);
+        add(&mut world, 0, &[ENV_RULES]);
+        sync(&mut world);
+        world.disks[0].relocate(".env", "kept");
+        world.catch_up(0).unwrap();
+        world.pull(1, None).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        let World {
+            rng,
+            server,
+            devices,
+            disks,
+            kept,
+            ..
+        } = &mut world;
+        let killed = Some(Fault::Killed);
+        devices[1]
+            .sync_one(&mut disks[1], server, kept, rng, killed)
+            .unwrap();
+        assert!(world.disks[1].get("kept").is_some());
+        add(&mut world, 1, &[".env=secret"]);
+        world.devices[1].restart(&mut world.disks[1]).unwrap();
+        while world.sync_one(1).unwrap() {}
+        sync(&mut world);
+        let mut expected = paths(&[ENV_RULES, "kept=0"]);
+        assert_eq!(on_server(&world), expected);
+        assert_eq!(on_disk(&world, 0), expected);
+        expected.insert(".env=secret".into());
+        assert_eq!(on_disk(&world, 1), expected);
+    }
+}
+
 /// The second user replaces a synced file that a rule matches, swaps it with another one and swaps
 /// them back. The device scans in between, but does not merge, so for it the file never left.
 #[test]

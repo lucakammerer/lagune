@@ -408,20 +408,25 @@ pub fn merge(
         .filter_map(|(id, node)| copy(synced, &nodes, remote, local, &mut taken, id, node))
         .collect();
     let result = if copies.is_empty() {
-        build(nodes, remote, local).and_then(|merged| {
-            let Err(asides) = add_ignored(synced, &merged, local.tree, ignored) else {
-                keep_ignored(synced, &merged, local);
-                return Ok(merged);
-            };
-            for Aside { id, op } in &asides {
+        let (merged, mut asides) = build(nodes, remote, local);
+        if asides.is_empty()
+            && let Err(in_the_way) = add_ignored(synced, &merged, local.tree, ignored)
+        {
+            for Aside { id, op } in &in_the_way {
                 if let Op::Move { name, .. } = op
                     && !ignored.contains(id)
                 {
                     synced.new_names.insert(*id, name.clone());
                 }
             }
+            asides = in_the_way;
+        }
+        keep_ignored(synced, &merged, local, &asides);
+        if asides.is_empty() {
+            Ok(merged)
+        } else {
             Err(asides)
-        })
+        }
     } else {
         Err(copies)
     };
@@ -454,12 +459,19 @@ pub fn with_ignored(
 }
 
 /// Notes what is ignored because of a rule that goes away on this device without its user having
-/// done that. It must not count as new after that.
-fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local) {
+/// done that. It must not count as new after that. If there are `asides`, only they happen now.
+fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local, asides: &[Aside]) {
+    let makes_room = |id| {
+        let mut asides = asides.iter();
+        asides.any(|aside| aside.id == id && matches!(aside.op, Op::Move { .. }))
+    };
     let mut exceptions = core::mem::take(&mut synced.exceptions);
     exceptions.retain(|_, exception| {
-        // The user changed the rules before they were gone, so that wins.
-        let is_kept = |file: &RuleFile| file.is_in(local.tree) && file.is_in(merged);
+        // The user changed the rules before they were gone, so that wins. Or put them back.
+        let is_kept = |file: &RuleFile| {
+            let stays = local.ignored.contains(&file.id) && !makes_room(file.id);
+            file.is_in(local.tree) && (stays || file.is_in(merged))
+        };
         let is_cancelled = !exception.lost.is_empty() && exception.lost.iter().all(is_kept);
         !is_cancelled && !synced.is_over(exception)
     });
@@ -472,7 +484,11 @@ fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local) {
             let old = local.tree.at(parent, name)?;
             let new = merged.at(parent, name);
             let new = new.filter(|&id| is_file(merged.get(id)));
-            let is_lost = is_file(local.get(old)) && new != Some(old);
+            let is_lost = if asides.is_empty() {
+                is_file(local.get(old)) && new != Some(old)
+            } else {
+                is_file(local.tree.get(old)) && makes_room(old)
+            };
             is_lost.then(|| (file(old), new.map(file)))
         })
     };
@@ -482,7 +498,9 @@ fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local) {
         };
         let above = |id: &FileId| Some(local.tree.get(*id)?.parent);
         let folders = iter::successors(Some(node.parent), above);
-        let (mut lost, new): (Vec<_>, Vec<_>) = folders.flat_map(lost_rules).unzip();
+        // A file with rules that ignores itself does so again if its user puts it back.
+        let lost = folders.flat_map(lost_rules).filter(|(old, _)| old.id != id);
+        let (mut lost, new): (Vec<_>, Vec<_>) = lost.unzip();
         if lost.is_empty() {
             continue;
         }
@@ -748,7 +766,7 @@ fn copy(
 /// Builds the tree from the root down. If two nodes have the same place, the one that is there on
 /// the remote side keeps it, and the other one needs a new name on the local side first. So does
 /// what is on a detour there, unless its place is on the remote side.
-fn build(nodes: BTreeMap<FileId, Node>, remote: &Tree, local: &Local) -> Result<Tree, Vec<Aside>> {
+fn build(nodes: BTreeMap<FileId, Node>, remote: &Tree, local: &Local) -> (Tree, Vec<Aside>) {
     let mut children: BTreeMap<FileId, Vec<(FileId, Node)>> = BTreeMap::new();
     for (id, node) in nodes {
         children.entry(node.parent).or_default().push((id, node));
@@ -794,11 +812,7 @@ fn build(nodes: BTreeMap<FileId, Node>, remote: &Tree, local: &Local) -> Result<
             }
         }
     }
-    if renames.is_empty() {
-        Ok(merged)
-    } else {
-        Err(renames)
-    }
+    (merged, renames)
 }
 
 /// The name of `node` with a remark that nothing else is called. The extension of a file stays, so

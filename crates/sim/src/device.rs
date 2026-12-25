@@ -44,8 +44,9 @@ pub struct Device {
     /// What may stay ignored without a rule, because of what this device did and not its user.
     stays: BTreeMap<FileId, Stay>,
     /// What a conflict keeps here, with a new name or as a copy, or what is in the last place of
-    /// something shared, and where. No rule applies to it until its user takes it away from there.
-    exempt: BTreeMap<FileId, Place>,
+    /// something shared, and where. No rule applies to it until its user takes it away from there. The
+    /// engine only sees that when it merges, so until then there can be more than one place.
+    exempt: BTreeMap<FileId, Vec<Place>>,
     /// Folders that got another id, the old one first.
     pub new_ids: Vec<(FileId, FileId)>,
     /// Deleted folders that come back because of what is new in them. The reason may be gone before
@@ -219,7 +220,8 @@ impl Device {
             stay.is_some_and(|stay| stay.place == *place && stay.must_stay)
         };
         let is_synced = |id, place: &Place| {
-            self.exempt.get(&id) == Some(place) || self.shared.contains_key(&id)
+            let exempt = self.exempt.get(&id);
+            exempt.is_some_and(|it| it.contains(place)) || self.shared.contains_key(&id)
         };
         self.ignored_on(&self.scanned, is_synced, stays)
     }
@@ -343,7 +345,8 @@ impl Device {
             let node = self.local.get(id);
             node.is_none_or(|node| (node.parent, &node.name) == (stay.place.0, &stay.place.1))
         });
-        for op in &self.downloads {
+        let asides = self.asides.iter().map(|aside| &aside.op);
+        for op in asides.chain(&self.downloads) {
             let node = self.local.get(server::id(op));
             if let Some(node) = node.filter(|node| has_rules(node))
                 && !matches!(op, Op::Edit { .. })
@@ -365,7 +368,9 @@ impl Device {
         });
         let new = new.map(|(id, node)| (id, place(node)));
         let new: Vec<_> = new.filter(|(_, place)| places.contains(place)).collect();
-        self.exempt.extend(new);
+        for (id, place) in new {
+            self.exempt.entry(id).or_default().push(place);
+        }
     }
 
     /// What was deleted on one side is new again on the other one, and only the conflict keeps it.
@@ -376,13 +381,16 @@ impl Device {
         forgotten.retain(|&id| self.synced.get(id).is_none());
         for id in &forgotten - &self.ignored {
             if let Some(node) = self.local.get(id) {
-                self.exempt.insert(id, place(node));
+                self.exempt.entry(id).or_default().push(place(node));
             }
         }
         self.shared.retain(|id, _| !forgotten.contains(id));
-        self.exempt.retain(|&id, old| {
+        self.exempt.retain(|&id, places| {
             let node = self.local.get(id);
-            node.is_some_and(|node| node.name.starts_with(DETOUR) || place(node) == *old)
+            places.retain(|old| {
+                node.is_some_and(|node| node.name.starts_with(DETOUR) || place(node) == *old)
+            });
+            !places.is_empty()
         });
         self.find_private()?;
         let is_private = |id| self.private.as_ref().is_some_and(|it| it.contains(&id));
@@ -549,6 +557,8 @@ impl Device {
     fn set_aside(&mut self, aside: &Aside, disk: &mut Disk) -> Result<(), String> {
         let is_current = self.is_current(aside.id, disk);
         let old_path = path(&self.local, aside.id);
+        let old_rules = self.local.get(aside.id).filter(|node| has_rules(node));
+        let old_rules = old_rules.map(place);
         if let Op::Create { id, kind, .. } = aside.op
             && kind == Kind::Folder
         {
@@ -562,7 +572,7 @@ impl Device {
                 self.new_ids.push((aside.id, id));
                 let stays = self.stays.values_mut();
                 let places = stays.flat_map(|stay| stay.rules.iter_mut().chain([&mut stay.place]));
-                let places = places.chain(self.exempt.values_mut());
+                let places = places.chain(self.exempt.values_mut().flatten());
                 for (parent, _) in places.chain(self.shared.values_mut().flatten()) {
                     if *parent == aside.id {
                         *parent = id;
@@ -590,11 +600,15 @@ impl Device {
                 };
                 self.stays.insert(id, stay);
             } else {
-                self.exempt.insert(id, place);
+                self.exempt.entry(id).or_default().push(place);
             }
         }
         if id == aside.id {
+            let before = old_rules.map(|rules| (rules, disk.clone()));
             disk.relocate(&old_path, &new_path);
+            if let Some((rules, before)) = before {
+                self.note_lost_rules(&rules, &before, disk)?;
+            }
             self.scanned.relocate(&old_path, &new_path);
         } else {
             self.find_private()?;

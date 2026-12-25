@@ -1030,3 +1030,90 @@ fn catches_an_engine_that_syncs_against_the_rules_forever() {
         assert!(failure.contains("which is ignored"), "{failure}");
     }
 }
+
+/// Both users wrote rules of their own before they had those of the other one. The second file has to
+/// make room, and until the first one is there, no rule matches what both ignore.
+#[test]
+fn rules_that_make_room_for_others_are_missed_until_those_are_there() {
+    let rules = [".gitignore=.env\nout", ".gitignore=.env\nout\n.gitignore"];
+    // Something else can have to make room at the same time.
+    let first = [&[][..], &[".env/x=0"]];
+    let cases: [_; 4] = std::array::from_fn(|case| (rules[case % 2], first[case / 2]));
+    for ((rules, first), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, first);
+        world.catch_up(0).unwrap();
+        add(&mut world, 0, &[ENV_RULES]);
+        add(&mut world, 1, &[rules, ".env=secret"]);
+        sync(&mut world);
+        assert!(!world.kept.contains(&b"secret"[..]), "{rules:?}");
+    }
+}
+
+/// The second user replaces a synced file that a rule matches, swaps it with another one and swaps
+/// them back. The device scans in between, but does not merge, so for it the file never left.
+#[test]
+fn what_was_away_only_between_two_merges_is_still_synced() {
+    let mut world = world(0);
+    add(&mut world, 0, &["a=0", "b=0"]);
+    sync(&mut world);
+    add(&mut world, 0, &[".gitignore=/b"]);
+    sync(&mut world);
+    world.disks[1].remove("b");
+    add(&mut world, 1, &["b=saved"]);
+    world.devices[1].scan(&world.disks[1]).unwrap();
+    world.sync_one(1).unwrap();
+    assert_eq!(on_server(&world), paths(&["a=0", ".gitignore=/b"]));
+    for _ in 0..2 {
+        world.disks[1].swap("a", "b");
+        world.devices[1].scan(&world.disks[1]).unwrap();
+    }
+    sync(&mut world);
+    assert_eq!(
+        on_server(&world),
+        paths(&["a=0", "b=saved", ".gitignore=/b"])
+    );
+}
+
+/// The second user puts rules back that made room for those of the first one, which are deleted. They
+/// count again, also if they ignore themselves, so what they no longer match is sent.
+#[test]
+fn rules_that_are_put_back_after_making_room_count_again() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=other"]);
+        world.catch_up(0).unwrap();
+        add(&mut world, 1, &[".gitignore=.gitignore\nmine", "mine=1"]);
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.sync_one(1).unwrap();
+        world.disks[1].relocate(".gitignore (conflict)", ".gitignore");
+        assert!(world.disks[1].get(".gitignore").is_some());
+        world.disks[0].remove(".gitignore");
+        catch_up(&mut world, 0);
+        catch_up(&mut world, 1);
+        assert_eq!(on_server(&world), paths(&[]));
+        add(&mut world, 1, &[".gitignore=.gitignore"]);
+        sync(&mut world);
+        assert_eq!(on_server(&world), paths(&["mine=1"]));
+    }
+}
+
+/// The same, but the user changes the rules first, so that they no longer ignore themselves. They are
+/// sent with the next sync, not only after another change.
+#[test]
+fn rules_that_are_put_back_without_ignoring_themselves_are_sent_at_once() {
+    let mut world = world(0);
+    add(&mut world, 0, &[".gitignore=other"]);
+    world.catch_up(0).unwrap();
+    add(&mut world, 1, &[".gitignore=.gitignore"]);
+    world.devices[1].scan(&world.disks[1]).unwrap();
+    world.pull(1, None).unwrap();
+    world.sync_one(1).unwrap();
+    world.disks[1].relocate(".gitignore (conflict)", ".gitignore");
+    add(&mut world, 1, &[".gitignore=mine"]);
+    world.disks[0].remove(".gitignore");
+    world.catch_up(0).unwrap();
+    world.catch_up(1).unwrap();
+    assert_eq!(on_server(&world), paths(&[".gitignore=mine"]));
+}

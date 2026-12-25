@@ -2,20 +2,25 @@
 //! user and others did before must end as if nothing had happened.
 
 mod common;
+#[path = "common/disk.rs"]
+mod disk;
 #[path = "common/strace.rs"]
 mod strace;
 
 use std::{
     collections::BTreeMap,
-    env, fs,
+    env, fs, panic,
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicUsize, Ordering},
+    thread,
 };
 
 use blake3::Hash;
 use client::{Device, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
+use disk::Disk;
+use rusqlite::Connection;
 
 /// Set in the process that is killed: the folder of the device, the address of the server, the number
 /// of the device and its token, and then the names of files that its user creates later.
@@ -29,7 +34,7 @@ type Files = BTreeMap<String, Option<String>>;
 fn open(folder: &Path, url: &str, (number, token): &Login) -> Device {
     let server = Remote::new(url, token);
     Device::open(
-        &folder.join("state"),
+        &folder.join("state/known"),
         &folder.join("synced"),
         server,
         *number,
@@ -56,7 +61,9 @@ fn run(device: &str) {
 /// The user saves a file, and nobody else makes sure that it is safely on the disk. If the device
 /// recorded it before that, a power failure would look like a deletion.
 fn check_files_are_safe_before_they_count(folder: &Path, url: &str, (number, token): &Login) {
-    fs::create_dir_all(folder.join("synced")).unwrap();
+    for name in ["state", "synced"] {
+        fs::create_dir_all(folder.join(name)).unwrap();
+    }
     let token = Hash::from_bytes(*token);
     let device = format!("{} {url} {number} {token} later", folder.display());
     let trace = folder.with_extension("trace");
@@ -64,7 +71,7 @@ fn check_files_are_safe_before_they_count(folder: &Path, url: &str, (number, tok
     assert!(strace::strace(&trace, calls, &[], DEVICE, device.as_ref()));
     let trace = fs::read_to_string(trace).unwrap();
     let (_, after) = trace.split_once("/synced/later>").expect("it is written");
-    let (before, _) = after.split_once("/state-wal>").expect("it is recorded");
+    let (before, _) = after.split_once("/known-wal>").expect("it is recorded");
     let is_sync = |line: &str| line.starts_with("syncfs(") && line.contains("/synced>");
     assert!(before.lines().any(is_sync), "{trace}");
 }
@@ -95,9 +102,8 @@ fn files(folder: &Path) -> Files {
     files
 }
 
-/// Two devices have the same files, and then both users change some. The first one syncs with these
-/// arguments for strace. Returns whether that succeeded, and what both have in the end.
-fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
+/// A copy of the server with both devices, on which nobody has synced anything yet.
+fn copy_of_template(folder: &Path) -> Process {
     let _ = fs::remove_dir_all(folder);
     let template = folder.with_file_name("template");
     let copied = Command::new("cp")
@@ -105,10 +111,19 @@ fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
         .args([&template, folder])
         .status();
     assert!(copied.unwrap().success());
-    let process = Process::start(folder);
+    Process::start(folder)
+}
+
+/// Two devices have the same files, and then both users change some. The first one syncs with these
+/// arguments for strace. Returns whether that succeeded, and what both have in the end.
+fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
+    let process = copy_of_template(folder);
     let url = process.url();
     let folders: [PathBuf; 2] = ["first", "second"].map(|name| folder.join(name));
     let [first, second] = &folders;
+    folders
+        .iter()
+        .for_each(|folder| fs::create_dir_all(folder.join("state")).unwrap());
     folders
         .iter()
         .for_each(|folder| fs::create_dir_all(folder.join("synced/d")).unwrap());
@@ -171,6 +186,58 @@ fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
     (is_done, found)
 }
 
+/// The number of the last request that a device in this folder knows after a restart.
+fn last_number(state: &Path) -> i64 {
+    let database = Connection::open(state.join("known")).unwrap();
+    let query = "SELECT value FROM state WHERE part = 0 AND key = CAST('sent' AS BLOB)";
+    let sent = database.query_row(query, (), |row| row.get::<_, Vec<u8>>(0));
+    // There may be no table yet.
+    sent.map_or(0, |sent| protocol::decode(&sent).unwrap())
+}
+
+/// A sync of the disk fails or is cut off by a kill, and later the power fails. Whenever the server
+/// had a request, its number must be safe, and with it everything else that was stored until then. It is
+/// higher than that of the request before.
+fn check_power(folder: &Path, login: &Login, fault: &str) {
+    let process = copy_of_template(folder);
+    let first = folder.join("first");
+    let state = first.join("state");
+    for name in ["state", "synced"] {
+        fs::create_dir_all(first.join(name)).unwrap();
+    }
+    write(&first, "a", "a");
+    let token = Hash::from_bytes(login.1);
+    let device = format!("{} {} {} {token}", first.display(), process.url(), login.0);
+    let calls = format!("openat,{},?sendto", strace::WRITES);
+    let file = folder.with_extension("trace");
+    let start = |args: &[&str]| {
+        let args = [&["-xx", "-s", "1000000"], args].concat();
+        let is_done = strace::strace(&file, &calls, &args, DEVICE, device.as_ref());
+        (is_done, fs::read_to_string(&file).unwrap())
+    };
+    let (is_done, mut trace) = start(&["-e", fault]);
+    if !is_done {
+        let (is_done, more) = start(&[]);
+        assert!(is_done);
+        trace += &more;
+    }
+    let request: String = b"POST /sync".map(|byte| format!("\\x{byte:02x}")).concat();
+    let mut disk = Disk::default();
+    let (mut requests, mut last) = (0, 0);
+    let copy = folder.join("copy");
+    for line in trace.lines() {
+        disk.follow(&state, line);
+        if line.starts_with("sendto(") && line.contains(&request) {
+            requests += 1;
+            disk.after_power_failure(&copy, || false);
+            let known = last_number(&copy);
+            assert!(known > last, "request {requests}, but {known} is safe");
+            last = known;
+        }
+    }
+    assert!(requests > 1, "{requests} requests");
+}
+
 fn main() {
     if !cfg!(target_os = "linux") {
         println!("skipped, because there is no strace");
@@ -194,14 +261,27 @@ fn main() {
     drop(process);
 
     let safe = folder.join("safe");
-    let copied = Command::new("cp")
-        .arg("-r")
-        .args([&template, &safe])
-        .status();
-    assert!(copied.unwrap().success());
-    let process = Process::start(&safe);
+    let process = copy_of_template(&safe);
     check_files_are_safe_before_they_count(&safe.join("first"), &process.url(), &logins[0]);
     drop(process);
+
+    // The first ones are those in which the state is created.
+    let faults = (1..=16)
+        .flat_map(|step| ["signal=KILL", "error=EIO"].map(|fault| (fault, step)))
+        .map(|(fault, step)| format!("inject=fsync:{fault}:when={step}"));
+    let faults: Vec<_> = faults.collect();
+    thread::scope(|scope| {
+        for thread in 0..4 {
+            let folder = folder.join(format!("power-{thread}"));
+            let (faults, login) = (faults.iter().skip(thread).step_by(4), &logins[0]);
+            scope.spawn(move || {
+                for fault in faults {
+                    let result = panic::catch_unwind(|| check_power(&folder, login, fault));
+                    assert!(result.is_ok(), "failed with a power failure after {fault}");
+                }
+            });
+        }
+    });
 
     let (is_done, found) = history(&folder.join("0"), &logins, &[]);
     assert!(is_done);

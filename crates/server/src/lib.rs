@@ -98,7 +98,7 @@ impl Server {
     /// The folder has to exist. The chunks are in it too, and their lock is also that of the journal.
     pub fn open(folder: &Path) -> Result<Self, Error> {
         let store = Store::open(folder)?;
-        let database = open_database(&folder.join("journal.sqlite"), TABLES)?;
+        let database = open_database(folder, "journal.sqlite", TABLES)?;
         let current = Some(replay(&database)?);
         let journal = Mutex::new(Journal { database, current });
         Ok(Self { journal, store })
@@ -223,26 +223,39 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn open_database(path: &Path, tables: &str) -> rusqlite::Result<Connection> {
-    let database = Connection::open(path)?;
+fn open_database(folder: &Path, name: &str, tables: &str) -> Result<Connection, Error> {
+    let database = Connection::open(folder.join(name))?;
     database.pragma_update(None, "journal_mode", "WAL")?;
     // What a device was told must survive a power failure.
     database.pragma_update(None, "synchronous", "FULL")?;
     database.execute_batch(tables)?;
     // The last commit may be from a process that was killed before it was safe.
-    database.execute_batch("PRAGMA wal_checkpoint")?;
+    let frames: i64 = database.query_row("PRAGMA wal_checkpoint", (), |row| row.get(1))?;
+    if frames < 0 {
+        // The switch to the WAL failed. SQLite does not say so and goes on without one, and then a
+        // power failure can undo the last commit.
+        return Err(io::Error::other("the database has no WAL").into());
+    }
+    // SQLite does this too, but goes on if it fails. Then a power failure could take the whole WAL.
+    storage::sync_folder(folder)?;
     Ok(database)
 }
 
 /// What the whole journal leads to, and its length.
 fn replay(database: &Connection) -> Result<(Tree, i64), Error> {
-    let mut entries = database
-        .prepare("SELECT device, op, id, parent, name, content FROM journal ORDER BY entry")?;
+    let mut entries = database.prepare(
+        "SELECT device, op, id, parent, name, content, entry FROM journal ORDER BY entry",
+    )?;
     let (mut tree, mut len) = (Tree::default(), 0);
-    for entry in entries.query_map((), read)? {
-        let applied = tree.apply(&entry?.1);
-        applied.map_err(|error| io::Error::other(format!("the journal is damaged: {error:?}")))?;
+    for entry in entries.query_map((), |row| Ok((row.get(6)?, read(row)?.1)))? {
+        let (entry, op): (i64, _) = entry?;
         len += 1;
+        // SQLite does not notice every damaged page, and cursors count the entries.
+        if entry != len {
+            return Err(io::Error::other(format!("the journal has no entry {len}")).into());
+        }
+        let applied = tree.apply(&op);
+        applied.map_err(|error| io::Error::other(format!("the journal is damaged: {error:?}")))?;
     }
     Ok((tree, len))
 }

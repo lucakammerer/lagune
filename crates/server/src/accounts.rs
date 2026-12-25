@@ -63,7 +63,7 @@ impl Accounts {
         ] {
             close_to_others(&folder.join(name))?;
         }
-        let database = open_database(&database, TABLES)?;
+        let database = open_database(folder, "accounts.sqlite", TABLES)?;
         for id in database
             .prepare("SELECT id FROM accounts")?
             .query_map((), |row| row.get::<_, String>(0))?

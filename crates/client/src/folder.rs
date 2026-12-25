@@ -21,8 +21,8 @@ use engine::{
 use name_to_handle_at::{AT_EMPTY_PATH, MountId, name_to_handle_at};
 use rustix::{
     fs::{
-        AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat, fchmod, flock,
-        fstat, fsync,
+        Access, AtFlags, CWD, Dir, FileType, FlockOperation, Mode, OFlags, RenameFlags, Stat,
+        accessat, fchmod, flock, fstat, fsync,
         inotify::{self, CreateFlags, ReadFlags, WatchFlags},
         mkdirat, openat, renameat_with, statat, syncfs, unlinkat,
     },
@@ -895,9 +895,10 @@ impl Folder {
         bytes: &mut dyn Read,
         store: &mut dyn FnMut(Changes) -> io::Result<()>,
     ) -> io::Result<bool> {
-        if self.free_place(parent, name)?.is_none() {
+        let Some(folder) = self.free_place(parent, name)? else {
             return Ok(false);
-        }
+        };
+        may_change(&folder)?;
         let unfinished = self.prepare(id, kind, bytes, None, store)?;
         // That can take minutes, and the user may have moved the folder out of here.
         let Some(folder) = self.free_place(parent, name)? else {
@@ -923,6 +924,7 @@ impl Folder {
         let Some((folder, name)) = self.find(id)? else {
             return Ok(false);
         };
+        may_change(&folder)?;
         let old = self.look(&folder, name.as_ref())?;
         let mode = old.map(|(_, stat)| Mode::from_raw_mode(stat.st_mode));
         let unfinished = self.prepare(id, Kind::File(content), bytes, mode, store)?;
@@ -1301,6 +1303,13 @@ fn key_of(folder: &OwnedFd) -> io::Result<Key> {
     Ok(name_to_handle_at(folder, Path::new(""), AT_EMPTY_PATH)?
         .0
         .handle)
+}
+
+/// Fails if nothing in `folder` may be changed. Asked before a download, which can be large. Otherwise
+/// all of it would arrive again with every sync, only to fail then.
+fn may_change(folder: &OwnedFd) -> Result<(), Errno> {
+    let access = Access::WRITE_OK | Access::EXEC_OK;
+    accessat(folder, ".", access, AtFlags::empty())
 }
 
 /// Something in `folder` is gone, but maybe the system does not say so yet. It holds a lock from the

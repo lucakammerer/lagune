@@ -960,6 +960,41 @@ fn a_copy_is_found_again_after_an_earlier_one_was_deleted() {
     assert_eq!(merged.get(second), local.get(second));
 }
 
+/// Everybody has the copy of a conflict, and two users delete it, one of them offline. Then the first
+/// user saves the same version again, in a new conflict. That copy has the id of the first one, so the
+/// deletion that arrives late takes the only place of that version away.
+#[ignore = "a copy can have the id of one that was deleted, and how a device tells them apart is not decided"]
+#[test]
+fn a_late_deletion_does_not_reach_a_new_copy() {
+    let id = FileId(1 << 100);
+    let kind = |byte| Kind::File(Content([byte; 32]));
+    let create = Op::Create {
+        id,
+        parent: FileId::ROOT,
+        name: "a".into(),
+        kind: kind(1),
+    };
+    let edit = |byte| Op::Edit {
+        id,
+        content: Content([byte; 32]),
+    };
+    // What the server has after a conflict about `old`.
+    let with_copy = |old: &Tree, remote, local| {
+        let (remote, local) = (changed(old, &[edit(remote)]), changed(old, &[edit(local)]));
+        let asides = merge(&mut synced_with(old), &remote, &local, &NONE, &NONE).unwrap_err();
+        let [aside] = &asides[..] else {
+            panic!("{asides:?}")
+        };
+        (aside.op.id(), changed(&remote, &[aside.op.clone()]))
+    };
+    let (first, everybody) = with_copy(&changed(&Tree::default(), &[create]), 2, 3);
+    let without_copy = changed(&everybody, &[Op::Delete { id: first }]);
+    let (_, remote) = with_copy(&without_copy, 4, 3);
+    let synced = &mut synced_with(&everybody);
+    let merged = merge(synced, &remote, &without_copy, &NONE, &NONE).unwrap();
+    assert!(merged.iter().any(|(_, node)| node.kind == kind(3)));
+}
+
 /// The device replaces every file that is not held. If `merge` passed over the conflict of another
 /// one, that version would be gone.
 #[test]

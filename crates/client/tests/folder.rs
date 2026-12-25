@@ -2,15 +2,16 @@ use std::{
     collections::BTreeSet,
     ffi::OsStr,
     fs,
-    io::{self, Read},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::{
         ffi::OsStrExt,
         fs::{MetadataExt, PermissionsExt, symlink},
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::Barrier,
     thread,
+    time::Duration,
 };
 
 use client::{Folder, Reason};
@@ -74,6 +75,11 @@ impl Device {
         let mut nodes = self.folder.local().iter();
         let found = nodes.find(|(_, node)| node.parent == FileId::ROOT && node.name == name);
         found.unwrap_or_else(|| panic!("no {name:?}")).0
+    }
+
+    /// What the file `name` had when it was read.
+    fn found(&self, name: &str) -> Kind {
+        self.folder.local().get(self.id(name)).unwrap().kind
     }
 
     /// The names of what cannot be synced, and why.
@@ -161,6 +167,102 @@ fn a_file_or_folder_keeps_its_id_when_it_moves() {
     device.scan();
     assert_eq!((device.id("e"), device.id("b")), (folder, file));
     assert_eq!(device.folder.local().iter().count(), 3);
+}
+
+/// The clock for the times of files stands still for up to 10 ms, so a file that was saved again
+/// right after a scan can look as if nothing had happened.
+#[test]
+fn a_change_in_the_same_tick_as_the_scan_is_noticed() {
+    let mut device = Device::new("tick");
+    for number in 0..2000 {
+        let bytes = format!("{number:04}");
+        device.write("a", &bytes);
+        device.scan();
+        assert_eq!(device.found("a"), Kind::File(content(&bytes)), "{number}");
+    }
+}
+
+/// As `cp -p` or an unpacked archive does.
+#[test]
+fn a_change_that_sets_the_old_date_is_noticed() {
+    let mut device = Device::new("old-date");
+    device.write("a", "old");
+    thread::sleep(Duration::from_millis(50));
+    device.scan();
+    let path = device.path.join("a");
+    let date = fs::metadata(&path).unwrap().modified().unwrap();
+    device.write("a", "new");
+    let file = fs::File::options().write(true).open(path).unwrap();
+    file.set_modified(date).unwrap();
+    device.scan();
+    assert_eq!(device.found("a"), Kind::File(content("new")));
+}
+
+/// Some databases write to memory that the system saves to the file later. The times of the file
+/// then change only with the first write.
+#[test]
+fn a_verification_finds_a_change_that_left_size_and_times_as_they_were() {
+    const WRITER: &str = "
+import mmap, sys
+file = open(sys.argv[1], 'r+b')
+memory = mmap.mmap(file.fileno(), 0)
+for line in sys.stdin:
+    memory[:] = line.strip().encode()
+    print(flush=True)
+";
+    type Notice = fn(&mut Device);
+    let verify: Notice = |device| device.folder.verify();
+    // Whatever needs the content notices it too. Then a scan like any other has to find it, or the
+    // device would try the same again and again.
+    let upload: Notice = |device| assert!(device.folder.read(device.id("a")).unwrap().is_none());
+    let delete: Notice = |device| {
+        let op = Op::Delete { id: device.id("a") };
+        assert!(!device.folder.apply(&op, &mut io::empty()).unwrap());
+    };
+    for notice in [verify, upload, delete] {
+        let mut device = Device::new("memory");
+        let path = device.path.join("a");
+        device.write("a", "zero");
+        let mut writer = Command::new("python3")
+            .args(["-c", WRITER])
+            .arg(&path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = writer.stdin.take().unwrap();
+        let mut done = BufReader::new(writer.stdout.take().unwrap()).lines();
+        let mut write = |bytes: &str| {
+            writeln!(input, "{bytes}").unwrap();
+            done.next().unwrap().unwrap();
+            let metadata = fs::metadata(&path).unwrap();
+            (
+                metadata.len(),
+                metadata.modified().unwrap(),
+                metadata.ctime_nsec(),
+            )
+        };
+        // Again if the system has just saved it, because then it notices the next write.
+        loop {
+            let before = write("old!");
+            thread::sleep(Duration::from_millis(50));
+            device.scan();
+            if write("new!") == before {
+                break;
+            }
+        }
+        device.scan();
+        assert_eq!(
+            device.found("a"),
+            Kind::File(content("old!")),
+            "it was read"
+        );
+        notice(&mut device);
+        device.scan();
+        assert_eq!(device.found("a"), Kind::File(content("new!")));
+        drop(input);
+        writer.wait().unwrap();
+    }
 }
 
 /// A download during which the user does something.

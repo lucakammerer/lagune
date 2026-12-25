@@ -56,6 +56,28 @@ pub enum Reason {
     Unreadable(ErrorKind),
 }
 
+/// Seconds and nanoseconds, by the clock of the file system.
+type Time = (i64, u64);
+
+/// What usually shows that a file was changed.
+#[derive(PartialEq, Eq)]
+struct Stamp {
+    size: i64,
+    modified: Time,
+    /// Programs can set `modified` to whatever they like, but not this one.
+    changed: Time,
+}
+
+impl Stamp {
+    fn of(stat: &Stat) -> Self {
+        Self {
+            size: stat.st_size,
+            modified: (stat.st_mtime, stat.st_mtime_nsec),
+            changed: (stat.st_ctime, stat.st_ctime_nsec),
+        }
+    }
+}
+
 /// Reads and changes the synced folder.
 pub struct Folder {
     root: OwnedFd,
@@ -75,6 +97,8 @@ struct Found {
     local: Tree,
     ignored: BTreeSet<FileId>,
     left_out: BTreeMap<FileId, Reason>,
+    /// The files that need not be read again as long as they look like this.
+    stamps: BTreeMap<FileId, Stamp>,
 }
 
 impl Folder {
@@ -131,7 +155,14 @@ impl Folder {
         Some(key)
     }
 
-    /// Reads the whole folder. `new_id` gives what is new at a path an id that nothing ever had.
+    /// Makes the next scan read everything, also what looks unchanged. Not every change shows in the
+    /// times of a file: a program can write to memory that the system saves to the file later.
+    pub fn verify(&mut self) {
+        self.found.stamps.clear();
+    }
+
+    /// Looks at the whole folder, and reads the files that are new or look changed. `new_id` gives
+    /// what is new at a path an id that nothing ever had.
     ///
     /// # Errors
     /// If something that is synced cannot be read. Otherwise it would look deleted. The last scan
@@ -145,6 +176,7 @@ impl Folder {
         self.recover(synced, remote)?;
         let scan = Scan::new(synced, remote);
         let mut now = Found::default();
+        let start = self.time();
         // With the rules of the folder above.
         let mut folders: Vec<(FileId, Option<Rules>)> = vec![(FileId::ROOT, None)];
         while let Some((parent, above)) = folders.pop() {
@@ -193,10 +225,21 @@ impl Folder {
                     _ if name.to_str().is_none() => Err(Reason::Name(name)),
                     _ if stat.st_dev != self.disk => Err(Reason::OtherDisk),
                     FileType::Directory => Ok(None),
-                    FileType::RegularFile => match read_hash(&folder, &name) {
-                        Ok(None) => continue,
-                        content => content.map_err(unreadable),
-                    },
+                    FileType::RegularFile => {
+                        let stamp = Stamp::of(&stat);
+                        let content = match self.unchanged(id, &stamp) {
+                            None => read_hash(&folder, &name),
+                            content => Ok(content),
+                        };
+                        if let Ok(None) = content {
+                            continue;
+                        }
+                        // Whatever changes it from now on also changes its stamp then.
+                        if start.is_some_and(|start| stamp.changed < start) {
+                            now.stamps.insert(id, stamp);
+                        }
+                        content.map_err(unreadable)
+                    }
                     FileType::Symlink => Err(Reason::Link),
                     _ => Err(Reason::Special),
                 };
@@ -219,6 +262,23 @@ impl Folder {
         }
         self.found = now;
         Ok(())
+    }
+
+    /// What time it is for the file system. Its clock stands still for some milliseconds or more, so
+    /// a later change can get this time too, but never an earlier one. `None` if it does not say.
+    fn time(&self) -> Option<Time> {
+        // This file has no name and disappears at once.
+        let flags = OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC;
+        let file = openat(&self.root, ".", flags, Mode::empty()).ok()?;
+        Some(Stamp::of(&fstat(&file).ok()?).changed)
+    }
+
+    /// The content of the file `id` at the last scan if it still has the same stamp.
+    fn unchanged(&self, id: FileId, stamp: &Stamp) -> Option<Content> {
+        match self.local().get(id)?.kind {
+            Kind::File(content) if self.found.stamps.get(&id) == Some(stamp) => Some(content),
+            _ => None,
+        }
     }
 
     /// The id of what is at `place`. `None` if it is in `now` already: it was moved during the scan,
@@ -290,26 +350,32 @@ impl Folder {
 
     /// The folder in which `id` is, and its name there. `None` if it is not where and as it was at
     /// the last scan.
-    fn find(&self, id: FileId) -> io::Result<Option<(OwnedFd, String)>> {
+    fn find(&mut self, id: FileId) -> io::Result<Option<(OwnedFd, String)>> {
         let Some(node) = self.local().get(id) else {
             return Ok(None);
         };
         let Some(folder) = self.folder(self.local(), node.parent)? else {
             return Ok(None);
         };
-        let is_there = self.is_at(&folder, &node.name, id)?;
-        Ok(is_there.then(|| (folder, node.name.clone())))
+        let name = node.name.clone();
+        let is_there = self.is_at(&folder, &name, id)?;
+        Ok(is_there.then_some((folder, name)))
     }
 
     /// Whether `name` in `folder` is `id`, as it was at the last scan.
-    fn is_at(&self, folder: &OwnedFd, name: &str, id: FileId) -> io::Result<bool> {
+    fn is_at(&mut self, folder: &OwnedFd, name: &str, id: FileId) -> io::Result<bool> {
         let found = self.look(folder, name.as_ref())?;
         if found.is_none_or(|(key, _)| self.keys.get(&id) != Some(&key)) {
             return Ok(false);
         }
         match self.local().get(id).map(|node| node.kind) {
             Some(Kind::File(content)) if !self.ignored().contains(&id) => {
-                Ok(read_hash(folder, name.as_ref())? == Some(content))
+                let is_same = read_hash(folder, name.as_ref())? == Some(content);
+                if !is_same {
+                    // Its stamp may still be the old one, but the next scan has to notice it.
+                    self.found.stamps.remove(&id);
+                }
+                Ok(is_same)
             }
             _ => Ok(true),
         }
@@ -317,7 +383,7 @@ impl Folder {
 
     /// Opens the file `id`. `None` if it is not where and as it was at the last scan. It can still
     /// change while it is read.
-    pub fn read(&self, id: FileId) -> io::Result<Option<File>> {
+    pub fn read(&mut self, id: FileId) -> io::Result<Option<File>> {
         let place = self.find(id)?;
         place.map_or(Ok(None), |(folder, name)| open_file(&folder, name.as_ref()))
     }

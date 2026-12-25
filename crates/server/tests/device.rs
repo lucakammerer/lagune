@@ -373,6 +373,38 @@ fn a_new_device_sends_nothing_before_it_has_the_rules() {
     assert_eq!([is_sent("public"), is_sent("secret")], [true, false]);
 }
 
+/// One user renames folders and changes the rules for what is in them. The other device gets that one
+/// after the other, in any order, and in between no rule matches what must stay there.
+#[test]
+fn what_is_ignored_stays_so_while_its_folder_and_its_rule_move() {
+    let (process, folder) = start("rules-move");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    let rules = |names: &[String]| {
+        let lines = names.iter().map(|name| format!("/{name}/.env\n"));
+        lines.collect::<String>()
+    };
+    let eight = [0, 1, 2, 3, 4, 5, 6, 7];
+    let [old, new] = ["web", "www"].map(|name| eight.map(|number| format!("{name}{number}")));
+    first.write(".gitignore", &rules(&old));
+    old.iter().for_each(|name| fs::create_dir(first.path(name)).unwrap());
+    first.sync();
+    second.sync();
+    for (old, new) in old.iter().zip(&new) {
+        second.write(&format!("{old}/.env"), "password");
+        fs::rename(first.path(old), first.path(new)).unwrap();
+    }
+    first.write(".gitignore", &rules(&new));
+    first.sync();
+    second.sync();
+    let files = second.files();
+    let are_there = new.iter().all(|name| files.contains_key(&format!("{name}/.env")));
+    assert!(are_there, "{:?}", files.keys());
+    let journal = Observer::new(&process).journal();
+    let is_secret = |op: &&Op| matches!(op, Op::Create { name, .. } if name == ".env");
+    assert_eq!(journal.iter().filter(is_secret).count(), 0);
+}
+
 /// For example the log of another program. It never is what the scan has just seen.
 #[test]
 fn a_file_that_changes_all_the_time_holds_up_no_other_one() {

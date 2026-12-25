@@ -173,8 +173,9 @@ impl Synced {
         (old != id && self.get(id).is_none() && is_on_detour).then_some(old)
     }
 
-    /// Whether the server has rules for what `op` creates there that this device does not have yet. Then
-    /// it must not be sent before, because they may forbid it, and nobody can take it back.
+    /// Whether the server has rules for what `op` creates there that this device does not have yet, or
+    /// a folder above in another place, where other rules match. Then it must not be sent before,
+    /// because they may forbid it, and nobody can take it back. After that, a new scan is needed.
     pub fn waits_for_rules(&self, op: &Op, remote: &Tree, local: &Tree) -> bool {
         let Op::Create {
             id, parent, name, ..
@@ -189,11 +190,21 @@ impl Synced {
                 !is_folder(node) && (self.get(id) != Some(node) || self.left.contains(&id))
             })
         };
+        // Also on a detour. Only downloads end that, so nothing waits for an upload here.
+        let is_elsewhere = |folder: FileId| {
+            let places = remote.get(folder).zip(self.get(folder));
+            let has_moved = places
+                .is_some_and(|(new, old)| (new.parent, &new.name) != (old.parent, &old.name));
+            let node = local.get(folder);
+            has_moved || node.is_some_and(|node| is_detour(folder, &node.name))
+        };
         let above = |&id: &FileId| Some(remote.get(id).or(local.get(id))?.parent);
         let mut folders = iter::successors(Some(*parent), above);
         // What replaced something synced, and what a conflict keeps, is sent whatever they say.
         self.exception(*id, *parent, name) != Some(false)
-            && folders.any(|folder| RULE_FILES.iter().any(|name| is_missing(folder, name)))
+            && folders.any(|folder| {
+                is_elsewhere(folder) || RULE_FILES.iter().any(|name| is_missing(folder, name))
+            })
     }
 
     /// Whether `id` in this place is ignored, if the rules do not decide that.

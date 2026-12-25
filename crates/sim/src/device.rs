@@ -32,6 +32,8 @@ pub struct Device {
     local: Tree,
     /// Something in `local` counted as synced, but is not any more.
     is_outdated: bool,
+    /// What moved on the disk since the last scan. Other rules may match what is new in it.
+    moved: BTreeSet<FileId>,
     /// What is not synced. If it is a folder, it is empty in `local`, because nobody looked into it.
     ignored: BTreeSet<FileId>,
     /// The disk at the last scan, with the new names of what had to get out of the way since, and
@@ -97,6 +99,7 @@ impl Device {
             sent: 0,
             local: Tree::default(),
             is_outdated: false,
+            moved: BTreeSet::new(),
             ignored: BTreeSet::new(),
             scanned: Disk::default(),
             private: None,
@@ -119,6 +122,7 @@ impl Device {
     pub fn scan(&mut self, disk: &Disk) -> Result<(), String> {
         self.local = Tree::default();
         self.is_outdated = false;
+        self.moved.clear();
         self.ignored.clear();
         if !self.stays.is_empty() {
             let items = disk.items();
@@ -765,6 +769,7 @@ impl Device {
             }
             let before = old_rules.map(|rules| (rules, disk.clone()));
             disk.relocate(&old_path, &new_path);
+            self.moved.insert(id);
             if let Some((rules, before)) = before {
                 self.note_lost_rules(&rules, &before, disk)?;
             }
@@ -811,6 +816,16 @@ impl Device {
     ) -> Result<(), String> {
         self.find_private()?;
         let len = engine::batch_len(&self.uploads);
+        let has_moved = |op: &Op| {
+            let above = |id: &FileId| Some(self.local.get(*id)?.parent);
+            let node = self.local.get(op.id());
+            let mut folders = iter::successors(node.map(|node| node.parent), above);
+            matches!(op, Op::Create { .. }) && folders.any(|id| self.moved.contains(&id))
+        };
+        if self.uploads.iter().take(len).any(has_moved) {
+            // The rules may forbid it by now.
+            return self.scan(disk);
+        }
         let mut batch = Vec::new();
         for op in self.uploads.iter().take(len) {
             let content = op.content();
@@ -906,6 +921,7 @@ impl Device {
             Op::Move { parent, name, .. } => {
                 self.move_shared(id, *parent, name);
                 disk.relocate(&old_path, &new_path);
+                self.moved.insert(id);
                 None
             }
             Op::Delete { .. } => {

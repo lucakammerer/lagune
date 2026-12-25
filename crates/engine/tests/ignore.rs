@@ -319,6 +319,26 @@ fn what_the_outer_repository_tracks_counts_in_the_inner_one() {
     assert_eq!(synced(&folder), expected);
 }
 
+/// The random rules below have only a few brackets and names.
+#[test]
+fn brackets_match_the_same_bytes_as_in_git() {
+    let folder = empty_folder("brackets");
+    git(&folder, &["init", "-q"]);
+    let classes = [
+        "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space",
+        "upper", "xdigit",
+    ];
+    let mut patterns: Vec<_> = classes.map(|class| format!("[[:{class}:]]")).into();
+    patterns.extend(["[!-~]", "[+--]", "[\\]-a]", "[]-a]", "[[-\\]]"].map(String::from));
+    for (index, pattern) in patterns.iter().enumerate() {
+        write(&folder, &format!("{index}/.gitignore"), pattern);
+        for byte in (1..=127).filter(|byte| !b"./".contains(byte)) {
+            write(&folder, &format!("{index}/{}", char::from(byte)), "");
+        }
+    }
+    assert_eq!(synced(&folder), git(&folder, &SOURCES));
+}
+
 /// There the outer one says of everything that it may be tracked, but the inner one knows better.
 #[test]
 fn a_repository_in_a_folder_left_out_of_a_sparse_checkout_has_its_own_rules() {
@@ -352,6 +372,40 @@ fn a_git_folder_is_not_synced_in_any_case() {
         assert!(rules.is_ignored(name, false), "{name}");
     }
     assert!(!rules.is_ignored(".gitx", true));
+}
+
+/// Git then reads the rules from its index.
+#[test]
+#[ignore = "the index has only the hash of the rules, so nobody tells the engine about them"]
+fn rules_left_out_of_a_sparse_checkout_still_count() {
+    let folder = empty_folder("sparse_rules");
+    git(&folder, &["init", "-q"]);
+    write(&folder, ".gitignore", ".env\n");
+    write(&folder, "src/a", "");
+    git(&folder, &["add", "."]);
+    let identity = ["-c", "user.name=x", "-c", "user.email=x"];
+    git(&folder, &[&identity[..], &["commit", "-qm", "x"]].concat());
+    git(&folder, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+    assert!(!folder.join(".gitignore").exists());
+    write(&folder, ".env", "password");
+    write(&folder, "src/.env", "password");
+    let found = synced(&folder);
+    let listed = git(&folder, &SOURCES);
+    assert!(!listed.contains(".env") && !listed.contains("src/.env"));
+    assert_eq!(found, paths(&["src/a"]));
+}
+
+/// Programs on macOS write names in the long form and rules in the short one. Git there treats them
+/// as the same.
+#[test]
+#[ignore = "the engine compares bytes"]
+fn both_unicode_forms_of_a_name_are_the_same() {
+    let rules = Rules::new(IgnoreFiles {
+        gitignore: "Passw\u{f6}rter.txt\n".as_bytes(),
+        ..IgnoreFiles::default()
+    });
+    assert!(rules.is_ignored("Passw\u{f6}rter.txt", false));
+    assert!(rules.is_ignored("Passwo\u{308}rter.txt", false));
 }
 
 /// Matching must not take forever, however many ways there are to do it.

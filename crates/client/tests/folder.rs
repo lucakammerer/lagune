@@ -1035,3 +1035,24 @@ fn what_git_tracks_is_not_ignored() {
     device.write("worktree/.git", "gitdir: /nowhere");
     assert!(device.try_scan().is_err(), "it is synced already");
 }
+
+/// For Git it is no repository then, and the rules from above go on.
+#[test]
+#[ignore = "the adapter and the simulator take every `.git` for a repository"]
+fn a_git_folder_that_git_does_not_accept_does_not_end_the_rules() {
+    let mut device = Device::new("no_repository");
+    git(&device.path, &["init", "-q"]);
+    device.write(".gitignore", ".env\n");
+    fs::create_dir_all(device.path.join("empty/.git/objects")).unwrap();
+    fs::create_dir(device.path.join("broken")).unwrap();
+    device.write("broken/.git", "");
+    for name in ["empty", "broken"] {
+        device.write(&format!("{name}/.env"), "password");
+        git(&device.path, &["check-ignore", &format!("{name}/.env")]);
+    }
+    device.scan();
+    let nodes = device.folder.local().iter();
+    let secrets = nodes.filter(|(_, node)| node.name == ".env");
+    let mut sent = secrets.filter(|(id, _)| !device.folder.ignored().contains(id));
+    assert_eq!(sent.next(), None);
+}

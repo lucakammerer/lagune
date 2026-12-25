@@ -1,5 +1,6 @@
 //! The server and the synced folder as a device sees them.
 
+mod connection;
 mod device;
 mod folder;
 mod state;
@@ -12,6 +13,7 @@ use protocol::{Batch, Refusal, Token, decode, encode};
 use serde::{Serialize, de::DeserializeOwned};
 use ureq::Agent;
 
+use connection::agent;
 pub use device::Device;
 pub use folder::{Folder, Reason};
 
@@ -38,7 +40,8 @@ impl From<ureq::Error> for Error {
     }
 }
 
-/// Adds the device `device` to the account `name`. The number is what the journal calls it.
+/// Adds the device `device` to the account `name`. The number is what the journal calls it. `url` is
+/// as for [`Remote::new`].
 pub fn login(url: &str, name: &str, password: &str, device: &str) -> Result<(i64, Token), Error> {
     ask(&agent(), url, "login", "", &(name, password, device))
 }
@@ -51,7 +54,8 @@ pub struct Remote {
 }
 
 impl Remote {
-    /// `url` is without a slash at the end.
+    /// `url` is without a slash at the end. Unless the server is on this computer, it has to begin
+    /// with `https`.
     pub fn new(url: &str, token: &Token) -> Self {
         Self {
             agent: agent(),
@@ -104,11 +108,6 @@ fn verified(expected: Hash, hash: Hash) -> Result<Hash, Error> {
         let message = format!("chunk {expected} was damaged on the way");
         Err(io::Error::new(ErrorKind::InvalidData, message).into())
     }
-}
-
-fn agent() -> Agent {
-    // Nobody else may get the password or the token.
-    Agent::config_builder().max_redirects(0).build().into()
 }
 
 fn ask<T: DeserializeOwned>(

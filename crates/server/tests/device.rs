@@ -16,7 +16,7 @@ use std::{
 
 use client::{Device, Error, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
-use engine::Op;
+use engine::{Content, FileId, Kind, Op};
 use oorandom::Rand64;
 
 /// A device that can be stopped and started again.
@@ -105,8 +105,14 @@ impl Observer {
     }
 
     fn journal(&self) -> Vec<Op> {
+        self.send(Vec::new())
+    }
+
+    /// Does `ops`, in which all files are empty, and returns the journal after that.
+    fn send(&self, ops: Vec<Op>) -> Vec<Op> {
         self.requests.update(|number| number + 1);
-        let entries = self.server.sync(self.requests.get(), 0, &Vec::new());
+        let batch = ops.into_iter().map(|op| (op, Vec::new())).collect();
+        let entries = self.server.sync(self.requests.get(), 0, &batch);
         entries.unwrap().into_iter().map(|(_, op)| op).collect()
     }
 }
@@ -223,6 +229,48 @@ fn names_that_only_linux_can_have_are_synced() {
     first.sync();
     assert_eq!(first.files(), second.files());
     assert_eq!(first.files()["a"].as_deref(), Some("A"));
+}
+
+/// macOS counts the characters of a name and Linux its bytes. What cannot exist here must not hold up
+/// anything else, and above all not look as if it had been deleted here.
+#[test]
+fn a_name_that_is_too_long_here_is_left_out_and_not_deleted() {
+    let (process, folder) = start("long-names");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("mine", "1");
+    let long = "\u{4e2d}".repeat(255);
+    let empty = Kind::File(Content(blake3::hash(b"").into()));
+    let create = |id, parent, name: &str, kind| Op::Create {
+        id: FileId(id),
+        parent,
+        name: name.to_owned(),
+        kind,
+    };
+    let observer = Observer::new(&process);
+    observer.send(vec![
+        create(1, FileId::ROOT, &long, Kind::Folder),
+        create(2, FileId(1), "in it", empty),
+        create(3, FileId::ROOT, &format!("{}.txt", &long[..750]), empty),
+        create(4, FileId::ROOT, "other", empty),
+    ]);
+    for _ in 0..3 {
+        first.start();
+        let error = first.device.as_mut().unwrap().sync().unwrap_err();
+        assert!(matches!(error, Error::Disk(_)), "{error:?}");
+        assert!(first.files().keys().eq(["mine", "other"]), "{:?}", first.files());
+        assert_eq!(observer.journal().len(), 5, "{:?}", observer.journal());
+    }
+    // It arrives as soon as it can.
+    let rename = |id, name: &str| Op::Move {
+        id: FileId(id),
+        parent: FileId::ROOT,
+        name: name.to_owned(),
+    };
+    observer.send(vec![rename(1, "folder"), rename(3, "short")]);
+    first.sync();
+    let names = ["folder", "folder/in it", "mine", "other", "short"];
+    assert!(first.files().keys().eq(names), "{:?}", first.files());
+    assert_eq!(observer.journal().len(), 7);
 }
 
 /// After a restart, only the last sync says which name of a hard link had which id. An ignored one must

@@ -4,7 +4,7 @@ name: gate
 on:
   push:
     # work/ci* is for changes to this file. For other branches: gh workflow run gate --ref <branch>
-    branches: [main, "work/ci*", work/review-ci]
+    branches: [main, "work/ci*"]
   pull_request:
   workflow_dispatch:
 
@@ -38,16 +38,15 @@ jobs:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
-            ~/.rustup/toolchains/1.*
             target/debug
             target/release
           key: gate-${{ hashFiles('.github/workflows/gate.yml', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
           restore-keys: gate-${{ hashFiles('.github/workflows/gate.yml', 'rust-toolchain.toml') }}-
-      # The Git of the image is newer than 2.52, which matches `a**/b` in another way than the engine.
+      # Since 2.52 Git matches `a**/b` in another way than the engine, and the image has a newer one.
       - name: Install strace, the Git of Ubuntu and the toolchain
         run: |
           rustup toolchain install &
-          # Both are in main. The other lists are ten times as large.
+          # Both are in main, and the list of universe is ten times as large.
           sudo sed -i 's/^Components:.*/Components: main/' /etc/apt/sources.list.d/ubuntu.sources
           sudo apt-get update -qq
           sudo apt-get install -qq --no-install-recommends --allow-downgrades strace git/noble-updates

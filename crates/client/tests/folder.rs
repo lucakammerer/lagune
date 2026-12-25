@@ -977,6 +977,45 @@ fn without_events_everything_is_still_found() {
     }
 }
 
+/// Linux knows the files on NTFS and network drives by their handles, but cannot swap two of them
+/// there. An error in every sync would be all that the user ever sees of a new version.
+#[test]
+fn a_disk_that_cannot_swap_files_is_refused() {
+    const INNER: &str = "CLOUD_TEST_NO_SWAP";
+    if let Some(path) = env::var_os(INNER) {
+        let path = PathBuf::from(path);
+        let Ok(folder) = Folder::open(&path) else {
+            return;
+        };
+        let mut device = Device {
+            path,
+            folder,
+            synced: Synced::default(),
+            remote: Tree::default(),
+            last_id: 0,
+        };
+        device.write("a", "old");
+        device.sync();
+        let (id, content) = (device.id("a"), content("new"));
+        let op = Op::Edit { id, content };
+        let result = device.folder.apply(&op, &mut &b"new"[..]);
+        assert!(matches!(result, Ok(true)), "{result:?}");
+        return;
+    }
+    let path = Device::new("no-swap").path;
+    let output = Command::new("strace")
+        .args(["-f", "-qq", "-o"])
+        .arg(Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-swap.trace"))
+        .args(["-e", "inject=renameat2:error=EINVAL"])
+        .arg(env::current_exe().unwrap())
+        .args(["--exact", "a_disk_that_cannot_swap_files_is_refused"])
+        .env(INNER, path)
+        .output()
+        .expect("this test needs strace");
+    let told = String::from_utf8(output.stdout).unwrap();
+    assert!(told.contains("1 passed; 0 failed"), "{told}");
+}
+
 /// A new version of a script must still be a program, and one that nobody may write stays so.
 #[test]
 fn a_new_version_keeps_the_permissions() {

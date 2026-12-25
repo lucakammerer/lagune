@@ -446,6 +446,17 @@ fn only_what_changed_in_a_file_travels_to_either_side() {
     assert!(received < bytes.len() / 2, "{received} received");
 }
 
+/// Like the empty parts in the image of a disk.
+#[test]
+fn a_chunk_that_is_in_a_file_many_times_is_fetched_once() {
+    let (process, folder) = start("equal-chunks");
+    let mut devices = with_lines(&process, &folder);
+    // Four times the largest chunk.
+    let bytes = vec![0; 16 << 20];
+    let [_, received] = travel(&mut devices, &bytes);
+    assert!(received < bytes.len() / 2, "{received} received");
+}
+
 /// Users of three devices do anything at any time, also while their device does not run.
 #[test]
 fn devices_have_the_same_files_in_the_end() {

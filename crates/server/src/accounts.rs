@@ -136,24 +136,32 @@ impl Accounts {
     /// When this returns, the token of that device is worth nothing. Does nothing if the account of
     /// `token` has no such device.
     pub fn revoke(&self, token: &Token, device: i64) -> Result<(), Error> {
-        let (_, account) = self.find(token)?;
         let (_, server) = self.enter(token)?;
-        lock(&self.database).execute(
-            "DELETE FROM devices WHERE device = ?1 AND account = ?2",
-            (device, account),
-        )?;
+        {
+            // Asked again, because that can take a while and this device may be revoked by now.
+            let database = lock(&self.database);
+            let (_, account) = find(&database, token)?;
+            database.execute(
+                "DELETE FROM devices WHERE device = ?1 AND account = ?2",
+                (device, account),
+            )?;
+        }
         server.retire(device)?;
         Ok(())
     }
 
     /// The number of the device and the id of its account.
     pub(crate) fn find(&self, token: &Token) -> Result<(i64, String), Error> {
-        lock(&self.database)
-            .prepare_cached("SELECT device, account FROM devices WHERE token = ?1")?
-            .query_row([key(token)], |row| Ok((row.get(0)?, row.get(1)?)))
-            .optional()?
-            .ok_or(Refusal::Denied.into())
+        find(&lock(&self.database), token)
     }
+}
+
+fn find(database: &Connection, token: &Token) -> Result<(i64, String), Error> {
+    database
+        .prepare_cached("SELECT device, account FROM devices WHERE token = ?1")?
+        .query_row([key(token)], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?
+        .ok_or(Refusal::Denied.into())
 }
 
 /// What the database knows of a token. It is random, so unlike a password it needs no slow hash.

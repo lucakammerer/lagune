@@ -3,6 +3,8 @@ use std::{
     io::ErrorKind,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::Barrier,
+    thread,
 };
 
 use engine::{Content, FileId, Kind, Op};
@@ -154,6 +156,44 @@ fn a_request_under_way_changes_nothing_after_the_device_was_revoked() {
         batch: vec![(folder, Vec::new())],
     });
     assert_eq!(entries.unwrap(), []);
+}
+
+/// The owner and the thief revoke each other at the same moment. Whoever was first wins, and the other
+/// one is denied like any revoked device.
+#[test]
+fn a_device_that_was_just_revoked_revokes_nobody() {
+    let path = empty_folder("each-other");
+    let mut accounts = Accounts::open(&path).unwrap();
+    accounts.create("ada", "password").unwrap();
+    for _ in 0..3 {
+        let tokens = ["phone", "laptop"].map(|name| {
+            let token = accounts.login("ada", "password", name).unwrap();
+            (accounts.enter(&token).unwrap().0, token)
+        });
+        // Now the first request has to open the files of the account, and both wait for that.
+        drop(accounts);
+        accounts = Accounts::open(&path).unwrap();
+        let [(phone, by_phone), (laptop, by_laptop)] = tokens;
+        let start = Barrier::new(2);
+        let revoke = |token: &Token, device| {
+            start.wait();
+            accounts.revoke(token, device)
+        };
+        let results = thread::scope(|scope| {
+            let other = scope.spawn(|| revoke(&by_laptop, phone));
+            [revoke(&by_phone, laptop), other.join().unwrap()]
+        });
+        assert_eq!(
+            results
+                .map(is_denied)
+                .iter()
+                .filter(|&&denied| denied)
+                .count(),
+            1
+        );
+        let left = [by_phone, by_laptop].map(|token| accounts.enter(&token).is_ok());
+        assert_eq!(left.iter().filter(|&&is_left| is_left).count(), 1);
+    }
 }
 
 /// The files of everyone and the hashes of the passwords are in there.

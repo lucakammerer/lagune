@@ -17,7 +17,7 @@ use std::{
 use engine::{
     Content, FileId, IgnoreFiles, Kind, Node, Op, RULE_FILES, Rules, Scan, Synced, Tracked, Tree,
 };
-use name_to_handle_at::{AT_EMPTY_PATH, name_to_handle_at};
+use name_to_handle_at::{AT_EMPTY_PATH, MountId, name_to_handle_at};
 use rustix::{
     fs::{
         AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, Stat, fchmod, fstat, fsync,
@@ -41,6 +41,9 @@ const RECOVERED: &str = "recovered";
 /// nothing else ever gets it.
 pub(crate) type Key = Vec<u8>;
 
+/// How the key of everything starts that is mounted in the synced folder.
+const MOUNTED: &[u8] = b"other disk";
+
 /// What changed about which file has which id. `None` if it is no longer so, and true if it only is as
 /// soon as the file gets its place.
 pub(crate) type Changes = BTreeMap<(FileId, Key), Option<bool>>;
@@ -54,7 +57,7 @@ pub enum Reason {
     Link,
     /// It is neither a file nor a folder.
     Special,
-    /// It is on another disk that is mounted here.
+    /// It is on another disk that is mounted here, or elsewhere on the same one.
     OtherDisk,
     /// It is a Git repository, but nobody can tell what Git tracks in it.
     Repository,
@@ -87,8 +90,9 @@ impl Stamp {
 /// Reads and changes the synced folder.
 pub struct Folder {
     root: OwnedFd,
-    /// The file system that it is on.
+    /// The file system that it is on, and where that is mounted.
     disk: u64,
+    mount: MountId,
     found: Found,
     /// The key of everything that was ever found or created here and is not known to be deleted. It
     /// may be in an ignored folder, where nobody looks.
@@ -125,9 +129,10 @@ impl Folder {
     /// Fails if the folder does not exist or its file system cannot say which file is which.
     pub fn open(path: &Path) -> io::Result<Self> {
         let root = open_folder(CWD, path)?;
-        key_of(&root)?;
+        let (_, mount) = name_to_handle_at(&root, Path::new(""), AT_EMPTY_PATH)?;
         Ok(Self {
             disk: fstat(&root)?.st_dev,
+            mount,
             root,
             found: Found::default(),
             keys: BTreeMap::new(),
@@ -536,6 +541,7 @@ impl Folder {
                 let mut shown = name.to_string_lossy().into_owned();
                 let file_type = FileType::from_raw_mode(stat.st_mode);
                 let is_folder = file_type == FileType::Directory;
+                let is_mounted = key.starts_with(MOUNTED);
                 let may_be_twice = !is_folder && stat.st_nlink > 1;
                 let place = (parent, &*shown);
                 let Some(id) = self.identify(&now.local, key, place, may_be_twice, new_id) else {
@@ -547,7 +553,7 @@ impl Folder {
                 let content = match file_type {
                     _ if is_ignored => Ok(None),
                     _ if name.to_str().is_none() => Err(Reason::Name(name)),
-                    _ if stat.st_dev != self.disk => Err(Reason::OtherDisk),
+                    _ if is_mounted => Err(Reason::OtherDisk),
                     FileType::Directory => Ok(None),
                     FileType::RegularFile => {
                         let stamp = Stamp::of(&stat);
@@ -679,16 +685,17 @@ impl Folder {
             Err(Errno::NOENT) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        if stat.st_dev != self.disk {
-            // Something here may have the same key as something on that disk.
-            let key = [stat.st_dev, stat.st_ino].map(u64::to_le_bytes).concat();
-            return Ok(Some(([&b"other disk"[..], &key].concat(), stat)));
+        if stat.st_dev == self.disk {
+            match name_to_handle_at(folder, name.as_ref(), 0) {
+                Ok((key, mount)) if mount == self.mount => return Ok(Some((key.handle, stat))),
+                Ok(_) => {} // From elsewhere on this disk, so it is only here while it is mounted.
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            }
         }
-        match name_to_handle_at(folder, name.as_ref(), 0) {
-            Ok((key, _)) => Ok(Some((key.handle, stat))),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
+        // Something here may have the same key as something on that disk.
+        let key = [stat.st_dev, stat.st_ino].map(u64::to_le_bytes).concat();
+        Ok(Some(([MOUNTED, &key].concat(), stat)))
     }
 
     /// Opens the folder `id` of `tree`. `None` if it is not there any more. Never follows a link, so

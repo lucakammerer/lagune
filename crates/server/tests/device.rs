@@ -11,13 +11,13 @@ use std::{
     os::unix::fs::PermissionsExt,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
     thread,
 };
 
 use client::{Device, Error, Remote};
-use common::{PASSWORD, Process, create_account, empty_folder};
+use common::{PASSWORD, Process, create_account, empty_folder, spawn};
 use engine::Op;
 use oorandom::Rand64;
 
@@ -122,6 +122,22 @@ fn start(test: &str) -> (Process, PathBuf) {
     (Process::start(&server), folder)
 }
 
+fn set_mode(path: &Path, mode: u32) {
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+}
+
+/// The device does what it can, and says that something about `name` is not possible.
+fn sync_all_but(name: &str, computer: &mut Computer) {
+    let error = computer.device.as_mut().unwrap().sync().unwrap_err();
+    let is_named = matches!(&error, Error::Disk(error) if error.to_string().contains(name));
+    assert!(is_named, "{error:?}");
+}
+
+fn run(program: &str, args: &[&str]) {
+    let status = spawn(Command::new(program).args(args)).wait();
+    assert!(status.unwrap().success(), "{program} {args:?}");
+}
+
 /// Its disk is not mounted, so there is an empty folder in its place, or an old copy of it. All files
 /// look deleted or new, but nobody deleted them.
 #[test]
@@ -148,8 +164,7 @@ fn if_the_folder_is_another_one_nothing_is_deleted() {
     fs::create_dir_all(synced.join(".cloud-unfinished/complete")).unwrap();
     assert_refused(&first);
     fs::remove_dir_all(&synced).unwrap();
-    let copied = Command::new("cp").arg("-a").args([&away, &synced]).status();
-    assert!(copied.unwrap().success());
+    run("cp", &["-a", away.to_str().unwrap(), synced.to_str().unwrap()]);
     fs::remove_file(first.path("a")).unwrap();
     assert_refused(&first);
 
@@ -173,26 +188,21 @@ fn may_mount(name: &str) -> bool {
     }
     // Only root needs no user namespace for that, and not every system allows one.
     let is_possible = |flags: &&str| {
-        let output = Command::new("unshare").args([*flags, "true"]).output();
-        output.is_ok_and(|output| output.status.success())
+        let mut command = Command::new("unshare");
+        command.args([*flags, "true"]).stderr(Stdio::null());
+        spawn(&mut command).wait().unwrap().success()
     };
     let Some(flags) = ["-m", "-Urm"].into_iter().find(is_possible) else {
         println!("{name} is skipped, because this user may not mount anything");
         return false;
     };
-    let status = Command::new("unshare")
-        .arg(flags)
-        .arg(env::current_exe().unwrap())
-        .args(["--exact", name, "--nocapture"])
-        .env(INNER, "1")
-        .status();
+    let test = env::current_exe().unwrap();
+    let mut command = Command::new("unshare");
+    command.arg(flags).arg(test).args(["--exact", name]);
+    command.args(["--include-ignored", "--nocapture"]);
+    let status = spawn(command.env(INNER, "1")).wait();
     assert!(status.unwrap().success());
     false
-}
-
-fn run(program: &str, args: &[&str]) {
-    let status = Command::new(program).args(args).status();
-    assert!(status.unwrap().success(), "{program} {args:?}");
 }
 
 /// Links are not synced, so its user mounted a folder here that is elsewhere on the same disk. After a
@@ -223,6 +233,37 @@ fn a_mounted_folder_that_is_missing_after_a_restart_is_not_deleted() {
     let journal = Observer::new(&process).journal();
     let is_deletion = |op: &&Op| matches!(op, Op::Delete { .. });
     assert_eq!(journal.iter().find(is_deletion), None);
+}
+
+/// The same the other way round: the mount hides something synced. That is still there, and what can be
+/// seen now is nothing that the user has put into the folder.
+#[test]
+fn what_is_below_a_mounted_folder_is_not_deleted() {
+    if !may_mount("what_is_below_a_mounted_folder_is_not_deleted") {
+        return;
+    }
+    let (process, folder) = start("mounted-over");
+    let mut first = Computer::new(&process, &folder, "first");
+    let [photos, elsewhere] = [first.path("photos"), folder.join("elsewhere")];
+    fs::create_dir(&photos).unwrap();
+    fs::create_dir(&elsewhere).unwrap();
+    first.write("photos/x", "x");
+    fs::write(elsewhere.join("y"), "y").unwrap();
+    first.sync();
+    let observer = Observer::new(&process);
+    let journal = observer.journal();
+
+    first.device = None;
+    let [photos, elsewhere] = [&photos, &elsewhere].map(|path| path.to_str().unwrap());
+    run("mount", &["--bind", elsewhere, photos]);
+    for _ in 0..2 {
+        first.start();
+        sync_all_but("photos", &mut first);
+    }
+    assert_eq!(observer.journal(), journal);
+    run("umount", &[photos]);
+    first.sync();
+    assert_eq!(observer.journal(), journal);
 }
 
 /// For example because their user has logged in twice. Each one would take what the other one
@@ -455,9 +496,6 @@ fn a_closed_folder_holds_up_nothing_if_others_have_one_with_its_name() {
     for computer in [&first, &second] {
         fs::create_dir(computer.path("data")).unwrap();
     }
-    let set_mode = |path: &Path, mode| {
-        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
-    };
     set_mode(&first.path("data"), 0);
     first.sync();
     second.write("data/x", "x");

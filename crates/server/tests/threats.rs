@@ -96,3 +96,20 @@ fn a_git_file_from_another_device_does_not_replace_the_repository() {
     sync(&process, &folder);
     assert_eq!(read(&folder, ".git/config").as_deref(), Some("own"));
 }
+
+/// The program of a thief can look for new devices all the time. It does not know the password, so
+/// whoever does must still be able to lock it out.
+#[test]
+fn a_thief_does_not_keep_the_owner_out() {
+    let (process, stolen, _) = start("thief");
+    let (thief, _) = stolen.devices().unwrap().remove(0);
+
+    let (_, token) = client::login(&process.url(), "ada", PASSWORD, "laptop").unwrap();
+    for (device, _) in stolen.devices().unwrap() {
+        if device != thief {
+            let _ = stolen.revoke(device);
+        }
+    }
+    let laptop = Remote::new(&process.url(), &token);
+    laptop.revoke(thief).unwrap();
+}

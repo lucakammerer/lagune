@@ -5,7 +5,7 @@ use std::{
     ffi::OsStr,
     fs,
     io::{BufRead, BufReader, Read, Write},
-    net::{TcpListener, TcpStream},
+    net::{Shutdown, TcpListener, TcpStream},
     path::Path,
     process::{Command, Stdio},
     sync::{Arc, mpsc},
@@ -397,4 +397,78 @@ fn a_device_waits_for_a_server_that_takes_its_time() {
     });
     Remote::new(&url, &[0; 32]).revoke(1).unwrap();
     server.join().unwrap();
+}
+
+/// Passes on to `port`, but only the first `up` bytes of the device and the first `down` for it.
+/// Returns its own port.
+fn start_cutting(port: u16, up: u64, down: u64) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let own = listener.local_addr().unwrap().port();
+    let pass = |from: &TcpStream, mut to: &TcpStream, len| {
+        // Fails if the other direction was cut.
+        let _ = std::io::copy(&mut Read::take(from, len), &mut to);
+        let _ = from.shutdown(Shutdown::Both);
+        let _ = to.shutdown(Shutdown::Both);
+    };
+    thread::spawn(move || {
+        for device in listener.incoming() {
+            let device = device.unwrap();
+            let server = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            thread::scope(|scope| {
+                scope.spawn(|| pass(&server, &device, down));
+                pass(&device, &server, up);
+            });
+        }
+    });
+    own
+}
+
+/// Wherever it is cut, during the handshake or in the middle of a chunk, half of something never
+/// counts as all of it.
+#[test]
+fn a_connection_with_tls_can_end_at_any_moment() {
+    let trusted = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cut.pem");
+    let name = "a_connection_with_tls_can_end_at_any_moment";
+    if !is_run_with("SSL_CERT_FILE", trusted.as_ref(), name) {
+        return;
+    }
+    let folder = empty_folder("cut");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let ours = generate_simple_self_signed(["localhost".to_owned()]).unwrap();
+    fs::write(trusted, ours.cert.pem()).unwrap();
+    let port = start_tls_proxy(&process.address, ours);
+    let (_, token) = client::login(&process.url(), "ada", PASSWORD, "laptop").unwrap();
+    let remote = |port| Remote::new(&format!("https://localhost:{port}"), &token);
+    let whole = remote(port);
+
+    let chunk = |first: usize| {
+        let mut chunk = vec![7; 1024 * 1024];
+        chunk[0] = first as u8;
+        chunk
+    };
+    let all = u64::MAX;
+    let old = whole.put(&chunk(255)).unwrap();
+    for (number, len) in [0, 3, 100, 700, 1500, 5000, 100_000, 1_000_000]
+        .into_iter()
+        .enumerate()
+    {
+        let result = remote(start_cutting(port, all, len)).get(&old);
+        assert!(matches!(result, Err(Error::Failed(_))), "get {len}");
+        let new = chunk(number);
+        let result = remote(start_cutting(port, len, all)).put(&new);
+        assert!(matches!(result, Err(Error::Failed(_))), "put {len}");
+        let result = whole.get(&blake3::hash(&new));
+        assert!(
+            matches!(result, Err(Error::Refused(Refusal::Missing(_)))),
+            "put {len}"
+        );
+    }
+    // Cut while the second or third chunk is on the way.
+    let later = remote(start_cutting(port, all, 2_500_000));
+    let results: Vec<_> = (0..4).map(|_| later.get(&old)).collect();
+    for bytes in results.iter().flatten() {
+        assert!(*bytes == chunk(255));
+    }
+    assert!(results[0].is_ok());
 }

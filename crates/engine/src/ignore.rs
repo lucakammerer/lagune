@@ -1,6 +1,12 @@
 use alloc::{boxed::Box, collections::BTreeSet, format, string::String, sync::Arc, vec, vec::Vec};
 use core::iter;
 
+/// Whether nothing with this `name` is ever synced. Git accepts it in no case either, because some
+/// disks do not tell `.GIT` from `.git`.
+pub(crate) fn is_git_folder(name: &str) -> bool {
+    name.eq_ignore_ascii_case(".git")
+}
+
 /// The files with rules. When one of them changes on the disk, a new scan is needed.
 pub const RULE_FILES: [&str; 2] = [".gitignore", ".cloudignore"];
 
@@ -80,7 +86,7 @@ impl Rules {
     }
 
     fn ignored_by(&self, name: &str, is_folder: bool) -> Option<Source> {
-        if name == ".git" {
+        if is_git_folder(name) {
             return Some(Source::Cloud);
         }
         let above = self.0.ignored_by;
@@ -115,18 +121,21 @@ impl Rules {
     }
 
     fn is_tracked(&self, name: &str, is_folder: bool) -> bool {
-        let mut repositories = self
+        let repositories = self
             .folders()
             .filter_map(|folder| Some((folder, folder.repository.as_ref()?)));
-        repositories.next().is_some_and(|(folder, Tracked(paths))| {
-            let path = format!("{}{name}", &self.0.path[folder.path.len()..]);
-            let within = format!("{path}/").into_bytes();
-            let mut from_first = paths.range(within.clone()..);
-            let mut folders = path.match_indices('/').map(|(slash, _)| &path[..=slash]);
-            paths.contains(path.as_bytes())
-                || folders.any(|folder| paths.contains(folder.as_bytes()))
-                || is_folder && from_first.next().is_some_and(|it| it.starts_with(&within))
-        })
+        // An outer repository can still track what was there before the inner one.
+        repositories
+            .enumerate()
+            .any(|(outside, (folder, Tracked(paths)))| {
+                let path = format!("{}{name}", &self.0.path[folder.path.len()..]);
+                let within = format!("{path}/").into_bytes();
+                let mut from_first = paths.range(within.clone()..);
+                let mut folders = path.match_indices('/').map(|(slash, _)| &path[..=slash]);
+                paths.contains(path.as_bytes())
+                    || outside == 0 && folders.any(|folder| paths.contains(folder.as_bytes()))
+                    || is_folder && from_first.next().is_some_and(|it| it.starts_with(&within))
+            })
     }
 
     /// This folder and the ones above it.
@@ -279,7 +288,10 @@ impl Pattern {
         let is_wildcard = |byte| b"*?[\\".contains(byte);
         let start_len = line.iter().position(is_wildcard).unwrap_or(line.len());
         let (start, rest) = line.split_at(start_len);
-        let mut middle = tokens(rest)?;
+        // Before 2.52, Git took `**` in `a**/b` for folders too, against its manual. The version that
+        // ignores more counts.
+        let at_start = !is_negated || start.is_empty() || start.ends_with(b"/");
+        let mut middle = tokens(rest, at_start)?;
         let mut end = Vec::new();
         while let Some(Token::Byte(byte)) = middle.last() {
             end.push(*byte);
@@ -325,12 +337,11 @@ fn without_spaces_at_end(line: &[u8]) -> &[u8] {
     &line[..len]
 }
 
-/// `None` if a bracket or the escape at the end is not complete.
-fn tokens(pattern: &[u8]) -> Option<Vec<Token>> {
+/// `None` if a bracket or the escape at the end is not complete. `at_start` is whether this is the
+/// start or after a slash, where `**` has its meaning.
+fn tokens(pattern: &[u8], mut at_start: bool) -> Option<Vec<Token>> {
     let mut tokens = Vec::new();
     let mut rest = pattern;
-    // At the start or after a slash, where `**` has its meaning.
-    let mut at_start = true;
     while let Some(&byte) = rest.split_off_first() {
         let token = match byte {
             b'\\' => Token::Byte(*rest.split_off_first()?),

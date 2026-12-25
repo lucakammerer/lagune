@@ -1,6 +1,6 @@
 use alloc::collections::BTreeSet;
 
-use crate::{FileId, Rules, Synced, Tree};
+use crate::{FileId, Rules, Synced, Tree, ignore::is_git_folder};
 
 /// Decides during a scan of the disk what is not synced.
 ///
@@ -29,7 +29,7 @@ impl<'a> Scan<'a> {
         is_folder: bool,
     ) -> bool {
         // Also if it was synced before it got this name.
-        if name == ".git" {
+        if is_git_folder(name) {
             return true;
         }
         if self.synced.is_shared(id) {

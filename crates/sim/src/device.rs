@@ -313,6 +313,28 @@ impl Device {
         }
     }
 
+    /// Notes what may stay ignored in a folder that has to make room, or must do so once it has.
+    fn note_stays_within(&mut self, aside: &Aside, is_done: bool) {
+        let is_folder = self.local.get(aside.id).map(|node| node.kind) == Some(Kind::Folder);
+        if !is_folder || !matches!(aside.op, Op::Move { .. }) {
+            return;
+        }
+        for &id in &self.ignored {
+            let above = |id: &FileId| Some(self.local.get(*id)?.parent);
+            if iter::successors(above(&id), above).any(|id| id == aside.id)
+                && let Some(node) = self.local.get(id)
+                && (is_done || !self.stays.contains_key(&id))
+            {
+                let stay = Stay {
+                    place: place(node),
+                    rules: None,
+                    must_stay: is_done,
+                };
+                self.stays.insert(id, stay);
+            }
+        }
+    }
+
     /// This device took the rules at `rules` away. Whatever was ignored because some rule matched it
     /// on the disk `before`, and none matches now, must stay ignored.
     fn note_lost_rules(&mut self, rules: &Place, before: &Disk, now: &Disk) -> Result<(), String> {
@@ -425,6 +447,9 @@ impl Device {
             // Something else is there now.
             None => !taken.contains(&stay.place),
         });
+        for aside in self.asides.clone() {
+            self.note_stays_within(&aside, false);
+        }
         let asides = self.asides.iter().map(|aside| &aside.op);
         for op in asides.chain(&self.downloads) {
             let node = self.local.get(op.id());
@@ -734,6 +759,10 @@ impl Device {
             }
         }
         if id == aside.id {
+            // If it only gets its old name back, the rules may decide again.
+            if !old_path.contains(DETOUR) {
+                self.note_stays_within(aside, true);
+            }
             let before = old_rules.map(|rules| (rules, disk.clone()));
             disk.relocate(&old_path, &new_path);
             if let Some((rules, before)) = before {

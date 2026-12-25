@@ -650,6 +650,7 @@ pub fn merge(
             asides = in_the_way;
         }
         keep_ignored(synced, &merged, local, &asides);
+        keep_ignored_within(synced, local, &asides);
         if asides.is_empty() {
             Ok(merged)
         } else {
@@ -768,6 +769,29 @@ fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local, asides: &[Asi
             ..Exception::new(node.parent, &node.name, true)
         };
         synced.exceptions.insert(id, exception);
+    }
+}
+
+/// Notes what is ignored in a folder that has to make room. A rule like `/web/.env` does not match
+/// `web (conflict)/.env`, but its user has not moved it.
+fn keep_ignored_within(synced: &mut Synced, local: &Local, asides: &[Aside]) {
+    // Not those that get their old name back after a detour.
+    let renamed = asides.iter().filter_map(|aside| match &aside.op {
+        Op::Move { id, name, .. } => (local.get(*id)?.name != *name).then_some(*id),
+        _ => None,
+    });
+    let renamed: BTreeSet<FileId> = renamed.collect();
+    if renamed.is_empty() {
+        return;
+    }
+    for &id in local.ignored {
+        let above = |id: &FileId| Some(local.tree.get(*id)?.parent);
+        if let Some(node) = local.tree.get(id)
+            && iter::successors(Some(node.parent), above).any(|id| renamed.contains(&id))
+        {
+            let exception = Exception::new(node.parent, &node.name, true);
+            synced.exceptions.insert(id, exception);
+        }
     }
 }
 

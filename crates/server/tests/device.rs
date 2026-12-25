@@ -231,6 +231,29 @@ fn a_file_that_moves_while_a_device_starts_never_looks_deleted() {
     assert_eq!(journal.iter().find(is_deletion), None);
 }
 
+/// The file system takes the name, but not with the remark that it needs after a conflict.
+#[test]
+fn a_conflict_about_a_long_name_holds_up_nothing() {
+    let (process, folder) = start("long");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    let [edited, new] = ["e", "n"].map(|name| format!("{name}{}.txt", "ä".repeat(125)));
+    first.write(&edited, "old");
+    first.sync();
+    second.sync();
+    for (computer, bytes) in [(&mut first, "first"), (&mut second, "second")] {
+        computer.write(&edited, bytes);
+        computer.write(&new, bytes);
+        computer.write(bytes, bytes);
+        computer.sync();
+    }
+    first.sync();
+    let files = first.files();
+    assert_eq!(files, second.files());
+    let count = |bytes| files.values().flatten().filter(|it| *it == bytes).count();
+    assert_eq!([count("first"), count("second")], [3, 3], "{files:?}");
+}
+
 /// For example the log of another program. It never is what the scan has just seen.
 #[test]
 fn a_file_that_changes_all_the_time_holds_up_no_other_one() {

@@ -455,6 +455,43 @@ pub struct Aside {
     pub op: Op,
 }
 
+/// What could not get out of the way now. The next plan does without that, so of these files only what
+/// it allows may be synced. Everything else goes on, except for what relies on it.
+#[derive(Debug, Default)]
+pub struct Held {
+    /// Files without a copy.
+    copies: BTreeSet<FileId>,
+    /// What still has the name that something else should have.
+    names: BTreeSet<FileId>,
+}
+
+impl Held {
+    /// `aside` was not possible.
+    pub fn insert(&mut self, aside: &Aside) {
+        let is_copy = aside.op.content().is_some();
+        let ids = if is_copy {
+            &mut self.copies
+        } else {
+            &mut self.names
+        };
+        ids.insert(aside.id);
+    }
+
+    /// Whether `op` of a plan may be done on the local side. A file without a copy must not be
+    /// replaced or deleted, even if there is space again. And if the plan gave something its new
+    /// name, that would be recorded as a move by the other side.
+    pub fn allows_local(&self, op: &Op) -> bool {
+        let id = op.id();
+        (!self.copies.contains(&id) || matches!(op, Op::Move { .. })) && self.allows_remote(op)
+    }
+
+    /// Whether `op` of a plan may be sent. A new name that is not there yet must not be, because then
+    /// the old one would look like a move by the user.
+    pub fn allows_remote(&self, op: &Op) -> bool {
+        !self.names.contains(&op.id()) || matches!(op, Op::Edit { .. })
+    }
+}
+
 /// The tree with the changes of both sides, which both should become. If they contradict each
 /// other, the remote side keeps its place, name and content, because others may have them already,
 /// and a change wins against a deletion.
@@ -467,8 +504,8 @@ pub struct Aside {
 /// has the id of something that will be created on the local side needs a new one too. It is in an
 /// ignored folder, so it is not in `local`.
 ///
-/// `held` are the files whose copy does not fit on the disk now. The tree does without these copies,
-/// so until there is one, nothing but moves may be done to these files on the local side.
+/// `held` is what could not get out of the way. The tree does without these copies, but has the new
+/// names, so the plans for both sides may only do what [`Held`] allows.
 ///
 /// # Errors
 /// What has to be done on the local side first. Then merge again, until there is a tree.
@@ -477,7 +514,7 @@ pub fn merge(
     remote: &Tree,
     local: &Tree,
     ignored: &BTreeSet<FileId>,
-    held: &BTreeSet<FileId>,
+    held: &Held,
 ) -> Result<Tree, Vec<Aside>> {
     let mut ids: Vec<FileId> = synced.nodes.keys().copied().collect();
     ids.extend(remote.iter().chain(local.iter()).map(|(id, _)| id));
@@ -536,24 +573,25 @@ pub fn merge(
     let mut taken = BTreeSet::new();
     let copies: Vec<Aside> = conflicts
         .into_iter()
-        .filter(|(id, _)| !held.contains(id))
+        .filter(|(id, _)| !held.copies.contains(id))
         .filter_map(|(id, node)| copy(synced, &nodes, remote, local, &mut taken, id, node))
         .collect();
     let result = if copies.is_empty() {
+        let is_possible = |aside: &Aside| !held.names.contains(&aside.id);
         let (merged, mut asides) = build(nodes, remote, local);
-        if asides.is_empty()
-            && let Err(in_the_way) = add_ignored(synced, &merged, local.tree, ignored)
-        {
-            for Aside { id, op } in &in_the_way {
+        asides.retain(is_possible);
+        if asides.is_empty() {
+            (_, asides) = add_ignored(synced, &merged, local.tree, ignored);
+            asides.retain(is_possible);
+            for Aside { id, op } in &asides {
                 if let Op::Move { name, .. } = op
                     && !ignored.contains(id)
                 {
                     synced.new_names.insert(*id, name.clone());
                 }
             }
-            asides = in_the_way;
         }
-        keep_ignored(synced, &merged, local, &asides);
+        keep_ignored(synced, &merged, local, &asides, held);
         if asides.is_empty() {
             Ok(merged)
         } else {
@@ -580,19 +618,21 @@ pub fn merge(
 }
 
 /// What the local side should become: `merged`, together with everything that is ignored there and
-/// the folders it is in, even if they are deleted everywhere else.
+/// the folders it is in, even if they are deleted everywhere else. What `merge` had to hold has the
+/// name here that it should get.
 pub fn with_ignored(
     synced: &Synced,
     merged: &Tree,
     local: &Tree,
     ignored: &BTreeSet<FileId>,
 ) -> Tree {
-    add_ignored(synced, merged, local, ignored).expect("`merge` made room")
+    add_ignored(synced, merged, local, ignored).0
 }
 
 /// Notes what is ignored because of a rule that goes away on this device without its user having
-/// done that. It must not count as new after that. If there are `asides`, only they happen now.
-fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local, asides: &[Aside]) {
+/// done that. It must not count as new after that. If there are `asides`, only they happen now. What is
+/// `held` stays where it is, and its rules with it.
+fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local, asides: &[Aside], held: &Held) {
     let makes_room = |id| {
         let mut asides = asides.iter();
         asides.any(|aside| aside.id == id && matches!(aside.op, Op::Move { .. }))
@@ -601,7 +641,8 @@ fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local, asides: &[Asi
     exceptions.retain(|_, exception| {
         // The user changed the rules before they were gone, so that wins. Or put them back.
         let is_kept = |file: &RuleFile| {
-            let stays = local.ignored.contains(&file.id) && !makes_room(file.id);
+            let stays = local.ignored.contains(&file.id) && !makes_room(file.id)
+                || held.names.contains(&file.id);
             file.is_in(local.tree) && (stays || file.is_in(merged))
         };
         let is_cancelled = !exception.lost.is_empty() && exception.lost.iter().all(is_kept);
@@ -621,7 +662,7 @@ fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local, asides: &[Asi
             let new = merged.at(parent, name);
             let new = new.filter(|&id| is_file(merged.get(id)));
             let is_lost = if asides.is_empty() {
-                is_file(local.get(old)) && new != Some(old)
+                is_file(local.get(old)) && new != Some(old) && !held.names.contains(&old)
             } else {
                 is_file(local.tree.get(old)) && makes_room(old)
             };
@@ -679,13 +720,13 @@ fn is_folder(node: &Node) -> bool {
     node.kind == Kind::Folder
 }
 
-/// See [`with_ignored`]. Fails with what has to be done first if something ignored is in the way.
+/// See [`with_ignored`]. Also returns what has to be done first if something ignored is in the way.
 fn add_ignored(
     synced: &Synced,
     merged: &Tree,
     local: &Tree,
     ignored: &BTreeSet<FileId>,
-) -> Result<Tree, Vec<Aside>> {
+) -> (Tree, Vec<Aside>) {
     let mut tree = merged.clone();
     let mut asides = Vec::new();
     for &id in ignored {
@@ -739,11 +780,7 @@ fn add_ignored(
             asides.push(Aside { id, op });
         }
     }
-    if asides.is_empty() {
-        Ok(tree)
-    } else {
-        Err(asides)
-    }
+    (tree, asides)
 }
 
 /// Merges place and content one by one. Also says whether both sides changed the content.

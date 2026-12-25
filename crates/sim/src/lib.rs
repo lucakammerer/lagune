@@ -19,16 +19,16 @@ use std::{
 
 use device::Device;
 use disk::{Disk, Item, Items, NAMES, NAMES_WITH_RULES};
-use engine::{Aside, FileId, Op, Rules, Scan, Synced, Tree};
+use engine::{Aside, FileId, Held, Op, Rules, Scan, Synced, Tree};
 use oorandom::Rand64;
 use real::Real;
 use server::{Fault, Server};
 use users::Users;
 
 type Ids = BTreeSet<FileId>;
-/// What the last synced, remote and local trees should become without what is ignored and the copies
-/// of some files, or what has to get out of the way first.
-pub type Merge = fn(&mut Synced, &Tree, &Tree, &Ids, &Ids) -> Result<Tree, Vec<Aside>>;
+/// What the last synced, remote and local trees should become without what is ignored, or what has to
+/// get out of the way first, if that is possible.
+pub type Merge = fn(&mut Synced, &Tree, &Tree, &Ids, &Held) -> Result<Tree, Vec<Aside>>;
 /// Whether the scan leaves out something with this id, parent and name, which may be a folder. The
 /// tree is the remote one.
 pub type IsIgnored = fn(&Scan, &Tree, &Rules, FileId, FileId, &str, bool) -> bool;
@@ -113,6 +113,8 @@ fn history(seed: u64, engine: Engine, folder: Option<PathBuf>) -> Result<(), Str
     // Odd seeds have faults. They have a generator of their own, so that the history of an even seed
     // does not depend on them.
     let may_fail = seed % 2 == 1;
+    // In an eighth of these, new names fail too. All others are as they were before that was added.
+    let names_fail = matches!(seed % 32, 17 | 19);
     // The same goes for rules, in half of either kind.
     world.users.have_rules = seed / 2 % 2 == 1;
     let mut faults = Rand64::new(!u128::from(seed));
@@ -120,12 +122,22 @@ fn history(seed: u64, engine: Engine, folder: Option<PathBuf>) -> Result<(), Str
         let device = world.rng.rand_range(0..devices as u64) as usize;
         let mut fault = None;
         if may_fail {
-            fault = FAULTS.get(faults.rand_range(0..12) as usize).copied();
+            let fails = faults.rand_range(0..12) as usize;
+            fault = FAULTS.get(fails).copied();
+            if names_fail && (FAULTS.len()..9).contains(&fails) {
+                fault = Some(Fault::NamesFail);
+            }
             if faults.rand_range(0..10) == 0 {
                 world.deliver_late()?;
             }
         }
         match world.rng.rand_range(0..20) {
+            // For as long as the folder is read-only, for example.
+            0 | 1 if fault == Some(Fault::NamesFail) => {
+                for device in 0..devices {
+                    world.sync_all(device, fault)?;
+                }
+            }
             0 => world.settle()?,
             1 => {
                 world.catch_up(device)?;
@@ -213,6 +225,7 @@ impl World {
         self.devices[device].pull(&mut self.server, &mut self.kept, fault)
     }
 
+    #[cfg(test)]
     fn sync_one(&mut self, device: usize) -> Result<bool, String> {
         self.step(device, None)
     }
@@ -263,17 +276,23 @@ impl World {
 
     /// One device syncs until it has nothing left to do. Returns how many operations it did.
     fn catch_up(&mut self, device: usize) -> Result<usize, String> {
+        let operations = self.sync_all(device, None)?;
+        self.users.synced(device);
+        Ok(operations)
+    }
+
+    /// The same, but if something fails all the time, it does only what is possible.
+    fn sync_all(&mut self, device: usize, fault: Option<Fault>) -> Result<usize, String> {
         self.devices[device].scan(&self.disks[device])?;
         self.pull(device, None)?;
         let files = self.disks[device].iter().count() + self.server.paths().len();
         let mut operations = 0;
-        while self.sync_one(device)? {
+        while self.step(device, fault)? {
             operations += 1;
             if operations > OPERATIONS_PER_FILE * files {
                 return Err(format!("no end after {operations} operations"));
             }
         }
-        self.users.synced(device);
         Ok(operations)
     }
 

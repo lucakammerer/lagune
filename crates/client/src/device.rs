@@ -9,7 +9,7 @@ use std::{
 };
 
 use blake3::{Hash, Hasher};
-use engine::{Aside, Content, FileId, Kind, Node, Op, RULE_FILES, Synced, Tree};
+use engine::{Aside, Content, FileId, Held, Kind, Node, Op, RULE_FILES, Synced, Tree};
 use protocol::{Batch, Refusal};
 
 use crate::{Error, Folder, Remote, state::State};
@@ -36,8 +36,8 @@ pub struct Device {
     is_outdated: bool,
     /// What is left to get out of the way before anything is planned.
     asides: VecDeque<Aside>,
-    /// The files that could not be copied. The plan does without the copies, but must not replace them.
-    held: BTreeSet<FileId>,
+    /// What could not get out of the way. The plan does without that.
+    held: Held,
     /// What is left of the plans for both sides.
     downloads: VecDeque<Op>,
     uploads: VecDeque<Op>,
@@ -79,7 +79,7 @@ impl Device {
             is_restarted: true,
             is_outdated: false,
             asides: VecDeque::new(),
-            held: BTreeSet::new(),
+            held: Held::default(),
             downloads: VecDeque::new(),
             uploads: VecDeque::new(),
             is_upload_next: true,
@@ -127,7 +127,7 @@ impl Device {
 
     fn forget_plans(&mut self) {
         self.asides.clear();
-        self.held.clear();
+        self.held = Held::default();
         self.downloads.clear();
         self.uploads.clear();
     }
@@ -257,7 +257,7 @@ impl Device {
             if self.set_aside(&aside)? {
                 return Ok(true);
             }
-            self.held.insert(aside.id);
+            self.held.insert(&aside);
             if self.asides.is_empty() {
                 self.plan()?;
             }
@@ -295,8 +295,8 @@ impl Device {
         false
     }
 
-    /// Copies or renames something in the folder only, as if the user had done it. False if there is
-    /// no copy now.
+    /// Copies or renames something in the folder only, as if the user had done it. False if that is not
+    /// possible now.
     fn set_aside(&mut self, Aside { id, op }: &Aside) -> Result<bool, Error> {
         let is_copy = match op {
             Op::Create {
@@ -305,17 +305,15 @@ impl Device {
                 ..
             } => {
                 let is_current = self.folder.is_current(*id).map_err(Error::Disk)?;
-                if !is_current && !self.scan_again(*id)? {
-                    return Err(self.problem.take().expect("it was left out"));
+                if !is_current {
+                    return self.scan_again(*id);
                 }
-                if is_current {
-                    let before = self.synced.clone();
-                    self.folder.change_id(*id, *new);
-                    self.synced.change_id(*id, *new);
-                    self.synced.apply(op);
-                    self.note_changes(&before);
-                    self.scan()?;
-                }
+                let before = self.synced.clone();
+                self.folder.change_id(*id, *new);
+                self.synced.change_id(*id, *new);
+                self.synced.apply(op);
+                self.note_changes(&before);
+                self.scan()?;
                 return Ok(true);
             }
             Op::Create { .. } => true,
@@ -340,22 +338,18 @@ impl Device {
                 result => result,
             }
         };
-        let is_done = match set_aside() {
-            Ok(is_done) => is_done || self.scan_again(*id)?,
-            Err(error) => self.leave_out(*id, Error::Disk(error)),
-        };
-        if !is_done && !is_copy {
-            // Nothing can be planned as long as it is in the way.
-            return Err(self.problem.take().expect("it was left out"));
+        match set_aside() {
+            Ok(is_done) => Ok(is_done || self.scan_again(*id)?),
+            Err(error) => Ok(self.leave_out(*id, Error::Disk(error))),
         }
-        Ok(is_done)
     }
 
     /// Sends the next operation, or all of a detour at once. False if that is left out.
     fn upload(&mut self) -> Result<bool, Error> {
         let len = engine::batch_len(&self.uploads);
         let ops: Vec<_> = self.uploads.iter().take(len).cloned().collect();
-        let is_sent = if self.left_out && !is_possible(&self.remote, &ops) {
+        let is_allowed = ops.iter().all(|op| self.held.allows_remote(op));
+        let is_sent = if !is_allowed || self.left_out && !is_possible(&self.remote, &ops) {
             false
         } else {
             self.send_ops(ops)?
@@ -417,8 +411,7 @@ impl Device {
         };
         let id = op.id();
         // Something further back may make room.
-        if self.held.contains(&id) && !matches!(op, Op::Move { .. })
-            || self.left_out && self.folder.local().check(&op).is_err()
+        if !self.held.allows_local(&op) || self.left_out && self.folder.local().check(&op).is_err()
         {
             return Ok(false);
         }

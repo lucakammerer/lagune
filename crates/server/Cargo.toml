@@ -17,7 +17,7 @@ protocol = { path = "../protocol" }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }
 serde = { version = "1.0.230", default-features = false }
 storage = { path = "../storage" }
-tokio = { version = "1.55.0", features = ["net", "rt-multi-thread", "sync"] }
+tokio = { version = "1.55.0", features = ["net", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
 client = { path = "../client" }

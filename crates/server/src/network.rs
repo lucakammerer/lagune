@@ -1,21 +1,28 @@
 //! The server over HTTP. See the crate `protocol` for what is said.
 
-use std::{io, sync::Arc};
+use std::{io, sync::Arc, time::Duration};
 
 use axum::{
     Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, FromRequestParts, State},
-    http::{StatusCode, header::AUTHORIZATION, request::Parts},
+    body::{Bytes, HttpBody},
+    extract::{self, DefaultBodyLimit, FromRequest, State},
+    http::{StatusCode, header::AUTHORIZATION},
     response::{IntoResponse, Response},
     routing::post,
 };
 use blake3::Hash;
-use protocol::{Refusal, Token, decode, encode};
+use protocol::{LIMIT, Refusal, Token, decode, encode};
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::{net::TcpListener, runtime::Runtime, sync::Semaphore, task::spawn_blocking};
+use tokio::{net::TcpListener, runtime::Runtime, sync::Semaphore, task::spawn_blocking, time::timeout};
 
 use crate::{Accounts, Error, Request, is_missing};
+
+/// What the server reads from anybody.
+const SMALL: usize = 64 * 1024;
+
+/// How long that may take. Otherwise strangers could keep connections open for ever, until the system
+/// allows no more.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 type Shared = State<Arc<Accounts>>;
 type Answer = Result<Response, Error>;
@@ -23,16 +30,21 @@ type Answer = Result<Response, Error>;
 /// Answers devices for ever. Prints the address when it is ready, because with port 0 the system
 /// chooses one.
 pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
+    let limited = || DefaultBodyLimit::max(LIMIT);
     let router = Router::new()
         .route("/sync", post(sync))
-        .route("/put", post(put))
-        .route("/get", post(get))
-        .route("/chunks", post(chunks))
-        .route("/devices", post(devices))
-        .route("/revoke", post(revoke))
+        .route("/put", post(put).layer(limited()))
+        .route("/get", post(get).layer(limited()))
+        .route("/chunks", post(chunks).layer(limited()))
+        .route("/devices", post(devices).layer(limited()))
+        .route("/revoke", post(revoke).layer(limited()))
         // A batch can be large, and only devices that are logged in get this far.
         .layer(DefaultBodyLimit::disable())
-        .route("/login", post(login))
+        // Anybody can send this, on many connections at once.
+        .route(
+            "/login",
+            post(login).layer(DefaultBodyLimit::max(SMALL)),
+        )
         .with_state(Arc::new(accounts));
     Runtime::new()?.block_on(async {
         let listener = TcpListener::bind(address).await?;
@@ -41,7 +53,7 @@ pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
     })
 }
 
-async fn login(State(accounts): Shared, body: Bytes) -> Answer {
+async fn login(State(accounts): Shared, Small(body): Small) -> Answer {
     // Hashing a password needs a lot of memory, so that guessing is slow. Many at once would need
     // all of it, and all the threads that devices with a token are waiting for.
     static ONE_AT_A_TIME: Semaphore = Semaphore::const_new(1);
@@ -58,7 +70,7 @@ async fn login(State(accounts): Shared, body: Bytes) -> Answer {
     .await
 }
 
-async fn sync(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
+async fn sync(State(accounts): Shared, Question(token, body): Question) -> Answer {
     answer(body, move |(number, seen, batch)| {
         let (device, server) = accounts.enter(&token)?;
         server.handle(&Request {
@@ -71,7 +83,7 @@ async fn sync(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -
     .await
 }
 
-async fn put(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
+async fn put(State(accounts): Shared, Question(token, body): Question) -> Answer {
     answer(body, move |bytes: Vec<u8>| {
         let (_, server) = accounts.enter(&token)?;
         Ok(server.store.put(&bytes)?)
@@ -79,7 +91,7 @@ async fn put(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) ->
     .await
 }
 
-async fn get(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
+async fn get(State(accounts): Shared, Question(token, body): Question) -> Answer {
     answer(body, move |hash| {
         let (_, server) = accounts.enter(&token)?;
         server.store.get(&hash).map_err(|error| {
@@ -93,7 +105,7 @@ async fn get(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) ->
     .await
 }
 
-async fn chunks(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
+async fn chunks(State(accounts): Shared, Question(token, body): Question) -> Answer {
     answer(body, move |content| {
         let (_, server) = accounts.enter(&token)?;
         server.chunks(content)
@@ -101,11 +113,11 @@ async fn chunks(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes)
     .await
 }
 
-async fn devices(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
+async fn devices(State(accounts): Shared, Question(token, body): Question) -> Answer {
     answer(body, move |()| accounts.devices(&token)).await
 }
 
-async fn revoke(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
+async fn revoke(State(accounts): Shared, Question(token, body): Question) -> Answer {
     answer(body, move |device| accounts.revoke(&token, device)).await
 }
 
@@ -143,27 +155,65 @@ impl IntoResponse for Error {
     }
 }
 
-/// The token of a device that is logged in. It is checked before the body is read.
-struct LoggedIn(Token);
+/// The token of a device that is logged in, and what it asks. The token is checked before the body is
+/// read.
+struct Question(Token, Bytes);
 
-impl FromRequestParts<Arc<Accounts>> for LoggedIn {
-    type Rejection = Error;
+impl FromRequest<Arc<Accounts>> for Question {
+    type Rejection = Response;
 
-    async fn from_request_parts(
-        parts: &mut Parts,
+    async fn from_request(
+        request: extract::Request,
         accounts: &Arc<Accounts>,
-    ) -> Result<Self, Error> {
-        let token = parts
-            .headers
+    ) -> Result<Self, Response> {
+        let token = request
+            .headers()
             .get(AUTHORIZATION)
             .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
-            .and_then(|token| Hash::from_hex(token).ok())
-            .ok_or(Refusal::Denied)?;
-        let accounts = accounts.clone();
-        aside(move || {
-            accounts.find(token.as_bytes())?;
-            Ok(Self(token.into()))
-        })
-        .await
+            .and_then(|token| Hash::from_hex(token).ok());
+        let known = match token {
+            Some(token) => {
+                let accounts = accounts.clone();
+                aside(move || accounts.find(token.as_bytes()).map(|_| token)).await
+            }
+            None => Err(Refusal::Denied.into()),
+        };
+        let small = request
+            .body()
+            .size_hint()
+            .upper()
+            .is_some_and(|len| len <= SMALL as u64);
+        match known {
+            Ok(token) => {
+                let body = Bytes::from_request(request, accounts).await;
+                let body = body.map_err(IntoResponse::into_response)?;
+                Ok(Self(token.into(), body))
+            }
+            Err(error) => {
+                // Otherwise the server would hang up while the end is on the way, and the next
+                // question on this connection would fail.
+                if small {
+                    let _ = Small::from_request(request, accounts).await;
+                }
+                Err(error.into_response())
+            }
+        }
+    }
+}
+
+/// What anybody may ask.
+struct Small(Bytes);
+
+impl FromRequest<Arc<Accounts>> for Small {
+    type Rejection = Response;
+
+    async fn from_request(
+        request: extract::Request,
+        accounts: &Arc<Accounts>,
+    ) -> Result<Self, Response> {
+        match timeout(PATIENCE, Bytes::from_request(request, accounts)).await {
+            Ok(body) => body.map(Self).map_err(IntoResponse::into_response),
+            Err(_) => Err(StatusCode::REQUEST_TIMEOUT.into_response()),
+        }
     }
 }

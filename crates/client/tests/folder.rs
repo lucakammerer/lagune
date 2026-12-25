@@ -3,14 +3,14 @@ use std::{
     env,
     ffi::OsStr,
     fs,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
     iter,
     mem::MaybeUninit,
     os::{
         fd::OwnedFd,
         unix::{
             ffi::OsStrExt,
-            fs::{MetadataExt, PermissionsExt, symlink},
+            fs::{MetadataExt, PermissionsExt, chown, symlink},
         },
     },
     path::{Path, PathBuf},
@@ -20,12 +20,19 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use client::{Folder, Reason};
 use engine::{Content, FileId, Kind, Node, Op, Synced, Tree};
-use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+use rustix::{
+    fs::{
+        XattrFlags, getxattr,
+        inotify::{self, CreateFlags, WatchFlags},
+        setxattr,
+    },
+    io::Errno,
+};
 
 const FOLDERS: [&str; 3] = ["d", "e", "f"];
 
@@ -129,14 +136,17 @@ impl Device {
 
     /// Where the last scan saw everything.
     fn paths(&self) -> BTreeSet<String> {
-        let tree = self.folder.local();
-        let path = |node: &Node| {
-            let nodes = iter::successors(Some(node), |node| tree.get(node.parent));
-            let mut names: Vec<_> = nodes.map(|node| &*node.name).collect();
-            names.reverse();
-            names.join("/")
-        };
-        tree.iter().map(|(_, node)| path(node)).collect()
+        let nodes = self.folder.local().iter();
+        nodes.map(|(_, node)| self.path_of(node)).collect()
+    }
+
+    fn path_of(&self, node: &Node) -> String {
+        let above = |node: &&Node| self.folder.local().get(node.parent);
+        let mut names: Vec<_> = iter::successors(Some(node), above)
+            .map(|node| &*node.name)
+            .collect();
+        names.reverse();
+        names.join("/")
     }
 
     fn paths_on_disk(&self) -> BTreeSet<String> {
@@ -155,6 +165,16 @@ impl Device {
         let mut paths = BTreeSet::new();
         visit(&self.path, "", &mut paths);
         paths
+    }
+
+    /// What every file that is synced had when it was read, by path.
+    fn files(&self) -> BTreeMap<String, Kind> {
+        let files = self.folder.local().iter().filter(|(id, node)| {
+            let is_file = node.kind != Kind::Folder;
+            is_file && !self.folder.ignored().contains(id)
+        });
+        let files = files.map(|(_, node)| (self.path_of(node), node.kind));
+        files.collect()
     }
 
     /// The names of what cannot be synced, and why.
@@ -209,6 +229,26 @@ fn create(id: u128, parent: FileId, name: &str, bytes: Option<&str>) -> Op {
         name: name.into(),
         kind: bytes.map_or(Kind::Folder, |bytes| Kind::File(content(bytes))),
     }
+}
+
+/// Runs the test `name` again in a process in which `fault` happens to every system call for `path`.
+/// False in that process.
+fn runs_with_fault(name: &str, path: &str, fault: &str) -> bool {
+    if env::var_os("HAS_FAULT").is_some() {
+        return false;
+    }
+    let output = Command::new("strace")
+        .args(["-f", "-qq", "-P", path, "-e", &format!("inject={fault}")])
+        .arg("-o")
+        .arg(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.trace")))
+        .arg(env::current_exe().unwrap())
+        .args(["--exact", name, "--include-ignored"])
+        .env("HAS_FAULT", "1")
+        .output()
+        .expect("this test needs strace");
+    let told = String::from_utf8(output.stdout).unwrap();
+    assert!(told.contains("1 passed; 0 failed"), "{fault}: {told}");
+    true
 }
 
 /// `ext4` gives a new file the inode of the one that was deleted last, often within the same tick
@@ -422,6 +462,107 @@ fn a_download_changes_nothing_in_a_folder_that_left_meanwhile() {
     }
 }
 
+/// The new version must not be readable for more people than the user wants by now.
+#[test]
+fn a_download_keeps_the_permissions_that_a_file_got_meanwhile() {
+    let mut device = Device::new("meanwhile-private");
+    device.write("a", "old");
+    device.set_mode("a", 0o644);
+    device.sync();
+    let (id, content) = (device.id("a"), content("new"));
+    let op = Op::Edit { id, content };
+    let path = device.path.join("a");
+    let make_private = || fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    let mut bytes = Meanwhile(b"new", make_private);
+    if !device.folder.apply(&op, &mut bytes).unwrap() {
+        device.remote.apply(&op).unwrap();
+        device.scan();
+        assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+    }
+    assert_eq!(device.read("a"), "new");
+    assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o600);
+}
+
+/// Nobody can say then whether it is still the old one, so it has to stay where it is.
+#[test]
+fn a_file_that_becomes_unreadable_during_a_download_stays() {
+    let mut device = Device::new("meanwhile-unreadable");
+    device.write("a", "old");
+    device.sync();
+    let (id, content) = (device.id("a"), content("new"));
+    let op = Op::Edit { id, content };
+    let path = device.path.join("a");
+    let lock = || fs::set_permissions(&path, fs::Permissions::from_mode(0o0)).unwrap();
+    let _ = device.folder.apply(&op, &mut Meanwhile(b"new", lock));
+    device.remote.apply(&op).unwrap();
+    let error = device.try_scan().unwrap_err();
+    assert!(error.to_string().contains("\"a\" is synced"), "{error}");
+    device.set_mode("a", 0o600);
+    assert_eq!(device.read("a"), "old");
+    device.scan();
+    assert_eq!(device.contents(), BTreeSet::from(["old".into()]));
+}
+
+/// The user saves at the very moment at which a new version replaces the file.
+#[test]
+fn a_new_version_does_not_replace_what_is_saved_at_that_moment() {
+    let mut device = Device::new("moment-of-edit");
+    let new = device.path.join("../outside/new");
+    let path = device.path.join("a");
+    for number in 0..300 {
+        device.write("a", "old");
+        device.sync();
+        let (id, content) = (device.id("a"), content("new"));
+        let op = Op::Edit { id, content };
+        let start = Barrier::new(2);
+        let is_over = AtomicBool::new(false);
+        let last = thread::scope(|scope| {
+            let user = scope.spawn(|| {
+                start.wait();
+                for save in 0.. {
+                    let mine = format!("mine {number} {save}");
+                    fs::write(&new, &mine).unwrap();
+                    fs::rename(&new, &path).unwrap();
+                    if is_over.load(Ordering::Relaxed) {
+                        return mine;
+                    }
+                }
+                unreachable!()
+            });
+            start.wait();
+            device.folder.apply(&op, &mut &b"new"[..]).unwrap();
+            is_over.store(true, Ordering::Relaxed);
+            user.join().unwrap()
+        });
+        device.remote.apply(&op).unwrap();
+        device.scan();
+        assert!(device.contents().contains(&last), "{number}: {last}");
+        fs::remove_dir_all(&device.path).unwrap();
+        fs::create_dir(&device.path).unwrap();
+        device.folder = Folder::open(&device.path).unwrap();
+    }
+}
+
+/// Such as a database or a virtual machine.
+#[test]
+#[ignore = "only a lease (F_SETLEASE) shows that a file is still open, and rustix has none"]
+fn a_program_that_keeps_a_file_open_loses_nothing() {
+    let mut device = Device::new("kept-open");
+    device.write("a", "old");
+    device.sync();
+    let mut program = fs::File::options()
+        .append(true)
+        .open(device.path.join("a"))
+        .unwrap();
+    let (id, content) = (device.id("a"), content("new"));
+    let op = Op::Edit { id, content };
+    device.folder.apply(&op, &mut &b"new"[..]).unwrap();
+    program.write_all(b" and mine").unwrap();
+    let contents = device.contents();
+    let is_kept = contents.iter().any(|bytes| bytes.contains("mine"));
+    assert!(is_kept, "{contents:?}");
+}
+
 /// The user saves at the very moment at which the file is deleted or moved.
 #[test]
 fn a_deletion_or_move_does_not_lose_what_is_saved_at_that_moment() {
@@ -528,6 +669,118 @@ fn a_folder_or_link_that_a_killed_process_took_away_is_given_back() {
     assert_eq!(device.read("recovered/a/x"), "mine");
     assert!(device.path.join("recovered/b").is_symlink());
     assert!(!device.path.join("recovered/empty").exists());
+}
+
+/// The user had put it in the place of a file at the moment when that was taken out. Before, every
+/// scan failed after that.
+#[test]
+fn whatever_a_killed_process_took_out_is_given_back() {
+    let mut device = Device::new("killed-odd");
+    device.scan();
+    let complete = device.path.join(".cloud-unfinished/complete");
+    fs::create_dir_all(complete.join("folder")).unwrap();
+    fs::write(complete.join("folder/x"), "mine").unwrap();
+    symlink("nowhere", complete.join("link")).unwrap();
+    fs::write(complete.join("private"), "secret").unwrap();
+    fs::set_permissions(complete.join("private"), fs::Permissions::from_mode(0o0)).unwrap();
+    fs::create_dir(complete.join("empty")).unwrap();
+    device.scan();
+    assert!(!device.path.join("recovered/empty").exists());
+    device.set_mode("recovered/private", 0o600);
+    assert!(device.path.join("recovered/link").is_symlink());
+    fs::remove_file(device.path.join("recovered/link")).unwrap();
+    device.scan();
+    let expected = ["mine", "secret"].map(String::from);
+    assert_eq!(device.contents(), BTreeSet::from(expected));
+}
+
+/// The first download fails because there is no space even for the folder that it needs.
+#[test]
+fn a_full_disk_does_not_stop_the_scans() {
+    const NAME: &str = "a_full_disk_does_not_stop_the_scans";
+    if runs_with_fault(NAME, "complete", "mkdirat:error=ENOSPC") {
+        return;
+    }
+    let mut device = Device::new("full");
+    device.write("b", "old");
+    device.sync();
+    let (id, content) = (device.id("b"), content("new"));
+    let op = Op::Edit { id, content };
+    let error = device.folder.apply(&op, &mut &b"new"[..]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::StorageFull);
+    device.write("a", "mine");
+    device.scan();
+    assert_eq!(device.paths(), BTreeSet::from(["a", "b"].map(String::from)));
+}
+
+/// For Linux it is an empty folder until the device lets go of it.
+#[test]
+fn a_synced_folder_that_was_deleted_does_not_look_empty() {
+    let mut device = Device::new("root-deleted");
+    device.write("a", "a");
+    device.sync();
+    let before = device.folder.local().clone();
+    for is_new in [false, true] {
+        let _ = fs::remove_dir_all(&device.path);
+        if is_new {
+            fs::create_dir(&device.path).unwrap();
+        }
+        let error = device.try_scan().unwrap_err();
+        assert!(error.to_string().contains("deleted"), "{error}");
+        assert_eq!(*device.folder.local(), before);
+    }
+}
+
+/// The first scan leaves it out. The next one must not take its stamp for that of a file it knows.
+#[test]
+fn an_unreadable_file_stays_left_out() {
+    let mut device = Device::new("still-unreadable");
+    device.write("private", "secret");
+    device.set_mode("private", 0);
+    thread::sleep(Duration::from_millis(50));
+    let denied = Reason::Unreadable(io::ErrorKind::PermissionDenied);
+    for number in 0..3 {
+        device.scan();
+        assert_eq!(device.left_out(), [("private", denied.clone())], "{number}");
+    }
+    device.set_mode("private", 0o600);
+    device.scan();
+    assert_eq!(device.left_out(), []);
+    assert_eq!(device.found("private"), Kind::File(content("secret")));
+}
+
+/// Such as an `sshfs` whose server is gone, or one of another user.
+#[test]
+#[ignore = "without its key it can have no id, so the whole scan fails"]
+fn a_mounted_disk_that_does_not_answer_is_left_out() {
+    const NAME: &str = "a_mounted_disk_that_does_not_answer_is_left_out";
+    if runs_with_fault(NAME, "stale-mount", "newfstatat:error=ENOTCONN") {
+        return;
+    }
+    let mut device = Device::new("stale");
+    fs::create_dir(device.path.join("stale-mount")).unwrap();
+    device.write("a", "a");
+    device.scan();
+    assert_eq!(device.found("a"), Kind::File(content("a")));
+    assert_eq!(device.left_out().len(), 1);
+}
+
+/// What the user moved into it is still there, but nobody can see that.
+#[test]
+#[ignore = "a new folder that cannot be read is left out without asking what is missing"]
+fn what_moved_into_an_unreadable_folder_does_not_look_deleted() {
+    let mut device = Device::new("moved-into-unreadable");
+    device.write("a", "a");
+    device.sync();
+    let id = device.id("a");
+    let new = device.path.join("project");
+    fs::create_dir(&new).unwrap();
+    fs::rename(device.path.join("a"), new.join("a")).unwrap();
+    // Git writes such an index with `core.splitIndex`.
+    fs::create_dir(new.join(".git")).unwrap();
+    fs::write(new.join(".git/index"), "nobody can read this").unwrap();
+    let result = device.try_scan();
+    assert!(result.is_err() || device.folder.local().get(id).is_some());
 }
 
 #[test]
@@ -686,6 +939,106 @@ fn a_file_that_moves_during_a_scan_is_found_once() {
     assert_ne!(device.folder.local().get(id).unwrap().parent, FileId::ROOT);
 }
 
+/// Whichever name is read first: the others must not take its id. Otherwise an ignored one would
+/// count as the synced one that was renamed, and be sent.
+#[test]
+fn a_new_name_of_a_hard_link_is_not_the_old_file() {
+    let mut device = Device::new("ignored-link");
+    device.write(".gitignore", "*.secret\n");
+    device.write("config", "1");
+    device.sync();
+    let id = device.id("config");
+    for number in 0..20 {
+        let name = format!("{number}.secret");
+        fs::hard_link(device.path.join("config"), device.path.join(name)).unwrap();
+    }
+    // Some file systems list what is new at the end.
+    fs::rename(device.path.join("config"), device.path.join("moving")).unwrap();
+    fs::rename(device.path.join("moving"), device.path.join("config")).unwrap();
+    device.scan();
+    assert_eq!(device.id("config"), id);
+    assert_eq!(device.folder.ignored().len(), 20);
+}
+
+/// The user writes the rule before the file. The scan has read the rules before both, and comes to
+/// the folder with the file after both.
+#[test]
+fn a_rule_from_the_time_of_the_scan_counts() {
+    for rules in [".gitignore", ".cloudignore"] {
+        let mut device = Device::with_three_folders("rule-during-scan");
+        let change = |path: &Path, [_, _, third]: [&str; 3]| {
+            fs::write(path.join(rules), "secret\n").unwrap();
+            fs::write(path.join(third).join("secret"), "password").unwrap();
+        };
+        device.scan_during(&change).unwrap();
+        let mut nodes = device.folder.local().iter();
+        let secret = nodes.find(|(_, node)| node.name == "secret").unwrap().0;
+        assert!(device.folder.ignored().contains(&secret), "{rules}");
+    }
+}
+
+/// Folders appear faster than they can be watched, go away and come back, and files are saved in
+/// every way. As soon as there is silence, one scan that relies on events knows everything.
+#[test]
+fn a_scan_after_any_changes_knows_everything() {
+    const NAMES: [&str; 3] = ["a", "b", "c"];
+    let mut device = Device::new("any-changes");
+    let root = device.path.clone();
+    let outside = root.join("../outside");
+    let mut state = 1_u64;
+    let mut random = move |limit: usize| {
+        // A small generator from "Numerical Recipes".
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(state >> 33).unwrap() % limit
+    };
+    for round in 0..150 {
+        let is_done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for number in 0..200 {
+                    let mut path = || {
+                        let depth = 1 + random(4);
+                        let names = iter::repeat_with(|| NAMES[random(3)]).take(depth);
+                        names.fold(root.clone(), |path, name| path.join(name))
+                    };
+                    let (path, other) = (path(), path());
+                    let (away, saved) = (outside.join("away"), outside.join("saved"));
+                    let bytes = format!("{round} {number}");
+                    // Much of this is impossible, and then nothing happens.
+                    let _ = match random(9) {
+                        0 | 1 => fs::write(path, bytes),
+                        2 | 3 => fs::create_dir_all(path),
+                        4 => fs::rename(path, other),
+                        5 => fs::write(&saved, bytes).and_then(|()| fs::rename(saved, path)),
+                        6 => fs::rename(&path, &away).and_then(|()| {
+                            let _ = fs::write(away.join("new"), bytes);
+                            let _ = fs::write(away.join("a/new"), "deep");
+                            fs::rename(&away, &path)
+                        }),
+                        7 => fs::remove_file(path),
+                        _ if random(4) == 0 => fs::remove_dir_all(path),
+                        _ => symlink("a", path),
+                    };
+                    let _ = fs::remove_dir_all(&away);
+                    let _ = fs::remove_file(&away);
+                }
+                is_done.store(true, Ordering::Relaxed);
+            });
+            while !is_done.load(Ordering::Relaxed) {
+                device.scan();
+            }
+        });
+        device.scan();
+        assert_eq!(device.paths(), device.paths_on_disk(), "{round}");
+        for (path, kind) in device.files() {
+            let bytes = device.read(&path);
+            assert_eq!(kind, Kind::File(content(&bytes)), "{round}: {path}");
+        }
+    }
+}
+
 /// The folders that the system says somebody reads.
 struct Readers {
     events: OwnedFd,
@@ -839,6 +1192,43 @@ fn a_file_that_moves_during_a_scan_never_looks_deleted() {
     }
 }
 
+/// Such as a database. The system drops events in every look at a large folder then.
+#[test]
+fn a_program_that_writes_all_the_time_does_not_hold_up_a_scan() {
+    let mut device = Device::new("busy");
+    device.write("gone", "x");
+    device.sync();
+    for number in 0..20_000 {
+        device.write(&number.to_string(), "");
+    }
+    device.scan();
+    fs::remove_file(device.path.join("gone")).unwrap();
+    let is_over = AtomicBool::new(false);
+    let files = ["data", "log"].map(|name| fs::File::create(device.path.join(name)).unwrap());
+    let was_faster = thread::scope(|scope| {
+        let program = scope.spawn(|| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(30) {
+                for mut file in &files {
+                    file.write_all(b"x").unwrap();
+                    file.rewind().unwrap();
+                }
+                if is_over.load(Ordering::Relaxed) {
+                    return true;
+                }
+            }
+            false
+        });
+        // First something is missing, then nothing.
+        device.scan();
+        device.scan();
+        is_over.store(true, Ordering::Relaxed);
+        program.join().unwrap()
+    });
+    assert!(was_faster, "the scan waited for the program");
+    assert!(!device.paths().contains("gone"));
+}
+
 /// The event about a move comes a moment after the move itself.
 #[test]
 fn a_file_that_never_stays_where_it_is_never_looks_deleted() {
@@ -988,6 +1378,99 @@ fn a_new_version_keeps_the_permissions() {
         device.scan();
         assert_eq!(device.id(name), id);
     }
+}
+
+/// With such a list, the permissions of the group are only the most that the list can give. Without it,
+/// they would let the whole group read what only one other user may.
+#[test]
+fn a_new_version_keeps_the_access_control_list() {
+    const ACL: &str = "system.posix_acl_access";
+    // The kind, the permissions and the id of each: the owner, one user, the group, the most that
+    // these two can get, and all others.
+    let list = |owner: u16| {
+        let entries: [(u16, u16, u32); 5] = [
+            (0x01, owner, u32::MAX),
+            (0x02, 4, 12345),
+            (0x04, 0, u32::MAX),
+            (0x10, 4, u32::MAX),
+            (0x20, 0, u32::MAX),
+        ];
+        let mut list = 2_u32.to_le_bytes().to_vec();
+        for (kind, permissions, id) in entries {
+            list.extend(kind.to_le_bytes());
+            list.extend(permissions.to_le_bytes());
+            list.extend(id.to_le_bytes());
+        }
+        list
+    };
+    let mut device = Device::new("acl");
+    device.write("with", "old");
+    device.write("without", "old");
+    device.set_mode("without", 0o640);
+    let set = |path: &Path, name: &str, list: &[u8]| {
+        setxattr(path, name, list, XattrFlags::empty()).unwrap();
+    };
+    set(&device.path.join("with"), ACL, &list(6));
+    // What is created in the folder from now on starts with this.
+    set(&device.path, "system.posix_acl_default", &list(7));
+    device.sync();
+    for name in ["with", "without"] {
+        let (id, content) = (device.id(name), content("new"));
+        let op = Op::Edit { id, content };
+        assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+        assert_eq!(device.read(name), "new");
+        let path = device.path.join(name);
+        assert_eq!(fs::metadata(&path).unwrap().mode() & 0o777, 0o640);
+        let mut found = [0; 100];
+        let found = getxattr(&path, ACL, &mut found[..]).map(|len| found[..len].to_vec());
+        let expected = match name {
+            "with" => Ok(list(6)),
+            _ => Err(Errno::NODATA),
+        };
+        assert_eq!(found, expected, "{name}");
+    }
+}
+
+/// Otherwise, all users may be able to read what is only for a team.
+#[test]
+fn a_new_version_belongs_to_the_same_group() {
+    let groups = Command::new("id").arg("-G").output().unwrap().stdout;
+    let groups = String::from_utf8(groups).unwrap();
+    let mut device = Device::new("group");
+    // If the user has only one group, this only shows that nothing else happens to it.
+    for group in groups.split_whitespace().map(|group| group.parse().unwrap()) {
+        let name = &format!("of {group}");
+        device.write(name, "old");
+        chown(device.path.join(name), None, Some(group)).unwrap();
+        device.set_mode(name, 0o640);
+        device.sync();
+        let (id, content) = (device.id(name), content("new"));
+        let op = Op::Edit { id, content };
+        assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+        let found = fs::metadata(device.path.join(name)).unwrap();
+        assert_eq!((found.gid(), found.mode() & 0o777), (group, 0o640));
+    }
+}
+
+/// Then nobody else may read it.
+#[test]
+fn a_new_version_that_cannot_belong_to_the_same_group_is_private() {
+    const NAME: &str = "a_new_version_that_cannot_belong_to_the_same_group_is_private";
+    // As the system calls the file that is open.
+    let folder = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let partial = folder.join("other-group/synced/.cloud-unfinished/partial");
+    if runs_with_fault(NAME, partial.to_str().unwrap(), "fchown:error=EPERM") {
+        return;
+    }
+    let mut device = Device::new("other-group");
+    device.write("a", "old");
+    device.set_mode("a", 0o664);
+    device.sync();
+    let (id, content) = (device.id("a"), content("new"));
+    let op = Op::Edit { id, content };
+    assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+    let mode = fs::metadata(device.path.join("a")).unwrap().mode();
+    assert_eq!(mode & 0o777, 0o604);
 }
 
 /// The kernel takes no path with more than 4,096 bytes at once.

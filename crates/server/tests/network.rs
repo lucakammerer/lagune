@@ -458,3 +458,31 @@ fn a_device_waits_for_a_server_that_takes_its_time() {
     Remote::new(&url, &[0; 32]).revoke(1).unwrap();
     server.join().unwrap();
 }
+
+/// An old device must not send a new server its two numbers the other way round. If both sides
+/// change, no other test notices it.
+#[test]
+fn what_a_device_asks_never_changes() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let limit = Some(Duration::from_secs(5));
+        stream.set_read_timeout(limit).unwrap();
+        let expected = [&[2, 4, 1, 3, 200, 1, 1][..], &[9; 32]].concat();
+        let mut request = Vec::new();
+        while !request.ends_with(&expected) {
+            let mut part = [0; 4096];
+            let len = stream.read(&mut part).expect("it sends something else");
+            assert!(len > 0);
+            request.extend(&part[..len]);
+        }
+        assert!(request.starts_with(b"POST /sync HTTP/1.1\r\n"));
+        let answer = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n\0\0";
+        stream.write_all(answer).unwrap();
+    });
+    let batch = vec![(Op::Delete { id: FileId(200) }, vec![Hash::from([9; 32])])];
+    let entries = Remote::new(&url, &[0; 32]).sync(1, 2, &batch);
+    server.join().unwrap();
+    assert_eq!(entries.unwrap(), []);
+}

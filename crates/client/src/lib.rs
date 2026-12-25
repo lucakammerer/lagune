@@ -1,6 +1,8 @@
 //! The server and the synced folder as a device sees them.
 
+mod device;
 mod folder;
+mod state;
 
 use std::io::{self, ErrorKind};
 
@@ -10,6 +12,7 @@ use protocol::{Batch, Refusal, Token, decode, encode};
 use serde::{Serialize, de::DeserializeOwned};
 use ureq::Agent;
 
+pub use device::Device;
 pub use folder::{Folder, Reason};
 
 #[derive(Debug)]
@@ -19,6 +22,8 @@ pub enum Error {
     /// it was asked for, but the next answer shows it. A large request can end like this too if the
     /// device is denied, because the server does not wait for the rest of it.
     Failed(io::Error),
+    /// Something on this computer is not possible, for example because the disk is full.
+    Disk(io::Error),
 }
 
 impl From<io::Error> for Error {

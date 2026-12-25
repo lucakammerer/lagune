@@ -1,4 +1,5 @@
 use alloc::{collections::BTreeMap, string::String};
+use core::{iter, mem};
 
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +23,7 @@ pub enum Kind {
     File(Content),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Node {
     pub parent: FileId,
     pub name: String,
@@ -55,6 +56,16 @@ pub enum Op {
 }
 
 impl Op {
+    /// The file or folder that it is about.
+    pub fn id(&self) -> FileId {
+        match self {
+            Self::Create { id, .. }
+            | Self::Edit { id, .. }
+            | Self::Move { id, .. }
+            | Self::Delete { id } => *id,
+        }
+    }
+
     /// The content that it gives a file.
     pub fn content(&self) -> Option<Content> {
         match self {
@@ -119,18 +130,70 @@ impl Tree {
         self.children(id).next().map(|(child, _)| child)
     }
 
-    pub fn apply(&mut self, op: &Op) -> Result<(), Error> {
+    /// Whether [`Tree::apply`] would do that.
+    pub fn check(&self, op: &Op) -> Result<(), Error> {
+        let get = |id| self.nodes.get(id).ok_or(Error::NotFound);
         match op {
+            Op::Create {
+                id, parent, name, ..
+            } => {
+                if *id == FileId::ROOT || self.nodes.contains_key(id) {
+                    return Err(Error::IdTaken);
+                }
+                self.check_place(*id, *parent, name)
+            }
+            Op::Edit { id, .. } => match get(id)?.kind {
+                Kind::File(_) => Ok(()),
+                Kind::Folder => Err(Error::NotAFile),
+            },
+            Op::Move { id, parent, name } => {
+                get(id)?;
+                self.check_place(*id, *parent, name)?;
+                let above = |above: &FileId| Some(self.nodes.get(above)?.parent);
+                match iter::successors(Some(*parent), above).any(|above| above == *id) {
+                    true => Err(Error::MoveIntoItself),
+                    false => Ok(()),
+                }
+            }
+            Op::Delete { id } => {
+                get(id)?;
+                match self.first_child(*id) {
+                    Some(_) => Err(Error::NotEmpty),
+                    None => Ok(()),
+                }
+            }
+        }
+    }
+
+    pub fn apply(&mut self, op: &Op) -> Result<(), Error> {
+        self.check(op)?;
+        match op.clone() {
             Op::Create {
                 id,
                 parent,
                 name,
                 kind,
-            } => self.create(*id, *parent, name, *kind),
-            Op::Edit { id, content } => self.edit(*id, *content),
-            Op::Move { id, parent, name } => self.move_to(*id, *parent, name),
-            Op::Delete { id } => self.delete(*id),
+            } => {
+                self.places.insert((parent, name.clone()), id);
+                self.nodes.insert(id, Node { parent, name, kind });
+            }
+            Op::Edit { id, content } => {
+                let node = self.nodes.get_mut(&id).ok_or(Error::NotFound)?;
+                node.kind = Kind::File(content);
+            }
+            Op::Move { id, parent, name } => {
+                let node = self.nodes.get_mut(&id).ok_or(Error::NotFound)?;
+                let old_name = mem::replace(&mut node.name, name.clone());
+                let old_parent = mem::replace(&mut node.parent, parent);
+                self.places.remove(&(old_parent, old_name));
+                self.places.insert((parent, name), id);
+            }
+            Op::Delete { id } => {
+                let node = self.nodes.remove(&id).ok_or(Error::NotFound)?;
+                self.places.remove(&(node.parent, node.name));
+            }
         }
+        Ok(())
     }
 
     pub(crate) fn create(
@@ -140,63 +203,17 @@ impl Tree {
         name: &str,
         kind: Kind,
     ) -> Result<(), Error> {
-        if id == FileId::ROOT || self.nodes.contains_key(&id) {
-            return Err(Error::IdTaken);
-        }
-        let place = self.free_place(id, parent, name)?;
-        let name = place.1.clone();
-        self.places.insert(place, id);
-        self.nodes.insert(id, Node { parent, name, kind });
-        Ok(())
+        let name = name.into();
+        self.apply(&Op::Create {
+            id,
+            parent,
+            name,
+            kind,
+        })
     }
 
-    fn edit(&mut self, id: FileId, content: Content) -> Result<(), Error> {
-        match &mut self.nodes.get_mut(&id).ok_or(Error::NotFound)?.kind {
-            Kind::File(old) => *old = content,
-            Kind::Folder => return Err(Error::NotAFile),
-        }
-        Ok(())
-    }
-
-    fn move_to(&mut self, id: FileId, parent: FileId, name: &str) -> Result<(), Error> {
-        if !self.nodes.contains_key(&id) {
-            return Err(Error::NotFound);
-        }
-        let place = self.free_place(id, parent, name)?;
-        let mut above = parent;
-        while let Some(node) = self.nodes.get(&above) {
-            if above == id {
-                return Err(Error::MoveIntoItself);
-            }
-            above = node.parent;
-        }
-        let node = self.nodes.get_mut(&id).ok_or(Error::NotFound)?;
-        let old_name = core::mem::replace(&mut node.name, place.1.clone());
-        let old_parent = core::mem::replace(&mut node.parent, parent);
-        self.places.remove(&(old_parent, old_name));
-        self.places.insert(place, id);
-        Ok(())
-    }
-
-    fn delete(&mut self, id: FileId) -> Result<(), Error> {
-        if !self.nodes.contains_key(&id) {
-            return Err(Error::NotFound);
-        }
-        if self.first_child(id).is_some() {
-            return Err(Error::NotEmpty);
-        }
-        let node = self.nodes.remove(&id).ok_or(Error::NotFound)?;
-        self.places.remove(&(node.parent, node.name));
-        Ok(())
-    }
-
-    /// The place `name` in `parent`, if `id` can be there.
-    fn free_place(
-        &self,
-        id: FileId,
-        parent: FileId,
-        name: &str,
-    ) -> Result<(FileId, String), Error> {
+    /// Whether `id` can be called `name` in `parent`.
+    fn check_place(&self, id: FileId, parent: FileId, name: &str) -> Result<(), Error> {
         if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
             return Err(Error::InvalidName);
         }
@@ -206,10 +223,9 @@ impl Tree {
                 Kind::File(_) => return Err(Error::ParentNotAFolder),
             }
         }
-        let place = (parent, String::from(name));
-        match self.places.get(&place) {
-            Some(&other) if other != id => Err(Error::NameTaken),
-            _ => Ok(place),
+        match self.at(parent, name) {
+            Some(other) if other != id => Err(Error::NameTaken),
+            _ => Ok(()),
         }
     }
 }

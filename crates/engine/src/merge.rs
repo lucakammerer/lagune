@@ -7,13 +7,15 @@ use alloc::{
 };
 use core::iter;
 
+use serde::{Deserialize, Serialize};
+
 use crate::{Content, FileId, Kind, Node, Op, RULE_FILES, Tree, plan::is_detour};
 
 /// What this device and the server last agreed on, for every file and folder on its own.
 ///
 /// While both sides are only partly synced, this does not have to be a [`Tree`]: if each side
 /// moved another folder, both old and new places can be in here, even as a circle.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Synced {
     nodes: BTreeMap<FileId, Node>,
     /// The name from before of everything that is on a detour on the disk. It is still needed when
@@ -22,7 +24,7 @@ pub struct Synced {
     /// The old place of everything whose local move was undone. Until it is where the remote side has
     /// it, `nodes` has the local place instead. `None` if it is new on both sides, but not in the same
     /// place, so there is no old one.
-    undone: BTreeMap<FileId, Option<(FileId, String)>>,
+    undone: BTreeMap<FileId, OldPlace>,
     /// What this device took out of its old place, or may have, see [`Synced::restarted`], and what is
     /// not in its new one yet. Whatever has the old place now is no new version of it.
     left: BTreeSet<FileId>,
@@ -39,12 +41,27 @@ pub struct Synced {
     expected: BTreeSet<FileId>,
 }
 
+type OldPlace = Option<(FileId, String)>;
+
+/// Everything in [`Synced`] about one file or folder, to store it. See [`Synced::record`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Record {
+    node: Option<Node>,
+    name: Option<String>,
+    undone: Option<OldPlace>,
+    has_left: bool,
+    new_name: Option<String>,
+    exception: Option<Exception>,
+    aside: Option<Exception>,
+    is_expected: bool,
+}
+
 /// Something that is ignored or not, whatever the rules say, until its user moves it.
 ///
 /// Ignored is what had to get out of the way of a synced file, because its new name may match no
 /// rule, and what lost its rules because another device deleted them, usually together with the
 /// whole project. Not ignored is what a conflict keeps.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Exception {
     parent: FileId,
     name: String,
@@ -56,16 +73,16 @@ struct Exception {
     until: Vec<RuleFile>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct RuleFile {
     id: FileId,
     parent: FileId,
-    name: &'static str,
+    name: String,
 }
 
 impl RuleFile {
     fn is_in(&self, tree: &Tree) -> bool {
-        tree.at(self.parent, self.name) == Some(self.id)
+        tree.at(self.parent, &self.name) == Some(self.id)
     }
 }
 
@@ -82,6 +99,55 @@ impl Exception {
 }
 
 impl Synced {
+    /// What has to be stored about `id`, after [`Synced::apply`] for example. `None` if nothing is
+    /// known about it any more.
+    pub fn record(&self, id: FileId) -> Option<Record> {
+        let record = Record {
+            node: self.nodes.get(&id).cloned(),
+            name: self.names.get(&id).cloned(),
+            undone: self.undone.get(&id).cloned(),
+            has_left: self.left.contains(&id),
+            new_name: self.new_names.get(&id).cloned(),
+            exception: self.exceptions.get(&id).cloned(),
+            aside: self.asides.get(&id).cloned(),
+            is_expected: self.expected.contains(&id),
+        };
+        (record != Record::NOTHING).then_some(record)
+    }
+
+    /// Everything whose record is another one than in `old`, after [`merge`] for example.
+    pub fn changes_since(&self, old: &Self) -> BTreeSet<FileId> {
+        fn add<T: PartialEq>(
+            ids: &mut BTreeSet<FileId>,
+            old: &BTreeMap<FileId, T>,
+            new: &BTreeMap<FileId, T>,
+        ) {
+            let changed = new.iter().filter(|(id, new)| old.get(id) != Some(new));
+            ids.extend(changed.map(|(id, _)| id));
+            ids.extend(old.keys().filter(|id| !new.contains_key(id)));
+        }
+        // So that nobody forgets a new field here.
+        let Self {
+            nodes,
+            names,
+            undone,
+            left,
+            new_names,
+            exceptions,
+            asides,
+            expected,
+        } = self;
+        let mut ids = left ^ &old.left;
+        ids.append(&mut (expected ^ &old.expected));
+        add(&mut ids, &old.nodes, nodes);
+        add(&mut ids, &old.names, names);
+        add(&mut ids, &old.undone, undone);
+        add(&mut ids, &old.new_names, new_names);
+        add(&mut ids, &old.exceptions, exceptions);
+        add(&mut ids, &old.asides, asides);
+        ids
+    }
+
     pub fn get(&self, id: FileId) -> Option<&Node> {
         self.nodes.get(&id)
     }
@@ -106,7 +172,7 @@ impl Synced {
     fn is_over(&self, exception: &Exception) -> bool {
         let is_there = |file: &RuleFile| {
             let node = self.get(file.id);
-            node.is_some_and(|node| (node.parent, &*node.name) == (file.parent, file.name))
+            node.is_some_and(|node| (node.parent, &node.name) == (file.parent, &file.name))
         };
         !exception.until.is_empty() && exception.until.iter().all(is_there)
     }
@@ -300,6 +366,38 @@ impl Synced {
             }
             is_there
         });
+    }
+}
+
+impl Record {
+    const NOTHING: Self = Self {
+        node: None,
+        name: None,
+        undone: None,
+        has_left: false,
+        new_name: None,
+        exception: None,
+        aside: None,
+        is_expected: false,
+    };
+}
+
+/// From all records.
+impl FromIterator<(FileId, Record)> for Synced {
+    fn from_iter<T: IntoIterator<Item = (FileId, Record)>>(records: T) -> Self {
+        let mut synced = Self::default();
+        for (id, record) in records {
+            synced.nodes.extend(record.node.map(|it| (id, it)));
+            synced.names.extend(record.name.map(|it| (id, it)));
+            synced.undone.extend(record.undone.map(|it| (id, it)));
+            synced.left.extend(record.has_left.then_some(id));
+            synced.new_names.extend(record.new_name.map(|it| (id, it)));
+            let exception = record.exception.map(|it| (id, it));
+            synced.exceptions.extend(exception);
+            synced.asides.extend(record.aside.map(|it| (id, it)));
+            synced.expected.extend(record.is_expected.then_some(id));
+        }
+        synced
     }
 }
 
@@ -511,7 +609,11 @@ fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local, asides: &[Asi
     let is_file = |node: Option<&Node>| node.is_some_and(|node| node.kind != Kind::Folder);
     let lost_rules = |parent: FileId| {
         RULE_FILES.into_iter().filter_map(move |name| {
-            let file = |id| RuleFile { id, parent, name };
+            let file = |id| RuleFile {
+                id,
+                parent,
+                name: name.into(),
+            };
             let old = local.tree.at(parent, name)?;
             let new = merged.at(parent, name);
             let new = new.filter(|&id| is_file(merged.get(id)));
@@ -545,8 +647,8 @@ fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local, asides: &[Asi
             // It needs all of them back, not only those that went away first or last.
             let mut missing = old.until.clone();
             missing.retain(|file| {
-                let mut places = lost.iter().map(|lost| (lost.parent, lost.name));
-                places.all(|place| place != (file.parent, file.name))
+                let mut places = lost.iter().map(|lost| (lost.parent, &lost.name));
+                places.all(|place| place != (file.parent, &file.name))
             });
             // The same file in another place was other rules.
             lost.retain(|file| !old.lost.contains(file));

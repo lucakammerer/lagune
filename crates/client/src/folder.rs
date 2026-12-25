@@ -22,7 +22,7 @@ use rustix::{
     fs::{
         AtFlags, CWD, Dir, FileType, Mode, OFlags, RenameFlags, Stat, fchmod, fstat, fsync,
         inotify::{self, CreateFlags, ReadFlags, WatchFlags},
-        mkdirat, openat, renameat_with, statat, unlinkat,
+        mkdirat, openat, renameat_with, statat, syncfs, unlinkat,
     },
     io::Errno,
     path::Arg,
@@ -30,16 +30,20 @@ use rustix::{
 
 /// What has no place yet, or was just taken out of it. It is never synced.
 const UNFINISHED: &str = ".cloud-unfinished";
-/// A download that is still under way, in that folder.
+/// What this program is still making, in that folder. Its user has never seen it.
 const PARTIAL: &str = "partial";
-/// What is complete and has its name, in that folder too.
+/// Where the old version of a file is until it is deleted, in that folder too. It has its name.
 const COMPLETE: &str = "complete";
 /// Where the user finds what nobody can assign after the process was killed.
 const RECOVERED: &str = "recovered";
 
 /// What the file system calls a file or folder for as long as it exists. Unlike the inode number,
 /// nothing else ever gets it.
-type Key = Vec<u8>;
+pub(crate) type Key = Vec<u8>;
+
+/// What changed about which file has which id. `None` if it is no longer so, and true if it only is as
+/// soon as the file gets its place.
+pub(crate) type Changes = BTreeMap<(FileId, Key), Option<bool>>;
 
 /// Why something is not synced although no rule says so.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -91,6 +95,14 @@ pub struct Folder {
     keys: BTreeMap<FileId, Key>,
     /// More than one only for the names of a hard link.
     ids: BTreeMap<Key, BTreeSet<FileId>>,
+    /// What is complete and about to get its place. If the process is killed, nobody knows whether it
+    /// did, so until the next scan `ids` has both this key and the old one.
+    prepared: BTreeMap<FileId, Key>,
+    changes: Changes,
+    /// Something was done here, but nobody knows whether it survives a power failure.
+    is_unsafe: bool,
+    /// The key of the folder [`UNFINISHED`], see [`Folder::mark`].
+    mark: Option<Key>,
     /// Where the system says what happens in the folders. `None` if it does not.
     events: Option<OwnedFd>,
     /// The folder that each of these is about.
@@ -120,9 +132,77 @@ impl Folder {
             found: Found::default(),
             keys: BTreeMap::new(),
             ids: BTreeMap::new(),
+            prepared: BTreeMap::new(),
+            changes: Changes::new(),
+            is_unsafe: false,
+            mark: None,
             events: inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok(),
             watches: BTreeMap::new(),
         })
+    }
+
+    /// Opens a folder that a process before this one has synced. `mark` is what [`Folder::mark`] said
+    /// then, and `known` which file has which id, with false, or true if it was only prepared.
+    ///
+    /// # Errors
+    /// If it is another folder now, for example because its disk is not mounted. Everything would look
+    /// deleted.
+    pub(crate) fn open_again(
+        path: &Path,
+        mark: Key,
+        known: impl IntoIterator<Item = ((FileId, Key), bool)>,
+    ) -> io::Result<Self> {
+        let mut folder = Self::open(path)?;
+        let found = match open_folder(&folder.root, UNFINISHED) {
+            Err(Errno::NOENT) => None,
+            unfinished => Some(key_of(&unfinished?)?),
+        };
+        if found.as_ref() != Some(&mark) {
+            let message = format!(
+                "{path:?} is not the folder that was synced before: its {UNFINISHED:?} is another one \
+                 or missing. Is the disk mounted?"
+            );
+            return Err(io::Error::new(ErrorKind::NotFound, message));
+        }
+        folder.mark = found;
+        // The last process may have been killed in the middle of something.
+        folder.is_unsafe = true;
+        for ((id, key), is_prepared) in known {
+            folder.ids.entry(key.clone()).or_default().insert(id);
+            let keys = match is_prepared {
+                true => &mut folder.prepared,
+                false => &mut folder.keys,
+            };
+            keys.insert(id, key);
+        }
+        Ok(folder)
+    }
+
+    /// By what this folder is recognised after a restart, if that has changed. Its own key would not be
+    /// enough: the topmost folders of two disks can have the same one.
+    pub(crate) fn mark(&mut self) -> io::Result<Option<Key>> {
+        let mark = key_of(&make_folder(&self.root, UNFINISHED)?)?;
+        if self.mark.as_ref() == Some(&mark) {
+            return Ok(None);
+        }
+        fsync(&self.root)?;
+        self.mark = Some(mark);
+        Ok(self.mark.clone())
+    }
+
+    /// What has to be stored since the last call, before anything else is told about these ids.
+    pub(crate) fn take_changes(&mut self) -> Changes {
+        mem::take(&mut self.changes)
+    }
+
+    /// Whether something here has the id `id`, or had it and may be in an ignored folder.
+    pub(crate) fn knows(&self, id: FileId) -> bool {
+        self.keys.contains_key(&id)
+    }
+
+    /// Whether `id` is where and as it was at the last scan.
+    pub(crate) fn is_current(&mut self, id: FileId) -> io::Result<bool> {
+        Ok(self.find(id)?.is_some())
     }
 
     /// The folder at the last scan, with what [`Folder::apply`] did since.
@@ -151,19 +231,41 @@ impl Folder {
 
     fn know(&mut self, id: FileId, key: Key) {
         self.forget(id);
-        self.ids.entry(key.clone()).or_default().insert(id);
+        self.add(id, key.clone(), false);
         self.keys.insert(id, key);
     }
 
     fn forget(&mut self, id: FileId) -> Option<Key> {
         let key = self.keys.remove(&id)?;
-        if let Some(ids) = self.ids.get_mut(&key) {
+        self.remove(id, &key);
+        Some(key)
+    }
+
+    fn add(&mut self, id: FileId, key: Key, is_prepared: bool) {
+        self.ids.entry(key.clone()).or_default().insert(id);
+        self.changes.insert((id, key), Some(is_prepared));
+    }
+
+    fn remove(&mut self, id: FileId, key: &Key) {
+        if let Some(ids) = self.ids.get_mut(key) {
             ids.remove(&id);
             if ids.is_empty() {
-                self.ids.remove(&key);
+                self.ids.remove(key);
             }
         }
-        Some(key)
+        self.changes.insert((id, key.clone()), None);
+    }
+
+    /// Notes that what was prepared for `id` has its place, or that it never got it.
+    fn settle(&mut self, id: FileId, has_place: bool) {
+        let Some(key) = self.prepared.remove(&id) else {
+            return;
+        };
+        if has_place {
+            self.know(id, key);
+        } else {
+            self.remove(id, &key);
+        }
     }
 
     /// Makes the next scan read everything, also what looks unchanged. Not every change shows in the
@@ -186,14 +288,27 @@ impl Folder {
         remote: &Tree,
         new_id: &mut dyn FnMut(&str) -> FileId,
     ) -> io::Result<()> {
+        if mem::take(&mut self.is_unsafe)
+            && let Err(error) = syncfs(&self.root)
+        {
+            self.is_unsafe = true;
+            return Err(error.into());
+        }
         self.recover(synced, remote)?;
         self.receive(&BTreeSet::new())?;
         let (now, is_complete) = self.walk(synced, remote, new_id)?;
         let mut before = mem::replace(&mut self.found, now);
         let is_synced = |id: &FileId| synced.get(*id).is_some() || remote.get(*id).is_some();
-        let expected = before.local.iter().map(|(id, _)| id);
-        let expected: Vec<_> = expected.filter(is_synced).collect();
-        if let Err(error) = self.look_again(synced, remote, new_id, &expected, is_complete) {
+        // Also what only the process before this one has seen.
+        let expected: Vec<_> = self.keys.keys().copied().filter(is_synced).collect();
+        let result = self.give_back().and_then(|is_new| {
+            if is_new {
+                self.found.distrust(FileId::ROOT);
+            }
+            let is_complete = is_complete && !is_new;
+            self.look_again(synced, remote, new_id, &expected, is_complete)
+        });
+        if let Err(error) = result {
             // What happened since is not known any more.
             before.settled.clear();
             self.found = before;
@@ -208,6 +323,10 @@ impl Folder {
             }
             is_used
         });
+        // It is not there, so it never got its place, or its user has deleted it.
+        for id in self.prepared.keys().copied().collect::<Vec<_>>() {
+            self.settle(id, false);
+        }
         Ok(())
     }
 
@@ -536,6 +655,11 @@ impl Folder {
             let is_here = |old: &Node| (old.parent, &*old.name) == place;
             (old.is_some_and(is_here), old.is_some())
         });
+        if let Some(id) = id
+            && let Some(prepared) = self.prepared.get(&id)
+        {
+            self.settle(id, *prepared == key);
+        }
         Some(id.unwrap_or_else(|| {
             let mut path = names(now, place.0);
             path.push(place.1);
@@ -628,21 +752,38 @@ impl Folder {
     /// `bytes` are the content that it gives a file. When this returns, it is safely on the disk.
     ///
     /// False if the user was faster, or if the operation relies on one that was left out. Whatever
-    /// is there now stays. A new scan is needed then.
+    /// is there now stays. Also if nobody knows how it ended. A new scan is needed then.
     ///
     /// # Errors
     /// The operation is not possible, for example because the disk is full. Others may still be.
     pub fn apply(&mut self, op: &Op, bytes: &mut dyn Read) -> io::Result<bool> {
+        self.apply_after(op, bytes, &mut |_| Ok(()))
+    }
+
+    /// The same, but calls `store` before anything is visible. After that, the next process knows
+    /// everything that has to be known if this one is killed.
+    pub(crate) fn apply_after(
+        &mut self,
+        op: &Op,
+        bytes: &mut dyn Read,
+        store: &mut dyn FnMut(Changes) -> io::Result<()>,
+    ) -> io::Result<bool> {
         let is_done = match op {
             Op::Create {
                 id,
                 parent,
                 name,
                 kind,
-            } => self.create(*id, *parent, name, *kind, bytes)?,
-            Op::Edit { id, content } => self.replace(*id, *content, bytes)?,
-            Op::Move { id, parent, name } => self.rename(*id, *parent, name)?,
-            Op::Delete { id } => self.delete(*id)?,
+            } => self.create(*id, *parent, name, *kind, bytes, store)?,
+            Op::Edit { id, content } => self.replace(*id, *content, bytes, store)?,
+            Op::Move { id, parent, name } => {
+                store(self.take_changes())?;
+                self.rename(*id, *parent, name)?
+            }
+            Op::Delete { id } => {
+                store(self.take_changes())?;
+                self.delete(*id)?
+            }
         };
         Ok(is_done && self.found.local.apply(op).is_ok())
     }
@@ -654,55 +795,56 @@ impl Folder {
         name: &str,
         kind: Kind,
         bytes: &mut dyn Read,
+        store: &mut dyn FnMut(Changes) -> io::Result<()>,
     ) -> io::Result<bool> {
         let Some(folder) = self.free_place(parent, name)? else {
             return Ok(false);
         };
-        let (complete, flags) = match kind {
-            Kind::File(content) => {
-                let complete = self.download(name, content, bytes, None)?;
-                (complete, AtFlags::empty())
-            }
-            Kind::Folder => {
-                let complete = self.complete()?;
-                mkdirat(&complete, name, Mode::from_raw_mode(0o777))?;
-                (complete, AtFlags::REMOVEDIR)
-            }
-        };
-        let new = self.look(&complete, name.as_ref())?;
-        if let Err(error) = relocate(&complete, name, &folder, name) {
-            unlinkat(&complete, name, flags)?;
+        let unfinished = self.prepare(id, kind, bytes, None, store)?;
+        if let Err(error) = relocate(&unfinished, PARTIAL, &folder, name) {
+            clear(&unfinished)?;
             return was_faster(error);
         }
-        if let Some((key, _)) = new {
-            self.know(id, key);
-        }
-        fsync(&folder)?;
-        Ok(true)
+        self.settle(id, true);
+        Ok(self.is_safe(fsync(&folder)))
     }
 
-    fn replace(&mut self, id: FileId, content: Content, bytes: &mut dyn Read) -> io::Result<bool> {
+    fn replace(
+        &mut self,
+        id: FileId,
+        content: Content,
+        bytes: &mut dyn Read,
+        store: &mut dyn FnMut(Changes) -> io::Result<()>,
+    ) -> io::Result<bool> {
         let Some((folder, name)) = self.find(id)? else {
             return Ok(false);
         };
         let old = self.look(&folder, name.as_ref())?;
         let mode = old.map(|(_, stat)| Mode::from_raw_mode(stat.st_mode));
-        let complete = self.download(&name, content, bytes, mode)?;
-        let new = self.look(&complete, name.as_ref())?;
+        let unfinished = self.prepare(id, Kind::File(content), bytes, mode, store)?;
+        // What is about to be there may be the only version of its user, unlike what is `PARTIAL`.
+        let complete = make_folder(&unfinished, COMPLETE)?;
+        relocate(&unfinished, PARTIAL, &complete, &name)?;
         let exchange = || renameat_with(&complete, &name, &folder, &name, RenameFlags::EXCHANGE);
         if let Err(error) = exchange() {
             unlinkat(&complete, &name, AtFlags::empty())?;
             return was_faster(error);
         }
-        if !self.is_at(&complete, &name, id)? {
-            // The user saved it during the download. If this fails too, the next scan finds it.
-            return exchange().map_or_else(was_faster, |()| Ok(false));
+        // From here on, the next scan has to find out what is there if something goes wrong.
+        match self.is_at(&complete, &name, id) {
+            Ok(true) => {}
+            Ok(false) => {
+                // The user saved it during the download.
+                let _ = exchange();
+                return Ok(false);
+            }
+            Err(_) => return Ok(false),
         }
-        if let Some((key, _)) = new {
-            self.know(id, key);
+        let is_removed = fsync(&folder).and_then(|()| unlinkat(&complete, &name, AtFlags::empty()));
+        if !self.is_safe(is_removed) {
+            return Ok(false);
         }
-        fsync(&folder)?;
-        unlinkat(&complete, &name, AtFlags::empty())?;
+        self.settle(id, true);
         Ok(true)
     }
 
@@ -717,9 +859,7 @@ impl Folder {
         if let Err(error) = relocate(&from, &old, &to, name) {
             return was_faster(error);
         }
-        fsync(&to)?;
-        fsync(&from)?;
-        Ok(true)
+        Ok(self.is_safe(fsync(&to).and_then(|()| fsync(&from))))
     }
 
     fn delete(&mut self, id: FileId) -> io::Result<bool> {
@@ -732,20 +872,30 @@ impl Folder {
                 return was_faster(error);
             }
         } else {
-            let complete = self.complete()?;
+            let complete = make_folder(&make_folder(&self.root, UNFINISHED)?, COMPLETE)?;
             if let Err(error) = relocate(&folder, &name, &complete, &name) {
                 return was_faster(error);
             }
-            if !self.is_at(&complete, &name, id)? {
-                // The user saved it a moment ago. If this fails too, the next scan finds it.
-                let give_back = relocate(&complete, &name, &folder, &name);
-                return give_back.map_or_else(was_faster, |()| Ok(false));
+            // As above.
+            let is_same = self.is_at(&complete, &name, id);
+            if !is_same.unwrap_or(false) {
+                // The user saved it a moment ago.
+                let _ = relocate(&complete, &name, &folder, &name);
+                return Ok(false);
             }
-            unlinkat(&complete, &name, AtFlags::empty())?;
+            if unlinkat(&complete, &name, AtFlags::empty()).is_err() {
+                return Ok(false);
+            }
         }
         self.forget(id);
-        fsync(&folder)?;
-        Ok(true)
+        Ok(self.is_safe(fsync(&folder)))
+    }
+
+    /// Whether what was just done survives a power failure. If nobody knows, the next scan has to make
+    /// sure of that.
+    fn is_safe(&mut self, result: Result<(), Errno>) -> bool {
+        self.is_unsafe |= result.is_err();
+        result.is_ok()
     }
 
     /// The folder `parent` if there is no `name` in it.
@@ -759,78 +909,92 @@ impl Folder {
         Ok(is_free.then_some(folder))
     }
 
-    /// Where something is as long as it has no place, or was just taken out of it.
-    fn complete(&self) -> io::Result<OwnedFd> {
-        make_folder(&make_folder(&self.root, UNFINISHED)?, COMPLETE)
-    }
-
-    /// Writes a file that gets the name `name` when it is complete, and returns the folder it is in.
-    fn download(
-        &self,
-        name: &str,
-        content: Content,
+    /// Makes what gets a place as `id`, and stores that it is about to be `id`. Returns the folder in
+    /// which it is [`PARTIAL`].
+    fn prepare(
+        &mut self,
+        id: FileId,
+        kind: Kind,
         bytes: &mut dyn Read,
         mode: Option<Mode>,
+        store: &mut dyn FnMut(Changes) -> io::Result<()>,
     ) -> io::Result<OwnedFd> {
         let unfinished = make_folder(&self.root, UNFINISHED)?;
-        let mut write = || {
-            let flags = OFlags::RDWR | OFlags::CREATE | OFlags::TRUNC;
-            let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-            let file = openat(&unfinished, PARTIAL, flags, Mode::from_raw_mode(0o666))?;
-            let mut file = File::from(file);
-            io::copy(bytes, &mut file)?;
-            file.rewind()?;
-            if hash(&file)? != content {
-                let message = format!("other bytes than expected for {name:?}");
-                return Err(io::Error::new(ErrorKind::InvalidData, message));
+        let mut prepare = || {
+            match kind {
+                Kind::File(content) => download(&unfinished, content, bytes, mode)?,
+                Kind::Folder => mkdirat(&unfinished, PARTIAL, Mode::from_raw_mode(0o777))?,
             }
-            if let Some(mode) = mode {
-                fchmod(&file, mode)?;
+            self.settle(id, false);
+            if let Some((key, _)) = self.look(&unfinished, PARTIAL.as_ref())? {
+                self.add(id, key.clone(), true);
+                self.prepared.insert(id, key);
             }
-            file.sync_all()?;
-            let complete = self.complete()?;
-            relocate(&unfinished, PARTIAL, &complete, name)?;
-            Ok(complete)
+            store(self.take_changes())
         };
-        write().inspect_err(|_| {
+        let result = prepare();
+        if result.is_err() {
             // Otherwise it takes up space until the next scan.
-            let _ = unlinkat(&unfinished, PARTIAL, AtFlags::empty());
-        })
+            let _ = clear(&unfinished);
+        }
+        result.map(|()| unfinished)
     }
 
     /// Clears up after a process that was killed. A file that it took out of its place is deleted
-    /// only if the server has it. Otherwise the user gets it back, but nobody knows where it was.
-    fn recover(&self, synced: &Synced, remote: &Tree) -> io::Result<()> {
+    /// if the server has it. For the others see [`Folder::give_back`].
+    fn recover(&mut self, synced: &Synced, remote: &Tree) -> io::Result<()> {
         let unfinished = match open_folder(&self.root, UNFINISHED) {
             Err(Errno::NOENT) => return Ok(()),
             unfinished => unfinished?,
         };
-        match unlinkat(&unfinished, PARTIAL, AtFlags::empty()) {
-            Ok(()) | Err(Errno::NOENT) => {}
-            Err(error) => return Err(error.into()),
-        }
-        let complete = self.complete()?;
-        let mut is_empty = true;
+        clear(&unfinished)?;
+        let complete = make_folder(&unfinished, COMPLETE)?;
         for name in entries(&complete)? {
             let Some(content) = read_hash(&complete, &name)? else {
-                // Files and new folders are all that is ever here.
+                // Files are all that is ever here.
                 unlinkat(&complete, &*name, AtFlags::REMOVEDIR)?;
                 continue;
             };
             let key = self.look(&complete, &name)?.map(|(key, _)| key);
-            let ids = key.and_then(|key| self.ids.get(&key)).into_iter().flatten();
-            let old = ids.filter_map(|id| synced.get(*id));
+            let ids = key.as_ref().and_then(|key| self.ids.get(key));
+            let ids: Vec<_> = ids.into_iter().flatten().copied().collect();
+            let old = ids.iter().filter_map(|id| synced.get(*id));
             let mut nodes = remote.iter().map(|(_, node)| node).chain(old);
             if nodes.any(|node| node.kind == Kind::File(content)) {
+                unlinkat(&complete, &*name, AtFlags::empty())?;
+            } else {
+                // If a new version took its place, that one has its id.
+                ids.into_iter().for_each(|id| self.settle(id, true));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whatever [`Folder::recover`] left is deleted if the last scan found the same content, for example
+    /// in the copy after a conflict. Otherwise the user gets it back, but nobody knows where it was.
+    /// Says whether there is something new in the folder then.
+    fn give_back(&self) -> io::Result<bool> {
+        let unfinished = match open_folder(&self.root, UNFINISHED) {
+            Err(Errno::NOENT) => return Ok(false),
+            unfinished => unfinished?,
+        };
+        let complete = make_folder(&unfinished, COMPLETE)?;
+        let mut is_empty = true;
+        for name in entries(&complete)? {
+            let kind = read_hash(&complete, &name)?.map(Kind::File);
+            let is_same = |(id, node): (FileId, &Node)| {
+                Some(node.kind) == kind && !self.ignored().contains(&id)
+            };
+            if self.local().iter().any(is_same) {
                 unlinkat(&complete, &*name, AtFlags::empty())?;
             } else {
                 is_empty = false;
             }
         }
+        if is_empty {
+            return Ok(false);
+        }
         for number in 1.. {
-            if is_empty {
-                break;
-            }
             let name = match number {
                 1 => RECOVERED.to_string(),
                 _ => format!("{RECOVERED} {number}"),
@@ -839,12 +1003,12 @@ impl Folder {
                 Err(Errno::EXIST) => {}
                 result => {
                     result?;
-                    fsync(&self.root)?;
-                    is_empty = true;
+                    break;
                 }
             }
         }
-        Ok(())
+        fsync(&self.root)?;
+        Ok(true)
     }
 }
 
@@ -1023,6 +1187,41 @@ fn entries(folder: &OwnedFd) -> io::Result<Vec<OsString>> {
         names.retain(|name| name != "." && name != "..");
         names
     })
+}
+
+/// Writes [`PARTIAL`] in `unfinished`, so that it survives a power failure.
+fn download(
+    unfinished: &OwnedFd,
+    content: Content,
+    bytes: &mut dyn Read,
+    mode: Option<Mode>,
+) -> io::Result<()> {
+    let flags = OFlags::RDWR | OFlags::CREATE | OFlags::TRUNC;
+    let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let file = openat(unfinished, PARTIAL, flags, Mode::from_raw_mode(0o666))?;
+    let mut file = File::from(file);
+    io::copy(bytes, &mut file)?;
+    file.rewind()?;
+    if hash(&file)? != content {
+        let message = "other bytes than expected";
+        return Err(io::Error::new(ErrorKind::InvalidData, message));
+    }
+    if let Some(mode) = mode {
+        fchmod(&file, mode)?;
+    }
+    file.sync_all()
+}
+
+/// Deletes [`PARTIAL`] in `unfinished`, whatever it is.
+fn clear(unfinished: &OwnedFd) -> Result<(), Errno> {
+    let clear = |flags| match unlinkat(unfinished, PARTIAL, flags) {
+        Err(Errno::NOENT) => Ok(()),
+        result => result,
+    };
+    match clear(AtFlags::empty()) {
+        Err(Errno::ISDIR) => clear(AtFlags::REMOVEDIR),
+        result => result,
+    }
 }
 
 /// Never replaces anything.

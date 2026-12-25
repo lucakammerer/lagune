@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use engine::{
-    Aside, Content, FileId, Kind, Node, Op, Synced, Tree, batch_len, merge, plan, with_ignored,
+    Aside, Content, FileId, Kind, Node, Op, Record, Synced, Tree, batch_len, merge, plan,
+    with_ignored,
 };
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
@@ -451,8 +452,12 @@ proptest! {
         let before = local.clone();
         let mut adopted = BTreeMap::new();
         let mut rounds = 0;
+        let mut stored = Stored::default();
         let merged = loop {
-            let asides = match merge(&mut synced, &remote, &local, &ignored, &NONE) {
+            stored.update(&synced);
+            let result = merge(&mut synced, &remote, &local, &ignored, &NONE);
+            stored.update(&synced);
+            let asides = match result {
                 Ok(merged) => break merged,
                 Err(asides) => asides,
             };
@@ -509,6 +514,27 @@ proptest! {
         prop_assert_eq!(merge(&mut synced, &remote, &remote, &NONE, &NONE), Ok(remote.clone()));
         let local = changed(&remote, &later);
         prop_assert_eq!(merge(&mut synced, &remote, &local, &NONE, &NONE), Ok(local));
+    }
+}
+
+/// What a device stores of [`Synced`], one record for each file.
+#[derive(Default)]
+struct Stored {
+    synced: Synced,
+    records: BTreeMap<FileId, Record>,
+}
+
+impl Stored {
+    /// Stores only what changed, as a device does. Nothing may be missing after a restart.
+    fn update(&mut self, synced: &Synced) {
+        for id in synced.changes_since(&self.synced) {
+            match synced.record(id) {
+                Some(record) => self.records.insert(id, record),
+                None => self.records.remove(&id),
+            };
+        }
+        self.synced = self.records.clone().into_iter().collect();
+        assert_eq!(self.synced, *synced);
     }
 }
 

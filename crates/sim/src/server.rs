@@ -143,7 +143,7 @@ impl Server {
 
     pub fn had(&self, id: FileId) -> bool {
         let mut ops = self.journal.iter().map(|(_, op)| op);
-        ops.any(|op| self::id(op) == id)
+        ops.any(|op| op.id() == id)
     }
 
     /// Whether `id` is here, but was deleted before.
@@ -175,13 +175,4 @@ pub fn kind(bytes: Option<&[u8]>) -> Kind {
 
 pub fn hash(bytes: &[u8]) -> Content {
     Content(blake3::hash(bytes).into())
-}
-
-/// The file or folder that `op` is about.
-pub fn id(op: &Op) -> FileId {
-    match op {
-        Op::Create { id, .. } | Op::Edit { id, .. } | Op::Move { id, .. } | Op::Delete { id } => {
-            *id
-        }
-    }
 }

@@ -348,7 +348,7 @@ impl Device {
         let created = self.asides.iter().map(|aside| &aside.op);
         let created = created.chain(&self.downloads);
         let created = created.filter(|op| matches!(op, Op::Create { .. }));
-        let created: BTreeSet<_> = created.map(server::id).collect();
+        let created: BTreeSet<_> = created.map(Op::id).collect();
         let ids = disk.iter().map(|(_, entry)| entry.id);
         let taken: Vec<_> = ids.filter(|id| created.contains(id)).collect();
         for id in taken {
@@ -361,7 +361,7 @@ impl Device {
         });
         let asides = self.asides.iter().map(|aside| &aside.op);
         for op in asides.chain(&self.downloads) {
-            let node = self.local.get(server::id(op));
+            let node = self.local.get(op.id());
             if let Some(node) = node.filter(|node| has_rules(node))
                 && !matches!(op, Op::Edit { .. })
             {
@@ -551,7 +551,7 @@ impl Device {
         let is_download = self.uploads.is_empty() || rng.rand_range(0..2) == 0;
         while is_download && let Some(op) = self.downloads.pop_front() {
             // Something further back may make room.
-            let is_held = self.held.contains(&server::id(&op)) && !matches!(op, Op::Move { .. });
+            let is_held = self.held.contains(&op.id()) && !matches!(op, Op::Move { .. });
             if is_held || !fits(&op) {
                 self.left_out = true;
             } else if self.download(&op, disk, server, kept, fault)? {
@@ -599,7 +599,7 @@ impl Device {
         self.local
             .apply(&aside.op)
             .map_err(|error| format!("engine refused {aside:?}: {error:?}"))?;
-        let id = server::id(&aside.op);
+        let id = aside.op.id();
         let new_path = path(&self.local, id);
         let bytes = disk.get(&old_path).and_then(|entry| entry.bytes.clone());
         if !is_current || disk.get(&new_path).is_some() {
@@ -681,7 +681,7 @@ impl Device {
             let content = op.content();
             let mut bytes = None;
             if content.is_some() {
-                let id = server::id(op);
+                let id = op.id();
                 let entry = disk.get(&path(&self.local, id));
                 bytes = entry.and_then(|entry| entry.bytes.as_deref());
                 let is_current = self.real.is_some() && self.is_current(id, disk);
@@ -720,7 +720,7 @@ impl Device {
         kept: &BTreeSet<Vec<u8>>,
         fault: Option<Fault>,
     ) -> Result<bool, String> {
-        let id = server::id(op);
+        let id = op.id();
         if let Op::Delete { .. } = op
             && let Some(node) = self.remote.get(id)
         {

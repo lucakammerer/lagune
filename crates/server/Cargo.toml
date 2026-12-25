@@ -21,9 +21,17 @@ tokio = { version = "1.55.0", features = ["net", "rt-multi-thread", "sync"] }
 
 [dev-dependencies]
 client = { path = "../client" }
+oorandom = "11.1.5"
+rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
+tokio = { version = "1.55.0", features = ["io-util"] }
+tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }
 
-# It starts itself again to be killed. The threads and the output of a test harness would be in the
-# way there.
+# These start themselves again to be killed. The threads and the output of a test harness would be in
+# the way there.
 [[test]]
 name = "kills"
+harness = false
+
+[[test]]
+name = "device_kills"
 harness = false

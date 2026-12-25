@@ -148,9 +148,9 @@ fn usual_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(),
     world.settle()
 }
 
-/// What [`usual_history`] has never or hardly ever: up to six devices, some of them offline for long, pauses
-/// that are far apart, names like those of conflict copies, deep folders, a disk that stays full,
-/// and kills before anything of a plan is done or while the device starts again.
+/// What [`usual_history`] has never or hardly ever: up to six devices, some of them offline for long,
+/// pauses that are far apart, names like those of conflict copies, deep folders, a disk that stays
+/// full, and kills before anything of a plan is done or while the device starts again.
 fn wide_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(), String> {
     let mut rng = Rand64::new(seed.into());
     let devices = rng.rand_range(2..7) as usize;
@@ -1028,6 +1028,59 @@ mod tests {
             assert_eq!(world.settle(), Ok(()));
             let paths: Vec<_> = world.disks[0].iter().map(|(path, _)| path).collect();
             assert_eq!(paths, outcome);
+        }
+    }
+
+    /// Every user moves a deep folder into that of the next one, all at the same time. Only the move of
+    /// the one who syncs last closes the circle and is undone, also if that device is killed meanwhile.
+    #[test]
+    fn a_circle_of_many_users_is_open_at_the_last_move() {
+        let users = (3..6).flat_map(|devices| (0..devices).map(move |last| (devices, last)));
+        for ((devices, last), steps) in users.flat_map(|it| (0..5).map(move |steps| (it, steps))) {
+            let mut world = World::new(Engine::default(), devices, Rand64::new(steps));
+            change(&mut world, |disk, rng| {
+                for user in 0..devices {
+                    for folder in ["", "/d", "/d/d"] {
+                        disk.create(format!("{user}{folder}"), None, rng);
+                    }
+                    let bytes = Some(user.to_string().into());
+                    disk.create(format!("{user}/d/d/x"), bytes, rng);
+                }
+            });
+            world.settle().unwrap();
+            for (user, disk) in world.disks.iter_mut().enumerate() {
+                let next = (user + 1) % devices;
+                disk.relocate(&user.to_string(), &format!("{next}/d/d/{user}"));
+            }
+            world.users.contradicted = true;
+            for user in last + 1..last + devices {
+                world.catch_up(user % devices).unwrap();
+            }
+            world.pull(last, None).unwrap();
+            for step in 0..steps {
+                let fault = (step + 1 == steps).then_some(Fault::Killed);
+                let World {
+                    rng,
+                    server,
+                    devices,
+                    disks,
+                    kept,
+                    ..
+                } = &mut world;
+                let device = &mut devices[last];
+                device
+                    .sync_one(&mut disks[last], server, kept, rng, fault)
+                    .unwrap();
+            }
+            world.devices[last].restart(&mut world.disks[last]).unwrap();
+            assert_eq!(world.settle(), Ok(()));
+            let chain = (1..=devices).map(|n| ((last + n) % devices).to_string());
+            let chain: Vec<_> = chain.rev().collect();
+            let path = chain.join("/d/d/") + "/d/d/x";
+            let bytes = world.disks[0].get(&path).map(|entry| entry.bytes.clone());
+            let first = (last + 1) % devices;
+            assert_eq!(bytes, Some(Some(first.to_string().into())), "{path}");
+            assert_eq!(world.disks[0].iter().count(), 4 * devices);
         }
     }
 

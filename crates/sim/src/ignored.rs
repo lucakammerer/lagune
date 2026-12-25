@@ -563,6 +563,40 @@ fn a_new_file_is_not_sent_between_the_old_and_the_new_rules() {
     }
 }
 
+/// The same, but the new rules come late: the second device syncs when only the old ones are deleted
+/// on the server, or it is stopped between the two and the first user replaces the new ones again. As
+/// soon as there are rules in that place, they decide.
+#[test]
+fn replaced_rules_decide_also_if_they_come_late() {
+    for (is_replaced_again, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=*.log"]);
+        sync(&mut world);
+        add(&mut world, 1, &["a.log=1"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        add(&mut world, 0, &[".gitignore=*.tmp"]);
+        if is_replaced_again {
+            world.catch_up(0).unwrap();
+            world.pull(1, None).unwrap();
+            while world.disks[1].get(".gitignore").is_some() {
+                world.sync_one(1).unwrap();
+            }
+            world.disks[0].remove(".gitignore");
+            add(&mut world, 0, &[".gitignore=*.tmp\n*.bak"]);
+        } else {
+            world.devices[0].scan(&world.disks[0]).unwrap();
+            while on_server(&world).contains(".gitignore=*.log") {
+                world.sync_one(0).unwrap();
+            }
+            world.catch_up(1).unwrap();
+        }
+        sync(&mut world);
+        let is_sent = on_server(&world).contains("a.log=1");
+        assert!(is_sent, "replaced again: {is_replaced_again}, seed {seed}");
+    }
+}
+
 /// On the second device `.env` made room, and then some rules are replaced that have nothing to do
 /// with its new name.
 #[test]

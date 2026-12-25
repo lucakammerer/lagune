@@ -1,9 +1,9 @@
 //! Syncs a folder with the server.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeSet, HashMap, VecDeque},
     fs::File,
-    io::{self, ErrorKind, Read, Seek},
+    io::{self, ErrorKind, Read, Seek, SeekFrom},
     path::Path,
     vec,
 };
@@ -435,6 +435,14 @@ impl Device {
                 Err(error) => return Err(error),
             }
         }
+        // A file with one chunk has nothing in common with its old version.
+        if chunks.hashes.len() > 1
+            && let Op::Edit { .. } = op
+            && let Ok(Some(file)) = self.folder.read(id)
+            && let Ok(places) = places(&file)
+        {
+            chunks.old = Some((file, places));
+        }
         let mut read = Download {
             server: &self.server,
             chunks: &mut chunks,
@@ -495,13 +503,41 @@ fn cut(file: &File, content: Content) -> io::Result<Option<Vec<Hash>>> {
     Ok((hasher.finalize() == content.0).then_some(hashes))
 }
 
+/// Where the chunks of a file are, and how long.
+fn places(file: &File) -> io::Result<HashMap<Hash, (u64, usize)>> {
+    let mut end = 0;
+    let places = storage::chunks(file).map(|chunk| {
+        let chunk = chunk?;
+        let place = (end, chunk.len());
+        end += chunk.len() as u64;
+        Ok((blake3::hash(&chunk), place))
+    });
+    places.collect()
+}
+
 /// What is left of a download.
 #[derive(Default)]
 struct Chunks {
     hashes: vec::IntoIter<Hash>,
     current: io::Cursor<Vec<u8>>,
+    /// Which one `current` is.
+    last: Option<Hash>,
+    /// The version that is replaced, and where its chunks are. Those do not have to travel.
+    old: Option<(File, HashMap<Hash, (u64, usize)>)>,
     /// Why it stopped.
     error: Option<Error>,
+}
+
+impl Chunks {
+    /// The chunk `hash` from the old version. `None` if that does not have it, or not any more.
+    fn find(&self, hash: &Hash) -> Option<Vec<u8>> {
+        let (file, places) = self.old.as_ref()?;
+        let &(start, len) = places.get(hash)?;
+        let (mut file, mut bytes) = (file, vec![0; len]);
+        file.seek(SeekFrom::Start(start)).ok()?;
+        file.read_exact(&mut bytes).ok()?;
+        (blake3::hash(&bytes) == *hash).then_some(bytes)
+    }
 }
 
 struct Download<'a> {
@@ -519,7 +555,13 @@ impl Read for Download<'_> {
             let Some(hash) = self.chunks.hashes.next() else {
                 return Ok(0);
             };
-            match self.server.get(&hash) {
+            if self.chunks.last.replace(hash) == Some(hash) {
+                // For example the empty parts in the image of a disk.
+                self.chunks.current.set_position(0);
+                continue;
+            }
+            let old = self.chunks.find(&hash);
+            match old.map_or_else(|| self.server.get(&hash), Ok) {
                 Ok(bytes) => self.chunks.current = io::Cursor::new(bytes),
                 Err(error) => {
                     self.chunks.error = Some(error);

@@ -201,6 +201,20 @@ fn check_conflict(old: &Model, one: &Model, other: &Model, merged: &Model) {
             assert!(merged.values().any(is_kept), "{node:?} is lost");
         }
     }
+    // The id of a copy comes from the file's id and the content. These are so small here that it can
+    // be that of something deleted.
+    let is_copy = |id: &FileId| {
+        let mut both = one
+            .iter()
+            .filter_map(|(id, one)| Some([one, other.get(id)?]));
+        merged.get(id).is_some_and(|copy| {
+            let is_version =
+                |[a, b]: [&Node; 2]| a.kind != b.kind && [a.kind, b.kind].contains(&copy.kind);
+            matches!(copy.kind, Kind::File(_))
+                && copy.name.contains("(conflict")
+                && both.any(is_version)
+        })
+    };
     // Only what is still needed comes back.
     for (id, node) in one.iter().filter(|(id, _)| !other.contains_key(id)) {
         let is_unchanged = |id: &FileId| {
@@ -218,7 +232,7 @@ fn check_conflict(old: &Model, one: &Model, other: &Model, merged: &Model) {
             && !has_content
             && !one.iter().any(was_put_in)
         {
-            assert!(!merged.contains_key(id), "{id:?} came back");
+            assert!(!merged.contains_key(id) || is_copy(id), "{id:?} came back");
         }
     }
 }

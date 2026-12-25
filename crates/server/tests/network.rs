@@ -151,23 +151,31 @@ fn a_revoked_device_does_not_learn_what_happens_later() {
     let [phone, laptop] = [phone, token].map(|token| Remote::new(&url, &token));
 
     let chunk = vec![7; 4 * 1024 * 1024];
-    let chunks = vec![laptop.put(&chunk).unwrap(); 32];
-    let op = Op::Create {
-        id: FileId(1),
-        parent: FileId::ROOT,
-        name: "large".into(),
-        kind: Kind::File(Content(blake3::hash(&chunk.repeat(chunks.len())).into())),
+    let hash = laptop.put(&chunk).unwrap();
+    let file = |id, count| {
+        let op = Op::Create {
+            id: FileId(id),
+            parent: FileId::ROOT,
+            name: id.to_string(),
+            kind: Kind::File(Content(blake3::hash(&chunk.repeat(count)).into())),
+        };
+        vec![(op, vec![hash; count])]
     };
-    let sending = thread::spawn(move || laptop.sync(1, 0, &vec![(op, chunks)]));
-    thread::sleep(Duration::from_millis(200));
+    // A quarter of the large file shows when the server is in the middle of it.
+    let [quarter, large] = [file(1, 8), file(2, 32)];
+    let start = Instant::now();
+    laptop.sync(1, 0, &quarter).unwrap();
+    let time = start.elapsed();
+    let sending = thread::spawn(move || laptop.sync(2, 1, &large));
+    thread::sleep(time);
     phone.revoke(stolen).unwrap();
     let secret = Op::Create {
-        id: FileId(2),
+        id: FileId(3),
         parent: FileId::ROOT,
         name: "secret".into(),
         kind: Kind::Folder,
     };
-    let entries = phone.sync(1, 0, &vec![(secret, Vec::new())]).unwrap();
+    let entries = phone.sync(1, 1, &vec![(secret, Vec::new())]).unwrap();
     assert_eq!(entries.len(), 1);
     let answer = sending.join().unwrap();
     assert!(is_denied(answer));

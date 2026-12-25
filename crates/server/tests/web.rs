@@ -468,6 +468,65 @@ fn a_revoked_browser_gets_no_more_of_a_file() {
     assert!(!rest.ends_with(b"\r\n0\r\n\r\n"), "it looks whole");
 }
 
+/// An upload has no limit, so it could fill the disk for everybody.
+#[test]
+fn a_revoked_browser_cannot_go_on_with_its_upload() {
+    let folder = empty_folder("revoked-upload");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let laptop = device(&process, "ada");
+    let cookie = login(&process, "ada");
+    let stream = start_upload(&process.address, &cookie, &place(20, "endless"), 1 << 40);
+    let mut stream = stream.unwrap();
+    let account = account(&folder);
+    stream.write_all(&some_bytes(1, 8_000_000)).unwrap();
+    while count_chunks(&account) == 0 {
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let devices = laptop.devices().unwrap();
+    let browser = devices.iter().find(|(_, name)| name != "laptop");
+    laptop.revoke(browser.unwrap().0).unwrap();
+    // Enough for another chunk, whatever had arrived. The server may hang up before it has all of it.
+    let _ = stream.write_all(&some_bytes(2, 12_000_000));
+    let patience = Some(Duration::from_secs(20));
+    stream.set_read_timeout(patience).unwrap();
+    let mut start = [0; 12];
+    let answer = stream.read_exact(&mut start);
+    answer.expect("the server waits for more");
+    assert_eq!(&start, b"HTTP/1.1 401");
+}
+
+/// It has no chunk, so nobody asks for the token again before the journal does.
+#[test]
+fn a_revoked_browser_creates_not_even_an_empty_file() {
+    let folder = empty_folder("revoked-empty");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let laptop = device(&process, "ada");
+    let cookie = login(&process, "ada");
+    let mut stream = TcpStream::connect(&process.address).unwrap();
+    let head = format!(
+        "POST /web/upload HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\nCookie: {cookie}\r\n\
+         Cloud-File: {}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\
+         Expect: 100-continue\r\n\r\n",
+        place(20, "empty")
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    let mut started = [0; 25];
+    stream.read_exact(&mut started).unwrap();
+    assert!(started.starts_with(b"HTTP/1.1 100"));
+
+    let devices = laptop.devices().unwrap();
+    let browser = devices.iter().find(|(_, name)| name != "laptop");
+    laptop.revoke(browser.unwrap().0).unwrap();
+    stream.write_all(b"0\r\n\r\n").unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+    assert_eq!(laptop.sync(1, 0, &Vec::new()).unwrap(), []);
+}
+
 /// Names are taken all the time, for example if somebody uploads a folder of photos again.
 #[test]
 fn a_taken_name_takes_no_longer_than_a_free_one() {

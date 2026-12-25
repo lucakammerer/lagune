@@ -269,6 +269,8 @@ async fn upload(
         let (mut hasher, mut chunks) = (Hasher::new(), Vec::new());
         for chunk in storage::chunks(Upload::new(body)) {
             let chunk = chunk?;
+            // Otherwise a browser that was locked out could go on until the disk is full.
+            accounts.find(&token)?;
             hasher.update(&chunk);
             chunks.push(server.store.put(&chunk)?);
         }

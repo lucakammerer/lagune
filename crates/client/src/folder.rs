@@ -393,16 +393,22 @@ impl Folder {
         expected: &[FileId],
         mut is_complete: bool,
     ) -> io::Result<()> {
-        // There may be no event about some of the folders, so one more look has to do for them.
-        let mut is_sure = self.folders().all(|id| self.found.settled.contains(&id));
+        // There may be no event about some of the folders, or the system dropped some. One more look has
+        // to do for them, because that can happen in every look if a program writes all the time.
+        let is_told = self.folders().all(|id| self.found.settled.contains(&id));
+        let mut is_second = false;
         loop {
             let is_missing = |id: &FileId| self.local().get(*id).is_none();
             let missing: BTreeSet<_> = expected.iter().copied().filter(is_missing).collect();
-            if is_complete && !self.receive(&missing)? && (missing.is_empty() || is_sure) {
-                return Ok(());
+            if is_complete {
+                let (has_come, is_dropped) = self.receive(&missing)?;
+                let is_sure = !is_dropped && (missing.is_empty() || is_told);
+                if !has_come && (is_second || is_sure) {
+                    return Ok(());
+                }
             }
             (self.found, is_complete) = self.walk(synced, remote, new_id)?;
-            is_sure = true;
+            is_second = true;
         }
     }
 
@@ -432,22 +438,23 @@ impl Folder {
     }
 
     /// Notes in which folders something happened. Says whether something of `missing` may have come
-    /// into one of them, or whether their rules may be other ones now.
-    fn receive(&mut self, missing: &BTreeSet<FileId>) -> io::Result<bool> {
-        let mut has_come = false;
+    /// into one of them, or whether their rules may be other ones now. Then, whether the system dropped
+    /// events, so that nobody can say.
+    fn receive(&mut self, missing: &BTreeSet<FileId>) -> io::Result<(bool, bool)> {
+        let (mut has_come, mut is_dropped) = (false, false);
         let Some(events) = &self.events else {
-            return Ok(has_come);
+            return Ok((has_come, is_dropped));
         };
         let mut buffer = [MaybeUninit::uninit(); 4096];
         let mut events = inotify::Reader::new(events, &mut buffer);
         loop {
             let event = match events.next() {
-                Err(Errno::AGAIN) => return Ok(has_come),
+                Err(Errno::AGAIN) => return Ok((has_come, is_dropped)),
                 event => event?,
             };
             if event.events().contains(ReadFlags::QUEUE_OVERFLOW) {
                 self.found.settled.clear();
-                has_come = true;
+                is_dropped = true;
             }
             let Some(&id) = self.watches.get(&event.wd()) else {
                 continue;

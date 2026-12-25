@@ -3,7 +3,7 @@ use std::{
     env,
     ffi::OsStr,
     fs,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
     iter,
     mem::MaybeUninit,
     os::{
@@ -20,7 +20,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use client::{Folder, Reason};
@@ -1173,6 +1173,43 @@ fn a_file_that_moves_during_a_scan_never_looks_deleted() {
         device.scan();
         assert_eq!(device.paths(), device.paths_on_disk());
     }
+}
+
+/// Such as a database. The system drops events in every look at a large folder then.
+#[test]
+fn a_program_that_writes_all_the_time_does_not_hold_up_a_scan() {
+    let mut device = Device::new("busy");
+    device.write("gone", "x");
+    device.sync();
+    for number in 0..20_000 {
+        device.write(&number.to_string(), "");
+    }
+    device.scan();
+    fs::remove_file(device.path.join("gone")).unwrap();
+    let is_over = AtomicBool::new(false);
+    let files = ["data", "log"].map(|name| fs::File::create(device.path.join(name)).unwrap());
+    let was_faster = thread::scope(|scope| {
+        let program = scope.spawn(|| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(30) {
+                for mut file in &files {
+                    file.write_all(b"x").unwrap();
+                    file.rewind().unwrap();
+                }
+                if is_over.load(Ordering::Relaxed) {
+                    return true;
+                }
+            }
+            false
+        });
+        // First something is missing, then nothing.
+        device.scan();
+        device.scan();
+        is_over.store(true, Ordering::Relaxed);
+        program.join().unwrap()
+    });
+    assert!(was_faster, "the scan waited for the program");
+    assert!(!device.paths().contains("gone"));
 }
 
 /// The event about a move comes a moment after the move itself.

@@ -270,6 +270,7 @@ fn what_is_never_synced_is_refused(open: Open) {
     let refused = [
         folder(3, ".git"),
         file(3, ".GIT", b""),
+        folder(3, ".git."),
         folder(3, ".cloud-unfinished"),
         move_to(FileId::ROOT, ".git"),
         move_to(FileId(1), ".Git"),

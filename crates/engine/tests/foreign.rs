@@ -3,7 +3,8 @@
 use std::{collections::BTreeSet, slice};
 
 use engine::{
-    Content, FileId, IgnoreFiles, Kind, Op, Rules, Scan, Synced, Tree, merge, plan, with_ignored,
+    Content, FileId, IgnoreFiles, Kind, Op, Rules, Scan, Synced, Tree, is_never_synced, merge, plan,
+    with_ignored,
 };
 
 const NONE: BTreeSet<FileId> = BTreeSet::new();
@@ -85,4 +86,42 @@ fn a_folder_that_is_called_git_is_deleted_for_the_others() {
     assert_eq!(plan(&local, &merged), [delete]);
     assert_eq!(changed(&remote, &plan(&remote, &merged)), merged);
     assert_eq!(merged.iter().count(), 2);
+}
+
+/// The second list are names that people use. `git update-index` says the same about all of them, with
+/// `core.protectHFS` and `core.protectNTFS`, except for the last two of the first list.
+#[test]
+fn a_name_by_which_a_disk_opens_git_is_never_synced() {
+    let never = [
+        ".git",
+        ".GIT",
+        ".git.",
+        ".Git . .",
+        "git~1",
+        "GIT~1 ",
+        ".git:x",
+        ".git::$INDEX_ALLOCATION",
+        ".git\\x",
+        ".g\u{200c}it",
+        "\u{feff}.git",
+        ".g\u{ad}it",
+        ".git\u{fe0f}",
+    ];
+    let fine = [
+        ".gitignore",
+        ".git.x",
+        ".git x",
+        ".git~1",
+        ".gitä",
+        "..git",
+        " .git",
+        "git",
+        "git~2",
+        "git~10",
+        "a.git",
+        "日本.git",
+    ];
+    let is_never = |name: &&str| is_never_synced(FileId(1), name);
+    assert_eq!(never.into_iter().find(|name| !is_never(name)), None);
+    assert_eq!(fine.into_iter().find(|name| is_never(name)), None);
 }

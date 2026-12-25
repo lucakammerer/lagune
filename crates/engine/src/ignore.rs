@@ -1,11 +1,45 @@
 use alloc::{boxed::Box, collections::BTreeSet, format, string::String, sync::Arc, vec, vec::Vec};
-use core::iter;
+use core::{iter, ops::RangeInclusive};
 
-/// Whether nothing with this `name` is ever synced. Git accepts it in no case either, because some
-/// disks do not tell `.GIT` from `.git`.
+/// Whether nothing with this `name` is ever synced, because a disk may open `.git` by it. Some do not
+/// tell `.GIT` from it, or do without invisible signs and what is at the end. `git~1` is its short name
+/// on Windows. Git accepts none of these names in a project either, except for a few of the signs.
 pub(crate) fn is_git_folder(name: &str) -> bool {
-    name.eq_ignore_ascii_case(".git")
+    let is_called = |git: &str| {
+        let mut rest = name.chars().filter(|&sign| !is_invisible(sign));
+        let is_next = |sign: char| rest.next().is_some_and(|it| it.eq_ignore_ascii_case(&sign));
+        let starts_like_it = git.chars().all(is_next);
+        let end = rest.find(|sign| !['.', ' '].contains(sign));
+        // On Windows, a colon ends the name of a file, and a backslash that of a folder.
+        starts_like_it && end.is_none_or(|sign| [':', '\\'].contains(&sign))
+    };
+    is_called(".git") || is_called("git~1")
 }
+
+fn is_invisible(sign: char) -> bool {
+    !sign.is_ascii() && INVISIBLE.iter().any(|signs| signs.contains(&sign))
+}
+
+/// What Unicode calls `Default_Ignorable_Code_Point`.
+const INVISIBLE: [RangeInclusive<char>; 17] = [
+    '\u{ad}'..='\u{ad}',
+    '\u{34f}'..='\u{34f}',
+    '\u{61c}'..='\u{61c}',
+    '\u{115f}'..='\u{1160}',
+    '\u{17b4}'..='\u{17b5}',
+    '\u{180b}'..='\u{180f}',
+    '\u{200b}'..='\u{200f}',
+    '\u{202a}'..='\u{202e}',
+    '\u{2060}'..='\u{206f}',
+    '\u{3164}'..='\u{3164}',
+    '\u{fe00}'..='\u{fe0f}',
+    '\u{feff}'..='\u{feff}',
+    '\u{ffa0}'..='\u{ffa0}',
+    '\u{fff0}'..='\u{fff8}',
+    '\u{1bca0}'..='\u{1bca3}',
+    '\u{1d173}'..='\u{1d17a}',
+    '\u{e0000}'..='\u{e0fff}',
+];
 
 /// The files with rules. When one of them changes on the disk, a new scan is needed.
 pub const RULE_FILES: [&str; 2] = [".gitignore", ".cloudignore"];

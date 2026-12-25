@@ -1191,6 +1191,18 @@ mod tests {
         assert!(result.is_err_and(|violation| violation.contains("detour")));
     }
 
+    /// It has no bytes that could be missing, so only what the users want shows it.
+    #[test]
+    fn catches_the_loss_of_an_empty_folder() {
+        let mut world = World::new(Engine::default(), 2, Rand64::new(0));
+        change(&mut world, |disk, _| put(disk, 1, "a", None));
+        world.settle().unwrap();
+        // Not by its user.
+        world.disks[0].remove("a");
+        let result = world.settle();
+        assert!(result.is_err_and(|violation| violation.contains("differ")));
+    }
+
     /// The first user swaps the names of two files. The first one has to make room for the other.
     fn world_with_swapped_files(seed: u32) -> World {
         let mut world = World::new(Engine::default(), 2, Rand64::new(seed.into()));

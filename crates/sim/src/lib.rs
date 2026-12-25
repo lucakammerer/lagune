@@ -1059,6 +1059,49 @@ mod tests {
         }
     }
 
+    /// The first user replaces the file with the rules, or swaps its name with that of another one. The
+    /// other device took the old rules away and the new ones do not fit on its disk yet, or it was
+    /// stopped there. Both forbid to send the new file, and nobody can take it back.
+    #[ignore = "how a device knows that new rules are about to come is not decided"]
+    #[test]
+    fn a_new_file_is_not_sent_while_the_rules_are_away() {
+        let swap: fn(&mut Disk, &mut Rand64) = |disk, _| disk.swap(".gitignore", "old");
+        let replace: fn(&mut Disk, &mut Rand64) = |disk, rng| {
+            disk.remove(".gitignore");
+            disk.create(".gitignore".into(), Some(b"secret\n#new\n".into()), rng);
+        };
+        let mut sent = Vec::new();
+        for (name, replace_rules) in [("swap", swap), ("replace", replace)] {
+            // Whether the device uploads or downloads first depends on the seed.
+            for seed in 0..8 {
+                let mut world = World::new(Engine::default(), 2, Rand64::new(seed));
+                change(&mut world, |disk, _| {
+                    for (id, path, bytes) in
+                        [(1, ".gitignore", "secret\n"), (2, "old", "secret\n#\n")]
+                    {
+                        let (id, bytes) = (FileId(id), Some(bytes.into()));
+                        disk.put(path.into(), Entry { id, bytes });
+                    }
+                });
+                world.settle().unwrap();
+                change(&mut world, replace_rules);
+                world.catch_up(0).unwrap();
+                world.pull(1, None).unwrap();
+                world.devices[1].is_full = true;
+                while world.disks[1].get(".gitignore").is_some() {
+                    assert_eq!(world.sync_one(1), Ok(true));
+                }
+                world.disks[1].create("secret".into(), Some(b"password".into()), &mut world.rng);
+                world.devices[1].scan(&world.disks[1]).unwrap();
+                while world.sync_one(1).unwrap() {}
+                if world.server.paths().contains_key("secret") {
+                    sent.push((name, seed));
+                }
+            }
+        }
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
     /// The user deletes the conflict copy while the original still has the same content. That one
     /// must not be replaced by the version of the other user before there is a copy again.
     #[test]

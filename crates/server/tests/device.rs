@@ -6,11 +6,15 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, ErrorKind, Write},
+    io::{self, ErrorKind, Read, Write},
+    net::{Shutdown, TcpListener, TcpStream},
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     thread,
 };
 
@@ -109,6 +113,76 @@ impl Observer {
         let entries = self.server.sync(self.requests.get(), 0, &Vec::new());
         entries.unwrap().into_iter().map(|(_, op)| op).collect()
     }
+}
+
+/// Passes everything on between a device and the server, and counts it.
+struct Line {
+    url: String,
+    /// The bytes that went to the server, and those that came from it.
+    counts: [Arc<AtomicUsize>; 2],
+}
+
+impl Line {
+    fn new(process: &Process) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let line = Self {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            counts: Default::default(),
+        };
+        let (address, counts) = (process.address.clone(), line.counts.clone());
+        thread::spawn(move || {
+            for device in listener.incoming().map(Result::unwrap) {
+                let server = TcpStream::connect(&address).unwrap();
+                let ways = [(&device, &server), (&server, &device)];
+                for ((from, to), count) in ways.into_iter().zip(&counts) {
+                    let [from, to] = [from, to].map(|stream| stream.try_clone().unwrap());
+                    let count = count.clone();
+                    thread::spawn(move || pass_on(from, to, &count));
+                }
+            }
+        });
+        line
+    }
+
+    /// Starts to count again.
+    fn take(&self) -> [usize; 2] {
+        let counts = self.counts.each_ref();
+        counts.map(|count| count.swap(0, Ordering::Relaxed))
+    }
+}
+
+fn pass_on(mut from: TcpStream, mut to: TcpStream, count: &AtomicUsize) {
+    let mut bytes = [0; 1 << 16];
+    while let Ok(len @ 1..) = from.read(&mut bytes) {
+        count.fetch_add(len, Ordering::Relaxed);
+        if to.write_all(&bytes[..len]).is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown(Shutdown::Write);
+}
+
+/// Two devices, each with a line of its own.
+fn with_lines(process: &Process, folder: &Path) -> [(Computer, Line); 2] {
+    ["first", "second"].map(|name| {
+        let line = Line::new(process);
+        let mut computer = Computer::new(process, folder, name);
+        computer.url.clone_from(&line.url);
+        computer.start();
+        (computer, line)
+    })
+}
+
+/// Writes a file on the first device, and syncs both. The bytes that the first one sent for it, and
+/// those that the second one received.
+fn travel(devices: &mut [(Computer, Line); 2], bytes: &[u8]) -> [usize; 2] {
+    fs::write(devices[0].0.path("a"), bytes).unwrap();
+    for (computer, _) in &mut *devices {
+        computer.sync();
+    }
+    assert!(fs::read(devices[1].0.path("a")).unwrap() == bytes);
+    let [[sent, _], [_, received]] = devices.each_ref().map(|(_, line)| line.take());
+    [sent, received]
 }
 
 /// A server with an account for a test, and the folder for its devices.
@@ -356,6 +430,20 @@ fn a_file_that_changes_all_the_time_holds_up_no_other_one() {
     first.sync();
     second.sync();
     assert_eq!(first.files(), second.files());
+}
+
+/// The other device has all other chunks already, in the old file.
+#[test]
+fn only_what_changed_in_a_file_travels_to_either_side() {
+    let (process, folder) = start("changed-chunks");
+    let mut devices = with_lines(&process, &folder);
+    let mut rng = Rand64::new(1);
+    let mut bytes: Vec<_> = (0..16 << 20).map(|_| rng.rand_u64() as u8).collect();
+    travel(&mut devices, &bytes);
+    bytes.insert(bytes.len() / 2, 7);
+    let [sent, received] = travel(&mut devices, &bytes);
+    assert!(sent < bytes.len() / 2, "{sent} sent");
+    assert!(received < bytes.len() / 2, "{received} received");
 }
 
 /// Users of three devices do anything at any time, also while their device does not run.

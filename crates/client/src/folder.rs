@@ -107,6 +107,9 @@ pub struct Folder {
     events: Option<OwnedFd>,
     /// The folder that each of these is about.
     watches: BTreeMap<i32, FileId>,
+    /// One of them said that a file with rules changed after the last scan began to read, or some of
+    /// them are lost.
+    has_new_rules: bool,
 }
 
 /// What the last scan found, with what was done since.
@@ -138,6 +141,7 @@ impl Folder {
             mark: None,
             events: inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok(),
             watches: BTreeMap::new(),
+            has_new_rules: false,
         })
     }
 
@@ -298,6 +302,7 @@ impl Folder {
     ) -> io::Result<()> {
         self.recover(synced, remote)?;
         self.receive(&BTreeSet::new())?;
+        self.has_new_rules = false;
         let (now, is_complete) = self.walk(synced, remote, new_id)?;
         let mut before = mem::replace(&mut self.found, now);
         let is_synced = |id: &FileId| synced.get(*id).is_some() || remote.get(*id).is_some();
@@ -350,9 +355,16 @@ impl Folder {
             if is_complete && (missing.is_empty() || !self.receive(&missing)? && is_sure) {
                 return Ok(());
             }
+            self.has_new_rules = false;
             (self.found, is_complete) = self.walk(synced, remote, new_id)?;
             is_sure = true;
         }
+    }
+
+    /// Whether the rules may be other ones than at the last scan. Without events nobody knows.
+    pub(crate) fn has_new_rules(&mut self) -> io::Result<bool> {
+        self.receive(&BTreeSet::new())?;
+        Ok(self.has_new_rules)
     }
 
     /// Every folder that is synced.
@@ -397,11 +409,15 @@ impl Folder {
             if event.events().contains(ReadFlags::QUEUE_OVERFLOW) {
                 self.found.settled.clear();
                 has_come = true;
+                self.has_new_rules = true;
             }
             let Some(&id) = self.watches.get(&event.wd()) else {
                 continue;
             };
             self.found.settled.remove(&id);
+            let name = event.file_name().map(|name| name.to_bytes());
+            self.has_new_rules |=
+                name.is_some_and(|name| RULE_FILES.iter().any(|file| file.as_bytes() == name));
             // One is enough. Otherwise this may never catch up with something that moves all the time.
             if !missing.is_empty()
                 && !has_come

@@ -374,7 +374,9 @@ impl Device {
         };
         let is_sent = if ops.iter().any(is_waiting) || self.left_out && !is_possible(remote, &ops) {
             false
-        } else if ops.iter().any(has_moved) {
+        } else if ops.iter().any(has_moved)
+            || ops.iter().any(is_new) && self.folder.has_new_rules().map_err(Error::Disk)?
+        {
             // The rules may forbid it by now, and nobody can take back what is sent.
             return self.scan().map(|()| true);
         } else {

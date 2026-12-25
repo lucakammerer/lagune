@@ -1084,13 +1084,16 @@ impl Found {
     ) -> io::Result<()> {
         let place = |node: &Node| (node.parent, node.name.clone());
         let old_place = self.local.get(id).map(place);
-        let is_hidden = !matches!(reason, Reason::Name(_) | Reason::Link | Reason::Special);
         let is_there = |(_, node)| Some(place(node)) == old_place;
-        if id == FileId::ROOT
-            || is_hidden && (synced.get(id).is_some() || remote.iter().any(is_there))
-        {
+        let may_be_same = match reason {
+            Reason::Link | Reason::Special => false,
+            // It has only got another name, and the one in the tree is not the real one.
+            Reason::Name(_) => synced.get(id).is_some(),
+            _ => synced.get(id).is_some() || remote.iter().any(is_there),
+        };
+        if id == FileId::ROOT || may_be_same {
             let path = names(&self.local, id).join("/");
-            let message = format!("{path:?} is synced, but not readable any more: {reason:?}");
+            let message = format!("{path:?} is synced, but that is not possible any more: {reason:?}");
             return Err(io::Error::other(message));
         }
         self.left_out.insert(id, reason);

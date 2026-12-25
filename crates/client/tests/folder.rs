@@ -557,16 +557,25 @@ fn what_cannot_be_synced_is_left_out_and_says_why() {
     assert!(device.path.join("link (conflict)").is_symlink());
 }
 
-/// It is the same folder as before, and its user has deleted nothing in it. Whether the scan fails or
-/// goes on with the old name does not matter here.
+/// It is the same folder or file as before, and its user has deleted nothing.
 #[test]
-fn a_synced_folder_whose_new_name_is_not_unicode_does_not_look_deleted() {
+fn what_is_synced_and_gets_a_name_that_is_not_unicode_does_not_look_deleted() {
     let mut device = Device::with_three_folders("renamed-without-unicode");
-    let no_text = OsStr::from_bytes(b"caf\xe9");
-    fs::rename(device.path.join("d"), device.path.join(no_text)).unwrap();
-    let _ = device.try_scan();
-    assert_eq!(device.folder.local().iter().count(), 6);
-    assert!(device.folder.ignored().is_empty());
+    let paths = device.paths_on_disk();
+    for (path, new) in [("d", &b"caf\xe9"[..]), ("d/x", &b"d/caf\xe9"[..])] {
+        let [old, new] = [OsStr::new(path), OsStr::from_bytes(new)].map(|it| device.path.join(it));
+        fs::rename(&old, &new).unwrap();
+        for _ in 0..2 {
+            let error = device.try_scan().unwrap_err();
+            assert!(error.to_string().contains("caf"), "{error}");
+            assert_eq!(device.folder.local().iter().count(), paths.len());
+            assert!(device.folder.ignored().is_empty());
+        }
+        // Another name is enough.
+        fs::rename(&new, &old).unwrap();
+        device.scan();
+        assert_eq!(device.paths_on_disk(), paths);
+    }
 }
 
 /// If it only disappeared from the scan, it would be deleted on all other devices.

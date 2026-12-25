@@ -128,11 +128,16 @@ fn run(folder: &Path) {
     try_once().or_else(|_| try_once()).unwrap();
 }
 
-/// Starts this program again as the process that is killed.
+/// Starts this program again as the process that is killed, with an empty folder.
 fn strace(folder: &Path, args: &[&str]) -> ExitStatus {
     let _ = fs::remove_dir_all(folder);
     let _ = fs::remove_file(folder.with_extension("told"));
     fs::create_dir(folder).unwrap();
+    strace_again(folder, args)
+}
+
+/// Like [`strace`], but with what is in the folder already.
+fn strace_again(folder: &Path, args: &[&str]) -> ExitStatus {
     let output = Command::new("strace")
         .args(["-qq", "-y", "-o"])
         .arg(folder.with_extension("trace"))
@@ -218,6 +223,24 @@ fn assert_consistent(server: &Server, entries: &[(i64, Op)], all: &[(Op, Vec<&[u
     }
 }
 
+/// Kills the server after it wrote its last commit, but before that was safe. The next process finds
+/// it and must not tell anyone before it is. Its first request is one that the server had already, so
+/// answering that writes nothing.
+fn check_restart_before_sync(folder: &Path, trace: &str) {
+    let is_sync = |line: &&str| line.starts_with("fsync(") && line.contains(".sqlite-wal>");
+    let until_told = trace.rsplit_once(".told>").unwrap().0;
+    let syncs = until_told.lines().filter(|line| line.starts_with("fsync("));
+    let fault = format!("inject=fsync:signal=KILL:when={}", syncs.count());
+    assert!(!strace(folder, &["-e", &fault]).success());
+
+    assert!(strace_again(folder, &[]).success());
+    let told = fs::read_to_string(folder.with_extension("told")).unwrap();
+    assert_eq!(told, format!("{} 1\n", batches().concat().len()));
+    let trace = fs::read_to_string(folder.with_extension("trace")).unwrap();
+    let until_told = trace.split_once(".told>").unwrap().0;
+    assert!(until_told.lines().any(|line| is_sync(&line)), "{trace}");
+}
+
 fn main() {
     if !cfg!(target_os = "linux") {
         println!("skipped, because there is no strace");
@@ -244,6 +267,8 @@ fn main() {
         let is_safe = before.starts_with("fsync(") && before.contains(".sqlite-wal>");
         assert!(!line.contains(".told>") || is_safe, "told after {before}");
     }
+
+    check_restart_before_sync(&folder, &trace);
 
     let steps = counts
         .iter()

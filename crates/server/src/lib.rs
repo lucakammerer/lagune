@@ -48,8 +48,9 @@ impl From<rusqlite::Error> for Error {
 }
 
 pub struct Server {
-    pub store: Store,
+    // Closed before the store, whose lock is also that of the journal.
     database: Connection,
+    pub store: Store,
     /// What the whole journal leads to, and its length. `None` if a request failed halfway, because
     /// then only the database knows what is true.
     current: Option<(Tree, i64)>,
@@ -88,10 +89,12 @@ impl Server {
         // What a device was told must survive a power failure.
         database.pragma_update(None, "synchronous", "FULL")?;
         database.execute_batch(TABLES)?;
+        // The last commit may be from a process that was killed before it was safe.
+        database.execute_batch("PRAGMA wal_checkpoint")?;
         let current = Some(replay(&database)?);
         Ok(Self {
-            store,
             database,
+            store,
             current,
         })
     }

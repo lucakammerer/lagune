@@ -667,6 +667,30 @@ fn a_running_device_rests_until_something_happens() {
     });
 }
 
+/// Before it sends something new, it asks the system whether there are other rules, and then the system
+/// does not say again what else happened.
+#[test]
+fn a_running_device_notices_what_happens_during_a_sync() {
+    let (process, folder) = start("during-sync");
+    let observer = Observer::new(&process);
+    let mut first = Computer::new(&process, &folder, "first");
+    for number in 0..300 {
+        first.write(&number.to_string(), &number.to_string());
+    }
+    let pace = Pace {
+        scan: HOUR,
+        verification: HOUR,
+    };
+    first.while_running(pace, |first, syncs| {
+        while observer.journal().is_empty() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        first.write("late", "late");
+        assert!(syncs.try_recv().is_err(), "the first sync is over already");
+        observer.wait_for("late");
+    });
+}
+
 /// It only changes the index, and nobody watches the folder `.git`.
 #[test]
 fn a_running_device_notices_what_git_tracks_from_now_on() {

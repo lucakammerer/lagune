@@ -178,7 +178,9 @@ pub struct Folder {
     events: Option<OwnedFd>,
     /// The folder that each of these is about.
     watches: BTreeMap<i32, FileId>,
-    /// One of them said that a file with rules changed after the last scan began to read.
+    /// One of them said that something happened after the last scan began to read.
+    has_news: bool,
+    /// And that this was about a file with rules.
     has_new_rules: bool,
 }
 
@@ -241,6 +243,7 @@ impl Folder {
             mark: None,
             events: inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok(),
             watches: BTreeMap::new(),
+            has_news: false,
             has_new_rules: false,
         })
     }
@@ -451,6 +454,10 @@ impl Folder {
         let Some(events) = &self.events else {
             return thread::sleep(timeout);
         };
+        // The system says it only once, and the device also asks during a sync.
+        if self.has_news {
+            return;
+        }
         // If this fails, the next scan just comes earlier.
         let _ = poll(
             &mut [PollFd::new(events, PollFlags::IN)],
@@ -473,7 +480,7 @@ impl Folder {
     ) -> io::Result<()> {
         self.recover(synced, remote)?;
         self.receive(&BTreeSet::new())?;
-        self.has_new_rules = false;
+        (self.has_news, self.has_new_rules) = (false, false);
         let (now, is_complete) = self.walk(synced, remote, new_id)?;
         let mut before = mem::replace(&mut self.found, now);
         let is_synced = |id: &FileId| synced.get(*id).is_some() || remote.get(*id).is_some();
@@ -536,7 +543,7 @@ impl Folder {
                 }
             }
             missed = is_complete.then_some(missing);
-            self.has_new_rules = false;
+            (self.has_news, self.has_new_rules) = (false, false);
             (self.found, is_complete) = self.walk(synced, remote, new_id)?;
         }
     }
@@ -639,12 +646,14 @@ impl Folder {
             };
             if event.events().contains(ReadFlags::QUEUE_OVERFLOW) {
                 self.found.settled.clear();
+                self.has_news = true;
                 is_dropped = true;
             }
             let Some(&id) = self.watches.get(&event.wd()) else {
                 continue;
             };
             self.found.settled.remove(&id);
+            self.has_news = true;
             let name = event
                 .file_name()
                 .map(|name| OsStr::from_bytes(name.to_bytes()));

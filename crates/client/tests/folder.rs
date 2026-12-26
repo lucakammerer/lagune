@@ -667,6 +667,22 @@ fn what_is_hidden_does_not_look_deleted_wherever_it_was() {
     }
 }
 
+/// The user makes a new folder, moves something synced into it and gives it to another program, all between
+/// two scans. No scan has seen where it went, so it looks deleted, and the others lose it.
+#[test]
+#[ignore = "nothing tells this apart from a deletion, and to stop at every new closed folder is a decision"]
+fn what_moved_into_a_closed_folder_does_not_look_deleted() {
+    let mut device = Device::new("moved-into-closed");
+    device.write("a", "a");
+    device.sync();
+    fs::create_dir(device.path.join("d")).unwrap();
+    fs::rename(device.path.join("a"), device.path.join("d/a")).unwrap();
+    device.set_mode("d", 0);
+    let result = device.try_scan();
+    device.set_mode("d", 0o700);
+    assert!(result.is_err(), "the scan says nothing");
+}
+
 /// A scan does not read again what looks unchanged. A file that nobody can read would then count as
 /// synced from the second scan on, with a content that it never had.
 #[test]

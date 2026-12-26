@@ -82,6 +82,16 @@ fn rare_histories_with_ignored_files_pass() {
     }
 }
 
+/// Something is synced only since the rules changed on another device. The next one gets it and is
+/// killed before it records that. If its user moves it to where it is ignored, it comes back. If they
+/// move it elsewhere, that is a conflict.
+#[test]
+fn a_killed_device_does_not_know_that_its_user_has_seen_something() {
+    for seed in [440235126895330387, 16135423924639511347] {
+        assert_eq!(check(seed, Engine::default()), Ok(()));
+    }
+}
+
 #[test]
 fn catches_an_engine_that_forgets_edits() {
     let failure =

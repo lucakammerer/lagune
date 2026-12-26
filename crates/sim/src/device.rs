@@ -69,6 +69,8 @@ pub struct Device {
     left_out: bool,
     /// The same for the server.
     not_sent: bool,
+    /// What it created on the disk just before it was killed.
+    pub not_recorded: Option<FileId>,
     /// The same disk as a real folder, if there is one.
     pub real: Option<Real>,
 }
@@ -112,6 +114,7 @@ impl Device {
             uploads: VecDeque::new(),
             left_out: false,
             not_sent: false,
+            not_recorded: None,
             real: None,
         }
     }
@@ -801,6 +804,8 @@ impl Device {
         self.do_for_real(op, real_bytes.as_deref(), true, disk)?;
         if fault != Some(Fault::Killed) {
             self.synced.apply(op);
+        } else if let Op::Create { .. } = op {
+            self.not_recorded = Some(id);
         }
         if before.is_some() || self.local.get(id).is_some_and(has_rules) {
             if let Some((rules, before)) = before.filter(|_| !matches!(op, Op::Edit { .. })) {

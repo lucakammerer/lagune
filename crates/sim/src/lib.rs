@@ -241,9 +241,14 @@ impl World {
         self.change_ids(device)?;
         if fault == Some(Fault::Killed) {
             // The user goes on while nothing runs.
+            let created = self.devices[device].not_recorded.take();
+            let items = self.disks[device].items();
+            let created = created.and_then(|id| Some((id, items.get(&id)?)));
+            self.users.not_recorded = created.map(|(id, item)| users::all_parts(id, item).into());
             for _ in 0..self.rng.rand_range(0..4) {
                 self.change(device)?;
             }
+            self.users.not_recorded = None;
             self.devices[device].restart(&mut self.disks[device])?;
             self.change_ids(device)?;
         }

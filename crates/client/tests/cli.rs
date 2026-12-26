@@ -54,6 +54,8 @@ fn start_server(folder: &Path, address: &str) -> (Process, String) {
     let process = Process(child);
     let mut lines = lines.map(Result::unwrap);
     let address = lines.find_map(|line| Some(line.split_once("listening on ")?.1.to_owned()));
+    // After a minute the test program says that this test is slow, and ends if nobody reads that.
+    thread::spawn(move || lines.for_each(drop));
     (process, address.expect("the server started"))
 }
 

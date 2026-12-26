@@ -528,9 +528,11 @@ fn what_cannot_be_synced_is_left_out_and_says_why() {
     device.set_mode("private", 0);
     let _ = fs::create_dir(device.path.join("closed"));
     device.set_mode("closed", 0);
-    let result = device.try_scan();
+    // The second time, everything looks as it did before. For that, it has to be older than the scan.
+    thread::sleep(Duration::from_millis(50));
+    let results = [device.try_scan(), device.try_scan()];
     device.set_mode("closed", 0o700);
-    result.unwrap();
+    results.into_iter().for_each(Result::unwrap);
     let denied = Reason::Unreadable(io::ErrorKind::PermissionDenied);
     let expected = [
         ("caf\u{fffd}\u{fffd}", Reason::Name(no_text.into())),

@@ -575,7 +575,7 @@ impl Folder {
                             continue;
                         }
                         // Whatever changes it from now on also changes its stamp then.
-                        if start.is_some_and(|start| stamp.changed < start) {
+                        if content.is_ok() && start.is_some_and(|start| stamp.changed < start) {
                             now.stamps.insert(id, stamp);
                         }
                         content.map_err(unreadable)

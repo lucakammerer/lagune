@@ -535,8 +535,10 @@ fn cut(file: &File, content: Content) -> io::Result<Option<Vec<Hash>>> {
     Ok((hasher.finalize() == content.0).then_some(hashes))
 }
 
-/// Where the chunks of a file are, and how long.
-fn places(file: &File) -> io::Result<HashMap<Hash, (u64, usize)>> {
+/// Where each chunk of a file begins, and how long it is.
+type Places = HashMap<Hash, (u64, usize)>;
+
+fn places(file: &File) -> io::Result<Places> {
     let mut end = 0;
     let places = storage::chunks(file).map(|chunk| {
         let chunk = chunk?;
@@ -555,7 +557,7 @@ struct Chunks {
     /// Which one `current` is.
     last: Option<Hash>,
     /// The version that is replaced, and where its chunks are. Those do not have to travel.
-    old: Option<(File, HashMap<Hash, (u64, usize)>)>,
+    old: Option<(File, Places)>,
     /// Why it stopped.
     error: Option<Error>,
 }

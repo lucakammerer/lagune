@@ -72,6 +72,8 @@ pub struct Device {
     left_out: bool,
     /// The same for the server.
     not_sent: bool,
+    /// What of that waits for a download.
+    waiting: Vec<Op>,
     /// What it created on the disk just before it was killed.
     pub not_recorded: Option<FileId>,
     /// The same disk as a real folder, if there is one.
@@ -121,6 +123,7 @@ impl Device {
             uploads: VecDeque::new(),
             left_out: false,
             not_sent: false,
+            waiting: Vec::new(),
             not_recorded: None,
             real: None,
             is_full: false,
@@ -442,6 +445,7 @@ impl Device {
         }
         self.left_out = false;
         self.not_sent = false;
+        self.waiting.clear();
         self.note_returning();
         let mut lost_rules = Vec::new();
         let (synced, local, ignored) = (&mut self.synced, &self.local, &self.ignored);
@@ -701,7 +705,8 @@ impl Device {
                 }
             }
         }
-        Ok(false)
+        // If a download ended a wait, a new plan has more to send: also what relied on that.
+        Ok(self.waiting.iter().any(|op| !self.waits_for_rules(op)))
     }
 
     /// Copies or renames something on the disk only, as if the user had done it.
@@ -810,6 +815,11 @@ impl Device {
         })
     }
 
+    fn waits_for_rules(&self, op: &Op) -> bool {
+        let waits_for_rules = self.engine.waits_for_rules;
+        waits_for_rules(&self.synced, op, &self.remote, &self.local, &self.held)
+    }
+
     /// Sends the next operation, or all that belong together at once. False if that is left out, because
     /// something is held or waits for rules, or because it relies on that.
     fn upload(
@@ -822,16 +832,13 @@ impl Device {
         self.find_private()?;
         let len = engine::batch_len(&self.remote, &self.uploads);
         let mut ops = self.uploads.iter().take(len);
-        let is_waiting = |op: &Op| {
-            let waits_for_rules = self.engine.waits_for_rules;
-            !self.held.allows_remote(op)
-                || waits_for_rules(&self.synced, op, &self.remote, &self.local, &self.held)
-        };
+        let waiting = ops.clone().filter(|op| self.waits_for_rules(op));
+        let waiting: Vec<_> = waiting.cloned().collect();
+        let is_allowed = waiting.is_empty() && ops.clone().all(|op| self.held.allows_remote(op));
         let mut after = self.not_sent.then(|| self.remote.clone());
-        if ops.clone().any(is_waiting)
-            || !ops.all(|op| after.as_mut().is_none_or(|it| it.apply(op).is_ok()))
-        {
+        if !is_allowed || !ops.all(|op| after.as_mut().is_none_or(|it| it.apply(op).is_ok())) {
             self.uploads.drain(..len);
+            self.waiting.extend(waiting);
             self.not_sent = true;
             return Ok(false);
         }

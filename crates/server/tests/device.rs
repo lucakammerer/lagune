@@ -1065,6 +1065,35 @@ fn what_waits_for_rules_says_why() {
     assert_eq!(files(&first), expected);
 }
 
+/// The first user renames a folder in which the second one has just made another one. That one waits for
+/// the renaming, and the file in it cannot be sent before. One sync has to send both.
+#[test]
+fn what_relies_on_something_that_waits_is_sent_right_after_it() {
+    let (process, folder) = start("relies");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    // Up- and downloads take turns, so whether the second one sends or gets something first depends on
+    // how much it did before.
+    for round in 0..4 {
+        let [old, new] = ["old", "new"].map(|name| format!("{name}{round}"));
+        fs::create_dir(first.path(&old)).unwrap();
+        first.sync();
+        for file in 0..round {
+            second.write(&format!("{round}-{file}"), "text");
+        }
+        second.sync();
+        fs::rename(first.path(&old), first.path(&new)).unwrap();
+        first.sync();
+        fs::create_dir(second.path(&format!("{old}/folder"))).unwrap();
+        second.write(&format!("{old}/folder/file"), "text");
+        second.sync();
+        first.sync();
+        let files = first.files();
+        let is_there = files.contains_key(&format!("{new}/folder/file"));
+        assert!(is_there, "round {round}: {files:?}");
+    }
+}
+
 /// Two users take the same names in a folder. The second one may not write to it any more, so nothing
 /// in there can make room: neither a file, nor a folder with something in it, nor what is ignored.
 #[test]

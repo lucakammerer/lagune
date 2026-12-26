@@ -1330,6 +1330,28 @@ mod tests {
         }
     }
 
+    /// The first user renames a folder in which the second one has just made another one. That one
+    /// waits for the renaming, and the file in it cannot be sent before. Both must follow at once and
+    /// not with the next sync, which can be much later.
+    #[test]
+    fn what_relies_on_something_that_waits_is_sent_right_after_it() {
+        // What the device does first, and what comes between the two, depends on the seed.
+        for seed in 0..16 {
+            let mut world = World::new(Engine::default(), 2, Rand64::new(seed));
+            change(&mut world, |disk, _| put(disk, 1, "old", None));
+            world.settle().unwrap();
+            change(&mut world, |disk, _| disk.relocate("old", "new"));
+            world.catch_up(0).unwrap();
+            put(&mut world.disks[1], 2, "old/folder", None);
+            put(&mut world.disks[1], 3, "other", Some("other"));
+            put(&mut world.disks[1], 4, "old/folder/file", Some("file"));
+            world.catch_up(1).unwrap();
+            let paths = world.server.paths();
+            let expected = ["new", "new/folder", "new/folder/file", "other"];
+            assert!(paths.keys().eq(expected), "seed {seed}: {paths:?}");
+        }
+    }
+
     /// The user deletes the conflict copy while the original still has the same content. That one
     /// must not be replaced by the version of the other user before there is a copy again.
     #[test]

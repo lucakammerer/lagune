@@ -49,6 +49,8 @@ pub struct Device {
     /// Something in these plans was not possible, so what relies on it is not either. It comes back
     /// with the next plan.
     left_out: bool,
+    /// What of that waits for a download.
+    waiting: Vec<Op>,
     /// What the user changed at the wrong moment since this sync began. The second time it has to
     /// wait for the next sync. Otherwise a file that changes all the time would hold up all others.
     interrupted: BTreeSet<FileId>,
@@ -89,6 +91,7 @@ impl Device {
             uploads: VecDeque::new(),
             is_upload_next: true,
             left_out: false,
+            waiting: Vec::new(),
             interrupted: BTreeSet::new(),
             problem: None,
         })
@@ -173,6 +176,7 @@ impl Device {
             self.scan()?;
         }
         self.left_out = false;
+        self.waiting.clear();
         let (local, ignored) = self.folder.without_closed(&self.remote);
         let (local, ignored) = (&*local, &*ignored);
         match engine::merge(&mut self.synced, &self.remote, local, ignored, &self.held) {
@@ -286,7 +290,8 @@ impl Device {
             }
             self.left_out = true;
         }
-        Ok(false)
+        // If a download ended a wait, a new plan has more to send: also what relied on that.
+        Ok(self.waiting.iter().any(|op| !self.waits_for_rules(op)))
     }
 
     /// The user changed `id` after the scan, or is still doing so. False if it is not the first time.
@@ -364,22 +369,28 @@ impl Device {
         }
     }
 
+    fn waits_for_rules(&self, op: &Op) -> bool {
+        let (remote, local) = (&self.remote, self.folder.local());
+        self.synced.waits_for_rules(op, remote, local, &self.held)
+    }
+
     /// Sends the next operation, or all that belong together at once. False if that is left out, for
     /// example until this device has the rules for it.
     fn upload(&mut self) -> Result<bool, Error> {
         let len = engine::batch_len(&self.remote, &self.uploads);
         let ops: Vec<_> = self.uploads.iter().take(len).cloned().collect();
-        let (remote, local, held) = (&self.remote, self.folder.local(), &self.held);
-        let is_waiting = |op: &Op| {
-            !held.allows_remote(op) || self.synced.waits_for_rules(op, remote, local, held)
-        };
+        let waiting = ops.iter().filter(|op| self.waits_for_rules(op));
+        let waiting: Vec<_> = waiting.cloned().collect();
+        let is_allowed = waiting.is_empty() && ops.iter().all(|op| self.held.allows_remote(op));
+        let local = self.folder.local();
         let is_new = |op: &Op| matches!(op, Op::Create { .. });
         let has_moved = |op: &Op| {
             let above = |id: &FileId| Some(local.get(*id)?.parent);
             let mut folders = iter::successors(local.get(op.id()).map(|node| node.parent), above);
             is_new(op) && folders.any(|id| self.moved.contains(&id))
         };
-        let is_sent = if ops.iter().any(is_waiting) || self.left_out && !is_possible(remote, &ops) {
+        let is_sent = if !is_allowed || self.left_out && !is_possible(&self.remote, &ops) {
+            self.waiting.extend(waiting);
             false
         } else if ops.iter().any(has_moved)
             || ops.iter().any(is_new) && self.folder.has_new_rules().map_err(Error::Disk)?

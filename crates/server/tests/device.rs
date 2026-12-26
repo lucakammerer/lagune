@@ -160,6 +160,21 @@ impl Observer {
         self.server.sync(self.requests.get(), seen as i64, batch)
     }
 
+    /// Whether any file ever had these bytes.
+    fn has(&self, bytes: &str) -> bool {
+        let content = Content(Hash::into(blake3::hash(bytes.as_bytes())));
+        let journal = self.journal();
+        journal.iter().any(|op| op.content() == Some(content))
+    }
+
+    fn wait_for(&self, bytes: &str) {
+        let start = Instant::now();
+        while !self.has(bytes) {
+            assert!(start.elapsed() < LONG, "no {bytes:?}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Does `ops`, in which all files are empty.
     fn send(&self, ops: Vec<Op>) {
         let batch: Batch = ops.into_iter().map(|op| (op, Vec::new())).collect();
@@ -262,22 +277,6 @@ fn travel(devices: &mut [(Computer, Line); 2], bytes: &[u8]) -> [usize; 2] {
     assert!(fs::read(devices[1].0.path("a")).unwrap() == bytes);
     let [[sent, _], [_, received]] = devices.each_ref().map(|(_, line)| line.take());
     [sent, received]
-
-
-    /// Whether any file ever had these bytes.
-    fn has(&self, bytes: &str) -> bool {
-        let content = Content(Hash::into(blake3::hash(bytes.as_bytes())));
-        let journal = self.journal();
-        journal.iter().any(|op| op.content() == Some(content))
-    }
-
-    fn wait_for(&self, bytes: &str) {
-        let start = Instant::now();
-        while !self.has(bytes) {
-            assert!(start.elapsed() < LONG, "no {bytes:?}");
-            thread::sleep(Duration::from_millis(50));
-        }
-    }
 }
 
 /// A server with an account for a test, and the folder for its devices.

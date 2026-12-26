@@ -724,14 +724,15 @@ impl Folder {
             return None;
         }
         // Each name of a hard link keeps the id that it had.
-        if may_be_twice {
+        let old = |id: &FileId| self.local().get(*id).or_else(|| synced.get(*id));
+        let is_here = |id: &FileId| old(id).is_some_and(|old| (old.parent, &*old.name) == place);
+        // There can be thousands of names, and this looks at all others.
+        if may_be_twice && !free.iter().any(is_here) {
             free.retain(|&id| !self.is_elsewhere(id, &key, place, synced, now));
         }
-        let id = free.into_iter().max_by_key(|&id| {
-            let old = self.found.local.get(id).or_else(|| synced.get(id));
-            let is_here = |old: &Node| (old.parent, &*old.name) == place;
-            (old.is_some_and(is_here), old.is_some())
-        });
+        let id = free
+            .into_iter()
+            .max_by_key(|id| (is_here(id), old(id).is_some()));
         if let Some(id) = id
             && let Some(prepared) = self.prepared.get(&id)
         {

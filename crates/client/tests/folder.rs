@@ -943,6 +943,24 @@ fn a_new_name_of_a_hard_link_is_not_the_old_file() {
     assert_eq!(device.folder.ignored().len(), 20);
 }
 
+/// Backups and package managers do that. If each name looked at all others in every scan, the second
+/// one would take several times as long as the first, which has to read everything.
+#[test]
+fn a_file_with_many_names_does_not_hold_up_a_scan() {
+    let mut device = Device::new("many-names");
+    device.write("0", "x");
+    for number in 1..1500 {
+        let name = device.path.join(number.to_string());
+        fs::hard_link(device.path.join("0"), name).unwrap();
+    }
+    let [first, second] = [(); 2].map(|()| {
+        let start = Instant::now();
+        device.scan();
+        start.elapsed()
+    });
+    assert!(second < first * 2, "{first:?}, then {second:?}");
+}
+
 /// The user writes the rule before the file. The scan has read the rules before both, and comes to
 /// the folder with the file after both.
 #[test]

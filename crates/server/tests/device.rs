@@ -214,8 +214,24 @@ fn names_that_only_linux_can_have_are_synced() {
     let mut second = Computer::new(&process, &folder, "second");
     let long = "x".repeat(255);
     let names = [
-        "a", "A", "caf\u{e9}", "cafe\u{301}", "back\\slash", "..\\up", "a:stream", "CON", "nul.txt", "dot.",
-        "space ", "new\nline", "Icon\r", "what?", "*", "\"", "~$open.docx", &long,
+        "a",
+        "A",
+        "caf\u{e9}",
+        "cafe\u{301}",
+        "back\\slash",
+        "..\\up",
+        "a:stream",
+        "CON",
+        "nul.txt",
+        "dot.",
+        "space ",
+        "new\nline",
+        "Icon\r",
+        "what?",
+        "*",
+        "\"",
+        "~$open.docx",
+        &long,
     ];
     for name in names {
         first.write(name, name);
@@ -264,7 +280,11 @@ fn a_name_that_is_too_long_here_is_left_out_and_not_deleted() {
         first.start();
         let error = first.device.as_mut().unwrap().sync().unwrap_err();
         assert!(matches!(error, Error::Disk(_)), "{error:?}");
-        assert!(first.files().keys().eq(["mine", "other"]), "{:?}", first.files());
+        assert!(
+            first.files().keys().eq(["mine", "other"]),
+            "{:?}",
+            first.files()
+        );
         assert_eq!(observer.journal().len(), 5, "{:?}", observer.journal());
     }
     // It arrives as soon as it can.

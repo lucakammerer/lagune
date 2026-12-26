@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     env, fs,
     io::{BufRead, BufReader, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     thread,
@@ -277,4 +277,59 @@ fn a_second_program_says_that_one_is_running() {
     assert_eq!(output.status.code(), Some(1));
     let message = String::from_utf8(output.stderr).unwrap();
     assert!(message.contains("another process"), "{message}");
+}
+
+#[test]
+#[ignore = "the program says only \"synced\", until it has a status"]
+fn whoever_reads_the_messages_learns_what_is_left_out() {
+    let (_process, url, computer) = start("cli-left-out");
+    symlink("a", computer.path("a link")).unwrap();
+    computer.write("a", "first");
+    let _running = computer.sync();
+    wait_for_upload(&url, "first");
+    let said = || fs::read_to_string(computer.folder.join("said")).unwrap();
+    wait_until("it says nothing", || !said().is_empty());
+    assert!(said().contains("a link"), "{}", said());
+}
+
+/// The limit for the size of a file stands for a full disk.
+#[test]
+#[ignore = "it downloads the file again every 10 seconds"]
+fn what_does_not_fit_is_not_downloaded_again_and_again() {
+    let (_process, url, computer) = start("cli-does-not-fit");
+    let other = Computer::new(&computer.folder, "other");
+    assert!(other.login(&url, PASSWORD).status.success());
+    let mut bytes = vec![0; 16 << 20];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    fs::write(other.path("large"), &bytes).unwrap();
+    other.write("a", "sent after it");
+    let _other = other.sync();
+    let content = Content(blake3::hash(&bytes).into());
+    let (_, token) = client::login(&url, "ada", PASSWORD, "observer").unwrap();
+    let observer = Remote::new(&url, &token);
+    wait_until("nobody sends the large file", || {
+        observer.chunks(content).unwrap().is_some()
+    });
+
+    let program = computer.command();
+    let mut command = Command::new("bash");
+    // In KiB. The other files of the device are smaller.
+    let script = "trap '' XFSZ; ulimit -f 12288; exec \"$@\"";
+    command.args(["-c", script, "bash"]).arg(program.get_program());
+    command.envs(program.get_envs().filter_map(|(key, value)| Some((key, value?))));
+    command.arg("sync").arg(computer.path(""));
+    let said = fs::File::create(computer.folder.join("said")).unwrap();
+    let running = Process(command.stderr(said).spawn().unwrap());
+    let said = || fs::read_to_string(computer.folder.join("said")).unwrap();
+    wait_until("it fits", || said().contains("large"));
+    // The system counts what it writes to files, but not what it gets from the server.
+    let written = || {
+        let io = fs::read_to_string(format!("/proc/{}/io", running.0.id())).unwrap();
+        let count = io.lines().find_map(|line| line.strip_prefix("wchar: "));
+        count.unwrap().parse::<u64>().unwrap()
+    };
+    let before = written();
+    thread::sleep(Duration::from_secs(35));
+    let again = written() - before;
+    assert!(again < 12 << 20, "{} MiB more, {}", again >> 20, said());
 }

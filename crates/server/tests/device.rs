@@ -254,6 +254,66 @@ fn a_device_says_so_if_its_folder_moves_while_it_runs() {
     assert_eq!(Observer::new(&process).journal().len(), 1);
 }
 
+/// Of the same account, for example because two users of a computer share a folder.
+#[test]
+#[ignore = "nobody notices it, and there are more and more folders in each other"]
+fn a_synced_folder_in_another_one_does_not_grow_without_end() {
+    let (process, folder) = start("nested");
+    let mut outer = Computer::new(&process, &folder, "outer");
+    fs::create_dir(outer.path("inner")).unwrap();
+    outer.write("a", "a");
+    outer.sync();
+    let (number, token) = client::login(&process.url(), "ada", PASSWORD, "inner").unwrap();
+    let server = Remote::new(&outer.url, &token);
+    let state = folder.join("inner state");
+    let Ok(mut inner) = Device::open(&state, &outer.path("inner"), server, number) else {
+        return;
+    };
+    let mut counts = Vec::new();
+    for _ in 0..6 {
+        let _ = inner.sync();
+        let _ = outer.device.as_mut().unwrap().sync();
+        counts.push(outer.files().len());
+    }
+    assert_eq!(counts[2], counts[5], "{counts:?}");
+}
+
+#[test]
+#[ignore = "it does not name the file"]
+fn a_device_says_which_file_the_server_has_lost() {
+    let (process, folder) = start("lost-chunk");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("a file", "bytes");
+    first.sync();
+    let hash = blake3::hash(b"bytes").to_hex();
+    let list = Command::new("find").arg(folder.join("server")).output();
+    let list = String::from_utf8(list.unwrap().stdout).unwrap();
+    let is_chunk = |path: &&str| path.replace('/', "").ends_with(&hash[2..]);
+    fs::remove_file(list.lines().find(is_chunk).unwrap()).unwrap();
+    let mut second = Computer::new(&process, &folder, "second");
+    let error = second.device.as_mut().unwrap().sync().unwrap_err();
+    assert!(error.to_string().contains("a file"), "{error}");
+}
+
+/// Its token is a file of its own, so one can be there without the other.
+#[test]
+#[ignore = "it takes all of its files for new ones, and everybody has them twice"]
+fn a_device_that_only_received_notices_that_its_state_is_gone() {
+    let (process, folder) = start("state-gone");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("a", "a");
+    first.sync();
+    let mut second = Computer::new(&process, &folder, "second");
+    second.sync();
+    let files = second.files();
+    second.device = None;
+    fs::remove_file(second.folder.join("state")).unwrap();
+    if let Ok(mut device) = second.open() {
+        let _ = device.sync();
+    }
+    assert_eq!(second.files(), files);
+}
+
 const HOUR: Duration = Duration::from_secs(3600);
 
 /// What the device does in its folder causes events too. If it answered each of them with one more

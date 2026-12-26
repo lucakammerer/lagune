@@ -440,6 +440,38 @@ fn rules_that_cannot_make_room_count_also_if_others_could() {
     assert_eq!(first.files(), second.files());
 }
 
+/// The first user turns a folder inside out, and the second one has something in the way of the last step.
+#[test]
+#[ignore = "a detour begins although it cannot end, so the folder is called `.cloud-…` until then"]
+fn nothing_keeps_the_name_of_a_detour_because_something_is_in_the_way() {
+    let (process, folder) = start("read-only-detour");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    fs::create_dir_all(first.path("b/p")).unwrap();
+    fs::create_dir(first.path("closed")).unwrap();
+    first.write("b/p/a", "a");
+    first.sync();
+    second.sync();
+    for (old, new) in [
+        ("b/p", "closed/c"),
+        ("closed/c/a", "moving"),
+        ("b", "closed/c/a"),
+        ("moving", "b"),
+    ] {
+        fs::rename(first.path(old), first.path(new)).unwrap();
+    }
+    first.sync();
+    second.write("closed/c", "mine");
+    let closed = second.path("closed");
+    let allow = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o555);
+    let result = second.device.as_mut().unwrap().sync();
+    allow(0o755);
+    assert!(matches!(result, Err(Error::Disk(_))), "{result:?}");
+    let files = second.files();
+    assert!(!files.keys().any(|path| path.contains(".cloud-")), "{files:?}");
+}
+
 /// For example the log of another program. It never is what the scan has just seen.
 #[test]
 fn a_file_that_changes_all_the_time_holds_up_no_other_one() {

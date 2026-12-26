@@ -242,11 +242,19 @@ fn open_database(folder: &Path, name: &str, tables: &str) -> Result<Connection, 
     database.pragma_update(None, "synchronous", "FULL")?;
     database.execute_batch(tables)?;
     // The last commit may be from a process that was killed before it was safe.
-    let frames: i64 = database.query_row("PRAGMA wal_checkpoint", (), |row| row.get(1))?;
-    if frames < 0 {
+    let checkpoint = "PRAGMA wal_checkpoint";
+    let (is_busy, frames): (bool, i64) =
+        database.query_row(checkpoint, (), |row| Ok((row.get(0)?, row.get(1)?)))?;
+    // If another process does the same right now, it syncs the WAL, and this one learns nothing else.
+    if frames < 0 && !is_busy {
         // The switch to the WAL failed. SQLite does not say so and goes on without one, and then a
         // power failure can undo the last commit.
         return Err(io::Error::other("the database has no WAL").into());
+    }
+    // Otherwise nobody notices if the last entries are missing, or something in another table.
+    let answer: String = database.query_row("PRAGMA quick_check(1)", (), |row| row.get(0))?;
+    if answer != "ok" {
+        return Err(io::Error::other(format!("{name} is damaged: {answer}")).into());
     }
     // SQLite does this too, but goes on if it fails. Then a power failure could take the whole WAL.
     storage::sync_folder(folder)?;

@@ -15,6 +15,7 @@ use argon2::{
 };
 use engine::{Content, FileId, Kind, Op};
 use protocol::{Refusal, Token};
+use rusqlite::Connection;
 use server::{Accounts, Error, Request};
 
 fn empty_folder(test: &str) -> PathBuf {
@@ -361,4 +362,35 @@ fn only_the_password_gives_a_token() {
         }
     }
     assert!(hashes > 0);
+}
+
+/// Somebody creates an account while the server runs, and that one does a checkpoint at this moment.
+/// Then SQLite says as little about the WAL as if there was none.
+#[test]
+fn a_checkpoint_of_another_process_stops_nobody() {
+    let path = empty_folder("checkpoint");
+    drop(Accounts::open(&path).unwrap());
+    let open = || {
+        let database = Connection::open(path.join("accounts.sqlite")).unwrap();
+        database.busy_timeout(Duration::from_secs(60)).unwrap();
+        database
+    };
+    let [writer, other, asks] = [open(), open(), open()];
+    // As long as somebody writes, this checkpoint waits, and nobody else can do one.
+    writer
+        .execute_batch("BEGIN IMMEDIATE; CREATE TABLE more (id INTEGER)")
+        .unwrap();
+    let checkpoint = |database: &Connection, kind: &str| -> i64 {
+        let pragma = format!("PRAGMA wal_checkpoint({kind})");
+        database.query_row(&pragma, (), |row| row.get(0)).unwrap()
+    };
+    // It does not wait for `asks`, so it has to try again then.
+    let waiting = thread::spawn(move || while checkpoint(&other, "FULL") != 0 {});
+    while checkpoint(&asks, "PASSIVE") == 0 {
+        thread::sleep(Duration::from_millis(1));
+    }
+    let opened = Accounts::open(&path).map(drop);
+    writer.execute_batch("COMMIT").unwrap();
+    waiting.join().unwrap();
+    assert!(opened.is_ok(), "{opened:?}");
 }

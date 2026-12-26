@@ -428,13 +428,19 @@ fn find(bytes: &[u8], name: &str) -> (usize, usize) {
     found.next().unwrap()
 }
 
-/// Otherwise every device would get some entries twice and never learn of others.
+/// Otherwise every device would get some entries twice and never learn of others. If the last ones are
+/// missing, that happens as soon as there are new ones with their numbers.
 #[test]
 fn a_journal_in_which_entries_are_missing_is_not_used() {
-    // The number of rows in the page. SQLite does not notice that there were more.
-    let rows = |bytes: &[u8]| find(bytes, "folder-9").0 + 4;
-    let entries = after_damage("gap", "journal.sqlite", rows).map(|entries| entries.len());
-    assert!(matches!(entries, Err(Error::Storage(_))), "{entries:?}");
+    for name in ["folder-9", "folder-300"] {
+        // The number of rows in the page. SQLite does not notice by itself that there were more.
+        let rows = |bytes: &[u8]| find(bytes, name).0 + 4;
+        let entries = after_damage("gap", "journal.sqlite", rows).map(|entries| entries.len());
+        assert!(
+            matches!(entries, Err(Error::Storage(_))),
+            "{name}: {entries:?}"
+        );
+    }
 }
 
 #[test]

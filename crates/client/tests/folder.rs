@@ -18,6 +18,7 @@ use std::{
     sync::{
         Barrier,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -1446,6 +1447,29 @@ fn a_file_that_moves_during_a_second_look_never_looks_deleted() {
     for id in synced {
         assert!(device.folder.local().get(id).is_some(), "{id:?} is gone");
     }
+}
+
+/// What is in the closed folder may change without an event, so every scan has to read the folder above it
+/// again. A file that was deleted elsewhere must not make it wait for ever.
+#[test]
+fn a_closed_folder_does_not_keep_a_scan_from_ending() {
+    let mut device = Device::with_three_folders("closed-and-deleted");
+    let closed = device.path.join("closed");
+    fs::create_dir(&closed).unwrap();
+    device.set_mode("closed", 0);
+    device.scan();
+    fs::remove_file(device.path.join("d/x")).unwrap();
+    let (sender, receiver) = mpsc::channel();
+    thread::spawn(move || {
+        device.scan();
+        let _ = sender.send(device.paths());
+    });
+    let paths = receiver.recv_timeout(Duration::from_secs(20));
+    // Otherwise nobody can delete it before the next run.
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
+    let paths = paths.expect("the scan should end");
+    let expected = ["closed", "d", "e", "e/x", "f", "f/x"];
+    assert_eq!(paths, expected.map(String::from).into());
 }
 
 /// Such as a database. The system drops events in every look at a large folder then.

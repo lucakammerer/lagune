@@ -542,7 +542,11 @@ impl Folder {
                     return Ok(());
                 }
             }
-            missed = is_complete.then_some(missing);
+            // A look that was not complete says nothing, but takes nothing back either. If nobody can look
+            // into a folder, every second one is like that.
+            if is_complete {
+                missed = Some(missing);
+            }
             (self.has_news, self.has_new_rules) = (false, false);
             (self.found, is_complete) = self.walk(synced, remote, new_id)?;
         }

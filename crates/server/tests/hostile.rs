@@ -250,7 +250,12 @@ fn lists_can_be_larger_than_everything_else() {
         .collect();
     assert!(encode(&batch).len() > protocol::LIMIT);
     let entries = remote.sync(1, 0, &batch).unwrap();
-    assert!(entries.iter().map(|(_, op)| op).eq(batch.iter().map(|(op, _)| op)));
+    assert!(
+        entries
+            .iter()
+            .map(|(_, op)| op)
+            .eq(batch.iter().map(|(op, _)| op))
+    );
 
     let hashes = vec![blake3::hash(b"bytes"); 200_000];
     let devices = vec![(1i64, "a name of 32 bytes, or a bit more".to_owned()); 200_000];
@@ -262,7 +267,9 @@ fn lists_can_be_larger_than_everything_else() {
         };
         assert!(body.len() > protocol::LIMIT);
         let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len());
-        stream.write_all(&[head.as_bytes(), &body].concat()).unwrap();
+        stream
+            .write_all(&[head.as_bytes(), &body].concat())
+            .unwrap();
     });
     let remote = Remote::new(&url, &[7; 32]);
     assert!(remote.chunks(Content([7; 32])).unwrap() == Some(hashes));
@@ -285,7 +292,10 @@ fn strangers_who_take_for_ever_are_sent_away() {
     });
     for stream in &mut strangers {
         // Still something every second.
-        while stream.read(&mut [0]).is_err_and(|e| e.kind() == ErrorKind::WouldBlock) {
+        while stream
+            .read(&mut [0])
+            .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+        {
             assert!(start.elapsed() < Duration::from_secs(60));
             let _ = stream.write_all(&[7]);
         }

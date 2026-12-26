@@ -1247,7 +1247,11 @@ mod tests {
             world.disks[1].create(detour, bytes, &mut world.rng);
             world.users.record(&old, &world.disks[1].items());
             world.users.contradicted = true;
-            assert_eq!(world.settle(), Ok(()), "{steps} steps, {backup:?}, seed {seed}");
+            assert_eq!(
+                world.settle(),
+                Ok(()),
+                "{steps} steps, {backup:?}, seed {seed}"
+            );
         }
     }
 

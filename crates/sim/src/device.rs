@@ -271,11 +271,7 @@ impl Device {
 
     /// What may be ignored. If another device took rules away, what they matched may stay so.
     pub fn may_ignore(&self, disk: &Disk, server: &Server) -> Result<BTreeSet<FileId>, String> {
-        self.ignored_on(
-            disk,
-            |id, _| server.has(id),
-            |_, place| self.stays(place),
-        )
+        self.ignored_on(disk, |id, _| server.has(id), |_, place| self.stays(place))
     }
 
     /// Whether `id` was synced last when it was in this place.

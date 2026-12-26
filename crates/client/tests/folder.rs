@@ -1459,7 +1459,10 @@ fn a_new_version_belongs_to_the_same_group() {
     let groups = String::from_utf8(groups).unwrap();
     let mut device = Device::new("group");
     // If the user has only one group, this only shows that nothing else happens to it.
-    for group in groups.split_whitespace().map(|group| group.parse().unwrap()) {
+    for group in groups
+        .split_whitespace()
+        .map(|group| group.parse().unwrap())
+    {
         let name = &format!("of {group}");
         device.write(name, "old");
         chown(device.path.join(name), None, Some(group)).unwrap();
@@ -1606,7 +1609,10 @@ fn what_git_tracks_later_is_not_ignored_any_more() {
     let repository = device.path.with_file_name("outside");
     git(&repository, &["init", "-q"]);
     git(&repository, &["commit", "-qm", "a", "--allow-empty"]);
-    git(&repository, &["worktree", "add", "-q", "../synced/worktree"]);
+    git(
+        &repository,
+        &["worktree", "add", "-q", "../synced/worktree"],
+    );
     let worktree = device.path.join("worktree");
     fs::create_dir_all(worktree.join("dist/deep")).unwrap();
     device.write("worktree/.gitignore", "dist\n");

@@ -1042,7 +1042,10 @@ fn a_late_deletion_does_not_reach_a_new_copy() {
         let [aside] = &asides[..] else {
             panic!("{asides:?}")
         };
-        (aside.op.id(), changed(&remote, std::slice::from_ref(&aside.op)))
+        (
+            aside.op.id(),
+            changed(&remote, std::slice::from_ref(&aside.op)),
+        )
     };
     let (first, everybody) = with_copy(&changed(&Tree::default(), &[create]), 2, 3);
     let without_copy = changed(&everybody, &[Op::Delete { id: first }]);

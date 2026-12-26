@@ -169,8 +169,8 @@ impl Synced {
     /// one can still be there with another name, as a backup.
     pub(crate) fn replaced(&self, id: FileId, name: &str) -> Option<FileId> {
         let old = detour_id(name)?;
-        let is_on_detour = self.left.contains(&old)
-            || [id, old].iter().any(|id| self.names.contains_key(id));
+        let is_on_detour =
+            self.left.contains(&old) || [id, old].iter().any(|id| self.names.contains_key(id));
         (old != id && self.get(id).is_none() && is_on_detour).then_some(old)
     }
 
@@ -194,8 +194,8 @@ impl Synced {
         // Also on a detour. Only downloads end that, so nothing waits for an upload here.
         let is_elsewhere = |folder: FileId| {
             let places = remote.get(folder).zip(self.get(folder));
-            let has_moved = places
-                .is_some_and(|(new, old)| (new.parent, &new.name) != (old.parent, &old.name));
+            let has_moved =
+                places.is_some_and(|(new, old)| (new.parent, &new.name) != (old.parent, &old.name));
             let node = local.get(folder);
             has_moved || node.is_some_and(|node| is_detour(folder, &node.name))
         };
@@ -426,16 +426,22 @@ impl Synced {
         let mut replaced = Vec::new();
         for (&id, exception) in self.exceptions.iter().chain(&self.asides) {
             // What is still about to get out of the way has not had its new place yet.
-            let is_left = node(id).is_none_or(|node| {
-                !self.asides.contains_key(&id) && !is_in(node, exception)
-            });
+            let is_left = node(id)
+                .is_none_or(|node| !self.asides.contains_key(&id) && !is_in(node, exception));
             if is_left
                 && exception.is_ignored
                 && let Some(parent) = self.folder_now(exception.parent, remote, local)
                 && let Some(new) = local.tree.at(parent, &exception.name)
             {
                 let exception = exception.clone();
-                replaced.push((id, new, Exception { parent, ..exception }));
+                replaced.push((
+                    id,
+                    new,
+                    Exception {
+                        parent,
+                        ..exception
+                    },
+                ));
             }
         }
         let mut done = core::mem::take(&mut self.asides);

@@ -374,8 +374,24 @@ fn names_that_only_linux_can_have_are_synced() {
     let mut second = Computer::new(&process, &folder, "second");
     let long = "x".repeat(255);
     let names = [
-        "a", "A", "caf\u{e9}", "cafe\u{301}", "back\\slash", "..\\up", "a:stream", "CON", "nul.txt", "dot.",
-        "space ", "new\nline", "Icon\r", "what?", "*", "\"", "~$open.docx", &long,
+        "a",
+        "A",
+        "caf\u{e9}",
+        "cafe\u{301}",
+        "back\\slash",
+        "..\\up",
+        "a:stream",
+        "CON",
+        "nul.txt",
+        "dot.",
+        "space ",
+        "new\nline",
+        "Icon\r",
+        "what?",
+        "*",
+        "\"",
+        "~$open.docx",
+        &long,
     ];
     for name in names {
         first.write(name, name);
@@ -424,7 +440,11 @@ fn a_name_that_is_too_long_here_is_left_out_and_not_deleted() {
         first.start();
         let error = first.device.as_mut().unwrap().sync().unwrap_err();
         assert!(matches!(error, Error::Disk(_)), "{error:?}");
-        assert!(first.files().keys().eq(["mine", "other"]), "{:?}", first.files());
+        assert!(
+            first.files().keys().eq(["mine", "other"]),
+            "{:?}",
+            first.files()
+        );
         assert_eq!(observer.journal().len(), 5, "{:?}", observer.journal());
     }
     // It arrives as soon as it can.
@@ -725,7 +745,8 @@ fn what_is_ignored_stays_so_while_its_folder_and_its_rule_move() {
     let eight = [0, 1, 2, 3, 4, 5, 6, 7];
     let [old, new] = ["web", "www"].map(|name| eight.map(|number| format!("{name}{number}")));
     first.write(".gitignore", &rules(&old));
-    old.iter().for_each(|name| fs::create_dir(first.path(name)).unwrap());
+    old.iter()
+        .for_each(|name| fs::create_dir(first.path(name)).unwrap());
     first.sync();
     second.sync();
     for (old, new) in old.iter().zip(&new) {
@@ -736,7 +757,9 @@ fn what_is_ignored_stays_so_while_its_folder_and_its_rule_move() {
     first.sync();
     second.sync();
     let files = second.files();
-    let are_there = new.iter().all(|name| files.contains_key(&format!("{name}/.env")));
+    let are_there = new
+        .iter()
+        .all(|name| files.contains_key(&format!("{name}/.env")));
     assert!(are_there, "{:?}", files.keys());
     let journal = Observer::new(&process).journal();
     let is_secret = |op: &&Op| matches!(op, Op::Create { name, .. } if name == ".env");
@@ -885,7 +908,9 @@ fn what_was_synced_before_its_name_was_refused_stays_on_the_disks() {
     }
     computers.iter_mut().for_each(Computer::sync);
 
-    let configs = computers.each_ref().map(|it| it.files()[".Git/config"].clone());
+    let configs = computers
+        .each_ref()
+        .map(|it| it.files()[".Git/config"].clone());
     assert_eq!(configs, ["own", "changed"].map(|it| Some(it.to_string())));
     let mut third = Computer::new(&process, &folder, "third");
     third.sync();

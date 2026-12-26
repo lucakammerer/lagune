@@ -3,8 +3,8 @@
 use std::{collections::BTreeSet, slice};
 
 use engine::{
-    Content, FileId, IgnoreFiles, Kind, Op, Rules, Scan, Synced, Tree, is_never_synced, merge, plan,
-    with_ignored,
+    Content, FileId, IgnoreFiles, Kind, Op, Rules, Scan, Synced, Tree, is_never_synced, merge,
+    plan, with_ignored,
 };
 
 const NONE: BTreeSet<FileId> = BTreeSet::new();

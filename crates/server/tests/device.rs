@@ -400,6 +400,46 @@ fn what_cannot_get_out_of_the_way_holds_up_only_its_own_place() {
     }
 }
 
+/// Two users have rules in the same two folders. Those of the second one make room in the first folder,
+/// but cannot in the other one. So there they still count, but no longer than they say.
+#[test]
+fn rules_that_cannot_make_room_count_also_if_others_could() {
+    let (process, folder) = start("read-only-rules");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    fs::create_dir(first.path("d")).unwrap();
+    first.sync();
+    second.sync();
+    for name in [".gitignore", "d/.gitignore"] {
+        first.write(name, "x\n");
+        second.write(name, ".env\n");
+    }
+    first.sync();
+    second.write("d/.env", "secret");
+
+    let closed = second.path("d");
+    let allow = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o555);
+    let steps = [None, Some("other\n")].map(|edit| {
+        if let Some(rules) = edit {
+            second.write("d/.gitignore", rules);
+        }
+        let result = second.device.as_mut().unwrap().sync();
+        first.sync();
+        (result, first.path("d/.env").exists())
+    });
+    allow(0o755);
+    let [(before, is_sent_before), (after, is_sent_after)] = steps;
+    for result in [before, after] {
+        assert!(matches!(result, Err(Error::Disk(_))), "{result:?}");
+    }
+    assert!(!is_sent_before, "a rule matches it");
+    assert!(is_sent_after, "no rule matches it any more");
+    second.sync();
+    first.sync();
+    assert_eq!(first.files(), second.files());
+}
+
 /// For example the log of another program. It never is what the scan has just seen.
 #[test]
 fn a_file_that_changes_all_the_time_holds_up_no_other_one() {

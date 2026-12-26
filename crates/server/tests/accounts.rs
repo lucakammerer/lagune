@@ -33,6 +33,16 @@ fn upload(
     name: &str,
     bytes: &[u8],
 ) -> Result<Vec<(i64, Op)>, Error> {
+    upload_as(1, accounts, token, name, bytes)
+}
+
+fn upload_as(
+    number: i64,
+    accounts: &mut Accounts,
+    token: &Token,
+    name: &str,
+    bytes: &[u8],
+) -> Result<Vec<(i64, Op)>, Error> {
     let (device, server) = accounts.enter(token)?;
     let hash = blake3::hash(bytes);
     let op = Op::Create {
@@ -43,7 +53,7 @@ fn upload(
     };
     server.handle(&Request {
         device,
-        number: 1,
+        number,
         seen: 0,
         batch: vec![(op, vec![hash])],
     })
@@ -68,12 +78,13 @@ fn no_account_gets_a_chunk_of_another_by_its_hash() {
     accounts.enter(&ada).unwrap().1.store.put(secret).unwrap();
     assert_eq!(upload(&mut accounts, &ada, "a", secret).unwrap().len(), 1);
 
-    for _ in 0..2 {
+    // Each time with a new number: the chunks of an overtaken request are not even looked at.
+    for number in 1..=2 {
         let (_, server) = accounts.enter(&bob).unwrap();
         let error = server.store.get(&hash).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::NotFound);
         assert_eq!(server.chunks(Content(hash.into())).unwrap(), None);
-        match upload(&mut accounts, &bob, "b", secret) {
+        match upload_as(number, &mut accounts, &bob, "b", secret) {
             Err(Error::Refused(Refusal::Missing(chunks))) => assert_eq!(chunks, [hash]),
             result => panic!("{result:?}"),
         }

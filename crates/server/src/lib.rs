@@ -239,6 +239,11 @@ fn open_database(folder: &Path, name: &str, tables: &str) -> Result<Connection, 
         // power failure can undo the last commit.
         return Err(io::Error::other("the database has no WAL").into());
     }
+    // Otherwise nobody notices if the last entries are missing, or something in another table.
+    let answer: String = database.query_row("PRAGMA quick_check(1)", (), |row| row.get(0))?;
+    if answer != "ok" {
+        return Err(io::Error::other(format!("{name} is damaged: {answer}")).into());
+    }
     // SQLite does this too, but goes on if it fails. Then a power failure could take the whole WAL.
     storage::sync_folder(folder)?;
     Ok(database)

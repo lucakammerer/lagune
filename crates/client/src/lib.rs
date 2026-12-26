@@ -5,7 +5,10 @@ mod device;
 mod folder;
 mod state;
 
-use std::io::{self, ErrorKind};
+use std::{
+    fmt::{self, Display, Formatter},
+    io::{self, ErrorKind},
+};
 
 use blake3::Hash;
 use engine::{Content, Op};
@@ -14,7 +17,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use ureq::Agent;
 
 use connection::agent;
-pub use device::Device;
+pub use device::{Device, Pace};
 pub use folder::{Folder, Reason};
 
 #[derive(Debug)]
@@ -26,6 +29,21 @@ pub enum Error {
     Failed(io::Error),
     /// Something on this computer is not possible, for example because the disk is full.
     Disk(io::Error),
+}
+
+impl Display for Error {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        match self {
+            Self::Refused(Refusal::Denied) => write!(
+                f,
+                "the server denies access: the account or the password is wrong, or this device was \
+                 revoked"
+            ),
+            Self::Refused(refusal) => write!(f, "the server refused: {refusal:?}"),
+            Self::Failed(error) => write!(f, "no valid answer from the server: {error}"),
+            Self::Disk(error) => write!(f, "{error}"),
+        }
+    }
 }
 
 impl From<io::Error> for Error {

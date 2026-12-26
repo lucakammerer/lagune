@@ -2,9 +2,11 @@
 
 use std::{
     collections::{BTreeSet, VecDeque},
-    fs::File,
+    fs::{self, File},
     io::{self, ErrorKind, Read, Seek},
     path::Path,
+    thread,
+    time::{Duration, Instant},
     vec,
 };
 
@@ -13,6 +15,18 @@ use engine::{Aside, Content, FileId, Held, Kind, Node, Op, RULE_FILES, Synced, T
 use protocol::{Batch, Refusal};
 
 use crate::{Error, Folder, Remote, state::State};
+
+/// The least time from one sync to the next. What a program saves within this time is sent once, and one
+/// that saves all the time does not keep the device busy.
+const REST: Duration = Duration::from_millis(500);
+
+/// How often a running device does what no event asks for.
+pub struct Pace {
+    /// Syncs: others may have changed something, and not every change in the folder causes an event.
+    pub scan: Duration,
+    /// Reads all files again, see [`Folder::verify`].
+    pub verification: Duration,
+}
 
 /// A device that keeps its folder the same as the server. If the process is killed, a new one with the
 /// same state goes on where it was.
@@ -54,13 +68,17 @@ pub struct Device {
 
 impl Device {
     /// `server` and `number` are from [`crate::login`]. `state` is the file for what this device has to
-    /// know after a restart, which is created if it does not exist. It must not be in the synced
-    /// folder.
+    /// know after a restart, which is created if it does not exist.
     ///
     /// # Errors
-    /// If another process uses this state, or if the folder is not the one that was synced with it
-    /// before, for example because its disk is not mounted.
+    /// If the state is in the synced folder, if another process uses it, or if the folder is not the
+    /// one that was synced with it before, for example because its disk is not mounted.
     pub fn open(state: &Path, folder: &Path, server: Remote, number: i64) -> io::Result<Self> {
+        let within = fs::canonicalize(state.parent().unwrap_or(state))?;
+        if within.starts_with(fs::canonicalize(folder)?) {
+            let message = format!("{state:?} is in the synced folder, so it would be sent too");
+            return Err(io::Error::new(ErrorKind::InvalidInput, message));
+        }
         let (state, loaded) = State::open(state)?;
         let folder = match loaded.mark {
             Some(mark) => Folder::open_again(folder, mark, loaded.keys)?,
@@ -114,6 +132,30 @@ impl Device {
         while self.step()? {}
         self.commit()?;
         self.problem.take().map_or(Ok(()), Err)
+    }
+
+    /// Syncs after every change in the folder, and as often as `pace` says. Calls `report` after each
+    /// sync. An error is no reason to stop, unless the server denies access: then it returns that.
+    pub fn keep_synced(
+        &mut self,
+        pace: &Pace,
+        report: &mut dyn FnMut(&Result<(), Error>),
+    ) -> Error {
+        // The first scan after a start reads everything anyway.
+        let mut verified = Instant::now();
+        loop {
+            let result = self.sync();
+            report(&result);
+            if let Err(error @ Error::Refused(Refusal::Denied)) = result {
+                return error;
+            }
+            thread::sleep(REST);
+            self.folder.wait(pace.scan);
+            if verified.elapsed() >= pace.verification {
+                self.folder.verify();
+                verified = Instant::now();
+            }
+        }
     }
 
     fn scan(&mut self) -> Result<(), Error> {

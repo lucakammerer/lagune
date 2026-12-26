@@ -1068,7 +1068,10 @@ fn a_disk_that_cannot_swap_files_is_refused() {
         let folder = match Folder::open(&path) {
             Ok(folder) => folder,
             Err(error) => {
-                assert!(error.to_string().contains("cannot swap two files"), "{error}");
+                assert!(
+                    error.to_string().contains("cannot swap two files"),
+                    "{error}"
+                );
                 return;
             }
         };

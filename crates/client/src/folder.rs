@@ -13,6 +13,8 @@ use std::{
         unix::ffi::OsStrExt,
     },
     path::{Path, PathBuf},
+    thread,
+    time::Duration,
 };
 
 use engine::{
@@ -21,6 +23,7 @@ use engine::{
 };
 use name_to_handle_at::{AT_EMPTY_PATH, MountId, name_to_handle_at};
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     fs::{
         Access, AtFlags, CWD, Dir, FileType, FlockOperation, Gid, Mode, OFlags, RenameFlags, Stat,
         XattrFlags, accessat, fchmod, fchown, fgetxattr, flock, fremovexattr, fsetxattr, fstat,
@@ -441,6 +444,18 @@ impl Folder {
     pub fn verify(&mut self) {
         self.found.stamps.clear();
         self.found.settled.clear();
+    }
+
+    /// Returns when something has happened since the last scan, or after `timeout`. Maybe earlier.
+    pub(crate) fn wait(&self, timeout: Duration) {
+        let Some(events) = &self.events else {
+            return thread::sleep(timeout);
+        };
+        // If this fails, the next scan just comes earlier.
+        let _ = poll(
+            &mut [PollFd::new(events, PollFlags::IN)],
+            Timespec::try_from(timeout).ok().as_ref(),
+        );
     }
 
     /// Finds what changed since the last scan. Reads the folders in which something happened, and in

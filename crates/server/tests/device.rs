@@ -18,17 +18,22 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+        mpsc::{self, Receiver},
     },
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 
-use client::{Device, Error, Remote};
+use blake3::Hash;
+use client::{Device, Error, Pace, Remote};
 use common::{PASSWORD, Process, STARTING, create_account, empty_folder, spawn};
 use engine::{Content, FileId, Kind, Op};
 use oorandom::Rand64;
 use protocol::{Batch, Refusal};
 use rusqlite::Connection;
+
+/// Nothing takes this long, unless it never happens.
+const LONG: Duration = Duration::from_secs(60);
 
 /// A device that can be stopped and started again.
 struct Computer {
@@ -72,6 +77,30 @@ impl Computer {
         self.device.as_mut().unwrap().sync().unwrap();
     }
 
+    /// Calls `check` while the device runs, with a message for every sync. Then the device is
+    /// revoked, which has to stop it.
+    fn while_running(&mut self, pace: Pace, check: impl FnOnce(&Self, &Receiver<()>)) {
+        let mut device = self.device.take().unwrap();
+        let (sender, syncs) = mpsc::channel();
+        let running = thread::spawn(move || {
+            device.keep_synced(&pace, &mut |_| {
+                let _ = sender.send(());
+            })
+        });
+        check(self, &syncs);
+        let server = Remote::new(&self.url, &self.token);
+        server.revoke(self.number).unwrap();
+        let start = Instant::now();
+        while !running.is_finished() {
+            assert!(start.elapsed() < LONG, "it goes on");
+            // More than once, because a refusal can get lost when the server hangs up.
+            self.write("too late", &format!("{:?}", start.elapsed()));
+            thread::sleep(Duration::from_millis(50));
+        }
+        let error = running.join().unwrap();
+        assert!(is_denied(&error), "{error:?}");
+    }
+
     fn path(&self, path: &str) -> PathBuf {
         self.folder.join("synced").join(path)
     }
@@ -100,6 +129,10 @@ impl Computer {
         visit(&self.path(""), "", &mut files);
         files
     }
+}
+
+fn is_denied(error: &Error) -> bool {
+    matches!(error, Error::Refused(Refusal::Denied))
 }
 
 /// What the server did, as a device of its own that only looks.
@@ -229,6 +262,22 @@ fn travel(devices: &mut [(Computer, Line); 2], bytes: &[u8]) -> [usize; 2] {
     assert!(fs::read(devices[1].0.path("a")).unwrap() == bytes);
     let [[sent, _], [_, received]] = devices.each_ref().map(|(_, line)| line.take());
     [sent, received]
+
+
+    /// Whether any file ever had these bytes.
+    fn has(&self, bytes: &str) -> bool {
+        let content = Content(Hash::into(blake3::hash(bytes.as_bytes())));
+        let journal = self.journal();
+        journal.iter().any(|op| op.content() == Some(content))
+    }
+
+    fn wait_for(&self, bytes: &str) {
+        let start = Instant::now();
+        while !self.has(bytes) {
+            assert!(start.elapsed() < LONG, "no {bytes:?}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
 }
 
 /// A server with an account for a test, and the folder for its devices.
@@ -570,6 +619,116 @@ fn two_devices_never_use_the_same_folder_at_once() {
         first.sync();
     }
     assert_eq!(first.files(), files);
+}
+
+/// It would send the token to all devices, and find a change after every sync, because it has just
+/// stored something.
+#[test]
+fn what_a_device_stores_is_never_in_the_synced_folder() {
+    let (process, folder) = start("state-within");
+    let first = Computer::new(&process, &folder, "first");
+    let state = first.folder.join("new state");
+    let server = Remote::new(&first.url, &first.token);
+    let result = Device::open(&state, &first.folder, server, first.number);
+    let error = result.err().expect("the state is in the folder");
+    assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
+}
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+/// What the device does in its folder causes events too. If it answered each of them with one more
+/// change, it would never rest.
+#[test]
+fn a_running_device_rests_until_something_happens() {
+    let (process, folder) = start("rest");
+    let mut second = Computer::new(&process, &folder, "second");
+    fs::create_dir(second.path("d")).unwrap();
+    for number in 0..20 {
+        second.write(&format!("d/{number}"), &number.to_string());
+    }
+    second.sync();
+    let observer = Observer::new(&process);
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("own", "own");
+    let pace = Pace {
+        scan: HOUR,
+        verification: HOUR,
+    };
+    first.while_running(pace, |first, syncs| {
+        syncs.recv_timeout(LONG).unwrap();
+        assert_eq!(first.files().len(), 22);
+        let mut needless = 0;
+        while syncs.recv_timeout(Duration::from_secs(3)).is_ok() {
+            needless += 1;
+            assert!(needless < 4, "it never rests");
+        }
+        first.write("d/new", "new");
+        observer.wait_for("new");
+    });
+}
+
+/// It only changes the index, and nobody watches the folder `.git`.
+#[test]
+fn a_running_device_notices_what_git_tracks_from_now_on() {
+    let (process, folder) = start("git-add");
+    let observer = Observer::new(&process);
+    let mut first = Computer::new(&process, &folder, "first");
+    let path = first.path("");
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(&path).args(args);
+        assert!(spawn(&mut command).wait().unwrap().success());
+    };
+    git(&["init", "--quiet"]);
+    first.write(".gitignore", "build");
+    first.write("build", "forced");
+    let pace = Pace {
+        scan: Duration::from_millis(100),
+        verification: HOUR,
+    };
+    first.while_running(pace, |_, syncs| {
+        for _ in 0..3 {
+            syncs.recv_timeout(LONG).unwrap();
+        }
+        assert!(observer.has("build"));
+        assert!(!observer.has("forced"));
+        git(&["add", "-f", "build"]);
+        observer.wait_for("forced");
+    });
+}
+
+/// Writes to a file through memory, as some databases do. The system says nothing about that before
+/// the file is closed.
+const WRITER: &str = "
+import mmap, sys
+file = open(sys.argv[1], 'r+b')
+memory = mmap.mmap(file.fileno(), 0)
+memory[:] = b'new'
+sys.stdin.read()
+";
+
+#[test]
+fn a_running_device_verifies_everything_from_time_to_time() {
+    let (process, folder) = start("verification");
+    let observer = Observer::new(&process);
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("a", "old");
+    let pace = Pace {
+        scan: Duration::from_millis(100),
+        verification: Duration::from_secs(5),
+    };
+    first.while_running(pace, |first, syncs| {
+        // Until the folder is not read any more, because nothing has happened in it for a while.
+        for _ in 0..4 {
+            syncs.recv_timeout(LONG).unwrap();
+        }
+        let mut command = Command::new("python3");
+        command.args(["-c", WRITER]).arg(first.path("a"));
+        let mut writer = spawn(command.stdin(Stdio::piped()));
+        observer.wait_for("new");
+        drop(writer.stdin.take());
+        assert!(writer.wait().unwrap().success());
+    });
 }
 
 /// What the user does while nothing runs is no less than what they do later.

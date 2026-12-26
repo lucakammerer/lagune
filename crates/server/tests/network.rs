@@ -755,7 +755,11 @@ fn a_device_connects_again_if_the_server_hung_up_between_two_requests() {
     let (sender, hung_up) = mpsc::channel();
     let server = thread::spawn(move || {
         for _ in 0..2 {
-            accept_revoke(&listener).write_all(DONE).unwrap();
+            let mut stream = accept_revoke(&listener);
+            stream.write_all(DONE).unwrap();
+            // Only to let go of it is not enough: a process that another test starts has a copy of
+            // it for a moment.
+            stream.shutdown(Shutdown::Both).unwrap();
             sender.send(()).unwrap();
         }
     });

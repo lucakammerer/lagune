@@ -1089,8 +1089,14 @@ fn a_late_deletion_does_not_reach_a_new_copy() {
     // What the server has after a conflict about `old`.
     let with_copy = |old: &Tree, remote, local| {
         let (remote, local) = (changed(old, &[edit(remote)]), changed(old, &[edit(local)]));
-        let asides =
-            merge(&mut synced_with(old), &remote, &local, &NONE, &Held::default()).unwrap_err();
+        let asides = merge(
+            &mut synced_with(old),
+            &remote,
+            &local,
+            &NONE,
+            &Held::default(),
+        )
+        .unwrap_err();
         let [aside] = &asides[..] else {
             panic!("{asides:?}")
         };
@@ -1158,8 +1164,14 @@ fn a_conflict_name_is_no_longer_than_a_disk_allows() {
         for id in 2..5 {
             let mut local = Tree::default();
             assert_eq!(local.apply(&file(id, &old_name)), Ok(()));
-            let asides = merge(&mut Synced::default(), &remote, &local, &NONE, &Held::default())
-                .unwrap_err();
+            let asides = merge(
+                &mut Synced::default(),
+                &remote,
+                &local,
+                &NONE,
+                &Held::default(),
+            )
+            .unwrap_err();
             let [
                 Aside {
                     op: Op::Move { name, .. },

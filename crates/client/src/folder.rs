@@ -117,10 +117,14 @@ impl Rights {
     }
 
     fn give(&self, file: &File) -> Result<(), Errno> {
+        // Nobody runs these bytes with the rights of somebody else. The system takes that away too when
+        // a file is written to.
+        let mode = self.mode - (Mode::SUID | Mode::SGID);
         let mode = match fchown(file, None, Some(self.group)) {
-            // The user is not in that group, and what it may do is not for another one.
-            Err(Errno::PERM) => self.mode - Mode::RWXG,
-            result => result.map(|()| self.mode)?,
+            // The user is not in that group, or it has no number in this container. What it may do is
+            // not for another one.
+            Err(Errno::PERM | Errno::INVAL) => mode - Mode::RWXG,
+            result => result.map(|()| mode)?,
         };
         if self.acl.is_empty() {
             // It may have got one from the folder in which it was created.

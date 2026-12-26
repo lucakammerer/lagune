@@ -1427,6 +1427,20 @@ fn a_new_version_keeps_the_permissions() {
     }
 }
 
+/// Otherwise another device could send bytes that others here run as if they were this user.
+#[test]
+fn a_new_version_does_not_run_as_its_owner() {
+    let mut device = Device::new("set-user-id");
+    device.write("program", "old");
+    device.set_mode("program", 0o6755);
+    device.sync();
+    let (id, content) = (device.id("program"), content("new"));
+    let op = Op::Edit { id, content };
+    assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+    let mode = fs::metadata(device.path.join("program")).unwrap().mode();
+    assert_eq!(mode & 0o7777, 0o755);
+}
+
 /// With such a list, the permissions of the group are only the most that the list can give. Without it,
 /// they would let the whole group read what only one other user may.
 #[test]
@@ -1509,7 +1523,10 @@ fn a_new_version_that_cannot_belong_to_the_same_group_is_private() {
     // As the system calls the file that is open.
     let folder = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let partial = folder.join("other-group/synced/.cloud-unfinished/partial");
-    if runs_with_fault(NAME, partial.to_str().unwrap(), "fchown:error=EPERM") {
+    let partial = partial.to_str().unwrap();
+    // The second one if the group has no number in a container.
+    if runs_with_fault(NAME, partial, "fchown:error=EPERM") {
+        runs_with_fault(NAME, partial, "fchown:error=EINVAL");
         return;
     }
     let mut device = Device::new("other-group");

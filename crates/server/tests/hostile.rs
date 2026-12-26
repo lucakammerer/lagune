@@ -359,6 +359,42 @@ fn a_device_that_is_denied_learns_that_the_connection_ends() {
     assert!(answer.contains("\r\nconnection: close\r\n"), "{answer:?}");
 }
 
+/// A thief could keep all connections for ever otherwise, and what has arrived in memory. But a device
+/// with a slow line may take as long as it needs.
+#[test]
+fn a_device_that_is_revoked_learns_that_nobody_waits_for_its_question() {
+    let folder = empty_folder("revoked-slow");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let [(_, phone), (stolen, laptop)] = ["phone", "laptop"]
+        .map(|device| client::login(&process.url(), "ada", PASSWORD, device).unwrap());
+    let body = encode(&[7u8; 40].to_vec());
+    let [mut slow, mut thief] = [(phone, body.len()), (laptop, 1000)].map(|(token, len)| {
+        let mut stream = TcpStream::connect(&process.address).unwrap();
+        let head = head("put", &token, len);
+        stream.write_all(head.as_bytes()).unwrap();
+        stream
+    });
+    // Until the server has seen both tokens.
+    thread::sleep(Duration::from_secs(1));
+    let remote = Remote::new(&process.url(), &phone);
+    remote.revoke(stolen).unwrap();
+    for byte in body {
+        slow.write_all(&[byte]).unwrap();
+        // It fails if the server hangs up, which is what it should do.
+        let _ = thief.write_all(&[7]);
+        thread::sleep(Duration::from_secs(1));
+    }
+    let mut answer = [0; 12];
+    slow.read_exact(&mut answer).unwrap();
+    assert_eq!(&answer, b"HTTP/1.1 200");
+    let timeout = Some(Duration::from_secs(1));
+    thief.set_read_timeout(timeout).unwrap();
+    let answer = thief.read(&mut [0]);
+    let is_open = answer.is_err_and(|error| error.kind() == ErrorKind::WouldBlock);
+    assert!(!is_open, "the server still listens");
+}
+
 /// Random numbers, and what they are made to: requests and answers that are almost right.
 struct Random(oorandom::Rand64);
 

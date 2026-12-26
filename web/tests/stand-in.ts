@@ -99,7 +99,8 @@ export async function standIn(): Promise<StandIn> {
       request.socket.destroy();
       return;
     }
-    if (standIn.hold?.url === request.url) await standIn.hold.until;
+    const { hold } = standIn;
+    if (hold && hold.url === request.url) await hold.until;
     response.writeHead(found.answer.status, found.answer.headers).end(bodyOf(found));
   });
   await new Promise<void>((resolve) => server.listen(0, "localhost", resolve));

@@ -228,6 +228,32 @@ fn what_a_device_stores_is_never_in_the_synced_folder() {
     assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
 }
 
+/// The open folder moves along, so the device would go on there and say that all is well, while its user
+/// works in the new one that nobody syncs.
+#[test]
+fn a_device_says_so_if_its_folder_moves_while_it_runs() {
+    let (process, folder) = start("moves-meanwhile");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("a", "a");
+    first.sync();
+    let [synced, away] = ["synced", "away"].map(|name| first.folder.join(name));
+    fs::rename(&synced, &away).unwrap();
+    for is_new_one_there in [false, true] {
+        if is_new_one_there {
+            fs::create_dir(&synced).unwrap();
+            first.write("b", "b");
+        }
+        let error = first.device.as_mut().unwrap().sync().unwrap_err();
+        assert!(matches!(error, Error::Disk(_)), "{error:?}");
+        assert!(error.to_string().contains("not at"), "{error}");
+    }
+    let new = first.folder.join("new");
+    fs::rename(&synced, &new).unwrap();
+    fs::rename(&away, &synced).unwrap();
+    first.sync();
+    assert_eq!(Observer::new(&process).journal().len(), 1);
+}
+
 const HOUR: Duration = Duration::from_secs(3600);
 
 /// What the device does in its folder causes events too. If it answered each of them with one more

@@ -195,6 +195,22 @@ impl Folder {
         Ok(self.mark.clone())
     }
 
+    /// Fails if this folder is not at `path` any more, because it was moved, or because another disk is
+    /// mounted there now. It is still open, so everything would go on in it. But its user works in the
+    /// other one by now, and nobody would sync that.
+    pub(crate) fn check_is_at(&self, path: &Path) -> io::Result<()> {
+        let place = |folder: &OwnedFd| fstat(folder).map(|stat| (stat.st_dev, stat.st_ino));
+        let there = open_folder(CWD, path).and_then(|folder| place(&folder));
+        if there.is_ok() && there == place(&self.root) {
+            return Ok(());
+        }
+        let message = format!(
+            "the synced folder is not at {path:?} any more. If it was moved, stop this and start it \
+             with the new place"
+        );
+        Err(io::Error::new(ErrorKind::NotFound, message))
+    }
+
     /// Makes sure that whatever was found or done here survives a power failure. Needed before anybody
     /// records it. Otherwise a new file that the disk does not have yet would look deleted after that.
     pub(crate) fn secure(&mut self) -> io::Result<()> {

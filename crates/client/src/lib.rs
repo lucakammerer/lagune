@@ -17,7 +17,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use ureq::Agent;
 
 use connection::agent;
-pub use device::{Device, Pace};
+pub use device::{Device, Pace, Report};
 pub use folder::{Folder, Reason};
 
 #[derive(Debug)]

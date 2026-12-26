@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     env, fs,
     io::{BufRead, BufReader, Write},
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     thread,
@@ -101,6 +101,27 @@ impl Computer {
         Process(command.stderr(said).spawn().unwrap())
     }
 
+    fn status(&self) -> String {
+        let output = self.command().arg("status").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// Waits until `status` has a line with all of `parts`.
+    fn wait_for_status(&self, parts: &[&str]) {
+        let is_it = |line: &str| parts.iter().all(|part| line.contains(part));
+        let start = Instant::now();
+        loop {
+            let status = self.status();
+            if status.lines().any(is_it) {
+                return;
+            }
+            let is_late = start.elapsed() > Duration::from_secs(60);
+            assert!(!is_late, "nothing says {parts:?}: {status}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn path(&self, path: &str) -> PathBuf {
         self.folder.join("synced").join(path)
     }
@@ -143,9 +164,9 @@ fn wait_for(computers: [&Computer; 2], expected: &[(&str, &str)]) {
     });
 }
 
-#[test]
-fn two_computers_have_the_same_files_while_the_program_runs() {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli");
+/// The folder of a test, and a server with an account and its address.
+fn start(test: &str) -> (PathBuf, Process, String) {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
     let _ = fs::remove_dir_all(&folder);
     let server = folder.join("server");
     fs::create_dir_all(&server).unwrap();
@@ -153,6 +174,12 @@ fn two_computers_have_the_same_files_while_the_program_runs() {
     accounts.create("ada", PASSWORD).unwrap();
     drop(accounts);
     let (process, address) = start_server(&server, "127.0.0.1:0");
+    (folder, process, address)
+}
+
+#[test]
+fn two_computers_have_the_same_files_while_the_program_runs() {
+    let (folder, process, address) = start("cli");
     // As a user copies it from the browser.
     let url = format!("http://{address}/");
     let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
@@ -194,7 +221,7 @@ fn two_computers_have_the_same_files_while_the_program_runs() {
             .unwrap()
             .contains("no valid answer")
     });
-    let _process = start_server(&server, &address);
+    let _process = start_server(&folder.join("server"), &address);
     let c = ("c", "without a server");
     wait_for(both, &[("b", "edited"), c, ("moved", "from the laptop")]);
 
@@ -220,4 +247,97 @@ fn two_computers_have_the_same_files_while_the_program_runs() {
     let conflict = ("b (conflict)", "on the desktop");
     wait_for(both, &[("b", "on the laptop"), conflict, c]);
     drop(synced_by_laptop);
+}
+
+/// Whatever is on one computer only, its user finds out there, with the reason.
+#[test]
+fn status_names_what_is_not_synced_and_why() {
+    let (folder, _process, address) = start("cli-status");
+    let url = format!("http://{address}");
+    let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
+    for computer in [&laptop, &desktop] {
+        assert!(computer.login(&url, PASSWORD).status.success());
+    }
+    laptop.wait_for_status(&["not running"]);
+    for name in ["project", "logs", "locked"] {
+        fs::create_dir(laptop.path(name)).unwrap();
+    }
+    let mut git = Command::new("git");
+    git.args(["init", "--quiet"]).arg(laptop.path("project"));
+    assert!(git.status().unwrap().success());
+    laptop.write("project/.gitignore", ".env\n");
+    laptop.write("project/.env", "secret");
+    laptop.write("logs/.gitignore", "*.log\n");
+    symlink("project", laptop.path("link")).unwrap();
+    laptop.write("private", "private");
+    let allow = |path: PathBuf, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(laptop.path("private"), 0);
+    let on_laptop = laptop.sync();
+    laptop.wait_for_status(&["is running"]);
+    laptop.wait_for_status(&["Everything is synced", "except"]);
+    laptop.wait_for_status(&["\"project/.git\"", "commits"]);
+    laptop.wait_for_status(&["\"project/.env\"", "rule"]);
+    laptop.wait_for_status(&["\"link\"", "symbolic link"]);
+    laptop.wait_for_status(&["\"private\"", "permission denied"]);
+    let lines = laptop.status().lines().count();
+    assert_eq!(lines, 6, "{}", laptop.status());
+
+    // On the other one, nothing is left out until its user has something of their own.
+    let on_desktop = desktop.sync();
+    desktop.wait_for_status(&["Everything is synced."]);
+    desktop.write("logs/x.log", "x");
+    desktop.wait_for_status(&["\"logs/x.log\"", "a rule"]);
+    fs::remove_file(laptop.path("logs/.gitignore")).unwrap();
+    desktop.wait_for_status(&["\"logs/x.log\"", "no rule"]);
+    // Also when nothing has happened in that folder for a while.
+    for bytes in ["1", "2"] {
+        desktop.write("logs too", bytes);
+        let is_there = || fs::read_to_string(laptop.path("logs too")).is_ok_and(|it| it == bytes);
+        wait_until("it is not synced", is_there);
+    }
+    desktop.wait_for_status(&["\"logs/x.log\"", "no rule"]);
+    // Does what it says there.
+    fs::rename(desktop.path("logs/x.log"), desktop.path("logs/y.log")).unwrap();
+    wait_until("it is not synced", || laptop.path("logs/y.log").exists());
+    desktop.wait_for_status(&["Everything is synced."]);
+
+    // Everything that is not possible, not only the first.
+    allow(desktop.path("locked"), 0o500);
+    fs::create_dir(laptop.path("locked/new")).unwrap();
+    laptop.write("locked/new/within", "1");
+    laptop.write("locked/other", "2");
+    desktop.wait_for_status(&["Not everything is synced"]);
+    desktop.wait_for_status(&["\"locked/new\"", "Permission denied"]);
+    desktop.wait_for_status(&["\"locked/new/within\"", "waits"]);
+    desktop.wait_for_status(&["\"locked/other\"", "Permission denied"]);
+    allow(desktop.path("locked"), 0o700);
+    desktop.wait_for_status(&["Everything is synced."]);
+
+    // What it says is about one process, and that may have ended.
+    assert!(!desktop.sync().0.wait().unwrap().success());
+    drop(on_desktop);
+    desktop.wait_for_status(&["not running"]);
+    drop(on_laptop);
+    laptop.wait_for_status(&["\"project/.env\"", "a rule"]);
+}
+
+/// The first sync can take hours.
+#[test]
+fn status_never_says_that_all_is_synced_too_early() {
+    let (folder, _process, address) = start("cli-progress");
+    let laptop = Computer::new(&folder, "laptop");
+    let login = laptop.login(&format!("http://{address}"), PASSWORD);
+    assert!(login.status.success());
+    for number in 0..500 {
+        laptop.write(&number.to_string(), &number.to_string());
+    }
+    let running = laptop.sync();
+    laptop.wait_for_status(&["Changes left: "]);
+    drop(running);
+    let status = laptop.status();
+    assert!(!status.contains("Everything"), "{status}");
+    let _running = laptop.sync();
+    laptop.wait_for_status(&["Everything is synced."]);
 }

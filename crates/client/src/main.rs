@@ -1,3 +1,5 @@
+mod status;
+
 use std::{
     env,
     fs::{self, DirBuilder, File},
@@ -10,6 +12,7 @@ use std::{
 
 use blake3::Hash;
 use client::{Device, Error, Pace, Remote};
+use status::Status;
 
 const USAGE: &str = "\
 usage: client login <url> <account> <device>
@@ -18,7 +21,9 @@ usage: client login <url> <account> <device>
            has to begin with https.
        client sync <folder>
            Keeps the folder the same as the server until it is stopped, which is safe at any time.
-           It has to be the same folder every time, but it may have been moved.";
+           It has to be the same folder every time, but it may have been moved.
+       client status
+           Says what is not synced, and why.";
 
 const PACE: Pace = Pace {
     scan: Duration::from_secs(10),
@@ -31,6 +36,7 @@ fn main() -> ExitCode {
     let result = match texts[..] {
         ["login", url, account, device] => login(url, account, device),
         ["sync", _] => sync(args[1].as_ref()),
+        ["status"] => status().map_err(Error::Disk),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::FAILURE;
@@ -83,10 +89,18 @@ fn store(folder: &Path, path: &Path, login: &str) -> io::Result<()> {
 }
 
 fn sync(folder: &Path) -> Result<(), Error> {
-    let mut device = open(folder).map_err(Error::Disk)?;
+    let state = state_folder().map_err(Error::Disk)?;
+    let _lock = status::lock(&state).map_err(Error::Disk)?;
+    let login = Login::read(&state).map_err(Error::Disk)?;
+    let mut device = open(&state, folder, &login).map_err(Error::Disk)?;
+    let mut status = Status::new(&state, login.number);
     let mut said = String::new();
-    // Only what is new, because it tries again and again.
-    let error = device.keep_synced(&PACE, &mut |result| {
+    let error = device.keep_synced(&PACE, &mut |device, result| {
+        status.update(device, result);
+        let Some(result) = result else {
+            return;
+        };
+        // Only what is new, because it tries again and again.
         let now = match result {
             Ok(()) => "synced".into(),
             Err(error) => format!("not everything is synced: {error}"),
@@ -99,24 +113,44 @@ fn sync(folder: &Path) -> Result<(), Error> {
     Err(error)
 }
 
-fn open(folder: &Path) -> io::Result<Device> {
-    let state = state_folder()?;
-    let path = state.join("login");
-    let login = fs::read_to_string(&path).map_err(|error| {
-        let message = format!("cannot read {path:?}: {error}. Is this computer logged in?");
-        io::Error::new(error.kind(), message)
-    })?;
-    let lines: Vec<_> = login.lines().collect();
-    let damaged = || io::Error::new(ErrorKind::InvalidData, format!("{path:?} is damaged"));
-    let [url, number, token] = lines[..] else {
-        return Err(damaged());
-    };
-    let number: i64 = number.parse().map_err(|_| damaged())?;
-    let token = Hash::from_hex(token).map_err(|_| damaged())?;
+fn open(state: &Path, folder: &Path, login: &Login) -> io::Result<Device> {
+    let Login { url, number, token } = login;
     // Another login may be one to another account, where nothing of the old state is true.
     let state = state.join(format!("{number}.sqlite"));
-    Device::open(&state, folder, Remote::new(url, token.as_bytes()), number)
+    Device::open(&state, folder, Remote::new(url, token.as_bytes()), *number)
         .map_err(|error| io::Error::new(error.kind(), format!("cannot sync {folder:?}: {error}")))
+}
+
+fn status() -> io::Result<()> {
+    let state = state_folder()?;
+    let status = status::read(&state, Login::read(&state)?.number)?;
+    io::stdout().write_all(status.as_bytes())
+}
+
+struct Login {
+    url: String,
+    number: i64,
+    token: Hash,
+}
+
+impl Login {
+    fn read(state: &Path) -> io::Result<Self> {
+        let path = state.join("login");
+        let login = fs::read_to_string(&path).map_err(|error| {
+            let message = format!("cannot read {path:?}: {error}. Is this computer logged in?");
+            io::Error::new(error.kind(), message)
+        })?;
+        let lines: Vec<_> = login.lines().collect();
+        let damaged = || io::Error::new(ErrorKind::InvalidData, format!("{path:?} is damaged"));
+        let [url, number, token] = lines[..] else {
+            return Err(damaged());
+        };
+        Ok(Self {
+            url: url.into(),
+            number: number.parse().map_err(|_| damaged())?,
+            token: Hash::from_hex(token).map_err(|_| damaged())?,
+        })
+    }
 }
 
 /// Where the login and the state of the device are. Nobody else may look into it, because the token is

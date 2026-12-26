@@ -1,12 +1,12 @@
 //! Syncs a folder with the server.
 
 use std::{
-    collections::{BTreeSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     io::{self, ErrorKind, Read, Seek},
     path::Path,
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
     vec,
 };
 
@@ -14,11 +14,14 @@ use blake3::{Hash, Hasher};
 use engine::{Aside, Content, FileId, Held, Kind, Node, Op, RULE_FILES, Synced, Tree};
 use protocol::{Batch, Refusal};
 
-use crate::{Error, Folder, Remote, state::State};
+use crate::{Error, Folder, Remote, folder::names, state::State};
 
 /// The least time from one sync to the next. What a program saves within this time is sent once, and one
 /// that saves all the time does not keep the device busy.
 const REST: Duration = Duration::from_millis(500);
+
+/// Called after every sync, and without a result before each step of it.
+pub type Report<'a> = dyn FnMut(&Device, Option<&Result<(), Error>>) + 'a;
 
 /// How often a running device does what no event asks for.
 pub struct Pace {
@@ -62,8 +65,12 @@ pub struct Device {
     /// What the user changed at the wrong moment since this sync began. The second time it has to
     /// wait for the next sync. Otherwise a file that changes all the time would hold up all others.
     interrupted: BTreeSet<FileId>,
-    /// Why something was left out, the first time.
+    /// The first reason why something in the current plan was left out.
     problem: Option<Error>,
+    /// The path of everything that was, and why.
+    problems: BTreeMap<String, String>,
+    /// When the last sync began.
+    began: SystemTime,
 }
 
 impl Device {
@@ -104,6 +111,8 @@ impl Device {
             left_out: false,
             interrupted: BTreeSet::new(),
             problem: None,
+            problems: BTreeMap::new(),
+            began: SystemTime::now(),
         })
     }
 
@@ -114,8 +123,12 @@ impl Device {
     /// If something was not possible. Unless the server or the whole folder is out of reach, everything
     /// else is synced nevertheless. The next call tries again.
     pub fn sync(&mut self) -> Result<(), Error> {
+        self.sync_and_report(&mut |_| {})
+    }
+
+    fn sync_and_report(&mut self, report: &mut dyn FnMut(&Self)) -> Result<(), Error> {
+        self.began = SystemTime::now();
         self.interrupted.clear();
-        self.problem = None;
         self.scan()?;
         if self.is_restarted {
             // The last change of the folder may not be in `synced`. The engine notices that both sides
@@ -129,23 +142,47 @@ impl Device {
             self.is_restarted = false;
         }
         self.send(&Vec::new())?;
-        while self.step()? {}
+        loop {
+            if self.changes_left() == 0 {
+                self.forget_plans();
+                self.plan()?;
+            }
+            report(self);
+            if !self.step()? {
+                break;
+            }
+        }
         self.commit()?;
         self.problem.take().map_or(Ok(()), Err)
     }
 
-    /// Syncs after every change in the folder, and as often as `pace` says. Calls `report` after each
-    /// sync. An error is no reason to stop, unless the server denies access: then it returns that.
-    pub fn keep_synced(
-        &mut self,
-        pace: &Pace,
-        report: &mut dyn FnMut(&Result<(), Error>),
-    ) -> Error {
+    /// When the last sync began. Nothing is known about what changed in the folder after that.
+    pub fn began(&self) -> SystemTime {
+        self.began
+    }
+
+    /// How much of the current plan is still to be done, on both sides.
+    pub fn changes_left(&self) -> usize {
+        self.asides.len() + self.downloads.len() + self.uploads.len()
+    }
+
+    /// The path of everything that the last sync had to leave out, and why.
+    pub fn problems(&self) -> &BTreeMap<String, String> {
+        &self.problems
+    }
+
+    pub fn folder(&self) -> &Folder {
+        &self.folder
+    }
+
+    /// Syncs after every change in the folder, and as often as `pace` says. An error is no reason to
+    /// stop, unless the server denies access: then it returns that.
+    pub fn keep_synced(&mut self, pace: &Pace, report: &mut Report) -> Error {
         // The first scan after a start reads everything anyway.
         let mut verified = Instant::now();
         loop {
-            let result = self.sync();
-            report(&result);
+            let result = self.sync_and_report(&mut |device| report(device, None));
+            report(self, Some(&result));
             if let Err(error @ Error::Refused(Refusal::Denied)) = result {
                 return error;
             }
@@ -172,6 +209,8 @@ impl Device {
         self.held = Held::default();
         self.downloads.clear();
         self.uploads.clear();
+        self.problem = None;
+        self.problems.clear();
     }
 
     fn commit(&mut self) -> Result<(), Error> {
@@ -291,10 +330,6 @@ impl Device {
 
     /// Does the next step, on either side. False if there is none that is possible now.
     fn step(&mut self) -> Result<bool, Error> {
-        if self.asides.is_empty() && self.downloads.is_empty() && self.uploads.is_empty() {
-            self.forget_plans();
-            self.plan()?;
-        }
         while let Some(aside) = self.asides.pop_front() {
             if self.set_aside(&aside)? {
                 return Ok(true);
@@ -328,6 +363,7 @@ impl Device {
 
     /// Something about `id` is not possible now. Others may still be. Always false.
     fn leave_out(&mut self, id: FileId, mut reason: Error) -> bool {
+        self.problems.insert(self.path(id), reason.to_string());
         if let Error::Disk(error) = &mut reason {
             let node = self.folder.local().get(id).or(self.remote.get(id));
             let name = node.map_or("", |node| &node.name);
@@ -335,6 +371,22 @@ impl Device {
         }
         self.problem.get_or_insert(reason);
         false
+    }
+
+    /// `op` is not possible now, because something else is not.
+    fn let_wait(&mut self, op: &Op) {
+        let reason = "it waits for something else that is not possible now";
+        let path = self.path(op.id());
+        self.problems.entry(path).or_insert(reason.into());
+    }
+
+    fn path(&self, id: FileId) -> String {
+        let local = self.folder.local();
+        let tree = match local.get(id) {
+            Some(_) => local,
+            None => &self.remote,
+        };
+        names(tree, id).join("/")
     }
 
     /// Copies or renames something in the folder only, as if the user had done it. False if that is not
@@ -392,6 +444,7 @@ impl Device {
         let ops: Vec<_> = self.uploads.iter().take(len).cloned().collect();
         let is_allowed = ops.iter().all(|op| self.held.allows_remote(op));
         let is_sent = if !is_allowed || self.left_out && !is_possible(&self.remote, &ops) {
+            ops.iter().for_each(|op| self.let_wait(op));
             false
         } else {
             self.send_ops(ops)?
@@ -455,6 +508,7 @@ impl Device {
         // Something further back may make room.
         if !self.held.allows_local(&op) || self.left_out && self.folder.local().check(&op).is_err()
         {
+            self.let_wait(&op);
             return Ok(false);
         }
         let has_rules = |this: &Self| this.folder.local().get(id).is_some_and(has_rules);

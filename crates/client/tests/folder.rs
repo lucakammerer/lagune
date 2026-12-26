@@ -1098,10 +1098,18 @@ fn a_change_is_found_by_reading_only_its_folder() {
     }
 }
 
-#[test]
-fn everything_is_scanned_if_the_system_dropped_events() {
+/// Changes so much in a folder that the system drops events.
+fn flood(folder: &Path) {
     let limit = fs::read_to_string("/proc/sys/fs/inotify/max_queued_events").unwrap();
     let limit: usize = limit.trim().parse().unwrap();
+    // The same event twice in a row counts as one.
+    for number in 0..=limit {
+        fs::write(folder.join(["y", "z"][number % 2]), "new").unwrap();
+    }
+}
+
+#[test]
+fn everything_is_scanned_if_the_system_dropped_events() {
     let mut device = Device::new("overflow");
     for folder in ["a", "b", "ignored"] {
         fs::create_dir(device.path.join(folder)).unwrap();
@@ -1111,21 +1119,14 @@ fn everything_is_scanned_if_the_system_dropped_events() {
     device.write(".gitignore", "ignored\n");
     device.scan();
     let readers = Readers::new(&device, &["a", "b"]);
-    let path = device.path.clone();
-    let flood = |folder: &str| {
-        // The same event twice in a row counts as one.
-        for number in 0..=limit {
-            fs::write(path.join(folder).join(["y", "z"][number % 2]), "new").unwrap();
-        }
-    };
 
     // Nobody waits for what happens where nothing is synced.
-    flood("ignored");
+    flood(&device.path.join("ignored"));
     device.write("b/x", "new");
     device.scan();
     assert_eq!(readers.next(), ["b"]);
 
-    flood("a");
+    flood(&device.path.join("a"));
     device.write("b/x", "newer");
     device.write("b/new", "newer");
     device.scan();
@@ -1172,6 +1173,51 @@ fn a_file_that_moves_during_a_scan_never_looks_deleted() {
         }
         device.scan();
         assert_eq!(device.paths(), device.paths_on_disk());
+    }
+}
+
+/// The first look finds the file, but there is a new rule. During the second one the file moves, and the
+/// system drops the event about that. So this is the first look that misses it.
+#[test]
+fn a_file_that_moves_during_a_second_look_never_looks_deleted() {
+    let mut device = Device::with_three_folders("moves-during-second-look");
+    let synced: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
+    for folder in FOLDERS {
+        device.write(&format!("{folder}/new"), folder);
+    }
+    let path = device.path.clone();
+    let (mut order, mut last_id) = (Vec::new(), 100);
+    let mut new_id = |name: &str| {
+        if let Some((folder, _)) = name.split_once('/') {
+            order.push(folder.to_owned());
+            match &order[..] {
+                // All of them were read, and have to be read again.
+                [_, _, _] => {
+                    for folder in FOLDERS {
+                        fs::write(path.join(folder).join("again"), folder).unwrap();
+                    }
+                    fs::write(path.join(".gitignore"), "nothing").unwrap();
+                }
+                [_, _, _, first, second] => {
+                    let is_last = |folder: &&str| folder != first && folder != second;
+                    let third = FOLDERS.into_iter().find(is_last).unwrap();
+                    flood(&path.join(first));
+                    let moved = path.join(first).join("moved");
+                    fs::rename(path.join(third).join("x"), moved).unwrap();
+                }
+                _ => {}
+            }
+        }
+        last_id += 1;
+        FileId(last_id)
+    };
+    let folder = &mut device.folder;
+    folder
+        .scan(&device.synced, &device.remote, &mut new_id)
+        .unwrap();
+    assert!(order.len() > 5, "{order:?}");
+    for id in synced {
+        assert!(device.folder.local().get(id).is_some(), "{id:?} is gone");
     }
 }
 

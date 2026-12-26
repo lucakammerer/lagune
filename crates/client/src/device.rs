@@ -430,6 +430,11 @@ impl Device {
                 }
             }
         }
+        // That can take hours, and only what comes now makes it visible for the others.
+        let is_new = |(op, _): &(Op, _)| matches!(op, Op::Create { .. });
+        if batch.iter().any(is_new) && self.folder.has_new_rules().map_err(Error::Disk)? {
+            return self.scan().map(|()| true);
+        }
         match (self.send(&batch), files.first()) {
             // Changed after it was cut.
             (Err(Error::Refused(Refusal::Missing(_))), Some((id, _))) => self.scan_again(*id),

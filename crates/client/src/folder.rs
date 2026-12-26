@@ -102,6 +102,9 @@ pub struct Folder {
     /// did, so until the next scan `ids` has both this key and the old one.
     prepared: BTreeMap<FileId, Key>,
     changes: Changes,
+    /// What the scans that failed since the last one have read, as long as the file looks like this.
+    /// Otherwise a device that tries again and again would read all files every time.
+    kept: BTreeMap<FileId, (Stamp, Content)>,
     /// Something was found or done here, but nobody knows whether it survives a power failure.
     is_unsafe: bool,
     /// The key of the folder [`UNFINISHED`], see [`Folder::mark`].
@@ -137,6 +140,7 @@ impl Folder {
             ids: BTreeMap::new(),
             prepared: BTreeMap::new(),
             changes: Changes::new(),
+            kept: BTreeMap::new(),
             is_unsafe: true,
             mark: None,
             events: inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok(),
@@ -284,6 +288,7 @@ impl Folder {
     pub fn verify(&mut self) {
         self.found.stamps.clear();
         self.found.settled.clear();
+        self.kept.clear();
     }
 
     /// Returns when something has happened since the last scan, or after `timeout`. Maybe earlier.
@@ -328,7 +333,8 @@ impl Folder {
         if let Err(error) = result {
             // What happened since is not known any more.
             before.settled.clear();
-            self.found = before;
+            let failed = mem::replace(&mut self.found, before);
+            self.keep(failed);
             return Err(error);
         }
         let used: BTreeSet<_> = self.folders().collect();
@@ -344,7 +350,16 @@ impl Folder {
         for id in self.prepared.keys().copied().collect::<Vec<_>>() {
             self.settle(id, false);
         }
+        self.kept.clear();
         Ok(())
+    }
+
+    fn keep(&mut self, failed: Found) {
+        for (id, stamp) in failed.stamps {
+            if let Some(Kind::File(content)) = failed.local.get(id).map(|node| node.kind) {
+                self.kept.insert(id, (stamp, content));
+            }
+        }
     }
 
     /// Goes through the folders until nothing of `expected` is missing only because it moved to one
@@ -463,8 +478,24 @@ impl Folder {
         remote: &Tree,
         new_id: &mut dyn FnMut(&str) -> FileId,
     ) -> io::Result<(Found, bool)> {
-        let scan = Scan::new(synced, remote);
         let mut now = Found::default();
+        match self.walk_into(&mut now, synced, remote, new_id) {
+            Ok(is_complete) => Ok((now, is_complete)),
+            Err(error) => {
+                self.keep(now);
+                Err(error)
+            }
+        }
+    }
+
+    fn walk_into(
+        &mut self,
+        now: &mut Found,
+        synced: &Synced,
+        remote: &Tree,
+        new_id: &mut dyn FnMut(&str) -> FileId,
+    ) -> io::Result<bool> {
+        let scan = Scan::new(synced, remote);
         let start = self.time();
         let mut is_complete = true;
         let mut linked = Vec::new();
@@ -574,8 +605,9 @@ impl Folder {
                             wait_for_event(&folder);
                             continue;
                         }
-                        // Whatever changes it from now on also changes its stamp then.
-                        if start.is_some_and(|start| stamp.changed < start) {
+                        // Whatever changes it from now on also changes its stamp then. What could not be
+                        // read has no content that the next scan could take over.
+                        if content.is_ok() && start.is_some_and(|start| stamp.changed < start) {
                             now.stamps.insert(id, stamp);
                         }
                         content.map_err(unreadable)
@@ -620,7 +652,7 @@ impl Folder {
                 }
             }
         }
-        Ok((now, is_complete))
+        Ok(is_complete)
     }
 
     /// What is in the folder `id`, if that is still known from the last scan. `now` is what is known
@@ -644,8 +676,13 @@ impl Folder {
         Some(Stamp::of(&fstat(&file).ok()?).changed)
     }
 
-    /// The content of the file `id` at the last scan if it still has the same stamp.
+    /// The content of the file `id` when it was read last if it still has the same stamp.
     fn unchanged(&self, id: FileId, stamp: &Stamp) -> Option<Content> {
+        if let Some((kept, content)) = self.kept.get(&id)
+            && kept == stamp
+        {
+            return Some(*content);
+        }
         match self.local().get(id)?.kind {
             Kind::File(content) if self.found.stamps.get(&id) == Some(stamp) => Some(content),
             _ => None,
@@ -752,6 +789,7 @@ impl Folder {
                 if !is_same {
                     // The same goes for its stamp.
                     self.found.stamps.remove(&id);
+                    self.kept.remove(&id);
                 }
                 Ok(is_same)
             }

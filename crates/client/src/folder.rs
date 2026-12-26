@@ -1,6 +1,7 @@
 //! The synced folder on a disk of Linux.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs::File,
@@ -18,11 +19,12 @@ use engine::{
     Content, FileId, IgnoreFiles, Kind, Node, Op, RULE_FILES, Rules, Scan, Synced, Tracked, Tree,
     UNFINISHED,
 };
-use name_to_handle_at::{AT_EMPTY_PATH, name_to_handle_at};
+use name_to_handle_at::{AT_EMPTY_PATH, MountId, name_to_handle_at};
 use rustix::{
     fs::{
-        AtFlags, CWD, Dir, FileType, Gid, Mode, OFlags, RenameFlags, Stat, XattrFlags, fchmod,
-        fchown, fgetxattr, fremovexattr, fsetxattr, fstat, fsync,
+        Access, AtFlags, CWD, Dir, FileType, FlockOperation, Gid, Mode, OFlags, RenameFlags, Stat,
+        XattrFlags, accessat, fchmod, fchown, fgetxattr, flock, fremovexattr, fsetxattr, fstat,
+        fsync,
         inotify::{self, CreateFlags, ReadFlags, WatchFlags},
         mkdirat, openat, renameat_with, statat, syncfs, unlinkat,
     },
@@ -41,6 +43,9 @@ const RECOVERED: &str = "recovered";
 /// nothing else ever gets it.
 pub(crate) type Key = Vec<u8>;
 
+/// How the key of everything starts that is mounted in the synced folder.
+const MOUNTED: &[u8] = b"other disk";
+
 /// What changed about which file has which id. `None` if it is no longer so, and true if it only is as
 /// soon as the file gets its place.
 pub(crate) type Changes = BTreeMap<(FileId, Key), Option<bool>>;
@@ -54,7 +59,7 @@ pub enum Reason {
     Link,
     /// It is neither a file nor a folder.
     Special,
-    /// It is on another disk that is mounted here.
+    /// It is on another disk that is mounted here, or elsewhere on the same one.
     OtherDisk,
     /// It is a Git repository, but nobody can tell what Git tracks in it.
     Repository,
@@ -72,6 +77,14 @@ struct Stamp {
     modified: Time,
     /// Programs can set `modified` to whatever they like, but not this one.
     changed: Time,
+}
+
+impl Reason {
+    /// Whether something synced may still be there behind this. A link or a pipe has taken its place, and
+    /// what is only called like it has another one.
+    fn is_hiding(&self) -> bool {
+        !matches!(self, Self::Name(_) | Self::Link | Self::Special)
+    }
 }
 
 impl Stamp {
@@ -141,13 +154,14 @@ impl Rights {
 /// Reads and changes the synced folder.
 pub struct Folder {
     root: OwnedFd,
-    /// The file system that it is on.
+    /// The file system that it is on, and where that is mounted.
     disk: u64,
+    mount: MountId,
     found: Found,
     /// The key of everything that was ever found or created here and is not known to be deleted. It
     /// may be in an ignored folder, where nobody looks.
     keys: BTreeMap<FileId, Key>,
-    /// More than one only for the names of a hard link.
+    /// More than one only for the names of a hard link, and for what is mounted twice.
     ids: BTreeMap<Key, BTreeSet<FileId>>,
     /// What is complete and about to get its place. If the process is killed, nobody knows whether it
     /// did, so until the next scan `ids` has both this key and the old one.
@@ -178,12 +192,42 @@ struct Found {
 }
 
 impl Folder {
-    /// Fails if the folder does not exist or its file system cannot say which file is which.
+    /// Fails if the folder does not exist or its file system cannot do what is needed here: say which
+    /// file is which, and swap two of them. Fails with [`ErrorKind::WouldBlock`] if it is open already.
     pub fn open(path: &Path) -> io::Result<Self> {
+        let folder = Self::lock(path)?;
+        try_swap(&folder.root).map_err(|error| {
+            let message = match error.raw_os_error().map(Errno::from_raw_os_error) {
+                Some(Errno::INVAL | Errno::NOSYS | Errno::OPNOTSUPP) => {
+                    "its disk cannot swap two files, so no new version of a file could arrive"
+                }
+                _ => "cannot write to it",
+            };
+            io::Error::new(error.kind(), format!("{path:?}: {message}: {error}"))
+        })?;
+        Ok(folder)
+    }
+
+    /// Opens the folder without trying to swap anything in it.
+    fn lock(path: &Path) -> io::Result<Self> {
         let root = open_folder(CWD, path)?;
-        key_of(&root)?;
+        // Two devices would take what the other one downloads for new files of the user. The lock is
+        // from the system, so it leaves nothing behind and ends with the process.
+        flock(&root, FlockOperation::NonBlockingLockExclusive).map_err(|error| {
+            let message = match error {
+                Errno::WOULDBLOCK => format!("another program syncs {path:?} already"),
+                _ => format!("the disk of {path:?} cannot lock a folder: {error}"),
+            };
+            io::Error::new(error.kind(), message)
+        })?;
+        let handle = name_to_handle_at(&root, Path::new(""), AT_EMPTY_PATH);
+        let (_, mount) = handle.map_err(|error| {
+            let message = format!("the disk of {path:?} cannot say which file is which: {error}");
+            io::Error::new(error.kind(), message)
+        })?;
         Ok(Self {
             disk: fstat(&root)?.st_dev,
+            mount,
             root,
             found: Found::default(),
             keys: BTreeMap::new(),
@@ -209,7 +253,7 @@ impl Folder {
         mark: Key,
         known: impl IntoIterator<Item = ((FileId, Key), bool)>,
     ) -> io::Result<Self> {
-        let mut folder = Self::open(path)?;
+        let mut folder = Self::lock(path)?;
         let found = match open_folder(&folder.root, UNFINISHED) {
             Err(Errno::NOENT) => None,
             unfinished => Some(key_of(&unfinished?)?),
@@ -283,6 +327,65 @@ impl Folder {
     /// What of that is not synced although no rule says so.
     pub fn left_out(&self) -> &BTreeMap<FileId, Reason> {
         &self.found.left_out
+    }
+
+    /// [`Folder::local`] and [`Folder::ignored`], but without what is closed where the server has
+    /// something else. Merging would move that away, or make it one with a folder of the server. It
+    /// stays, and only what the server has there has to wait, see [`Folder::in_the_way`].
+    pub(crate) fn without_closed(
+        &self,
+        remote: &Tree,
+    ) -> (Cow<'_, Tree>, Cow<'_, BTreeSet<FileId>>) {
+        let mut local = Cow::Borrowed(self.local());
+        let mut ignored = Cow::Borrowed(self.ignored());
+        for &id in self.ignored() {
+            let node = self.local().get(id);
+            let other = node.and_then(|node| remote.at(node.parent, &node.name));
+            if other.is_some_and(|other| other != id)
+                && self.closed(id).is_some()
+                && local.to_mut().apply(&Op::Delete { id }).is_ok()
+            {
+                ignored.to_mut().remove(&id);
+            }
+        }
+        (local, ignored)
+    }
+
+    /// The name of something closed that has the place which `op` needs, and why it stays there.
+    pub(crate) fn in_the_way<'a>(&self, op: &'a Op) -> Option<(&'a str, Reason)> {
+        let (Op::Create { parent, name, .. } | Op::Move { parent, name, .. }) = op else {
+            return None;
+        };
+        let id = self.local().at(*parent, name)?;
+        let reason = self.ignored().contains(&id).then(|| self.closed(id))??;
+        // The name that it has in the tree is not really taken.
+        (!matches!(reason, Reason::Name(_))).then_some((name.as_str(), reason))
+    }
+
+    /// Why `id`, which is ignored, can neither become one with a folder of the server nor make room:
+    /// nobody can say what is in that folder, or it is mounted.
+    fn closed(&self, id: FileId) -> Option<Reason> {
+        let is_folder = self.local().get(id)?.kind == Kind::Folder;
+        if self.is_mounted(id) {
+            return Some(Reason::OtherDisk);
+        }
+        if let Some(reason) = self.left_out().get(&id) {
+            return is_folder.then(|| reason.clone());
+        }
+        // There is a rule for it, so no scan looked into it.
+        let read = || {
+            if let Some(folder) = self.folder(self.local(), id).map_err(unreadable)? {
+                read_rules(&folder, None, None)?;
+                entries(&folder).map_err(unreadable)?;
+            }
+            Ok(())
+        };
+        is_folder.then(read)?.err()
+    }
+
+    fn is_mounted(&self, id: FileId) -> bool {
+        let key = self.keys.get(&id);
+        key.is_some_and(|key| key.starts_with(MOUNTED))
     }
 
     /// Records that something has the id `new` now, see [`engine::merge`]. A new scan is needed if
@@ -366,7 +469,8 @@ impl Folder {
                 self.found.distrust(FileId::ROOT);
             }
             let is_complete = is_complete && !is_new;
-            self.look_again(synced, remote, new_id, &expected, is_complete)
+            self.look_again(synced, remote, new_id, &expected, is_complete)?;
+            self.check_missing(synced, remote, &before.local)
         });
         if let Err(error) = result {
             // What happened since is not known any more.
@@ -428,6 +532,54 @@ impl Folder {
         // if a program writes all the time, that can happen in every scan, and nothing would be sent.
         let (_, is_dropped) = self.receive(&BTreeSet::new())?;
         Ok(self.has_new_rules || is_dropped)
+    }
+
+    /// Fails if something synced only looks deleted: where it was, in `synced`, in `remote` or at the
+    /// last scan, something is mounted now, or there is a new version that nobody can read.
+    fn check_missing(&self, synced: &Synced, remote: &Tree, before: &Tree) -> io::Result<()> {
+        for (id, there) in remote.iter() {
+            // What only the server has does not look deleted.
+            let Some(old) = synced.get(id) else {
+                continue;
+            };
+            if self.local().get(id).is_some() {
+                continue;
+            }
+            self.check_place(before.get(id).unwrap_or(old))?;
+            // It may have moved to a new folder that is not synced yet, and that one is hidden now.
+            let last = iter::successors(before.get(id), |node| before.get(node.parent));
+            for node in [old, there].into_iter().chain(last) {
+                let Some(other) = self.local().at(node.parent, &node.name) else {
+                    continue;
+                };
+                // What a rule ignores is not in `left_out`, but can be mounted too.
+                let reason = match self.is_mounted(other) {
+                    true => Some(Reason::OtherDisk),
+                    false => self.left_out().get(&other).cloned(),
+                };
+                if let Some(reason) = reason.filter(Reason::is_hiding) {
+                    return Err(self.found.not_possible(other, &reason));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Fails if nobody can say whether something still is where `node` was. If a part of a folder is
+    /// damaged, `ext4` lists the rest and reports nothing, but it does when asked for a name in there.
+    fn check_place(&self, node: &Node) -> io::Result<()> {
+        let Node { parent, name, .. } = node;
+        if *parent != FileId::ROOT && self.local().get(*parent).is_none() {
+            return Ok(()); // That is missing too, and asked for itself.
+        }
+        let found = self.folder(self.local(), *parent).and_then(|folder| {
+            let folder = folder.map(|folder| self.look(&folder, name.as_ref()));
+            folder.transpose()
+        });
+        found.map(|_| ()).map_err(|error| {
+            let message = format!("cannot say whether {name:?} is still there: {error}");
+            io::Error::new(error.kind(), message)
+        })
     }
 
     /// Every folder that is synced.
@@ -619,9 +771,12 @@ impl Folder {
                 let mut shown = name.to_string_lossy().into_owned();
                 let file_type = FileType::from_raw_mode(stat.st_mode);
                 let is_folder = file_type == FileType::Directory;
+                let is_mounted = key.starts_with(MOUNTED);
                 let may_be_twice = !is_folder && stat.st_nlink > 1;
                 let place = (parent, &*shown);
-                let id = self.identify(&now.local, key, place, may_be_twice, synced, new_id);
+                // The same folder can be mounted in several places.
+                let is_shared = is_mounted || may_be_twice;
+                let id = self.identify(&now.local, key, place, is_shared, synced, new_id);
                 let Some(id) = id else {
                     is_settled = false;
                     continue;
@@ -631,7 +786,7 @@ impl Folder {
                 let content = match file_type {
                     _ if is_ignored => Ok(None),
                     _ if name.to_str().is_none() => Err(Reason::Name(name)),
-                    _ if stat.st_dev != self.disk => Err(Reason::OtherDisk),
+                    _ if is_mounted => Err(Reason::OtherDisk),
                     FileType::Directory => Ok(None),
                     FileType::RegularFile => {
                         let stamp = Stamp::of(&stat);
@@ -643,7 +798,8 @@ impl Folder {
                             wait_for_event(&folder);
                             continue;
                         }
-                        // Whatever changes it from now on also changes its stamp then.
+                        // Whatever changes it from now on also changes its stamp then. What could not be
+                        // read has no content that the next scan could take over.
                         if content.is_ok() && start.is_some_and(|start| stamp.changed < start) {
                             now.stamps.insert(id, stamp);
                         }
@@ -733,8 +889,7 @@ impl Folder {
         }
     }
 
-    /// The id of what is at `place`. `None` if it is in `now` already: it was moved during the scan,
-    /// or it is a folder that is mounted twice.
+    /// The id of what is at `place`. `None` if it is in `now` already: it was moved during the scan.
     fn identify(
         &mut self,
         now: &Tree,
@@ -749,7 +904,7 @@ impl Folder {
         if !used.is_empty() && !may_be_twice {
             return None;
         }
-        // Each name of a hard link keeps the id that it had.
+        // Each name of a hard link keeps the id that it had. So does each place of a mounted folder.
         let old = |id: &FileId| self.local().get(*id).or_else(|| synced.get(*id));
         let is_here = |id: &FileId| old(id).is_some_and(|old| (old.parent, &*old.name) == place);
         // There can be thousands of names, and this looks at all others.
@@ -808,16 +963,17 @@ impl Folder {
             Err(Errno::NOENT) => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        if stat.st_dev != self.disk {
-            // Something here may have the same key as something on that disk.
-            let key = [stat.st_dev, stat.st_ino].map(u64::to_le_bytes).concat();
-            return Ok(Some(([&b"other disk"[..], &key].concat(), stat)));
+        if stat.st_dev == self.disk {
+            match name_to_handle_at(folder, name.as_ref(), 0) {
+                Ok((key, mount)) if mount == self.mount => return Ok(Some((key.handle, stat))),
+                Ok(_) => {} // From elsewhere on this disk, so it is only here while it is mounted.
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            }
         }
-        match name_to_handle_at(folder, name.as_ref(), 0) {
-            Ok((key, _)) => Ok(Some((key.handle, stat))),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error),
-        }
+        // Something here may have the same key as something on that disk.
+        let key = [stat.st_dev, stat.st_ino].map(u64::to_le_bytes).concat();
+        Ok(Some(([MOUNTED, &key].concat(), stat)))
     }
 
     /// Opens the folder `id` of `tree`. `None` if it is not there any more. Never follows a link, so
@@ -953,9 +1109,10 @@ impl Folder {
         bytes: &mut dyn Read,
         store: &mut dyn FnMut(Changes) -> io::Result<()>,
     ) -> io::Result<bool> {
-        if self.free_place(parent, name)?.is_none() {
+        let Some(folder) = self.free_place(parent, name)? else {
             return Ok(false);
-        }
+        };
+        may_change(&folder)?;
         let unfinished = self.prepare(id, kind, bytes, None, store)?;
         // That can take minutes, and the user may have moved the folder out of here.
         let Some(folder) = self.free_place(parent, name)? else {
@@ -981,6 +1138,7 @@ impl Folder {
         let Some((folder, name)) = self.find(id)? else {
             return Ok(false);
         };
+        may_change(&folder)?;
         let Some(rights) = Rights::of(&folder, &name) else {
             return Ok(false);
         };
@@ -1222,24 +1380,28 @@ impl Found {
         id: FileId,
         reason: Reason,
     ) -> io::Result<()> {
-        let place = |node: &Node| (node.parent, node.name.clone());
-        let old_place = self.local.get(id).map(place);
-        let is_there = |(_, node)| Some(place(node)) == old_place;
-        let may_be_same = match reason {
+        let node = self.local.get(id);
+        let there = node.and_then(|node| remote.at(node.parent, &node.name));
+        let is_synced = match reason {
             Reason::Link | Reason::Special => false,
             // It has only got another name, and the one in the tree is not the real one.
             Reason::Name(_) => synced.get(id).is_some(),
-            _ => synced.get(id).is_some() || remote.iter().any(is_there),
+            // If the server has it as `id`, this device has it from there. For what else was here, see
+            // [`Folder::check_missing`].
+            _ => synced.get(id).is_some() || there == Some(id),
         };
-        if id == FileId::ROOT || may_be_same {
-            let path = names(&self.local, id).join("/");
-            let message =
-                format!("{path:?} is synced, but that is not possible any more: {reason:?}");
-            return Err(io::Error::other(message));
+        if id == FileId::ROOT || is_synced {
+            return Err(self.not_possible(id, &reason));
         }
         self.left_out.insert(id, reason);
         self.ignored.insert(id);
         Ok(())
+    }
+
+    fn not_possible(&self, id: FileId, reason: &Reason) -> io::Error {
+        let path = names(&self.local, id).join("/");
+        let message = format!("{path:?} is synced, but that is not possible any more: {reason:?}");
+        io::Error::other(message)
     }
 }
 
@@ -1319,6 +1481,24 @@ fn make_folder(folder: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
     }
 }
 
+/// Fails if the file system cannot swap two files, such as NTFS and network drives. No other way to put a
+/// new version in the place of a file keeps what its user saves at that moment, also after a kill.
+fn try_swap(root: &OwnedFd) -> io::Result<()> {
+    let unfinished = make_folder(root, UNFINISHED)?;
+    let names = ["swapped", "swapped too"];
+    let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let create = |name| openat(&unfinished, name, flags, Mode::RUSR | Mode::WUSR).map(drop);
+    let result = names.into_iter().try_for_each(create).and_then(|()| {
+        let [one, other] = names;
+        renameat_with(&unfinished, one, &unfinished, other, RenameFlags::EXCHANGE)
+    });
+    for name in names {
+        // If this fails or the process is killed, they are still where nothing is ever synced.
+        let _ = unlinkat(&unfinished, name, AtFlags::empty());
+    }
+    Ok(result?)
+}
+
 /// `None` if there is no file, but maybe something else.
 fn open_file(folder: &OwnedFd, name: &OsStr) -> io::Result<Option<File>> {
     open_file_with(folder, name, OFlags::NOFOLLOW)
@@ -1353,6 +1533,13 @@ fn key_of(folder: &OwnedFd) -> io::Result<Key> {
     Ok(name_to_handle_at(folder, Path::new(""), AT_EMPTY_PATH)?
         .0
         .handle)
+}
+
+/// Fails if nothing in `folder` may be changed. Asked before a download, which can be large. Otherwise
+/// all of it would arrive again with every sync, only to fail then.
+fn may_change(folder: &OwnedFd) -> Result<(), Errno> {
+    let access = Access::WRITE_OK | Access::EXEC_OK;
+    accessat(folder, ".", access, AtFlags::empty())
 }
 
 /// Something in `folder` is gone, but maybe the system does not say so yet. It holds a lock from the

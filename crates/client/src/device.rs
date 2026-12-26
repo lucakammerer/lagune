@@ -62,8 +62,8 @@ impl Device {
     /// folder.
     ///
     /// # Errors
-    /// If another process uses this state, or if the folder is not the one that was synced with it
-    /// before, for example because its disk is not mounted.
+    /// If another process uses this state or this folder, or if the folder is not the one that was
+    /// synced with this state before, for example because its disk is not mounted.
     pub fn open(state: &Path, folder: &Path, server: Remote, number: i64) -> io::Result<Self> {
         let (state, loaded) = State::open(state)?;
         let folder = match loaded.mark {
@@ -173,7 +173,8 @@ impl Device {
             self.scan()?;
         }
         self.left_out = false;
-        let (local, ignored) = (self.folder.local(), self.folder.ignored());
+        let (local, ignored) = self.folder.without_closed(&self.remote);
+        let (local, ignored) = (&*local, &*ignored);
         match engine::merge(&mut self.synced, &self.remote, local, ignored, &self.held) {
             Ok(merged) => {
                 let on_disk = engine::with_ignored(&self.synced, &merged, local, ignored);
@@ -246,8 +247,10 @@ impl Device {
                 // from here on only what the user does later counts as a change.
                 self.synced.apply(&op);
                 self.state.set_synced(op.id(), &self.synced);
-                self.is_outdated |=
-                    matches!(op, Op::Delete { id } if self.folder.local().get(id).is_some());
+                // The scan has to know that too. Otherwise what is mounted over it, for example, would
+                // count as something new, and this as deleted.
+                let is_here = self.folder.local().get(op.id()).is_some();
+                self.is_outdated |= is_here == matches!(op, Op::Delete { .. });
                 if self.uploads.front() == Some(&op) {
                     self.uploads.pop_front();
                     continue;
@@ -452,6 +455,11 @@ impl Device {
         if !self.held.allows_local(&op) || self.left_out && self.folder.local().check(&op).is_err()
         {
             return Ok(false);
+        }
+        if let Some((name, reason)) = self.folder.in_the_way(&op) {
+            let message = format!("{name:?} is not synced here and has its place: {reason:?}");
+            let error = io::Error::new(ErrorKind::AlreadyExists, message);
+            return Ok(self.leave_out(id, Error::Disk(error)));
         }
         let has_rules = |this: &Self| this.folder.local().get(id).is_some_and(has_rules);
         let had_rules = has_rules(self);

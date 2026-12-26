@@ -563,6 +563,35 @@ fn a_program_that_keeps_a_file_open_loses_nothing() {
     assert!(is_kept, "{contents:?}");
 }
 
+/// Otherwise a large file arrives again with every sync, only to find out each time that its folder may
+/// not be changed.
+#[test]
+fn nothing_is_downloaded_that_cannot_get_its_place() {
+    let mut device = Device::new("no-place");
+    fs::create_dir(device.path.join("d")).unwrap();
+    device.write("d/x", "x");
+    device.sync();
+    let folder = device.id("d");
+    let file = {
+        let mut nodes = device.folder.local().iter();
+        nodes.find(|(id, _)| *id != folder).unwrap().0
+    };
+    let content = content("new");
+    let ops = [
+        create(9, folder, "new", Some("new")),
+        Op::Edit { id: file, content },
+    ];
+    device.set_mode("d", 0o500);
+    let results = ops.map(|op| {
+        let mut is_read = false;
+        let mut bytes = Meanwhile(b"new", || is_read = true);
+        let is_done = device.folder.apply(&op, &mut bytes).unwrap_or(false);
+        (is_done, is_read)
+    });
+    device.set_mode("d", 0o700);
+    assert_eq!(results, [(false, false); 2]);
+}
+
 /// The user saves at the very moment at which the file is deleted or moved.
 #[test]
 fn a_deletion_or_move_does_not_lose_what_is_saved_at_that_moment() {
@@ -867,6 +896,146 @@ fn what_is_synced_and_cannot_be_read_is_not_deleted() {
     device.scan();
 }
 
+/// Many programs save a file by replacing it with a new one. Nobody has synced that one yet, but if it
+/// were only left out, the old one would look deleted.
+#[test]
+fn a_new_version_that_cannot_be_read_is_not_a_deletion() {
+    let mut device = Device::new("unreadable-version");
+    device.write("a", "old");
+    device.sync();
+    device.write("new", "new");
+    device.set_mode("new", 0);
+    fs::rename(device.path.join("new"), device.path.join("a")).unwrap();
+    let result = device.try_scan();
+    device.set_mode("a", 0o600);
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("\"a\""), "{error}");
+}
+
+/// The same if that is not where the server has the old one now, or where it was synced last. For its
+/// device, a folder that is mounted over another one looks just like the closed one here.
+#[test]
+fn what_is_hidden_does_not_look_deleted_wherever_it_was() {
+    type Change = fn(&mut Device);
+    let moved_there: Change = |device| {
+        let (id, parent, name) = (device.id("a"), FileId::ROOT, "b".into());
+        device.remote.apply(&Op::Move { id, parent, name }).unwrap();
+        device.write("new", "new");
+        device.set_mode("new", 0);
+        fs::rename(device.path.join("new"), device.path.join("a")).unwrap();
+    };
+    let moved_here: Change = |device| {
+        fs::rename(device.path.join("a"), device.path.join("c")).unwrap();
+        device.scan();
+        device.write("new", "new");
+        device.set_mode("new", 0);
+        fs::rename(device.path.join("new"), device.path.join("c")).unwrap();
+    };
+    let moved_into_a_new_folder: Change = |device| {
+        fs::create_dir(device.path.join("d")).unwrap();
+        fs::rename(device.path.join("a"), device.path.join("d/a")).unwrap();
+        device.scan();
+        fs::rename(device.path.join("d"), device.path.join("../outside/d")).unwrap();
+        fs::create_dir(device.path.join("d")).unwrap();
+        device.set_mode("d", 0);
+    };
+    for (change, name) in [
+        (moved_there, "a"),
+        (moved_here, "c"),
+        (moved_into_a_new_folder, "d"),
+    ] {
+        let mut device = Device::new("hidden");
+        device.write("a", "old");
+        device.sync();
+        change(&mut device);
+        // Not only the first time.
+        let results = [(); 2].map(|()| device.try_scan());
+        device.set_mode(name, 0o700);
+        for result in results {
+            let error = result.expect_err(name);
+            assert!(error.to_string().contains(&format!("{name:?}")), "{error}");
+        }
+    }
+}
+
+/// A block of a folder is damaged. `ext4` lists what is in the others and reports nothing, but it does
+/// when asked for a file in that block. Here the file is really gone, and strace gives that answer to
+/// the last question about it.
+#[test]
+fn what_a_damaged_folder_does_not_list_is_not_deleted() {
+    const INNER: &str = "CLOUD_TEST_DAMAGED";
+    const NAME: &str = "in a damaged block";
+    if env::var_os(INNER).is_some() {
+        let mut device = Device::new("damaged-folder");
+        fs::create_dir(device.path.join("d")).unwrap();
+        device.write("d/other", "other");
+        device.write(&format!("d/{NAME}"), "a");
+        device.sync();
+        fs::remove_file(device.path.join("d").join(NAME)).unwrap();
+        let error = device.try_scan().unwrap_err().to_string();
+        assert!(error.contains(NAME), "{error}");
+        return;
+    }
+    if Command::new("strace").arg("-V").output().is_err() {
+        println!("skipped, because there is no strace");
+        return;
+    }
+    let trace = Path::new(env!("CARGO_TARGET_TMPDIR")).join("damaged-folder.trace");
+    let run = |fault: &str| {
+        let output = Command::new("strace")
+            .args(["-f", "-qq", "-P", NAME, "-o"])
+            .arg(&trace)
+            .args(["-e", "trace=newfstatat", "-e", fault])
+            .arg(env::current_exe().unwrap())
+            .args(["--exact", "what_a_damaged_folder_does_not_list_is_not_deleted"])
+            .env(INNER, "1")
+            .output();
+        String::from_utf8(output.unwrap().stdout).unwrap()
+    };
+    // This only counts how often it asks. Nothing is wrong yet, so there it fails.
+    run("signal=none");
+    let questions = fs::read_to_string(&trace).unwrap().lines().count();
+    let fault = format!("inject=newfstatat:error=EBADMSG:when={questions}");
+    let told = run(&fault);
+    assert!(told.contains("1 passed; 0 failed"), "{told}");
+}
+
+/// The user makes a new folder, moves something synced into it and gives it to another program, all between
+/// two scans. No scan has seen where it went, so it looks deleted, and the others lose it.
+#[test]
+#[ignore = "nothing tells this apart from a deletion, and to stop at every new closed folder is a decision"]
+fn what_moved_into_a_closed_folder_does_not_look_deleted() {
+    let mut device = Device::new("moved-into-closed");
+    device.write("a", "a");
+    device.sync();
+    fs::create_dir(device.path.join("d")).unwrap();
+    fs::rename(device.path.join("a"), device.path.join("d/a")).unwrap();
+    device.set_mode("d", 0);
+    let result = device.try_scan();
+    device.set_mode("d", 0o700);
+    assert!(result.is_err(), "the scan says nothing");
+}
+
+/// A scan does not read again what looks unchanged. A file that nobody can read would then count as
+/// synced from the second scan on, with a content that it never had.
+#[test]
+fn a_file_that_nobody_can_read_is_left_out_by_every_scan() {
+    let mut device = Device::new("unreadable-again");
+    device.write("a", "a");
+    device.set_mode("a", 0);
+    // Otherwise it is read again anyway, because the clock for the times of files stands still.
+    thread::sleep(Duration::from_millis(50));
+    let denied = Reason::Unreadable(io::ErrorKind::PermissionDenied);
+    for _ in 0..3 {
+        device.scan();
+        assert_eq!(device.left_out(), [("a", denied.clone())]);
+    }
+    device.set_mode("a", 0o600);
+    device.scan();
+    assert_eq!(device.found("a"), Kind::File(content("a")));
+    assert!(device.left_out().is_empty());
+}
+
 /// The user moved a folder away and left a link to it, or made a new one with the same name.
 #[test]
 fn a_download_changes_nothing_in_the_place_of_another_folder() {
@@ -1143,8 +1312,7 @@ fn a_change_is_found_by_reading_only_its_folder() {
         (write_in_it, &[]),
         (rename, &["a/deep", "b"]),
         (delete, &["a"]),
-        // The first one creates the folder for what is unfinished.
-        (download, &["", "b"]),
+        (download, &["b"]),
     ] {
         change(&mut device);
         device.scan();
@@ -1438,6 +1606,52 @@ fn without_events_everything_is_still_found() {
         let told = String::from_utf8(output.stdout).unwrap();
         assert!(told.contains("3 passed; 0 failed"), "{fault}: {told}");
     }
+}
+
+/// Linux knows the files on NTFS and network drives by their handles, but cannot swap two of them
+/// there. An error in every sync would be all that the user ever sees of a new version.
+#[test]
+fn a_disk_that_cannot_swap_files_is_refused() {
+    const INNER: &str = "CLOUD_TEST_NO_SWAP";
+    if let Some(path) = env::var_os(INNER) {
+        let path = PathBuf::from(path);
+        let folder = match Folder::open(&path) {
+            Ok(folder) => folder,
+            Err(error) => {
+                assert!(
+                    error.to_string().contains("cannot swap two files"),
+                    "{error}"
+                );
+                return;
+            }
+        };
+        let mut device = Device {
+            path,
+            folder,
+            synced: Synced::default(),
+            remote: Tree::default(),
+            last_id: 0,
+        };
+        device.write("a", "old");
+        device.sync();
+        let (id, content) = (device.id("a"), content("new"));
+        let op = Op::Edit { id, content };
+        let result = device.folder.apply(&op, &mut &b"new"[..]);
+        assert!(matches!(result, Ok(true)), "{result:?}");
+        return;
+    }
+    let path = Device::new("no-swap").path;
+    let output = Command::new("strace")
+        .args(["-f", "-qq", "-o"])
+        .arg(Path::new(env!("CARGO_TARGET_TMPDIR")).join("no-swap.trace"))
+        .args(["-e", "inject=renameat2:error=EINVAL"])
+        .arg(env::current_exe().unwrap())
+        .args(["--exact", "a_disk_that_cannot_swap_files_is_refused"])
+        .env(INNER, path)
+        .output()
+        .expect("this test needs strace");
+    let told = String::from_utf8(output.stdout).unwrap();
+    assert!(told.contains("1 passed; 0 failed"), "{told}");
 }
 
 /// A new version of a script must still be a program, and one that nobody may write stays so.

@@ -403,7 +403,7 @@ fn catches_an_engine_that_knows_ignored_files_only_by_their_id() {
         },
         ..Engine::default()
     };
-    for seed in [1098, 13130, 52195] {
+    for seed in [52195, 100371, 126215] {
         let failure = check(seed, engine).expect_err("the simulator catches this engine");
         assert!(failure.contains("copies"), "{failure}");
         assert_eq!(check(seed, Engine::default()), Ok(()));

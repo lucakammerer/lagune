@@ -219,3 +219,49 @@ fn two_computers_have_the_same_files_while_the_program_runs() {
     wait_for(both, &[("b", "on the laptop"), conflict, c]);
     drop(synced_by_laptop);
 }
+
+/// A server and a computer that is logged in.
+fn start(test: &str) -> (Process, String, Computer) {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
+    let _ = fs::remove_dir_all(&folder);
+    let server = folder.join("server");
+    fs::create_dir_all(&server).unwrap();
+    let accounts = Accounts::open(&server).unwrap();
+    accounts.create("ada", PASSWORD).unwrap();
+    drop(accounts);
+    let (process, address) = start_server(&server, "127.0.0.1:0");
+    let url = format!("http://{address}");
+    let computer = Computer::new(&folder, "computer");
+    assert!(computer.login(&url, PASSWORD).status.success());
+    (process, url, computer)
+}
+
+/// Asks the server until a file has these bytes.
+fn wait_for_upload(url: &str, bytes: &str) {
+    let content = Content(blake3::hash(bytes.as_bytes()).into());
+    let (_, token) = client::login(url, "ada", PASSWORD, "observer").unwrap();
+    let observer = Remote::new(url, &token);
+    let mut requests = 1..;
+    wait_until(&format!("nobody sends {bytes:?}"), || {
+        let number = requests.next().unwrap();
+        let journal = observer.sync(number, 0, &Batch::new()).unwrap();
+        journal.iter().any(|(_, op)| op.content() == Some(content))
+    });
+}
+
+/// The disk with its log is full, or the terminal in which it was started is closed.
+#[test]
+fn the_program_goes_on_if_it_cannot_say_anything() {
+    let (_process, url, computer) = start("cli-full-log");
+    let full = fs::File::options().write(true).open("/dev/full").unwrap();
+    let mut command = computer.command();
+    command.arg("sync").arg(computer.path("")).stderr(full);
+    let mut running = Process(command.spawn().unwrap());
+    computer.write("a", "first");
+    wait_for_upload(&url, "first");
+    // It says that everything is synced after that.
+    computer.write("a", "second");
+    wait_for_upload(&url, "second");
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(running.0.try_wait().unwrap(), None);
+}

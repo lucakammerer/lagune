@@ -767,7 +767,9 @@ fn what_a_browser_was_told_survives_a_kill() {
             // Another moment in every round.
             thread::sleep(Duration::from_millis(7 * round as u64));
             drop(process);
-            let new = browsers.into_iter().flat_map(|browser| browser.join().unwrap());
+            let new = browsers
+                .into_iter()
+                .flat_map(|browser| browser.join().unwrap());
             new.collect::<Vec<u128>>()
         });
         confirmed.extend(new);

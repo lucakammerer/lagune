@@ -987,7 +987,10 @@ fn what_a_damaged_folder_does_not_list_is_not_deleted() {
             .arg(&trace)
             .args(["-e", "trace=newfstatat", "-e", fault])
             .arg(env::current_exe().unwrap())
-            .args(["--exact", "what_a_damaged_folder_does_not_list_is_not_deleted"])
+            .args([
+                "--exact",
+                "what_a_damaged_folder_does_not_list_is_not_deleted",
+            ])
             .env(INNER, "1")
             .output();
         String::from_utf8(output.unwrap().stdout).unwrap()

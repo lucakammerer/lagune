@@ -265,3 +265,16 @@ fn the_program_goes_on_if_it_cannot_say_anything() {
     thread::sleep(Duration::from_secs(1));
     assert_eq!(running.0.try_wait().unwrap(), None);
 }
+
+#[test]
+fn a_second_program_says_that_one_is_running() {
+    let (_process, url, computer) = start("cli-twice");
+    let _running = computer.sync();
+    computer.write("a", "first");
+    wait_for_upload(&url, "first");
+    let mut command = computer.command();
+    let output = command.arg("sync").arg(computer.path("")).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("another process"), "{message}");
+}

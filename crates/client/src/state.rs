@@ -8,7 +8,7 @@ use std::{
 
 use engine::{FileId, Kind, Node, Op, Record, Synced, Tree};
 use protocol::{decode, encode};
-use rusqlite::Connection;
+use rusqlite::{Connection, ErrorCode};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::folder::{Changes, Key};
@@ -75,7 +75,13 @@ impl State {
             Ok(database)
         };
         let state = Self {
-            database: open().map_err(failed)?,
+            database: open().map_err(|error| match error.sqlite_error_code() {
+                Some(ErrorCode::DatabaseBusy) => {
+                    let message = "another process syncs with this login already";
+                    io::Error::new(ErrorKind::WouldBlock, message)
+                }
+                _ => failed(error),
+            })?,
             changes: BTreeMap::new(),
         };
         let mut nodes = BTreeMap::<_, Vec<_>>::new();

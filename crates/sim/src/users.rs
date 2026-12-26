@@ -13,7 +13,7 @@ use crate::{
 /// A part of the synced folder that a change writes or relies on. Moving a file and editing it
 /// touch different parts, so two users can do both at once.
 #[derive(PartialEq, Eq)]
-enum Part {
+pub enum Part {
     Existence(FileId),
     Place(FileId),
     Content(FileId),
@@ -62,6 +62,10 @@ pub struct Users {
     pub collided: Ids,
     /// The names of what was on a detour when its user moved it to where it is ignored.
     pub names: BTreeSet<String>,
+    /// What a device got just before it was killed. It does not know that its user has seen it, so a
+    /// change of it contradicts the others. Usually `log` says so too, but not if it had been ignored
+    /// until the rules changed on another device.
+    pub not_recorded: Option<Vec<Part>>,
     written: BTreeSet<Vec<u8>>,
     log: Vec<Touch>,
     /// How long the log was when a device had last sent everything.
@@ -79,6 +83,7 @@ impl Users {
             returned: Ids::new(),
             collided: Ids::new(),
             names: BTreeSet::new(),
+            not_recorded: None,
             contradicted: false,
             disputed: Ids::new(),
             known: Ids::new(),
@@ -173,7 +178,10 @@ impl Users {
         let copies = about.iter().filter(|id| old.contains_key(id));
         let copies = copies.filter(|id| !self.known.contains(id));
         self.disputed.extend(copies);
-        if !earlier.is_empty() {
+        let mut not_recorded = self.not_recorded.iter().flatten();
+        let is_not_recorded =
+            not_recorded.any(|part| touches.iter().any(|touch| touch.part == *part));
+        if is_not_recorded || !earlier.is_empty() {
             if !self.may_contradict {
                 return false;
             }
@@ -301,7 +309,7 @@ impl Users {
 }
 
 /// Everything about `item`, as if it was deleted.
-fn all_parts(id: FileId, item: &Item) -> [Part; 4] {
+pub fn all_parts(id: FileId, item: &Item) -> [Part; 4] {
     let (parent, name) = item.place.clone();
     [
         Part::Existence(id),

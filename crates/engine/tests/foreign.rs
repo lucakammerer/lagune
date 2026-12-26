@@ -3,8 +3,8 @@
 use std::{collections::BTreeSet, slice};
 
 use engine::{
-    Content, FileId, IgnoreFiles, Kind, Op, Rules, Scan, Synced, Tree, is_never_synced, merge,
-    plan, with_ignored,
+    Content, FileId, Held, IgnoreFiles, Kind, Op, Rules, Scan, Synced, Tree, is_never_synced,
+    merge, plan, with_ignored,
 };
 
 const NONE: BTreeSet<FileId> = BTreeSet::new();
@@ -45,7 +45,7 @@ fn a_repository_from_the_server_does_not_touch_the_one_on_the_disk() {
         let expected = changed(&Tree::default(), slice::from_ref(&note));
         let remote = changed(&expected, foreign);
         let mut synced = Synced::default();
-        let merged = merge(&mut synced, &remote, &local, &ignored, &NONE).unwrap();
+        let merged = merge(&mut synced, &remote, &local, &ignored, &Held::default()).unwrap();
         assert_eq!(merged, expected);
         let on_disk = with_ignored(&synced, &merged, &local, &ignored);
         assert_eq!(plan(&local, &on_disk), [note]);
@@ -81,7 +81,7 @@ fn a_folder_that_is_called_git_is_deleted_for_the_others() {
     let scan = Scan::new(&synced, &remote);
     assert!(scan.is_ignored(&rules, FileId(1), FileId::ROOT, ".Git", true));
 
-    let merged = merge(&mut synced, &remote, &local, &NONE, &NONE).unwrap();
+    let merged = merge(&mut synced, &remote, &local, &NONE, &Held::default()).unwrap();
     let delete = Op::Delete { id: FileId(3) };
     assert_eq!(plan(&local, &merged), [delete]);
     assert_eq!(changed(&remote, &plan(&remote, &merged)), merged);

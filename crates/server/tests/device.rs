@@ -797,6 +797,82 @@ fn what_waits_for_rules_says_why() {
     assert_eq!(files(&first), expected);
 }
 
+/// Two users take the same names in a folder. The second one may not write to it any more, so nothing
+/// in there can make room: neither a file, nor a folder with something in it, nor what is ignored.
+#[test]
+fn what_cannot_get_out_of_the_way_holds_up_only_its_own_place() {
+    let (process, folder) = start("read-only");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    fs::create_dir(first.path("d")).unwrap();
+    first.write("d/old", "old");
+    first.write("old", "old");
+    first.sync();
+    second.sync();
+    let allow = |computer: &Computer, mode| {
+        fs::set_permissions(computer.path("d"), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    for name in ["d/new", "d/.env", "first"] {
+        first.write(name, "first");
+    }
+    fs::create_dir(first.path("d/folder")).unwrap();
+    first.write("d/folder/x", "first");
+    first.write("d/old", "edited by the first");
+    first.sync();
+
+    second.write(".gitignore", ".env\n");
+    second.write("d/.env", "secret");
+    fs::rename(second.path("old"), second.path("d/folder")).unwrap();
+    fs::create_dir(second.path("d/new")).unwrap();
+    second.write("d/new/x", "second");
+    second.write("second", "second");
+    allow(&second, 0o555);
+    let before = second.files();
+    // However often it tries, also after a restart.
+    let results = [false, false, true].map(|is_new| {
+        if is_new {
+            second.start();
+        }
+        second.device.as_mut().unwrap().sync()
+    });
+    let after = second.files();
+    allow(&second, 0o755);
+    for result in results {
+        let Err(Error::Disk(error)) = result else {
+            panic!("{result:?}, but nothing says what is not synced");
+        };
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied, "{error}");
+        let names = ["new", ".env", "folder"].map(|name| format!("{name:?}"));
+        let message = error.to_string();
+        assert!(names.iter().any(|name| message.contains(name)), "{error}");
+    }
+    let mut expected = before;
+    expected.insert("first".into(), Some("first".into()));
+    assert_eq!(after, expected);
+    first.sync();
+    let files = first.files();
+    let bytes = |path: &str| files.get(path).cloned().flatten().unwrap_or_default();
+    assert_eq!(bytes("second"), "second", "{files:?}");
+    assert_eq!(bytes("old"), "old", "{files:?}");
+    assert_eq!(files.len(), 10, "{files:?}");
+
+    second.sync();
+    first.sync();
+    let mut files = second.files();
+    let secret = files.remove("d/.env (conflict)");
+    assert_eq!(secret, Some(Some("secret".into())), "{files:?}");
+    assert_eq!(files, first.files());
+    for (path, bytes) in [
+        ("d/new", "first"),
+        ("d/new (conflict)/x", "second"),
+        ("d/folder/x", "first"),
+        ("d/folder (conflict)", "old"),
+        ("d/old", "edited by the first"),
+    ] {
+        assert_eq!(files.get(path), Some(&Some(bytes.into())), "{files:?}");
+    }
+}
+
 /// For example the log of another program. It never is what the scan has just seen.
 #[test]
 fn a_file_that_changes_all_the_time_holds_up_no_other_one() {

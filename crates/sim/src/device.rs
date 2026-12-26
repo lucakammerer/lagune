@@ -4,7 +4,8 @@ use std::{
 };
 
 use engine::{
-    Aside, FileId, IgnoreFiles, Kind, Node, Op, RULE_FILES, Rules, Scan, Synced, Tracked, Tree,
+    Aside, FileId, Held, IgnoreFiles, Kind, Node, Op, RULE_FILES, Rules, Scan, Synced, Tracked,
+    Tree,
 };
 use oorandom::Rand64;
 
@@ -61,15 +62,18 @@ pub struct Device {
     next_id: u128,
     /// What is left to get out of the way before anything is planned.
     asides: VecDeque<Aside>,
-    /// The files whose copy did not fit on the disk. The plan does without it, but must not replace
-    /// them.
-    held: BTreeSet<FileId>,
+    /// What could not get out of the way. The plan does without that.
+    held: Held,
     /// What is left of the plans for both sides.
     downloads: VecDeque<Op>,
     uploads: VecDeque<Op>,
-    /// Something in this plan did not fit on the disk, so what relies on it is not possible either.
-    /// It comes back with the next plan.
+    /// Something in this plan was not possible on the disk, so what relies on it is not either. It
+    /// comes back with the next plan.
     left_out: bool,
+    /// The same for the server.
+    not_sent: bool,
+    /// What it created on the disk just before it was killed.
+    pub not_recorded: Option<FileId>,
     /// The same disk as a real folder, if there is one.
     pub real: Option<Real>,
     /// There is no space on the disk until this changes.
@@ -112,10 +116,12 @@ impl Device {
             returning: Vec::new(),
             next_id: 0,
             asides: VecDeque::new(),
-            held: BTreeSet::new(),
+            held: Held::default(),
             downloads: VecDeque::new(),
             uploads: VecDeque::new(),
             left_out: false,
+            not_sent: false,
+            not_recorded: None,
             real: None,
             is_full: false,
         }
@@ -435,6 +441,7 @@ impl Device {
             self.scan(disk)?;
         }
         self.left_out = false;
+        self.not_sent = false;
         self.note_returning();
         let mut lost_rules = Vec::new();
         let (synced, local, ignored) = (&mut self.synced, &self.local, &self.ignored);
@@ -641,13 +648,13 @@ impl Device {
 
     fn forget_plans(&mut self) {
         self.asides.clear();
-        self.held.clear();
+        self.held = Held::default();
         self.downloads.clear();
         self.uploads.clear();
     }
 
-    /// Does the next step, on either side. False if there is none, or if what is left does not fit
-    /// on the disk.
+    /// Does the next step, on either side. False if there is none, or if what is left is not
+    /// possible now.
     pub fn sync_one(
         &mut self,
         disk: &mut Disk,
@@ -658,57 +665,43 @@ impl Device {
     ) -> Result<bool, String> {
         self.prepare(disk)?;
         let is_full = self.is_full || fault == Some(Fault::DiskFull);
-        let fits = |op: &Op| !is_full || !matches!(op, Op::Create { .. } | Op::Edit { .. });
+        let names_fail = fault == Some(Fault::NamesFail);
+        let is_possible = |op: &Op| match op {
+            Op::Create { .. } => !is_full && !names_fail,
+            Op::Edit { .. } => !is_full,
+            Op::Move { .. } => !names_fail,
+            Op::Delete { .. } => true,
+        };
         while let Some(aside) = self.asides.pop_front() {
-            // If an ignored folder gets another id, that needs no space.
-            if !is_full || aside.op.content().is_none() {
+            // If an ignored folder gets another id, nothing on the disk changes.
+            let is_new_id = matches!(aside.op, Op::Create { .. }) && aside.op.content().is_none();
+            if is_new_id || is_possible(&aside.op) {
                 self.set_aside(&aside, disk)?;
                 return Ok(true);
             }
-            self.held.insert(aside.id);
+            self.held.insert(&aside);
             if self.asides.is_empty() {
                 self.plan(disk)?;
             }
         }
         // Neither side waits for the other, except for rules.
-        while !self.downloads.is_empty() || !self.uploads.is_empty() {
-            let is_download = self.uploads.is_empty() || rng.rand_range(0..2) == 0;
+        let is_download = self.uploads.is_empty() || rng.rand_range(0..2) == 0;
+        for is_download in [is_download, !is_download] {
             while is_download && let Some(op) = self.downloads.pop_front() {
                 // Something further back may make room.
-                let is_held = self.held.contains(&op.id()) && !matches!(op, Op::Move { .. });
-                if is_held || !fits(&op) {
+                if !self.held.allows_local(&op) || !is_possible(&op) {
                     self.left_out = true;
                 } else if self.download(&op, disk, server, kept, fault)? {
                     return Ok(true);
                 }
             }
-            self.leave_out_waiting();
-            if !self.uploads.is_empty() {
-                self.upload(disk, server, kept, fault)?;
-                return Ok(true);
+            while !is_download && !self.uploads.is_empty() {
+                if self.upload(disk, server, kept, fault)? {
+                    return Ok(true);
+                }
             }
         }
         Ok(false)
-    }
-
-    /// Drops what must not be sent yet from the plan, and what relies on that.
-    fn leave_out_waiting(&mut self) {
-        while !self.uploads.is_empty() {
-            let len = engine::batch_len(&self.remote, &self.uploads);
-            let mut ops = self.uploads.iter().take(len);
-            let is_waiting = ops.clone().any(|op| {
-                (self.engine.waits_for_rules)(&self.synced, op, &self.remote, &self.local)
-            });
-            let mut is_possible = || {
-                let mut remote = self.remote.clone();
-                ops.all(|op| remote.apply(op).is_ok())
-            };
-            if !is_waiting && (!self.left_out || is_possible()) {
-                break;
-            }
-            self.left_out = true;
-            self.uploads.drain(..len);
-        }
     }
 
     /// Copies or renames something on the disk only, as if the user had done it.
@@ -817,16 +810,31 @@ impl Device {
         })
     }
 
-    /// Sends the next operation, or all that belong together at once.
+    /// Sends the next operation, or all that belong together at once. False if that is left out, because
+    /// something is held or waits for rules, or because it relies on that.
     fn upload(
         &mut self,
         disk: &Disk,
         server: &mut Server,
         kept: &mut BTreeSet<Vec<u8>>,
         fault: Option<Fault>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.find_private()?;
         let len = engine::batch_len(&self.remote, &self.uploads);
+        let mut ops = self.uploads.iter().take(len);
+        let is_waiting = |op: &Op| {
+            let waits_for_rules = self.engine.waits_for_rules;
+            !self.held.allows_remote(op)
+                || waits_for_rules(&self.synced, op, &self.remote, &self.local, &self.held)
+        };
+        let mut after = self.not_sent.then(|| self.remote.clone());
+        if ops.clone().any(is_waiting)
+            || !ops.all(|op| after.as_mut().is_none_or(|it| it.apply(op).is_ok()))
+        {
+            self.uploads.drain(..len);
+            self.not_sent = true;
+            return Ok(false);
+        }
         let has_moved = |op: &Op| {
             let above = |id: &FileId| Some(self.local.get(*id)?.parent);
             let node = self.local.get(op.id());
@@ -835,7 +843,7 @@ impl Device {
         };
         if self.uploads.iter().take(len).any(has_moved) {
             // The rules may forbid it by now.
-            return self.scan(disk);
+            return self.scan(disk).map(|()| true);
         }
         let mut batch = Vec::new();
         for op in self.uploads.iter().take(len) {
@@ -851,7 +859,7 @@ impl Device {
                 }
                 if bytes.map(server::hash) != content {
                     // Changed, moved or gone since the scan.
-                    return self.scan(disk);
+                    return self.scan(disk).map(|()| true);
                 }
             }
             if let Op::Create { id, .. } | Op::Edit { id, .. } = op
@@ -869,7 +877,7 @@ impl Device {
             }
             batch.push((op.clone(), bytes.map(<[u8]>::to_vec)));
         }
-        self.send(batch, server, kept, fault)
+        self.send(batch, server, kept, fault).map(|()| true)
     }
 
     /// False, without any effect, if `op` relies on something that was left out.
@@ -944,6 +952,8 @@ impl Device {
         self.do_for_real(op, real_bytes.as_deref(), true, disk)?;
         if fault != Some(Fault::Killed) {
             self.synced.apply(op);
+        } else if let Op::Create { .. } = op {
+            self.not_recorded = Some(id);
         }
         if before.is_some() || self.local.get(id).is_some_and(has_rules) {
             if let Some((rules, before)) = before.filter(|_| !matches!(op, Op::Edit { .. })) {

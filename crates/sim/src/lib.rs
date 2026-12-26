@@ -19,23 +19,23 @@ use std::{
 
 use device::Device;
 use disk::{CHOSEN_DETOUR, Disk, Item, Items, NAMES, NAMES_WITH_RULES};
-use engine::{Aside, FileId, Op, Rules, Scan, Synced, Tree};
+use engine::{Aside, FileId, Held, Op, Rules, Scan, Synced, Tree};
 use oorandom::Rand64;
 use real::Real;
 use server::{Fault, Server};
 use users::Users;
 
 type Ids = BTreeSet<FileId>;
-/// What the last synced, remote and local trees should become without what is ignored and the copies
-/// of some files, or what has to get out of the way first.
-pub type Merge = fn(&mut Synced, &Tree, &Tree, &Ids, &Ids) -> Result<Tree, Vec<Aside>>;
+/// What the last synced, remote and local trees should become without what is ignored, or what has to
+/// get out of the way first, if that is possible.
+pub type Merge = fn(&mut Synced, &Tree, &Tree, &Ids, &Held) -> Result<Tree, Vec<Aside>>;
 /// Whether the scan leaves out something with this id, parent and name, which may be a folder. The
 /// tree is the remote one.
 pub type IsIgnored = fn(&Scan, &Tree, &Rules, FileId, FileId, &str, bool) -> bool;
 /// The second tree together with what is ignored in the third one.
 pub type WithIgnored = fn(&Synced, &Tree, &Tree, &Ids) -> Tree;
 /// Whether an operation must not be sent yet. The trees are the remote and the local one.
-pub type WaitsForRules = fn(&Synced, &Op, &Tree, &Tree) -> bool;
+pub type WaitsForRules = fn(&Synced, &Op, &Tree, &Tree, &Held) -> bool;
 /// How the first tree becomes the second one.
 pub type Plan = fn(&Tree, &Tree) -> Vec<Op>;
 
@@ -124,6 +124,8 @@ fn usual_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(),
     // Odd seeds have faults. They have a generator of their own, so that the history of an even seed
     // does not depend on them.
     let may_fail = seed % 2 == 1;
+    // In an eighth of these, new names fail too. All others are as they were before that was added.
+    let names_fail = matches!(seed % 32, 17 | 19);
     // The same goes for rules, in half of either kind.
     world.users.have_rules = seed / 2 % 2 == 1;
     let mut faults = Rand64::new(!u128::from(seed));
@@ -141,12 +143,22 @@ fn usual_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(),
         }
         let mut fault = None;
         if may_fail {
-            fault = FAULTS.get(faults.rand_range(0..12) as usize).copied();
+            let fails = faults.rand_range(0..12) as usize;
+            fault = FAULTS.get(fails).copied();
+            if names_fail && (FAULTS.len()..9).contains(&fails) {
+                fault = Some(Fault::NamesFail);
+            }
             if faults.rand_range(0..10) == 0 {
                 world.deliver_late()?;
             }
         }
         match world.rng.rand_range(0..20) {
+            // For as long as the folder is read-only, for example.
+            0 | 1 if fault == Some(Fault::NamesFail) => {
+                for device in 0..devices {
+                    world.sync_all(device, fault)?;
+                }
+            }
             0 => world.settle()?,
             1 => {
                 world.catch_up(device)?;
@@ -366,6 +378,7 @@ impl World {
         self.devices[device].pull(&mut self.server, &mut self.kept, fault)
     }
 
+    #[cfg(test)]
     fn sync_one(&mut self, device: usize) -> Result<bool, String> {
         self.step(device, None)
     }
@@ -386,6 +399,10 @@ impl World {
     }
 
     fn kill(&mut self, device: usize) -> Result<(), String> {
+        let created = self.devices[device].not_recorded.take();
+        let items = self.disks[device].items();
+        let created = created.and_then(|id| Some((id, items.get(&id)?)));
+        self.users.not_recorded = created.map(|(id, item)| users::all_parts(id, item).into());
         while self.is_wide && self.rng.rand_range(0..3) == 0 {
             // It is killed again before it is done with starting.
             for _ in 0..self.rng.rand_range(0..3) {
@@ -398,6 +415,7 @@ impl World {
         for _ in 0..self.rng.rand_range(0..4) {
             self.change(device)?;
         }
+        self.users.not_recorded = None;
         self.devices[device].restart(&mut self.disks[device])?;
         self.change_ids(device)
     }
@@ -432,18 +450,24 @@ impl World {
     /// One device syncs until it has nothing left to do. Returns how many operations it did.
     fn catch_up(&mut self, device: usize) -> Result<usize, String> {
         self.devices[device].is_full = false;
+        let operations = self.sync_all(device, None)?;
+        self.note_sent();
+        self.users.synced(device);
+        Ok(operations)
+    }
+
+    /// The same, but if something fails all the time, it does only what is possible.
+    fn sync_all(&mut self, device: usize, fault: Option<Fault>) -> Result<usize, String> {
         self.devices[device].scan(&self.disks[device])?;
         self.pull(device, None)?;
         let files = self.disks[device].iter().count() + self.server.paths().len();
         let mut operations = 0;
-        while self.sync_one(device)? {
+        while self.step(device, fault)? {
             operations += 1;
             if operations > OPERATIONS_PER_FILE * files {
                 return Err(format!("no end after {operations} operations"));
             }
         }
-        self.note_sent();
-        self.users.synced(device);
         Ok(operations)
     }
 
@@ -701,7 +725,7 @@ fn path(tree: &Tree, id: FileId) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::time::Instant;
+    use rustix::time::{ClockId, clock_gettime};
 
     use super::{disk::Entry, *};
 
@@ -1266,7 +1290,7 @@ mod tests {
             disk.create(".gitignore".into(), Some(b"secret\n#new\n".into()), rng);
         };
         let hasty = Engine {
-            waits_for_rules: |_, _, _, _| false,
+            waits_for_rules: |_, _, _, _, _| false,
             ..Engine::default()
         };
         let has = |world: &World, name: &str| world.server.paths().contains_key(name);
@@ -1528,6 +1552,11 @@ mod tests {
         }
     }
 
+    /// How long this thread has been running. Unlike a clock, it does not count what other programs do.
+    fn cpu_time() -> Duration {
+        clock_gettime(ClockId::ThreadCPUTime).try_into().unwrap()
+    }
+
     /// The first sync of a large folder, and that of a second device. An engine or device that
     /// starts over after every operation would need hours.
     #[test]
@@ -1543,9 +1572,9 @@ mod tests {
             }
         });
         for device in 0..2 {
-            let start = Instant::now();
+            let start = cpu_time();
             assert!(world.catch_up(device).unwrap() > FILES);
-            let elapsed = start.elapsed();
+            let elapsed = cpu_time() - start;
             assert!(elapsed < Duration::from_secs(10), "took {elapsed:?}");
         }
         world.settle().unwrap();

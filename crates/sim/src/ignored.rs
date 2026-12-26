@@ -1313,6 +1313,31 @@ fn what_was_away_only_between_two_merges_is_still_synced() {
     );
 }
 
+/// The second user has rules of their own, which cannot make room for those of the first one. Until
+/// they do, only they count there: what they match is not sent, and it is as soon as they are edited.
+#[test]
+fn rules_that_cannot_make_room_still_count() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=x"]);
+        world.catch_up(0).unwrap();
+        add(&mut world, 1, &[".gitignore=.env", ".env=secret", "x=1"]);
+        let names_fail = Some(Fault::NamesFail);
+        assert_eq!(world.sync_all(1, names_fail), Ok(1), "it sends `x`");
+        assert_eq!(on_server(&world), paths(&[".gitignore=x", "x=1"]));
+        add(&mut world, 1, &[".gitignore=other"]);
+        assert_eq!(world.sync_all(1, names_fail), Ok(1), "it sends `.env`");
+        sync(&mut world);
+        let expected = [
+            ".env=secret",
+            ".gitignore (conflict)=other",
+            ".gitignore=x",
+            "x=1",
+        ];
+        assert_eq!(on_server(&world), paths(&expected));
+    }
+}
+
 /// The second user puts rules back that made room for those of the first one, which are deleted. They
 /// count again, also if they ignore themselves, so what they no longer match is sent.
 #[test]

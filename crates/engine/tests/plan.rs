@@ -1,9 +1,10 @@
 //! The time to plan must grow with the number of changes, not with its square. The limit is the
 //! one for the release build, and a debug build has to keep it too.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use engine::{Content, FileId, Kind, Op, Tree, batch_len, plan};
+use rustix::time::{ClockId, clock_gettime};
 
 const FILES: u128 = 10_000;
 
@@ -21,12 +22,17 @@ fn files(name: impl Fn(u128) -> u128) -> Tree {
     tree
 }
 
+/// How long this thread has been running. Unlike a clock, it does not count what other programs do.
+fn cpu_time() -> Duration {
+    clock_gettime(ClockId::ThreadCPUTime).try_into().unwrap()
+}
+
 /// Plans the way from every file named like its id to `name`, with exactly `operations`.
 fn rename_all(name: impl Fn(u128) -> u128, operations: u128) {
     let (mut tree, target) = (files(|id| id), files(name));
-    let start = Instant::now();
+    let start = cpu_time();
     let ops = plan(&tree, &target);
-    let elapsed = start.elapsed();
+    let elapsed = cpu_time() - start;
     for op in &ops {
         assert_eq!(tree.apply(op), Ok(()), "{op:?}");
     }
@@ -111,9 +117,9 @@ fn what_is_left_out_holds_up_nothing_else() {
 
 /// How many operations the server has to apply at once, one batch after the other.
 fn batches(mut tree: Tree, target: &Tree) -> Vec<usize> {
-    let start = Instant::now();
+    let start = cpu_time();
     let ops = plan(&tree, target);
-    let elapsed = start.elapsed();
+    let elapsed = cpu_time() - start;
     assert!(elapsed < Duration::from_secs(1), "took {elapsed:?}");
     let mut rest = &ops[..];
     let mut batches = Vec::new();

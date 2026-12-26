@@ -13,6 +13,8 @@ pub enum Fault {
     AnswerLost,
     AnswerLate,
     DiskFull,
+    /// Nothing on the disk gets a new name, as in a folder that its user may not write to.
+    NamesFail,
     /// The process is killed after its change of the disk or its request, before it records that.
     Killed,
 }

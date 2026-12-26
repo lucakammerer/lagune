@@ -469,7 +469,10 @@ fn nothing_keeps_the_name_of_a_detour_because_something_is_in_the_way() {
     allow(0o755);
     assert!(matches!(result, Err(Error::Disk(_))), "{result:?}");
     let files = second.files();
-    assert!(!files.keys().any(|path| path.contains(".cloud-")), "{files:?}");
+    assert!(
+        !files.keys().any(|path| path.contains(".cloud-")),
+        "{files:?}"
+    );
 }
 
 /// For example the log of another program. It never is what the scan has just seen.

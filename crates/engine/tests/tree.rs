@@ -224,7 +224,11 @@ fn sync_while_something_is_held(
     // An id that changes its kind is missing in between. If it stops there, a rename by the other side
     // is forgotten, also if nothing is held, see `ids_keep_their_kind`. What is held must not be deleted
     // at all, so `Held` has to say that.
-    let is_held = |id| [true, false].iter().any(|&is_copy| waiting.contains_key(&(id, is_copy)));
+    let is_held = |id| {
+        [true, false]
+            .iter()
+            .any(|&is_copy| waiting.contains_key(&(id, is_copy)))
+    };
     let is_replaced =
         |op: &Op| matches!(op, Op::Delete { id } if merged.get(*id).is_some() && !is_held(*id));
     let mut left_out = false;

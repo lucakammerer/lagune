@@ -6,7 +6,11 @@ use axum::{
     Router,
     body::Bytes,
     extract::{DefaultBodyLimit, FromRequestParts, State},
-    http::{StatusCode, header::AUTHORIZATION, request::Parts},
+    http::{
+        StatusCode,
+        header::{AUTHORIZATION, CONNECTION},
+        request::Parts,
+    },
     response::{IntoResponse, Response},
     routing::post,
 };
@@ -147,23 +151,26 @@ impl IntoResponse for Error {
 struct LoggedIn(Token);
 
 impl FromRequestParts<Arc<Accounts>> for LoggedIn {
-    type Rejection = Error;
+    type Rejection = Response;
 
     async fn from_request_parts(
         parts: &mut Parts,
         accounts: &Arc<Accounts>,
-    ) -> Result<Self, Error> {
+    ) -> Result<Self, Response> {
         let token = parts
             .headers
             .get(AUTHORIZATION)
             .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
-            .and_then(|token| Hash::from_hex(token).ok())
-            .ok_or(Refusal::Denied)?;
+            .and_then(|token| Hash::from_hex(token).ok());
         let accounts = accounts.clone();
-        aside(move || {
+        let device = aside(move || {
+            let token = token.ok_or(Refusal::Denied)?;
             accounts.find(token.as_bytes())?;
             Ok(Self(token.into()))
-        })
-        .await
+        });
+        // Without the body, the connection is of no use after this. A device that does not know that
+        // may lose its next request.
+        let refuse = |error: Error| ([(CONNECTION, "close")], error).into_response();
+        device.await.map_err(refuse)
     }
 }

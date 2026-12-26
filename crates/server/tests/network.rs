@@ -134,6 +134,9 @@ fn a_stranger_is_denied_before_the_server_reads_what_they_send() {
         stream.read_to_end(&mut answer).unwrap();
         let denied = protocol::encode(&Err::<(), _>(Refusal::Denied));
         assert!(answer.ends_with(&denied), "{answer:?}");
+        // Otherwise the next request could be sent to nobody.
+        let head = String::from_utf8_lossy(&answer);
+        assert!(head.contains("\r\nconnection: close\r\n"), "{head}");
     }
 }
 

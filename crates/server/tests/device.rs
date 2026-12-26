@@ -18,6 +18,7 @@ use client::{Device, Error, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
 use engine::{Content, FileId, Kind, Op};
 use oorandom::Rand64;
+use protocol::Batch;
 
 /// A device that can be stopped and started again.
 struct Computer {
@@ -105,15 +106,21 @@ impl Observer {
     }
 
     fn journal(&self) -> Vec<Op> {
-        self.send(Vec::new())
+        let entries = self.sync(0, &Vec::new()).unwrap();
+        entries.into_iter().map(|(_, op)| op).collect()
     }
 
-    /// Does `ops`, in which all files are empty, and returns the journal after that.
-    fn send(&self, ops: Vec<Op>) -> Vec<Op> {
+    fn sync(&self, seen: usize, batch: &Batch) -> Result<Vec<(i64, Op)>, Error> {
         self.requests.update(|number| number + 1);
-        let batch = ops.into_iter().map(|op| (op, Vec::new())).collect();
-        let entries = self.server.sync(self.requests.get(), 0, &batch);
-        entries.unwrap().into_iter().map(|(_, op)| op).collect()
+        self.server.sync(self.requests.get(), seen as i64, batch)
+    }
+
+    /// Does `ops`, in which all files are empty.
+    fn send(&self, ops: Vec<Op>) {
+        let batch: Batch = ops.into_iter().map(|op| (op, Vec::new())).collect();
+        // Whoever has not seen everything may not change anything.
+        let entries = self.sync(self.journal().len(), &batch).unwrap();
+        assert_eq!(entries.len(), batch.len());
     }
 }
 

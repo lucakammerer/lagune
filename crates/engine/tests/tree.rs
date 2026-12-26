@@ -221,9 +221,12 @@ fn sync_while_something_is_held(
         }
     };
     let (downloads, mut uploads) = (plan(&local, &merged), plan(&remote, &merged));
+    // An id that changes its kind is missing in between. If it stops there, a rename by the other side
+    // is forgotten, also if nothing is held, see `ids_keep_their_kind`.
+    let is_replaced = |op: &Op| matches!(op, Op::Delete { id } if merged.get(*id).is_some());
     let mut left_out = false;
     for op in &downloads[..stop[0].index(downloads.len() + 1)] {
-        if !held.allows_local(op) {
+        if !held.allows_local(op) || is_replaced(op) {
             left_out = true;
             continue;
         }
@@ -241,7 +244,8 @@ fn sync_while_something_is_held(
         sent += len;
         let mut after = remote.clone();
         let error = ops.iter().find_map(|op| after.apply(op).err());
-        if error.is_some() || !ops.iter().all(|op| held.allows_remote(op)) {
+        let is_allowed = |op: &Op| held.allows_remote(op) && !is_replaced(op);
+        if error.is_some() || !ops.iter().all(is_allowed) {
             prop_assert!(error.is_none() || left_out, "{:?} gave {:?}", ops, error);
             left_out = true;
             continue;

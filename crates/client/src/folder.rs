@@ -470,6 +470,7 @@ impl Folder {
             if self.local().get(id).is_some() {
                 continue;
             }
+            self.check_place(before.get(id).unwrap_or(old))?;
             // It may have moved to a new folder that is not synced yet, and that one is hidden now.
             let last = iter::successors(before.get(id), |node| before.get(node.parent));
             for node in [old, there].into_iter().chain(last) {
@@ -487,6 +488,23 @@ impl Folder {
             }
         }
         Ok(())
+    }
+
+    /// Fails if nobody can say whether something still is where `node` was. If a part of a folder is
+    /// damaged, `ext4` lists the rest and reports nothing, but it does when asked for a name in there.
+    fn check_place(&self, node: &Node) -> io::Result<()> {
+        let Node { parent, name, .. } = node;
+        if *parent != FileId::ROOT && self.local().get(*parent).is_none() {
+            return Ok(()); // That is missing too, and asked for itself.
+        }
+        let found = self.folder(self.local(), *parent).and_then(|folder| {
+            let folder = folder.map(|folder| self.look(&folder, name.as_ref()));
+            folder.transpose()
+        });
+        found.map(|_| ()).map_err(|error| {
+            let message = format!("cannot say whether {name:?} is still there: {error}");
+            io::Error::new(error.kind(), message)
+        })
     }
 
     /// Every folder that is synced.

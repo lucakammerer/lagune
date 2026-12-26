@@ -667,6 +667,48 @@ fn what_is_hidden_does_not_look_deleted_wherever_it_was() {
     }
 }
 
+/// A block of a folder is damaged. `ext4` lists what is in the others and reports nothing, but it does
+/// when asked for a file in that block. Here the file is really gone, and strace gives that answer to
+/// the last question about it.
+#[test]
+fn what_a_damaged_folder_does_not_list_is_not_deleted() {
+    const INNER: &str = "CLOUD_TEST_DAMAGED";
+    const NAME: &str = "in a damaged block";
+    if env::var_os(INNER).is_some() {
+        let mut device = Device::new("damaged-folder");
+        fs::create_dir(device.path.join("d")).unwrap();
+        device.write("d/other", "other");
+        device.write(&format!("d/{NAME}"), "a");
+        device.sync();
+        fs::remove_file(device.path.join("d").join(NAME)).unwrap();
+        let error = device.try_scan().unwrap_err().to_string();
+        assert!(error.contains(NAME), "{error}");
+        return;
+    }
+    if Command::new("strace").arg("-V").output().is_err() {
+        println!("skipped, because there is no strace");
+        return;
+    }
+    let trace = Path::new(env!("CARGO_TARGET_TMPDIR")).join("damaged-folder.trace");
+    let run = |fault: &str| {
+        let output = Command::new("strace")
+            .args(["-f", "-qq", "-P", NAME, "-o"])
+            .arg(&trace)
+            .args(["-e", "trace=newfstatat", "-e", fault])
+            .arg(env::current_exe().unwrap())
+            .args(["--exact", "what_a_damaged_folder_does_not_list_is_not_deleted"])
+            .env(INNER, "1")
+            .output();
+        String::from_utf8(output.unwrap().stdout).unwrap()
+    };
+    // This only counts how often it asks. Nothing is wrong yet, so there it fails.
+    run("signal=none");
+    let questions = fs::read_to_string(&trace).unwrap().lines().count();
+    let fault = format!("inject=newfstatat:error=EBADMSG:when={questions}");
+    let told = run(&fault);
+    assert!(told.contains("1 passed; 0 failed"), "{told}");
+}
+
 /// The user makes a new folder, moves something synced into it and gives it to another program, all between
 /// two scans. No scan has seen where it went, so it looks deleted, and the others lose it.
 #[test]

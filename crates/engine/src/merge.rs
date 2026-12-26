@@ -88,6 +88,10 @@ struct RuleFile {
 }
 
 impl RuleFile {
+    fn place(&self) -> (FileId, &str) {
+        (self.parent, &self.name)
+    }
+
     fn is_in(&self, tree: &Tree) -> bool {
         tree.at(self.parent, &self.name) == Some(self.id)
     }
@@ -769,8 +773,22 @@ fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local, asides: &[Asi
                 || held.names.contains(&file.id);
             file.is_in(local.tree) && (stays || file.is_in(merged))
         };
-        let is_cancelled = !exception.lost.is_empty() && exception.lost.iter().all(is_kept);
-        !is_cancelled && !synced.is_over(exception)
+        if !exception.lost.is_empty() && exception.lost.iter().all(is_kept) {
+            return false;
+        }
+        // What is held stays, so there is nothing to wait for in its place, unless other rules were
+        // there before it.
+        let is_held = |file: &&RuleFile| {
+            let mut others = exception.lost.iter().filter(|other| other != file);
+            held.names.contains(&file.id)
+                && file.is_in(local.tree)
+                && others.all(|other| other.place() != file.place())
+        };
+        let staying: Vec<_> = exception.lost.iter().filter(is_held).cloned().collect();
+        let goes = |file: &RuleFile| staying.iter().all(|other| other.place() != file.place());
+        exception.lost.retain(goes);
+        exception.until.retain(goes);
+        !synced.is_over(exception)
     });
     synced.exceptions = exceptions;
     let is_file = |node: Option<&Node>| node.is_some_and(|node| node.kind != Kind::Folder);

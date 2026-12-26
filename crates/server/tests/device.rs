@@ -1141,6 +1141,81 @@ fn what_cannot_get_out_of_the_way_holds_up_only_its_own_place() {
     }
 }
 
+/// Two users have rules in the same two folders. Those of the second one make room in the first folder,
+/// but cannot in the other one. So there they still count, but no longer than they say.
+#[test]
+fn rules_that_cannot_make_room_count_also_if_others_could() {
+    let (process, folder) = start("read-only-rules");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    fs::create_dir(first.path("d")).unwrap();
+    first.sync();
+    second.sync();
+    for name in [".gitignore", "d/.gitignore"] {
+        first.write(name, "x\n");
+        second.write(name, ".env\n");
+    }
+    first.sync();
+    second.write("d/.env", "secret");
+
+    let closed = second.path("d");
+    let allow = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o555);
+    let steps = [None, Some("other\n")].map(|edit| {
+        if let Some(rules) = edit {
+            second.write("d/.gitignore", rules);
+        }
+        let result = second.device.as_mut().unwrap().sync();
+        first.sync();
+        (result, first.path("d/.env").exists())
+    });
+    allow(0o755);
+    let [(before, is_sent_before), (after, is_sent_after)] = steps;
+    for result in [before, after] {
+        assert!(matches!(result, Err(Error::Disk(_))), "{result:?}");
+    }
+    assert!(!is_sent_before, "a rule matches it");
+    assert!(is_sent_after, "no rule matches it any more");
+    second.sync();
+    first.sync();
+    assert_eq!(first.files(), second.files());
+}
+
+/// The first user turns a folder inside out, and the second one has something in the way of the last step.
+#[test]
+#[ignore = "a detour begins although it cannot end, so the folder is called `.cloud-…` until then"]
+fn nothing_keeps_the_name_of_a_detour_because_something_is_in_the_way() {
+    let (process, folder) = start("read-only-detour");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    fs::create_dir_all(first.path("b/p")).unwrap();
+    fs::create_dir(first.path("closed")).unwrap();
+    first.write("b/p/a", "a");
+    first.sync();
+    second.sync();
+    for (old, new) in [
+        ("b/p", "closed/c"),
+        ("closed/c/a", "moving"),
+        ("b", "closed/c/a"),
+        ("moving", "b"),
+    ] {
+        fs::rename(first.path(old), first.path(new)).unwrap();
+    }
+    first.sync();
+    second.write("closed/c", "mine");
+    let closed = second.path("closed");
+    let allow = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o555);
+    let result = second.device.as_mut().unwrap().sync();
+    allow(0o755);
+    assert!(matches!(result, Err(Error::Disk(_))), "{result:?}");
+    let files = second.files();
+    assert!(
+        !files.keys().any(|path| path.contains(".cloud-")),
+        "{files:?}"
+    );
+}
+
 /// For example the log of another program. It never is what the scan has just seen.
 #[test]
 fn a_file_that_changes_all_the_time_holds_up_no_other_one() {

@@ -1,6 +1,6 @@
 //! The server over HTTP. See the crate `protocol` for what is said.
 
-use std::{io, sync::Arc, time::Duration};
+use std::{io, pin::pin, sync::Arc, time::Duration};
 
 use axum::{
     Router,
@@ -173,11 +173,14 @@ impl FromRequest<Arc<Accounts>> for Question {
             .get(AUTHORIZATION)
             .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
             .and_then(|token| Hash::from_hex(token).ok());
+        let check = |token: Hash| {
+            let accounts = accounts.clone();
+            aside(move || accounts.find(token.as_bytes()).map(|_| token))
+        };
+        // So that the device asks the next one on another connection.
+        let hang_up = |error: Error| ([(CONNECTION, "close")], error).into_response();
         let known = match token {
-            Some(token) => {
-                let accounts = accounts.clone();
-                aside(move || accounts.find(token.as_bytes()).map(|_| token)).await
-            }
+            Some(token) => check(token).await,
             None => Err(Refusal::Denied.into()),
         };
         let small = request
@@ -187,9 +190,15 @@ impl FromRequest<Arc<Accounts>> for Question {
             .is_some_and(|len| len <= SMALL as u64);
         match known {
             Ok(token) => {
-                let body = Bytes::from_request(request, accounts).await;
-                let body = body.map_err(IntoResponse::into_response)?;
-                Ok(Self(token.into(), body))
+                let mut body = pin!(Bytes::from_request(request, accounts));
+                loop {
+                    if let Ok(body) = timeout(PATIENCE, &mut body).await {
+                        let body = body.map_err(IntoResponse::into_response)?;
+                        return Ok(Self(token.into(), body));
+                    }
+                    // The line may be slow, but whoever was revoked meanwhile is a stranger.
+                    check(token).await.map_err(hang_up)?;
+                }
             }
             Err(error) => {
                 // Otherwise the server would hang up while the end is on the way, and the next
@@ -197,8 +206,7 @@ impl FromRequest<Arc<Accounts>> for Question {
                 if small && Small::from_request(request, accounts).await.is_ok() {
                     return Err(error.into_response());
                 }
-                // So that the device asks the next one on another connection.
-                Err(([(CONNECTION, "close")], error).into_response())
+                Err(hang_up(error))
             }
         }
     }

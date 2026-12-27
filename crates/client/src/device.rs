@@ -566,7 +566,8 @@ impl Device {
         let before = self.synced.clone();
         let ops = journal.iter().map(|(_, op)| op);
         let (local, ignored) = (self.folder.local(), self.folder.ignored());
-        self.synced.rewind(&self.remote, local, ignored, &common, ops);
+        self.synced
+            .rewind(&self.remote, local, ignored, &common, ops);
         self.note_changes(&before);
 
         let lost = mem::replace(&mut self.remote, common);

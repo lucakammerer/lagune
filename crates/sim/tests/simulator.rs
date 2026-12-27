@@ -134,7 +134,9 @@ fn seeds_with_restores(count: u64) -> impl Iterator<Item = u64> {
 /// server in another way.
 #[test]
 fn histories_with_restores_pass() {
-    let rare = [300782, 490555, 556906, 583878, 5569343, 5712871, 7043531, 7048039];
+    let rare = [
+        300782, 490555, 556906, 583878, 5569343, 5712871, 7043531, 7048039,
+    ];
     for seed in seeds_with_restores(1000).chain(rare) {
         assert_eq!(check(seed, Engine::default()), Ok(()));
     }

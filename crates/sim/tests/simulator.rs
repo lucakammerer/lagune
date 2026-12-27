@@ -110,6 +110,13 @@ fn what_a_computer_brings_back_from_a_snapshot_passes() {
     }
 }
 
+/// Two users edit the same file, which got its id from a device. The simulator took the conflict copy for one
+/// of another file, because the ids that a device gives followed each other.
+#[test]
+fn a_copy_belongs_to_the_file_that_was_edited() {
+    assert_eq!(check(324477, Engine::default()), Ok(()));
+}
+
 /// This engine deletes what got a new id after a computer went back, as soon as the server has it. The same
 /// bytes are often still in another file, so only its user would notice. The simulator does before anything is
 /// sent. For what gets lost without a deletion, see `catches_the_loss_of_what_got_a_new_id` in `lib.rs`.

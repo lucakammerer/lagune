@@ -406,7 +406,9 @@ impl Device {
     /// What is here is something else from now on.
     pub fn give_new_id(&mut self, id: FileId, disk: &mut Disk) {
         self.next_id += 1;
-        let new = FileId((self.id as u128 + 1) << 64 | self.next_id);
+        // Real ids are random. If these followed each other, a copy of one could pass for one of another,
+        // see `copy` in the engine.
+        let new = FileId((self.id as u128 + 1) << 64 | self.next_id << 40);
         if disk.change_id(id, new) {
             if let Some(real) = &mut self.real {
                 real.change_id(id, new);

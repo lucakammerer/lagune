@@ -1011,6 +1011,39 @@ fn an_ignored_file_is_not_sent_when_its_id_comes_back() {
     }
 }
 
+/// The same if no rule here forbids where it is now, but new ones of another user do. They come together
+/// with its id. The user can also move it on after the device has looked.
+#[test]
+fn what_was_out_of_the_sync_follows_the_rules_of_others_when_its_id_comes_back() {
+    for (is_late, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=out", "web/x=0", "a=0"]);
+        sync(&mut world);
+        add(&mut world, 0, &["out/"]);
+        world.disks[0].relocate("a", "out/a");
+        catch_up(&mut world, 0);
+        add(&mut world, 1, &["a=edited", "web/.gitignore=.env"]);
+        catch_up(&mut world, 1);
+        if is_late {
+            world.devices[0].scan(&world.disks[0]).unwrap();
+        }
+        world.disks[0].relocate("out/a", "web/.env");
+        add(&mut world, 0, &["web/.env=secret"]);
+        if is_late {
+            world.pull(0, None).unwrap();
+        }
+        sync(&mut world);
+        let rules = [".gitignore=out", "web/.gitignore=.env"];
+        let mut expected = paths(&["web/", "web/x=0", "a=edited"]);
+        expected.extend(paths(&rules));
+        assert_eq!(on_server(&world), expected, "seed {seed}");
+        assert_eq!(on_disk(&world, 1), expected, "seed {seed}");
+        expected.extend(paths(&["out/", "web/.env=secret"]));
+        assert_eq!(on_disk(&world, 0), expected, "seed {seed}");
+        assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
+    }
+}
+
 /// Two devices make the same conflict copy. Before the second one sends it, its user moves it to
 /// `.env`, and then the other one is sent.
 #[test]

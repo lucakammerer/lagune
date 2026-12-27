@@ -10,6 +10,6 @@ https://creativecommons.org/publicdomain/zero/1.0/), verkleinert auf 1200 Pixel:
 
 | Datei | Quelle | Von |
 |---|---|---|
-| `1 MacBook/Fotos/Winter/Wald.jpg` | https://commons.wikimedia.org/wiki/File:Dense,_snow-covered_forest_in_Northern_Ontario_during_late_winter.jpg | Wiki.cullin |
-| `2 Handy/Fotos/Winter/Sonne im Schnee.jpg` | https://commons.wikimedia.org/wiki/File:Forest_in_Frankfurt_with_snow_2025-02-16_01.jpg | Leonhard Lenz |
-| `2 Handy/Reisen/Lissabon 2027/Straßenbahn.jpg` | https://commons.wikimedia.org/wiki/File:December_10,_2006,_Lisbon_89.jpg | Syced |
+| `1 Laptop/Fotos/Winter/Wald.jpg` | https://commons.wikimedia.org/wiki/File:Dense,_snow-covered_forest_in_Northern_Ontario_during_late_winter.jpg | Wiki.cullin |
+| `2 Zweitrechner/Fotos/Winter/Sonne im Schnee.jpg` | https://commons.wikimedia.org/wiki/File:Forest_in_Frankfurt_with_snow_2025-02-16_01.jpg | Leonhard Lenz |
+| `2 Zweitrechner/Reisen/Lissabon 2027/Straßenbahn.jpg` | https://commons.wikimedia.org/wiki/File:December_10,_2006,_Lisbon_89.jpg | Syced |

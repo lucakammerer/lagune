@@ -117,6 +117,11 @@ fn spare_versions(database: &Connection, chunks: &mut HashSet<Hash>) -> rusqlite
     Ok(())
 }
 
+/// All garbage has as much time again as if the next collection were the first one.
+pub fn forget(database: &Connection) -> rusqlite::Result<usize> {
+    database.execute("DELETE FROM garbage", ())
+}
+
 /// What the last collection noted.
 fn known(database: &Connection) -> rusqlite::Result<Vec<(Hash, i64)>> {
     let mut known = database.prepare("SELECT chunk, since FROM garbage")?;

@@ -337,3 +337,54 @@ fn a_lost_journal_does_not_take_the_chunks_with_it() {
     }
     fs::remove_dir_all(folder).unwrap();
 }
+
+/// The same with a journal that is too old. What it noted as garbage may have been needed since, and
+/// the devices know that even if this journal does not.
+#[test]
+fn an_old_journal_does_not_take_the_chunks_with_it() {
+    let folder = empty_folder("old-journal");
+    let journal = folder.join("journal.sqlite");
+    let [backup, right] = ["backup", "right"].map(|name| folder.join(name));
+    let server = Server::open(&folder).unwrap();
+    // An upload that takes long, or one that was given up and is tried again later.
+    server.store.put(b"a").unwrap();
+    server.collect(0).unwrap();
+    drop(server);
+    fs::copy(&journal, &backup).unwrap();
+
+    let server = Server::open(&folder).unwrap();
+    let op = Op::Create {
+        id: FileId(1),
+        parent: FileId::ROOT,
+        name: "x".into(),
+        kind: Kind::File(Content(blake3::hash(b"a").into())),
+    };
+    let mut request = Request {
+        device: 1,
+        number: 1,
+        cursor: Cursor::START,
+        batch: vec![(op, vec![blake3::hash(b"a")])],
+    };
+    let entries = server.handle(&request).unwrap();
+    drop(server);
+
+    fs::rename(&journal, &right).unwrap();
+    fs::rename(&backup, &journal).unwrap();
+    let server = Server::open(&folder).unwrap();
+    request.number = 2;
+    request.cursor = request.cursor.after(&entries[0]);
+    request.batch.clear();
+    let answer = server.handle(&request);
+    assert!(matches!(answer, Err(Error::Refused(Refusal::Ahead))));
+    for now in [10 * KEPT, 11 * KEPT - 1] {
+        server.collect(now).unwrap();
+        assert!(is_there(&server, b"a"), "at {now}");
+    }
+    drop(server);
+
+    fs::rename(&right, &journal).unwrap();
+    let server = Server::open(&folder).unwrap();
+    server.collect(13 * KEPT).unwrap();
+    assert!(is_there(&server, b"a"));
+    fs::remove_dir_all(folder).unwrap();
+}

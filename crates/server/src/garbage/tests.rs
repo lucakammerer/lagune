@@ -337,3 +337,42 @@ fn a_lost_journal_does_not_take_the_chunks_with_it() {
     }
     fs::remove_dir_all(folder).unwrap();
 }
+
+/// A large upload is garbage in every collection until it is done, and a backup can be from that time.
+#[test]
+#[ignore = "open, see \"Garbage collection\" in DECISIONS.md"]
+fn an_old_journal_does_not_take_what_was_garbage_at_that_time() {
+    let folder = empty_folder("old-journal");
+    let journal = folder.join("journal.sqlite");
+    let [backup, right] = ["backup.sqlite", "right.sqlite"].map(|name| folder.join(name));
+    let server = Server::open(&folder).unwrap();
+    server.store.put(b"a").unwrap();
+    server.collect(0).unwrap();
+    drop(server);
+    fs::copy(&journal, &backup).unwrap();
+
+    let server = Server::open(&folder).unwrap();
+    let op = Op::Create {
+        id: FileId(1),
+        parent: FileId::ROOT,
+        name: "x".into(),
+        kind: Kind::File(Content(blake3::hash(b"a").into())),
+    };
+    let request = Request {
+        device: 1,
+        number: 1,
+        cursor: Cursor::START,
+        batch: vec![(op, vec![blake3::hash(b"a")])],
+    };
+    server.handle(&request).unwrap();
+    server.collect(KEPT).unwrap();
+    drop(server);
+
+    // Somebody has 30 days to notice that this is not the right one.
+    fs::rename(&journal, &right).unwrap();
+    fs::rename(&backup, &journal).unwrap();
+    let server = Server::open(&folder).unwrap();
+    server.collect(KEPT + 1).unwrap();
+    assert!(is_there(&server, b"a"), "gone at once");
+    fs::remove_dir_all(folder).unwrap();
+}

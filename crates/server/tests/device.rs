@@ -1287,6 +1287,62 @@ fn a_copy_after_a_conflict_is_as_private_as_the_file() {
     }
 }
 
+/// Such as the log of a database in a folder with many files. Nothing about them is sent, but a new file
+/// is.
+#[test]
+#[ignore = "after lost events the rules may be other ones, so it scans again and again: a decision"]
+fn a_program_that_writes_to_ignored_files_does_not_hold_up_a_new_one() {
+    let (process, folder) = start("busy-and-ignored");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write(".gitignore", "*.log");
+    for number in 0..20_000 {
+        first.write(&format!("{number}.log"), "");
+    }
+    first.sync();
+    first.write("new", "new");
+    let logs = ["a.log", "b.log"].map(|name| File::create(first.path(name)).unwrap());
+    let is_over = AtomicBool::new(false);
+    let start = Instant::now();
+    let is_writing = || !is_over.load(Ordering::Relaxed) && start.elapsed().as_secs() < 30;
+    let time = thread::scope(|scope| {
+        scope.spawn(|| {
+            while is_writing() {
+                // Two of them, because the system reports the same event only once in a row.
+                for mut log in &logs {
+                    log.write_all(b"x").unwrap();
+                }
+            }
+        });
+        let result = first.device.as_mut().unwrap().sync();
+        let time = start.elapsed();
+        is_over.store(true, Ordering::Relaxed);
+        result.unwrap();
+        time
+    });
+    assert!(time.as_secs() < 30, "only after the program: {time:?}");
+}
+
+/// Another device saves the file by putting a new one in its place. Whoever could not read it here before
+/// cannot do so afterwards.
+#[test]
+#[ignore = "the new version has another id, so it is a new file there: whether it keeps the old one is a decision"]
+fn a_file_that_others_save_as_a_new_one_stays_private() {
+    let (process, folder) = start("saved-private");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    first.write("a", "old");
+    first.sync();
+    second.sync();
+    // Nothing else gives a file this mode.
+    set_mode(&second.path("a"), 0o601);
+    first.write("new", "new");
+    fs::rename(first.path("new"), first.path("a")).unwrap();
+    first.sync();
+    second.sync();
+    let file = fs::metadata(second.path("a")).unwrap();
+    assert_eq!(file.permissions().mode() & 0o777, 0o601);
+}
+
 /// The file system takes the name, but not with the remark that it needs after a conflict.
 #[test]
 fn a_conflict_about_a_long_name_holds_up_nothing() {

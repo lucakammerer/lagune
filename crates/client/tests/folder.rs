@@ -1271,6 +1271,42 @@ fn a_rule_from_the_time_of_the_scan_counts() {
     }
 }
 
+/// Such as a compiler. While something is missing, the scan looks for it behind every event, and that takes
+/// longer than to create the next file.
+#[test]
+#[ignore = "only as many events as at the start could count, but then one more look has to do: a decision"]
+fn a_program_with_temporary_files_does_not_hold_up_a_scan() {
+    let mut device = Device::new("temporary-files");
+    let deep = device.path.join("1/2/3/4/5/6");
+    fs::create_dir_all(&deep).unwrap();
+    device.write("gone", "x");
+    device.sync();
+    fs::remove_file(device.path.join("gone")).unwrap();
+    let is_over = AtomicBool::new(false);
+    let was_faster = thread::scope(|scope| {
+        let program = scope.spawn(|| {
+            let start = Instant::now();
+            for number in 0.. {
+                let path = deep.join(number.to_string());
+                fs::write(&path, "").unwrap();
+                fs::remove_file(&path).unwrap();
+                if is_over.load(Ordering::Relaxed) {
+                    return true;
+                }
+                if start.elapsed() > Duration::from_secs(10) {
+                    return false;
+                }
+            }
+            unreachable!()
+        });
+        thread::sleep(Duration::from_millis(100));
+        device.scan();
+        is_over.store(true, Ordering::Relaxed);
+        program.join().unwrap()
+    });
+    assert!(was_faster, "the scan waited for the program");
+}
+
 /// Folders appear faster than they can be watched, go away and come back, and files are saved in
 /// every way. As soon as there is silence, one scan that relies on events knows everything.
 #[test]

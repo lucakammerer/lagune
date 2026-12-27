@@ -639,12 +639,13 @@ async fn search(
 }
 
 /// The same for names that differ only in upper and lower case, or in how a letter like `ä` is written:
-/// macOS makes two characters of it.
+/// macOS makes two characters of it. `ß` is like `ss`, as many write it.
 fn fold(name: &str) -> String {
     if name.is_ascii() {
         return name.to_ascii_lowercase();
     }
-    name.chars().flat_map(char::to_lowercase).nfc().collect()
+    let name: String = name.chars().flat_map(char::to_lowercase).nfc().collect();
+    name.replace('ß', "ss")
 }
 
 #[derive(Serialize)]

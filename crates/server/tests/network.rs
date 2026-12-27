@@ -475,7 +475,15 @@ fn make_pipe(folder: &Path, chunk: &Hash) -> impl AsRef<Path> {
     let pipe = account.unwrap().join(&name[..2]).join(name);
     fs::remove_file(&pipe).unwrap();
     let mut command = Command::new("mkfifo");
-    assert!(command.arg(&pipe).spawn().unwrap().wait().unwrap().success());
+    assert!(
+        command
+            .arg(&pipe)
+            .spawn()
+            .unwrap()
+            .wait()
+            .unwrap()
+            .success()
+    );
     pipe
 }
 

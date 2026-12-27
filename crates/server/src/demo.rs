@@ -10,10 +10,14 @@ use std::{
 
 use engine::{Content, FileId, Kind, Op};
 use protocol::{Batch, Cursor};
+use rusqlite::Connection;
 use server::{Accounts, Error, Request};
 
 /// Everybody can reach the server, and nobody has to remember this password.
 const SHORTEST: usize = 16;
+
+/// How many hours before the first start each device sent its changes. Seven minutes lie between two.
+const HOURS: [i64; 3] = [147, 53, 26];
 
 /// The accounts in `folder`. If there are none yet, one with this name and password, and with `files`.
 /// Otherwise nothing changes, not even the password.
@@ -46,7 +50,9 @@ fn fill(folder: &Path, files: &Path, name: &str, password: &str) -> Result<(), E
     accounts.create(name, password)?;
     let mut ids = HashMap::from([(PathBuf::new(), FileId::ROOT)]);
     let mut cursor = Cursor::START;
+    let mut starts = Vec::new();
     for changes in sorted(files)?.into_iter().filter(|path| path.is_dir()) {
+        starts.push(cursor.seen);
         // Without the number, which is only for the order.
         let (_, device) = text(&changes)?.split_once(' ').unwrap_or_default();
         let (device, server) = accounts.enter(&accounts.login(name, password, device)?)?;
@@ -102,6 +108,19 @@ fn fill(folder: &Path, files: &Path, name: &str, password: &str) -> Result<(), E
         cursor = entries
             .iter()
             .fold(cursor, |cursor, entry| cursor.after(entry));
+    }
+    drop(accounts);
+
+    // All of that happened just now. No request can say otherwise, so this changes the file itself,
+    // which nobody else has open.
+    let account = sorted(folder)?.into_iter().find(|path| path.is_dir());
+    let account = account.ok_or_else(|| io::Error::other("there is no account"))?;
+    let database = Connection::open(account.join("journal.sqlite"))?;
+    for (start, hours) in starts.into_iter().zip(HOURS) {
+        database.execute(
+            "UPDATE journal SET time = unixepoch() - ?1 * 3600 + (entry - ?2) * 420 WHERE entry > ?2",
+            (hours, start),
+        )?;
     }
     Ok(())
 }

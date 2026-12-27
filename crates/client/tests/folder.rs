@@ -1290,40 +1290,38 @@ fn a_rule_from_the_time_of_the_scan_counts() {
     }
 }
 
-/// Such as a compiler. While something is missing, the scan looks for it behind every event, and that takes
+/// Such as compilers. While something is missing, the scan looks for it behind every event, and that takes
 /// longer than to create the next file.
 #[test]
 #[ignore = "only as many events as at the start could count, but then one more look has to do: a decision"]
-fn a_program_with_temporary_files_does_not_hold_up_a_scan() {
+fn programs_with_temporary_files_do_not_hold_up_a_scan() {
+    const TIME: Duration = Duration::from_secs(10);
     let mut device = Device::new("temporary-files");
-    let deep = device.path.join("1/2/3/4/5/6");
+    // The scan has to open each of these folders.
+    let deep = device.path.join("1/2/3/4/5/6/7/8/9/10/11/12");
     fs::create_dir_all(&deep).unwrap();
     device.write("gone", "x");
     device.sync();
     fs::remove_file(device.path.join("gone")).unwrap();
     let is_over = AtomicBool::new(false);
-    let was_faster = thread::scope(|scope| {
-        let program = scope.spawn(|| {
-            let start = Instant::now();
-            for number in 0.. {
-                let path = deep.join(number.to_string());
-                fs::write(&path, "").unwrap();
-                fs::remove_file(&path).unwrap();
-                if is_over.load(Ordering::Relaxed) {
-                    return true;
+    let start = Instant::now();
+    let time = thread::scope(|scope| {
+        // With a single one it depends on chance.
+        for name in ["a", "b", "c", "d"] {
+            let (path, is_over) = (deep.join(name), &is_over);
+            scope.spawn(move || {
+                while !is_over.load(Ordering::Relaxed) && start.elapsed() < TIME {
+                    fs::write(&path, "").unwrap();
+                    fs::remove_file(&path).unwrap();
                 }
-                if start.elapsed() > Duration::from_secs(10) {
-                    return false;
-                }
-            }
-            unreachable!()
-        });
+            });
+        }
         thread::sleep(Duration::from_millis(100));
         device.scan();
         is_over.store(true, Ordering::Relaxed);
-        program.join().unwrap()
+        start.elapsed()
     });
-    assert!(was_faster, "the scan waited for the program");
+    assert!(time < TIME, "the scan waited for the programs: {time:?}");
 }
 
 /// Folders appear faster than they can be watched, go away and come back, and files are saved in

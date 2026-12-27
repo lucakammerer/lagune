@@ -17,7 +17,7 @@ use std::{
         mpsc::{self, Receiver},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use blake3::Hash;
@@ -26,6 +26,7 @@ use common::{PASSWORD, Process, create_account, empty_folder};
 use engine::{Content, Op};
 use oorandom::Rand64;
 use protocol::{Cursor, Refusal};
+use server::Server;
 
 /// Nothing takes this long, unless it never happens.
 const LONG: Duration = Duration::from_secs(60);
@@ -1168,4 +1169,78 @@ fn change(computer: &Computer, rng: &mut Rand64) {
         (_, Some(old)) => fs::remove_file(old),
         _ => Ok(()),
     };
+}
+
+/// The disk of the server is not large enough for every version, so its owner lets old ones go. What
+/// the files are now has to stay, and whoever was away meanwhile needs none of the versions in between.
+#[test]
+fn a_device_that_was_away_for_longer_than_versions_stay_still_syncs() {
+    const DAY: u64 = 24 * 60 * 60;
+    let (process, folder) = start("end-of-history");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    for name in ["edited", "edited by both", "deleted", "unchanged"] {
+        first.write(name, &format!("first version, {name}"));
+    }
+    first.sync();
+    second.sync();
+    second.device = None;
+    second.write("edited by both", "edited by the second");
+    for bytes in ["in between", "last version"] {
+        first.write("edited", bytes);
+        first.write("edited by both", bytes);
+        first.sync();
+    }
+    fs::remove_file(first.path("deleted")).unwrap();
+    first.sync();
+    first.device = None;
+
+    let address = process.address.clone();
+    drop(process);
+    let server = folder.join("server");
+    let entries = fs::read_dir(&server).unwrap().map(|it| it.unwrap().path());
+    let account = entries.into_iter().find(|path| path.is_dir()).unwrap();
+    let open = Server::open(&account).unwrap();
+    let is_there = |bytes: &str| open.store.get(&blake3::hash(bytes.as_bytes())).is_ok();
+    let old = [
+        "first version, edited",
+        "first version, deleted",
+        "in between",
+    ];
+    let today = SystemTime::UNIX_EPOCH.elapsed().unwrap().as_secs();
+    for days in [0, 99, 100, 130] {
+        open.collect((today + days * DAY + 60) as i64, Some(100))
+            .unwrap();
+        let are_there = old.map(is_there);
+        assert_eq!(are_there, [days < 130; 3], "after {days} days");
+        let current = ["last version", "first version, unchanged"].map(is_there);
+        assert_eq!(current, [true; 2], "after {days} days");
+        // What cannot be restored any more is not offered either.
+        let versions = open.versions("edited").unwrap().len();
+        assert_eq!(versions, if days < 130 { 3 } else { 1 });
+        assert_eq!(open.deleted().unwrap().len(), usize::from(days < 130));
+    }
+    drop(open);
+
+    let process = Process::start_at(&server, &address);
+    second.start();
+    second.sync_after_restart().unwrap();
+    first.start();
+    first.sync_after_restart().unwrap();
+    let mut new = Computer::new(&process, &folder, "new");
+    new.sync();
+    let files = [
+        ("edited", "last version"),
+        ("edited by both", "last version"),
+        ("edited by both (conflict)", "edited by the second"),
+        ("unchanged", "first version, unchanged"),
+    ];
+    let files: BTreeMap<_, _> = files
+        .into_iter()
+        .map(|(path, bytes)| (path.to_owned(), Some(bytes.to_owned())))
+        .collect();
+    assert_eq!(
+        [first.files(), second.files(), new.files()],
+        [files.clone(), files.clone(), files]
+    );
 }

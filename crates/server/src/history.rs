@@ -1,7 +1,8 @@
-//! Earlier versions of files. The journal has them all, also those of deleted files.
+//! Earlier versions of files. The journal names them all, also those of deleted files. Whoever runs the
+//! server may let the content of old ones go, and then they are gone.
 
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     time::SystemTime,
 };
 
@@ -39,7 +40,7 @@ impl History {
         let mut versions = Vec::new();
         let mut entries = database.prepare_cached(
             "SELECT device, op, id, parent, name, content, entry, time FROM journal
-             WHERE content IS NOT NULL ORDER BY entry DESC",
+             WHERE content IN (SELECT content FROM contents) ORDER BY entry DESC",
         )?;
         let mut rows = entries.query(())?;
         while let Some(row) = rows.next()? {
@@ -107,8 +108,34 @@ impl History {
     }
 }
 
-/// Every file that is gone, where it was last. If there is a file by now, the deleted one is among its
-/// versions, for example because it was restored.
+/// Every content that a file has now or had at `time` or later, in seconds since 1970.
+pub fn since(database: &Connection, time: i64) -> Result<HashSet<[u8; 32]>, Error> {
+    let mut entries = database.prepare(
+        "SELECT device, op, id, parent, name, content, time FROM journal ORDER BY entry",
+    )?;
+    let mut rows = entries.query(())?;
+    let (mut current, mut needed) = (HashMap::new(), HashSet::new());
+    // The clock may have been wrong for a while, but no entry is older than the one before it.
+    let mut latest: Option<i64> = None;
+    while let Some(row) = rows.next()? {
+        let (_, op) = read(row)?;
+        latest = latest.max(row.get(6)?);
+        let replaced = match (&op, op.content()) {
+            (Op::Delete { id }, _) => current.remove(id),
+            (_, Some(Content(content))) => current.insert(op.id(), content),
+            _ => None,
+        };
+        // Without a date nobody knows how old it is.
+        if latest.is_none_or(|latest| latest > time) {
+            needed.extend(replaced);
+        }
+    }
+    needed.extend(current.into_values());
+    Ok(needed)
+}
+
+/// Every file that is gone and can be restored, where it was last. If there is a file by now, the
+/// deleted one is among its versions, for example because it was restored.
 pub fn deleted(database: &Connection) -> Result<Vec<Deleted>, Error> {
     // The entry with the last content of every file.
     let mut versions = BTreeMap::new();
@@ -129,10 +156,16 @@ pub fn deleted(database: &Connection) -> Result<Vec<Deleted>, Error> {
     let mut deletions: Vec<_> = deletions.into_values().collect();
     deletions.sort_unstable_by(|a, b| b.cmp(a));
     let mut time = database.prepare_cached("SELECT time FROM journal WHERE entry = ?1")?;
+    let mut content = database.prepare_cached(
+        "SELECT 1 FROM journal WHERE entry = ?1 AND content IN (SELECT content FROM contents)",
+    )?;
     let mut paths = HashSet::new();
     let mut deleted = Vec::new();
     for (entry, version, device, path) in deletions {
-        if find(&tree, &path).is_some() || !paths.insert(path.clone()) {
+        if find(&tree, &path).is_some()
+            || !content.exists([version])?
+            || !paths.insert(path.clone())
+        {
             continue;
         }
         let time: Option<i64> = time.query_row([entry], |row| row.get(0))?;

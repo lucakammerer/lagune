@@ -33,7 +33,7 @@ const ADDRESS: &str = "CLI_TEST_ADDRESS";
 fn server() {
     if let Some(folder) = env::var_os(FOLDER) {
         let accounts = Accounts::open(folder.as_ref()).unwrap();
-        server::serve(accounts, &env::var(ADDRESS).unwrap()).unwrap();
+        server::serve(accounts, &env::var(ADDRESS).unwrap(), None).unwrap();
     }
 }
 

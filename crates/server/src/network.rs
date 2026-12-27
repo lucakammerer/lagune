@@ -28,14 +28,15 @@ type Answer = Result<Response, Error>;
 const PAUSE: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Answers devices for ever, and collects garbage meanwhile. Prints the address when it is ready,
-/// because with port 0 the system chooses one.
-pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
+/// because with port 0 the system chooses one. For `days` see
+/// [`Server::collect`](crate::Server::collect).
+pub fn serve(accounts: Accounts, address: &str, days: Option<u32>) -> Result<(), Error> {
     let accounts = Arc::new(accounts);
     let collected = accounts.clone();
     thread::spawn(move || {
         loop {
             thread::sleep(PAUSE);
-            collected.collect();
+            collected.collect(days);
         }
     });
     let router = Router::new()

@@ -90,7 +90,7 @@ const TABLES: &str = "
         -- older than this column.
         time INTEGER
     ) STRICT;
-    -- The hashes of the chunks of every content, one after the other.
+    -- The hashes of the chunks of every content that is not gone, one after the other.
     CREATE TABLE IF NOT EXISTS contents (
         content BLOB PRIMARY KEY,
         chunks BLOB NOT NULL
@@ -100,7 +100,7 @@ const TABLES: &str = "
         device INTEGER PRIMARY KEY,
         latest INTEGER NOT NULL
     ) STRICT;
-    -- The chunks that no content had in the last collection, and the time of the first one that found
+    -- The chunks that no content needed in the last collection, and the time of the first one that found
     -- that, in seconds since 1970.
     CREATE TABLE IF NOT EXISTS garbage (
         chunk BLOB PRIMARY KEY,
@@ -149,14 +149,14 @@ impl Server {
         result
     }
 
-    /// Every version of what is or was at `path`, the newest first. The names in it are separated by
-    /// `/`.
+    /// Every version of what is or was at `path`, unless it is gone, the newest first. The names in it
+    /// are separated by `/`.
     pub fn versions(&self, path: &str) -> Result<Vec<Version>, Error> {
         let history = History::read(&lock(&self.journal).database, path)?;
         Ok(history.versions.into_iter().map(|(it, _)| it).collect())
     }
 
-    /// Every file that is not there any more, the one that was deleted last first.
+    /// Every file that is not there any more but can be restored, the one that was deleted last first.
     pub fn deleted(&self) -> Result<Vec<Deleted>, Error> {
         history::deleted(&lock(&self.journal).database)
     }
@@ -170,7 +170,10 @@ impl Server {
             let mut batch = Batch::new();
             for op in history.restore(path, version)? {
                 let chunks = match op.content() {
-                    Some(content) => self.chunks(content)?.unwrap_or_default(),
+                    // It can have gone since it was found.
+                    Some(content) => self
+                        .chunks(content)?
+                        .ok_or(Refusal::Op(engine::Error::NotFound))?,
                     None => Vec::new(),
                 };
                 batch.push((op, chunks));
@@ -204,7 +207,7 @@ impl Server {
         is_latest(&lock(&self.journal).database, device, i64::MAX)
     }
 
-    /// The chunks of a content, in order. `None` if no file ever had it.
+    /// The chunks of a content, in order. `None` if no file ever had it, or if it is gone.
     pub fn chunks(&self, content: Content) -> Result<Option<Vec<Hash>>, Error> {
         let chunks: Option<Vec<u8>> = lock(&self.journal)
             .database

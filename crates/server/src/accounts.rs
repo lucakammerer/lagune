@@ -112,12 +112,11 @@ impl Accounts {
         Ok((device, server))
     }
 
-    /// Removes old garbage from every account that was used since the start. In the others there is no
-    /// new one.
-    pub(crate) fn collect(&self) {
+    /// [`Server::collect`] for every account that was used since the start. The others do not grow.
+    pub(crate) fn collect(&self, days: Option<u32>) {
         let servers: Vec<_> = lock(&self.servers).values().cloned().collect();
         for server in servers {
-            if let Err(error) = server.collect(seconds()) {
+            if let Err(error) = server.collect(seconds(), days) {
                 eprintln!("{error:?}");
             }
         }

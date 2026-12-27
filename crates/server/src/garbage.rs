@@ -1,5 +1,6 @@
 //! Removes the chunks that no version of any file has, for example those of an upload that was given
-//! up. Devices go on meanwhile, so what is garbage now can be needed at any moment.
+//! up, and those of old versions if they may go. Devices go on meanwhile, so what is garbage now can be
+//! needed at any moment.
 
 use std::{
     collections::HashSet,
@@ -10,14 +11,17 @@ use blake3::Hash;
 use protocol::Batch;
 use rusqlite::Connection;
 
-use crate::{Error, Server, hashes, lock};
+use crate::{Error, Server, hashes, history, lock};
 
 #[cfg(test)]
 mod tests;
 
+/// In seconds.
+const DAY: i64 = 24 * 60 * 60;
+
 /// How long garbage stays after the first collection that found it, in seconds. An upload over a slow
 /// line can take days, and a journal that was lost can come back.
-const KEPT: i64 = 30 * 24 * 60 * 60;
+const KEPT: i64 = 30 * DAY;
 
 /// Whoever needs the journal too locks that one first.
 #[derive(Default)]
@@ -29,11 +33,12 @@ pub struct Uses {
 }
 
 impl Server {
-    /// Removes what has been garbage for [`KEPT`]. `now` is in seconds since 1970. If the clock is
-    /// wrong, devices may have to send something again, but nothing is lost.
-    pub fn collect(&self, now: i64) -> Result<(), Error> {
+    /// Removes what has been garbage for [`KEPT`]. A version of a file is none, unless it was replaced or
+    /// deleted at least `days` ago. `now` is in seconds since 1970. If the clock is wrong, devices may
+    /// have to send something again, but nothing else is lost before it has been wrong for that long.
+    pub fn collect(&self, now: i64, days: Option<u32>) -> Result<(), Error> {
         let chunks = self.store.list()?;
-        for chunk in self.condemn(chunks, now)? {
+        for chunk in self.condemn(chunks, now, days)? {
             self.remove(&chunk)?;
         }
         Ok(())
@@ -57,11 +62,26 @@ impl Server {
     }
 
     /// Which of these chunks have been garbage for long enough. Notes since when the others are.
-    fn condemn(&self, mut garbage: HashSet<Hash>, now: i64) -> Result<Vec<Hash>, Error> {
+    fn condemn(
+        &self,
+        mut garbage: HashSet<Hash>,
+        now: i64,
+        days: Option<u32>,
+    ) -> Result<Vec<Hash>, Error> {
         // Until this is done, no request can add a version.
         let mut journal = lock(&self.journal);
         let transaction = journal.database.transaction()?;
-        spare_versions(&transaction, &mut garbage)?;
+        let needed = match days {
+            Some(days) => Some(history::since(&transaction, now - i64::from(days) * DAY)?),
+            None => None,
+        };
+        for_each_content(&transaction, |content, chunks| {
+            if needed.as_ref().is_none_or(|it| it.contains(&content)) {
+                for chunk in hashes(chunks) {
+                    garbage.remove(&chunk);
+                }
+            }
+        })?;
         let mut uses = lock(&self.uses);
         for held in uses.held.iter().filter_map(Weak::upgrade) {
             for chunk in &*held {
@@ -88,8 +108,20 @@ impl Server {
                 .prepare_cached("INSERT INTO garbage VALUES (?1, ?2)")?
                 .execute((chunk.as_bytes(), now))?;
         }
-        transaction.commit()?;
         uses.doomed = doomed.iter().copied().collect();
+        // Nobody can restore a version without all of its chunks, so it is gone from now on.
+        let mut gone = Vec::new();
+        for_each_content(&transaction, |content, chunks| {
+            if hashes(chunks).any(|chunk| uses.doomed.contains(&chunk)) {
+                gone.push(content);
+            }
+        })?;
+        for content in gone {
+            transaction
+                .prepare_cached("DELETE FROM contents WHERE content = ?1")?
+                .execute([content])?;
+        }
+        transaction.commit()?;
         Ok(doomed)
     }
 
@@ -105,14 +137,15 @@ impl Server {
     }
 }
 
-/// Leaves only the chunks that no version of any file has.
-fn spare_versions(database: &Connection, chunks: &mut HashSet<Hash>) -> rusqlite::Result<()> {
-    let mut contents = database.prepare("SELECT chunks FROM contents")?;
+/// Every content that is not gone, and its chunks as for [`hashes`].
+fn for_each_content(
+    database: &Connection,
+    mut each: impl FnMut([u8; 32], &[u8]),
+) -> rusqlite::Result<()> {
+    let mut contents = database.prepare("SELECT content, chunks FROM contents")?;
     let mut rows = contents.query(())?;
     while let Some(row) = rows.next()? {
-        for chunk in hashes(row.get_ref(0)?.as_blob()?) {
-            chunks.remove(&chunk);
-        }
+        each(row.get(0)?, row.get_ref(1)?.as_blob()?);
     }
     Ok(())
 }

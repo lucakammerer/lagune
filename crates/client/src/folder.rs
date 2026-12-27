@@ -154,8 +154,8 @@ impl Rights {
         let mode = self.mode - (Mode::SUID | Mode::SGID);
         let mode = match fchown(file, None, Some(self.group)) {
             // The user is not in that group, or it has no number in this container. What it may do is
-            // not for another one.
-            Err(Errno::PERM | Errno::INVAL) => mode - Mode::RWXG,
+            // not for another one, and what it may not do is now not for all others either.
+            Err(Errno::PERM | Errno::INVAL) => mode - Mode::RWXG - self.refused_to_group(),
             result => result.map(|()| mode)?,
         };
         if self.acl.is_empty() {
@@ -168,6 +168,15 @@ impl Rights {
             fsetxattr(file, ACL, &self.acl, XattrFlags::empty())?;
         }
         fchmod(file, mode)
+    }
+
+    /// What all others may do, but not the group.
+    fn refused_to_group(&self) -> Mode {
+        if !self.acl.is_empty() {
+            return Mode::RWXO; // The list may give the group less than `mode` says.
+        }
+        let group = (self.mode & Mode::RWXG).bits() >> 3;
+        Mode::RWXO - Mode::from_bits_truncate(group)
     }
 }
 

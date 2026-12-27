@@ -2061,7 +2061,8 @@ fn a_new_version_belongs_to_the_same_group() {
     }
 }
 
-/// Then nobody else may read it.
+/// Then the old group may not read it, and the others only if the group could too: whoever is in it is one
+/// of them now.
 #[test]
 fn a_new_version_that_cannot_belong_to_the_same_group_is_private() {
     const NAME: &str = "a_new_version_that_cannot_belong_to_the_same_group_is_private";
@@ -2075,14 +2076,16 @@ fn a_new_version_that_cannot_belong_to_the_same_group_is_private() {
         return;
     }
     let mut device = Device::new("other-group");
-    device.write("a", "old");
-    device.set_mode("a", 0o664);
-    device.sync();
-    let (id, content) = (device.id("a"), content("new"));
-    let op = Op::Edit { id, content };
-    assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
-    let mode = fs::metadata(device.path.join("a")).unwrap().mode();
-    assert_eq!(mode & 0o777, 0o604);
+    for (old, new) in [(0o664, 0o604), (0o604, 0o600), (0o745, 0o704)] {
+        device.write("a", "old");
+        device.set_mode("a", old);
+        device.scan();
+        let (id, content) = (device.id("a"), content("new"));
+        let op = Op::Edit { id, content };
+        assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+        let mode = fs::metadata(device.path.join("a")).unwrap().mode();
+        assert_eq!(mode & 0o777, new, "{old:o}");
+    }
 }
 
 /// The kernel takes no path with more than 4,096 bytes at once.

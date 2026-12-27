@@ -1330,12 +1330,14 @@ impl Folder {
         }
     }
 
-    /// Whether another file here still has the content that `id` had at the last scan.
+    /// Whether another file here still has the content that `id` had at the last scan. What is ignored
+    /// does not count, because nobody knows its content.
     fn has_copy(&mut self, id: FileId) -> io::Result<bool> {
         let kind = self.local().get(id).map(|node| node.kind);
         let nodes = self.local().iter();
         let copies = nodes.filter(|(other, node)| *other != id && Some(node.kind) == kind);
-        let copies: Vec<_> = copies.map(|(other, _)| other).collect();
+        let copies = copies.map(|(other, _)| other);
+        let copies: Vec<_> = copies.filter(|it| !self.ignored().contains(it)).collect();
         for copy in copies {
             if self.find(copy)?.is_some() {
                 return Ok(true);

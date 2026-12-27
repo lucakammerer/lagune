@@ -129,6 +129,29 @@ test("the keyboard reaches every link, and skips the menu if asked to", async (t
   assert.ok(isInMain, "the link to the content leads somewhere else");
 });
 
+test("every picture of the app has the size that the page keeps free for it", async (t) => {
+  for (const [width, scheme] of [[1440, "light"], [1440, "dark"], [390, "light"], [390, "dark"]] as const) {
+    const page = await open(t, width, scheme);
+    const pictures = await page.locator("picture").evaluateAll((all) =>
+      all.map((picture) => {
+        const image = picture.querySelector("img");
+        const name = image?.currentSrc ?? "";
+        const used = [...picture.querySelectorAll("source, img")].find((element) =>
+          name.endsWith(element.getAttribute("srcset") ?? element.getAttribute("src") ?? "none"),
+        );
+        const kept = `${used?.getAttribute("width")} ${used?.getAttribute("height")}`;
+        return { name, kept, alt: image?.alt, real: `${image?.naturalWidth} ${image?.naturalHeight}` };
+      }),
+    );
+    assert.equal(pictures.length, 3);
+    for (const { name, kept, real, alt } of pictures) {
+      assert.ok(name.endsWith(`-${scheme}.webp`), `${name} is not ${scheme}`);
+      assert.equal(kept, real, name);
+      assert.ok(alt, name);
+    }
+  }
+});
+
 test("nothing scrolls sideways", async (t) => {
   for (const width of [320, 390, 820, 1440]) {
     const page = await open(t, width);
@@ -166,7 +189,7 @@ async function lowestContrast(pictures: string[]): Promise<number> {
 
 test("the text on the picture is readable", async (t) => {
   const tooLittle: string[] = [];
-  for (const width of [320, 390, 600, 820, 1024, 1440, 1920, 2560]) {
+  const look = async (width: number) => {
     const page = await open(t, width);
     for (const selector of [".brand", ".to-features", ".lead h1", ".lead p"]) {
       const text = page.locator(selector);
@@ -191,7 +214,8 @@ test("the text on the picture is readable", async (t) => {
       const contrast = await lowestContrast(pictures);
       if (contrast < 4.5) tooLittle.push(`${selector} at ${width} px: ${contrast.toFixed(2)}`);
     }
-  }
+  };
+  await Promise.all([320, 390, 600, 820, 1024, 1440, 1920, 2560].map(look));
   assert.deepEqual(tooLittle, []);
 });
 

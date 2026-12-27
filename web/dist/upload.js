@@ -1,0 +1,298 @@
+// Files on their way to the server, one after the other. Nothing is replaced before its user has said
+// so, and a file whose answer was lost is sent again as the same one, so it is never there twice.
+import * as api from "./api.js";
+import { freeName, key, problem } from "./names.js";
+class Unreadable extends Error {
+}
+const DEFAULTS = {
+    send: api.upload,
+    look: api.folder,
+    /** In milliseconds, before a file whose connection broke is sent again. */
+    pauses: [1000, 3000, 10_000],
+};
+export class Queue {
+    items = [];
+    #changed;
+    #server;
+    #folders = new Map();
+    #isRunning = false;
+    #session = new AbortController();
+    #sending = new AbortController();
+    /** `changed` is called after every change of an item, so also many times in a second. */
+    constructor(changed, server = {}) {
+        this.#changed = changed;
+        this.#server = { ...DEFAULTS, ...server };
+    }
+    /** `folder` is what its user sees of `parent`. */
+    add(files, parent, folder) {
+        const known = this.#remember(parent, folder);
+        for (const file of files) {
+            const item = { file, parent, name: file.name, state: "waiting", sent: 0 };
+            const there = known.entries.get(key(file.name));
+            if (problem(file.name, parent)) {
+                item.state = "failed";
+                item.why = "name";
+            }
+            else if (there) {
+                ask(item, there, known.seen);
+            }
+            this.items.push(item);
+        }
+        this.#changed();
+        void this.#run();
+    }
+    /** The answer to `asking`. The others go on until then. */
+    decide(item, choice) {
+        const { there, seen } = item;
+        if (item.state !== "asking" || !there || seen === undefined)
+            return;
+        if (choice === "new version" && there.folder)
+            throw new Error("a folder has no versions");
+        item.keepsBoth = choice === "keep both";
+        if (choice === "new version")
+            item.target = { id: there.id, seen };
+        this.#wait(item, choice === "leave out" ? "left out" : "waiting");
+    }
+    stop(item) {
+        if (item.state === "sending")
+            this.#sending.abort();
+        else if (item.state === "waiting" || item.state === "asking")
+            this.#wait(item, "stopped");
+    }
+    stopAll() {
+        for (const item of this.items)
+            this.stop(item);
+    }
+    /** After a failure or a stop. What has arrived without an answer is not there twice. */
+    retry(item) {
+        // Whoever signs in next may be somebody else.
+        if (item.why === "signed out" || (item.state !== "failed" && item.state !== "stopped"))
+            return;
+        if (item.why === "name")
+            return;
+        this.#wait(item, "waiting");
+    }
+    /** Forgets what is over. */
+    clear() {
+        const open = this.items.filter((item) => isOpen(item));
+        this.items.splice(0, Infinity, ...open);
+        this.#changed();
+    }
+    /** For signing out: nothing more is sent, and nothing stays. */
+    end() {
+        this.#session.abort();
+        this.#session = new AbortController();
+        this.#folders.clear();
+        this.items.length = 0;
+        this.#changed();
+    }
+    /** Whether closing the page would lose something. */
+    get isBusy() {
+        return this.items.some(isOpen);
+    }
+    /** In bytes, without what will not be sent. */
+    get progress() {
+        const counted = this.items.filter((item) => isOpen(item) || item.state === "done");
+        const sum = (of) => counted.reduce((all, item) => all + of(item), 0);
+        return { sent: sum((item) => item.sent), all: sum((item) => item.file.size) };
+    }
+    #wait(item, state) {
+        item.state = state;
+        item.sent = 0;
+        delete item.why;
+        delete item.there;
+        this.#changed();
+        void this.#run();
+    }
+    #remember(parent, folder) {
+        const entries = new Map(folder.entries.map((entry) => [key(entry.name), entry]));
+        const known = { seen: folder.seen, entries };
+        this.#folders.set(parent, known);
+        return known;
+    }
+    async #look(parent, signal) {
+        return this.#remember(parent, await this.#server.look(parent, signal));
+    }
+    async #run() {
+        if (this.#isRunning)
+            return;
+        this.#isRunning = true;
+        let next;
+        while ((next = this.items.find((item) => item.state === "waiting")))
+            await this.#handle(next);
+        this.#isRunning = false;
+    }
+    async #handle(item) {
+        const session = this.#session.signal;
+        this.#sending = new AbortController();
+        const signal = AbortSignal.any([session, this.#sending.signal]);
+        item.state = "sending";
+        this.#changed();
+        try {
+            if (await this.#deliver(item, signal))
+                this.#finish(item);
+        }
+        catch (error) {
+            if (session.aborted)
+                return;
+            if (signal.aborted)
+                await this.#stopped(item, session);
+            else
+                this.#fail(item, error);
+        }
+        this.#changed();
+    }
+    #finish(item) {
+        item.state = "done";
+        item.sent = item.file.size;
+        this.#folders.get(item.parent)?.entries.set(key(item.name), undefined);
+    }
+    /** False if its user has to decide first. */
+    async #deliver(item, signal) {
+        // Somebody else would have to take a name again and again just before it is used.
+        for (let rounds = 0; rounds < 5; rounds += 1) {
+            item.target ??= await this.#place(item, signal);
+            if (!item.target)
+                return false;
+            try {
+                await this.#send(item, item.target, signal);
+                return true;
+            }
+            catch (error) {
+                if (!(error instanceof api.Failed))
+                    throw error;
+                const { target } = item;
+                const isNew = "parent" in target;
+                // A new file has no place any more if its folder is gone. But if the file that should get a
+                // version is gone, it goes there as a new one, unless the folder is gone too.
+                if (!["taken", "changed"].includes(error.why) && (error.why !== "gone" || isNew))
+                    throw error;
+                const known = await this.#look(item.parent, signal);
+                delete item.target;
+                if (!isNew) {
+                    const there = [...known.entries.values()].find((entry) => entry?.id === target.id);
+                    if (there) {
+                        ask(item, there, known.seen);
+                        item.why = "changed";
+                        return false;
+                    }
+                }
+            }
+        }
+        throw new api.Failed("taken");
+    }
+    /** Nothing if its user has to decide first. */
+    async #place(item, signal) {
+        const { file, parent } = item;
+        let known = this.#folders.get(parent) ?? (await this.#look(parent, signal));
+        if (item.keepsBoth) {
+            const { entries } = known;
+            const isTaken = (name) => entries.has(key(name));
+            item.name = isTaken(file.name) ? freeName(file.name, isTaken) : file.name;
+        }
+        else if (known.entries.has(key(item.name))) {
+            if (!known.entries.get(key(item.name)))
+                known = await this.#look(parent, signal);
+            const there = known.entries.get(key(item.name));
+            if (there) {
+                ask(item, there, known.seen);
+                return undefined;
+            }
+        }
+        return { id: api.newId(), parent, name: item.name };
+    }
+    async #send(item, target, signal) {
+        const { send, pauses } = this.#server;
+        for (const pause of [...pauses, undefined]) {
+            try {
+                // Also notices a folder that was dropped here, and a file that is written meanwhile.
+                await item.file.slice(0, 1).arrayBuffer();
+            }
+            catch {
+                throw new Unreadable();
+            }
+            signal.throwIfAborted();
+            try {
+                await send(target, item.file, signal, (sent) => {
+                    // The bytes of the way around the file count too.
+                    item.sent = Math.min(sent, item.file.size);
+                    this.#changed();
+                });
+                return;
+            }
+            catch (error) {
+                if (!(error instanceof api.Failed))
+                    throw error;
+                if (error.why !== "offline" && error.why !== "server")
+                    throw error;
+                if (await this.#hasArrived(item, signal))
+                    return;
+                if (error.why === "server" || pause === undefined)
+                    throw error;
+                await wait(pause, signal);
+                item.sent = 0;
+            }
+        }
+    }
+    /** A new file has a new id, so if that is there, it is this one. */
+    async #hasArrived({ target, parent }, signal) {
+        if (!target || !("parent" in target))
+            return false;
+        try {
+            const { entries } = await this.#look(parent, signal);
+            return [...entries.values()].some((entry) => entry?.id === target.id);
+        }
+        catch {
+            signal.throwIfAborted();
+            return false;
+        }
+    }
+    /** The last byte may have been on its way already. */
+    async #stopped(item, session) {
+        const isUnsure = item.target !== undefined && item.sent >= item.file.size;
+        item.state = "stopped";
+        this.#changed();
+        const hasArrived = await this.#hasArrived(item, session).catch(() => false);
+        // Its user may have started it again meanwhile.
+        if (session.aborted || item.state !== "stopped")
+            return;
+        if (hasArrived)
+            this.#finish(item);
+        else if (isUnsure)
+            item.why = "offline";
+    }
+    /** What would happen to the others too does not have to be tried with each of them. */
+    #fail(item, error) {
+        item.state = "failed";
+        item.why =
+            error instanceof api.Failed ? error.why : error instanceof Unreadable ? "unreadable" : "server";
+        const { why, parent } = item;
+        for (const other of this.items) {
+            const isSame = why === "signed out" ||
+                (other.state === "waiting" &&
+                    (why === "offline" || why === "full" || (why === "gone" && other.parent === parent)));
+            if (!isSame || !isOpen(other))
+                continue;
+            other.state = "failed";
+            other.why = why;
+        }
+    }
+}
+function isOpen({ state }) {
+    return state === "waiting" || state === "sending" || state === "asking";
+}
+function ask(item, there, seen) {
+    item.state = "asking";
+    item.sent = 0;
+    item.there = there;
+    item.seen = seen;
+}
+function wait(milliseconds, signal) {
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, milliseconds);
+        signal.addEventListener("abort", () => {
+            clearTimeout(timer);
+            reject(signal.reason);
+        });
+    });
+}

@@ -1,5 +1,5 @@
-// Every text of the app, in both languages. The language is that of the browser until its user chooses
-// one.
+// Every text of the app, in both languages. German, whatever language the browser has, until
+// its user chooses the other one.
 
 import type { Why } from "./api.ts";
 
@@ -36,6 +36,7 @@ const de = {
   password: "Passwort",
   wrongPassword: "Name oder Passwort ist falsch.",
   notSignedIn: "Die Anmeldung hat nicht geklappt.",
+  notKept: "Dein Browser hat die Anmeldung nicht behalten. Erlaube Cookies für diese Seite.",
   signedOut: "Du wurdest abgemeldet. Bitte melde dich neu an.",
   stillSignedIn: "Du bist noch angemeldet.",
 
@@ -49,6 +50,7 @@ const de = {
   newFolder: "Neuer Ordner",
   upload: "Hochladen",
   fileCount: (number: number) => (number === 1 ? "1 Datei" : `${count(number)} Dateien`),
+  actions: "Aktionen",
   more: (text: string) => `Aktionen für ${name(text)}`,
   showMore: "Mehr anzeigen",
   emptyFolder: "Hier ist noch nichts",
@@ -90,6 +92,7 @@ const de = {
     "Der Ordner wird mit allem darin gelöscht. Die Dateien kannst du im Papierkorb wiederherstellen.",
   moveTitle: (text: string) => `${name(text)} verschieben`,
   moveHere: "Hierher verschieben",
+  backTo: (folder: string) => `Zurück zu ${name(folder)}`,
   noFolders: "Hier sind keine weiteren Ordner.",
   whyNotInto: {
     "inside itself": "Ein Ordner passt nicht in sich selbst.",
@@ -99,6 +102,7 @@ const de = {
 
   // One file
   look: "Ansehen",
+  browser: "Browser",
   preview: (text: string) => `Vorschau von ${name(text)}`,
   loading: "Wird geladen",
   currentVersion: "Aktuell",
@@ -118,7 +122,6 @@ const de = {
   uploadOpen: (number: number) =>
     number === 1 ? "1 Datei wurde nicht hochgeladen." : `${count(number)} Dateien wurden nicht hochgeladen.`,
   stop: "Stoppen",
-  stopThis: (text: string) => `${name(text)} stoppen`,
   stopAll: "Alle stoppen",
   decide: "Entscheiden",
   waiting: "Wartet",
@@ -197,6 +200,7 @@ const en: Words = {
   password: "Password",
   wrongPassword: "The name or the password is wrong.",
   notSignedIn: "Signing in did not work.",
+  notKept: "Your browser did not keep the sign-in. Allow cookies for this page.",
   signedOut: "You were signed out. Please sign in again.",
   stillSignedIn: "You are still signed in.",
 
@@ -209,6 +213,7 @@ const en: Words = {
   newFolder: "New folder",
   upload: "Upload",
   fileCount: (number) => (number === 1 ? "1 file" : `${count(number)} files`),
+  actions: "Actions",
   more: (text) => `Actions for ${name(text)}`,
   showMore: "Show more",
   emptyFolder: "Nothing here yet",
@@ -249,6 +254,7 @@ const en: Words = {
     "The folder is deleted with everything in it. You can restore the files from the trash.",
   moveTitle: (text) => `Move ${name(text)}`,
   moveHere: "Move here",
+  backTo: (folder) => `Back to ${name(folder)}`,
   noFolders: "There are no more folders in here.",
   whyNotInto: {
     "inside itself": "A folder does not fit into itself.",
@@ -257,6 +263,7 @@ const en: Words = {
   },
 
   look: "View",
+  browser: "Browser",
   preview: (text) => `Preview of ${name(text)}`,
   loading: "Loading",
   currentVersion: "Current",
@@ -274,7 +281,6 @@ const en: Words = {
   uploadOpen: (number) =>
     number === 1 ? "1 file was not uploaded." : `${count(number)} files were not uploaded.`,
   stop: "Stop",
-  stopThis: (text) => `Stop ${name(text)}`,
   stopAll: "Stop all",
   decide: "Decide",
   waiting: "Waiting",
@@ -323,7 +329,6 @@ const en: Words = {
   },
 };
 
-export const language =
-  localStorage.getItem("language") ?? (/^de\b/i.test(navigator.language) ? "de" : "en");
+export const language = localStorage.getItem("language") === "en" ? "en" : "de";
 
 export const words = language === "de" ? de : en;

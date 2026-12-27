@@ -59,12 +59,12 @@ export function fill(server: Server): Record<string, string> {
   return ids;
 }
 
-export async function open(t: TestContext, options: BrowserContextOptions = {}, hash = ""): Promise<App> {
-  const server = await start();
-  const ids = fill(server);
+/** A window of its own. Whatever breaks or is refused in it is an error at the end of the test. */
+export async function visit(t: TestContext, options: BrowserContextOptions = {}): Promise<{ page: Page; errors: string[] }> {
   const viewport = { width: 1440, height: 900 };
   const context = await browser.newContext({
-    locale: "de-DE",
+    // The app speaks German all the same.
+    locale: "en-US",
     timezoneId: "Europe/Berlin",
     viewport,
     ...options,
@@ -80,9 +80,16 @@ export async function open(t: TestContext, options: BrowserContextOptions = {}, 
   page.on("filechooser", () => {});
   t.after(async () => {
     await context.close();
-    server.close();
     assert.deepEqual(errors, []);
   });
+  return { page, errors };
+}
+
+export async function open(t: TestContext, options: BrowserContextOptions = {}, hash = ""): Promise<App> {
+  const server = await start();
+  t.after(() => server.close());
+  const ids = fill(server);
+  const { page, errors } = await visit(t, options);
   await page.goto(`${server.url}/app${hash && `#${ids[hash]}`}`);
   return { page, server, ids, errors };
 }

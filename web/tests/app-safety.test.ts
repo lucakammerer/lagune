@@ -5,8 +5,8 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import axe from "axe-core";
-import { choose, file, heading, openIn, row, SHOTS, signIn } from "./chrome.ts";
-import { NAME } from "./server.ts";
+import { choose, file, heading, open, openIn, row, SHOTS, signIn } from "./chrome.ts";
+import { NAME, newId, PASSWORD } from "./server.ts";
 
 test("a screen reader finds a role and a name for everything", async (t) => {
   const { page } = await openIn(t, "Studium");
@@ -109,6 +109,72 @@ test("the app works on a phone", async (t) => {
       .map(([name, { width, height }]) => `${name}: ${width} x ${height}`),
   );
   assert.deepEqual(small, []);
+});
+
+test("names of any length fit, in English too", async (t) => {
+  const { page, server, ids } = await openIn(t, "Studium");
+  await page.evaluate(() => localStorage.setItem("language", "en"));
+  const parent = ids["Studium"] ?? "";
+  const long = "Donaudampfschifffahrtsgesellschaft".repeat(7);
+  const folder = { id: newId(), parent, name: long, bytes: undefined };
+  const fileId = newId();
+  server.ada.put("Server", folder);
+  server.ada.put("Server", { id: fileId, parent, name: `${long}.txt`, bytes: Buffer.from("x") });
+  server.ada.put("Server", { id: newId(), parent: folder.id, name: "many words ".repeat(20), bytes: Buffer.from("x") });
+  await page.reload();
+  await heading(page, "Studium").waitFor();
+  await row(page, `${long}.txt`).getByRole("link").click();
+  await page.getByRole("complementary", { name: `${long}.txt` }).getByText("Current").waitFor();
+  for (const width of [1440, 900, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    for (const what of ["file", "folder", "menu", "delete"]) {
+      if (what === "folder") await page.goto(`${server.url}/app#${folder.id}`);
+      if (what === "folder") await heading(page, long).waitFor();
+      if (what === "menu") await row(page, "many words").getByRole("button").click();
+      if (what === "delete") await page.getByRole("menuitem", { name: "Delete" }).click();
+      const wide = await page.evaluate(() =>
+        [document.documentElement, ...document.querySelectorAll("#view, dialog")]
+          .filter((one) => one.scrollWidth > one.clientWidth)
+          .map((one) => `${one.tagName} ${one.scrollWidth} > ${one.clientWidth}`),
+      );
+      await page.screenshot({ path: `${SHOTS}long-${what}-${width}.png` });
+      assert.deepEqual(wide, [], `${what}, ${width}`);
+    }
+    await page.keyboard.press("Escape");
+    await page.goto(`${server.url}/app#${parent}/${fileId}`);
+    await page.getByRole("complementary").filter({ hasText: "Older versions" }).waitFor();
+  }
+});
+
+test("nothing empties the sign-in while somebody types", async (t) => {
+  const { page, server } = await openIn(t);
+  await row(page, "Studium").getByRole("link").click();
+  // Two answers say that nobody is signed in any more, and one of them takes its time.
+  let release = () => {};
+  const until = new Promise<void>((resolve) => (release = resolve));
+  await page.route("**/web/delete", (route) => until.then(() => route.continue()));
+  server.revokeAll();
+  await choose(page, "Noten.csv", "Löschen");
+  await page.getByRole("dialog").getByRole("button", { name: "Löschen" }).click();
+  await page.goBack();
+  await page.getByLabel("Name").fill("ada");
+  const late = page.waitForResponse("**/web/delete");
+  release();
+  await late;
+  await page.waitForTimeout(200);
+  assert.equal(await page.getByLabel("Name").inputValue(), "ada");
+  await page.getByRole("alert").getByText("Du wurdest abgemeldet.").waitFor();
+});
+
+test("a browser that does not keep the sign-in gets a reason", async (t) => {
+  const { page } = await open(t);
+  // As without cookies.
+  await page.route("**/web/folder/*", (route) => route.fulfill({ status: 401 }));
+  await page.getByLabel("Name").fill("ada");
+  await page.getByLabel("Passwort").fill(PASSWORD);
+  await page.keyboard.press("Enter");
+  await page.getByRole("alert").getByText("Erlaube Cookies").waitFor();
+  assert.equal(await page.getByLabel("Name").inputValue(), "ada");
 });
 
 test("who was signed out by another device is told so", async (t) => {

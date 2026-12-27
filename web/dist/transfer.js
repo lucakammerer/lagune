@@ -117,7 +117,7 @@ function fill(row, item) {
                     ? words.waiting
                     : words.sending;
     const act = state === "asking"
-        ? button("btn", words.decide, () => decide(item))
+        ? button("btn alt", words.decide, () => decide(item))
         : isMoving(item)
             ? button("link m", words.stop, () => queue.stop(item))
             : why === "signed out" || why === "name"
@@ -164,7 +164,7 @@ function decide(item) {
     const acts = create("div", { className: "acts" }, button("btn alt", words.leaveOut, () => choose("leave out")), button(there.folder ? "btn" : "btn alt", words.keepBoth, () => choose("keep both")));
     if (!there.folder)
         acts.append(button("btn", words.newVersion, () => choose("new version")));
-    const dialog = create("dialog", { className: "dialog" }, heading, create("p", { textContent: isChanged ? words.changedText : words.takenText }), create("div", { className: "facts" }, facts(words.there, there.size, there.changed), facts(words.yours, item.file.size, item.file.lastModified / 1000)), ...(others.length > 0 ? [forAll] : []), acts);
+    const dialog = create("dialog", { className: "dialog big" }, heading, create("p", { textContent: isChanged ? words.changedText : words.takenText }), create("div", { className: "facts" }, facts(words.there, there.size, there.changed), facts(words.yours, item.file.size, item.file.lastModified / 1000)), ...(others.length > 0 ? [forAll] : []), acts);
     dialog.setAttribute("aria-labelledby", heading.id);
     dialog.addEventListener("cancel", () => postponed.add(item));
     openDialog(dialog);

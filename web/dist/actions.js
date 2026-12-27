@@ -111,7 +111,8 @@ export function move(current, entry, render) {
         if (!folder)
             return;
         into = { id, folder };
-        const steps = [{ id: api.ROOT, name: words.files }, ...folder.path].map((step, index, all) => {
+        const parents = [{ id: api.ROOT, name: words.files }, ...folder.path];
+        const steps = parents.map((step, index, all) => {
             const name = index === 0 ? step.name : shown(step.name);
             const crumb = button("crumb", name, () => void open(step.id));
             if (index === all.length - 1)
@@ -126,13 +127,22 @@ export function move(current, entry, render) {
             row.append(icon("folder", "ic"), create("span", { className: "cut", textContent: shown(child.name) }));
             return create("li", {}, row);
         });
-        const none = create("li", { className: "m none", textContent: words.noFolders });
-        list.replaceChildren(...(rows.length > 0 ? rows : [none]));
+        if (rows.length === 0)
+            rows.push(create("li", { className: "m none", textContent: words.noFolders }));
+        // Most people look for the way up in the list, not above it.
+        const above = parents.at(-2);
+        if (above) {
+            const row = button("hit", "", () => void open(above.id));
+            const text = words.backTo(above.id === api.ROOT ? above.name : shown(above.name));
+            row.append(icon("left"), create("span", { className: "cut", textContent: text }));
+            rows.unshift(create("li", {}, row));
+        }
+        list.replaceChildren(...rows);
         const not = whyNotInto(entry, from, into);
         submit.disabled = not !== undefined;
         reason.textContent = not ? words.whyNotInto[not] : "";
         if (!isFirst)
-            (list.querySelector("button") ?? steps.at(-1))?.focus();
+            (list.querySelector("button:has(.ic)") ?? list.querySelector("button"))?.focus();
     };
     submit.disabled = true;
     void open(from, true);

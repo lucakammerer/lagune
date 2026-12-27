@@ -238,7 +238,8 @@ async function ask(url, request) {
 export function whyOf(status, body) {
     switch (status) {
         case 400:
-            return "name";
+            // The app does not offer that, so another device has just moved one of the two.
+            return /"itself"/.test(body) ? "changed" : "name";
         case 401:
             return "signed out";
         case 404:

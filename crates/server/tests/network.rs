@@ -513,6 +513,28 @@ fn the_work_for_a_device_ends_when_it_is_revoked() {
     assert_eq!(phone.sync(1, 0, &Vec::new()).unwrap(), []);
 }
 
+/// The disk can hang. What is asked then is answered long after that.
+#[test]
+fn a_revoked_device_gets_no_chunk_that_it_asked_for_before() {
+    let folder = empty_folder("late-chunk");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let url = process.url();
+    let [(_, phone), (stolen, token)] =
+        ["phone", "laptop"].map(|device| client::login(&url, "ada", PASSWORD, device).unwrap());
+    let [phone, laptop] = [phone, token].map(|token| Remote::new(&url, &token));
+    let chunk = phone.put(b"bytes").unwrap();
+    let pipe = make_pipe(&folder, &chunk);
+    let answer = thread::spawn(move || laptop.get(&chunk));
+    // Waits until the server reads it.
+    let mut writer = fs::File::options().write(true).open(pipe).unwrap();
+    phone.revoke(stolen).unwrap();
+    writer.write_all(b"bytes").unwrap();
+    drop(writer);
+    let answer = answer.join().unwrap();
+    assert!(is_denied(answer));
+}
+
 /// Each request holds one of the threads that wait for the disk, and to revoke the device needs one
 /// too.
 #[test]

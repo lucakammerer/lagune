@@ -20,7 +20,7 @@ use tokio::{
     net::TcpListener, runtime::Runtime, sync::Semaphore, task::spawn_blocking, time::timeout,
 };
 
-use crate::{Accounts, Error, Request, is_missing};
+use crate::{Accounts, Error, Request, Server, is_missing};
 
 /// What the server reads from anybody.
 const SMALL: usize = 64 * 1024;
@@ -72,40 +72,31 @@ async fn login(State(accounts): Shared, Small(body): Small) -> Answer {
     .await
 }
 
-async fn sync(State(accounts): Shared, Question(token, body): Question) -> Answer {
+async fn sync(State(accounts): Shared, question: Question) -> Answer {
     // Verifying files can take hours. There are 512 threads, and the others are for what is quick, such
     // as revoking the device that asked for this.
     static HALF: Semaphore = Semaphore::const_new(256);
     let permit = HALF.acquire().await;
-    answer(body, move |(number, seen, batch)| {
+    let work = move |device, server: &Server, (number, seen, batch)| {
         // As above, not released before this is done.
         let _permit = permit;
-        let (device, server) = accounts.enter(&token)?;
-        let entries = server.handle(&Request {
+        server.handle(&Request {
             device,
             number,
             seen,
             batch,
-        });
-        // It may have been revoked while its files were verified. Then what happened since is none
-        // of its business.
-        accounts.find(&token)?;
-        entries
-    })
-    .await
+        })
+    };
+    answer_device(accounts, question, work).await
 }
 
-async fn put(State(accounts): Shared, Question(token, body): Question) -> Answer {
-    answer(body, move |bytes: Vec<u8>| {
-        let (_, server) = accounts.enter(&token)?;
-        Ok(server.store.put(&bytes)?)
-    })
-    .await
+async fn put(State(accounts): Shared, question: Question) -> Answer {
+    let work = |_, server: &Server, bytes: Vec<u8>| server.store.put(&bytes).map_err(Error::from);
+    answer_device(accounts, question, work).await
 }
 
-async fn get(State(accounts): Shared, Question(token, body): Question) -> Answer {
-    answer(body, move |hash| {
-        let (_, server) = accounts.enter(&token)?;
+async fn get(State(accounts): Shared, question: Question) -> Answer {
+    let work = |_, server: &Server, hash| {
         server.store.get(&hash).map_err(|error| {
             if is_missing(&error) {
                 Refusal::Missing(vec![hash]).into()
@@ -113,16 +104,13 @@ async fn get(State(accounts): Shared, Question(token, body): Question) -> Answer
                 Error::from(error)
             }
         })
-    })
-    .await
+    };
+    answer_device(accounts, question, work).await
 }
 
-async fn chunks(State(accounts): Shared, Question(token, body): Question) -> Answer {
-    answer(body, move |content| {
-        let (_, server) = accounts.enter(&token)?;
-        server.chunks(content)
-    })
-    .await
+async fn chunks(State(accounts): Shared, question: Question) -> Answer {
+    let work = |_, server: &Server, content| server.chunks(content);
+    answer_device(accounts, question, work).await
 }
 
 async fn devices(State(accounts): Shared, Question(token, body): Question) -> Answer {
@@ -131,6 +119,27 @@ async fn devices(State(accounts): Shared, Question(token, body): Question) -> An
 
 async fn revoke(State(accounts): Shared, Question(token, body): Question) -> Answer {
     answer(body, move |device| accounts.revoke(&token, device)).await
+}
+
+/// What a device asks about the files of its account. `work` gets the number of the device too.
+async fn answer_device<Q, A>(
+    accounts: Arc<Accounts>,
+    Question(token, body): Question,
+    work: impl FnOnce(i64, &Server, Q) -> Result<A, Error> + Send + 'static,
+) -> Answer
+where
+    Q: DeserializeOwned,
+    A: Serialize,
+{
+    answer(body, move |question| {
+        let (device, server) = accounts.enter(&token)?;
+        let result = work(device, &server, question);
+        // It may have been revoked meanwhile, because a disk can hang and verifying files can take
+        // hours. Then nothing of this is its business any more.
+        accounts.find(&token)?;
+        result
+    })
+    .await
 }
 
 async fn answer<Q, A>(

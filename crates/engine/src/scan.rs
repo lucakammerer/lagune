@@ -65,7 +65,9 @@ impl<'a> Scan<'a> {
         exception.unwrap_or_else(|| {
             // The rules know the name that the file had, and not the one of its detour.
             let is_saved_on_detour = !is_folder && self.synced.replaced(id, name).is_some();
-            let stays_ignored = self.ignored_places.contains(&(old_parent, name));
+            // The last merge may know the new folder already, but not yet that the old one is gone.
+            let mut folders = [parent, old_parent].into_iter();
+            let stays_ignored = folders.any(|it| self.ignored_places.contains(&(it, name)));
             !was_synced
                 && !is_saved_on_detour
                 && (stays_ignored || rules.is_ignored(name, is_folder))

@@ -1594,6 +1594,41 @@ fn what_was_synced_in_a_deleted_folder_is_ignored_when_that_is_made_again() {
     }
 }
 
+/// And if it is saved once more before the server knows that the old folder is gone.
+#[test]
+fn what_stays_ignored_does_so_when_it_is_saved_while_its_folder_is_made_again() {
+    let cases = [(false, 1), (false, 2), (false, 3), (true, 1), (true, 2)];
+    for ((is_deleted, steps), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env", "web/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=old"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        if is_deleted {
+            remove(&mut world.disks[0], "web");
+        }
+        sync(&mut world);
+        remove(&mut world.disks[1], "web");
+        add(&mut world, 1, &["web/x=1", "web/.env=new"]);
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        for _ in 0..steps {
+            world.sync_one(1).unwrap();
+        }
+        save(&mut world, 1, "web/.env=secret", false);
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        for bytes in ["new", "secret"] {
+            let is_sent = world.kept.contains(bytes.as_bytes());
+            assert!(
+                !is_sent,
+                "{bytes}, {is_deleted}, {steps} steps, seed {seed}"
+            );
+        }
+    }
+}
+
 /// Both users create the folder `web`, so that of the second one makes room. The rule does not match
 /// its new name, but it was not its user who moved it.
 #[test]

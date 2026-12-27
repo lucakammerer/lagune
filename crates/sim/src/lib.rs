@@ -280,7 +280,8 @@ struct World {
     /// The server was restored from it since the last pause. So what a user did before may be gone,
     /// whether somebody disputes it or not.
     is_restored: bool,
-    /// What the devices still had when they noticed that. No user has replaced or deleted it since.
+    /// What the devices still had when they noticed that. No user has replaced or deleted it since, or had
+    /// done so without having sent it.
     had: BTreeSet<Vec<u8>>,
 }
 
@@ -457,7 +458,15 @@ impl World {
             &mut self.rng,
             fault,
         )?;
-        self.had.extend(self.devices[device].had.drain(..));
+        // What another user has replaced or deleted will be so for all, also if this device sends it again
+        // before the other one sends that.
+        let had = std::mem::take(&mut self.devices[device].had).into_iter();
+        let had = had.filter(|(id, bytes)| {
+            let devices = self.devices.iter().zip(&self.disks).enumerate();
+            let mut others = devices.filter(|(other, _)| *other != device);
+            !others.any(|(_, (other, disk))| other.has_replaced(*id, bytes, disk))
+        });
+        self.had.extend(had.map(|(_, bytes)| bytes));
         self.change_ids(device)?;
         if fault == Some(Fault::Killed) {
             self.kill(device)?;

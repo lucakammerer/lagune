@@ -130,11 +130,44 @@ fn a_device_that_was_offline_goes_on_as_if_nothing_had_happened() {
             world.catch_up(1).unwrap();
         }
         grow(&mut world, 0);
-        assert_eq!(world.devices[1].had, Vec::<Vec<u8>>::new());
+        assert!(world.devices[1].had.is_empty());
         sync(&mut world);
         let mut expected = paths(&AFTER);
         expected.extend(paths(&["mine=1"]));
         all_have(&world, &expected);
+    }
+}
+
+/// Device 0 notices the restore and sends its file again. Device 1 has seen just that before, so it goes on
+/// as if nothing had happened, and sends that the file is deleted. Then the server is restored once more, and
+/// nobody has the file any more. That is right if its user had deleted it before device 0 noticed anything.
+/// The simulator has to call everything else a loss.
+#[test]
+fn only_what_a_user_has_deleted_may_be_gone_after_a_restore() {
+    for (is_deleted, seed) in with_seeds([false, true]) {
+        let mut world = world(Engine::default(), seed, &["x=0"]);
+        add(&mut world, 0, &["a=1"]);
+        sync(&mut world);
+        world.restore();
+        if is_deleted {
+            world.disks[1].remove("a");
+        }
+        world.pull(0, None).unwrap();
+        world.step(0, None).unwrap();
+        assert!(on_server(&world).contains("a=1"));
+        // No user does this, so it is like a mistake of the engine.
+        world.disks[1].remove("a");
+        world.catch_up(1).unwrap();
+        world.pull(0, None).unwrap();
+        world.restore();
+        world.step(0, None).unwrap();
+        assert!(!on_disk(&world, 0).contains("a=1"));
+        let result = world.settle();
+        if is_deleted {
+            assert_eq!(result, Ok(()));
+        } else {
+            assert!(result.is_err_and(|it| it.ends_with("which a device still had")));
+        }
     }
 }
 

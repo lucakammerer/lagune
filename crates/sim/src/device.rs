@@ -31,8 +31,8 @@ pub struct Device {
     cursors: Vec<Cursor>,
     /// The server has another journal, because it was restored from a backup. This is not stored.
     is_restored: bool,
-    /// The bytes of everything that was synced here when the device noticed that.
-    pub had: Vec<Vec<u8>>,
+    /// Every file that was synced here when the device noticed that, with its bytes.
+    pub had: Vec<(FileId, Vec<u8>)>,
     /// The number of the last request.
     sent: u64,
     /// The disk at the last scan. The user may have changed it since.
@@ -324,6 +324,15 @@ impl Device {
     pub fn is_sent(&self, id: FileId, item: &Item) -> bool {
         let kind = server::kind(item.bytes.as_deref());
         self.has_synced(id, &item.place) && self.synced.get(id).is_some_and(|it| it.kind == kind)
+    }
+
+    /// Whether its user has replaced or deleted this version since it was synced last, and the device has
+    /// not sent that yet.
+    pub fn has_replaced(&self, id: FileId, bytes: &[u8], disk: &Disk) -> bool {
+        let kind = server::kind(Some(bytes));
+        let is_synced = self.synced.get(id).is_some_and(|node| node.kind == kind);
+        let is_same = |entry: &Entry| entry.id == id && entry.bytes.as_deref() == Some(bytes);
+        is_synced && !disk.iter().any(|(_, entry)| is_same(entry))
     }
 
     /// Whether something may stay ignored in this place without a rule. Many programs save by replacing
@@ -726,7 +735,7 @@ impl Device {
         let items = disk.items();
         let here = self.local.iter();
         let here = here.filter(|(id, _)| !self.ignored.contains(id));
-        let here = here.filter_map(|(id, _)| items.get(&id)?.bytes.clone());
+        let here = here.filter_map(|(id, _)| Some((id, items.get(&id)?.bytes.clone()?)));
         self.had = here.collect();
 
         let ops: Vec<_> = journal.into_iter().map(|(_, op)| op).collect();

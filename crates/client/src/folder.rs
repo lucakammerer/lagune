@@ -689,8 +689,9 @@ impl Folder {
         Ok(self.has_new_rules || is_dropped)
     }
 
-    /// Fails if something synced only looks deleted: where it was, in `synced`, in `remote` or at the
-    /// last scan, something is mounted now, or there is a new version that nobody can read.
+    /// Fails if something synced only looks deleted: it is still there, or where it was, in `synced`, in
+    /// `remote` or at the last scan, something is mounted now, or there is a new version that nobody can
+    /// read.
     fn check_missing(&self, synced: &Synced, remote: &Tree, before: &Tree) -> io::Result<()> {
         for (id, there) in remote.iter() {
             // What only the server has does not look deleted.
@@ -700,7 +701,7 @@ impl Folder {
             if self.local().get(id).is_some() {
                 continue;
             }
-            self.check_place(before.get(id).unwrap_or(old))?;
+            self.check_place(id, before.get(id).unwrap_or(old))?;
             // It may have moved to a new folder that is not synced yet, and that one is hidden now.
             let last = iter::successors(before.get(id), |node| before.get(node.parent));
             for node in [old, there].into_iter().chain(last) {
@@ -720,21 +721,32 @@ impl Folder {
         Ok(())
     }
 
-    /// Fails if nobody can say whether something still is where `node` was. If a part of a folder is
-    /// damaged, `ext4` lists the rest and reports nothing, but it does when asked for a name in there.
-    fn check_place(&self, node: &Node) -> io::Result<()> {
+    /// Fails if `id` is still where it was as `node`, or if nobody can say. If a part of a folder is
+    /// damaged, `ext4` lists the rest and reports nothing. Asked for a name in there it does, unless the
+    /// system still knows the answer.
+    fn check_place(&self, id: FileId, node: &Node) -> io::Result<()> {
         let Node { parent, name, .. } = node;
         if *parent != FileId::ROOT && self.local().get(*parent).is_none() {
             return Ok(()); // That is missing too, and asked for itself.
+        }
+        if self.ignored().contains(parent) {
+            return Ok(()); // Nobody looked in there, so nothing in it looks deleted.
         }
         let found = self.folder(self.local(), *parent).and_then(|folder| {
             let folder = folder.map(|folder| self.look(&folder, name.as_ref()));
             folder.transpose()
         });
-        found.map(|_| ()).map_err(|error| {
+        let found = found.map_err(|error| {
             let message = format!("cannot say whether {name:?} is still there: {error}");
             io::Error::new(error.kind(), message)
-        })
+        })?;
+        let ids = found.flatten().and_then(|(key, _)| self.ids.get(&key));
+        // Another name of a hard link can have this place by now, and then the scan has seen it.
+        if ids.is_some_and(|ids| ids.contains(&id)) && self.local().at(*parent, name).is_none() {
+            let message = format!("{name:?} is still there, but its folder does not list it");
+            return Err(io::Error::other(message));
+        }
+        Ok(())
     }
 
     /// Every folder that is synced.

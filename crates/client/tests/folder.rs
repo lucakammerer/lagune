@@ -1006,6 +1006,30 @@ fn what_a_damaged_folder_does_not_list_is_not_deleted() {
     assert!(told.contains("1 passed; 0 failed"), "{told}");
 }
 
+/// The same if the system still knows the name from the last scan. Then it answers without a look at the
+/// disk, and the answer is that the file is there.
+#[test]
+fn what_is_there_but_not_listed_is_not_deleted() {
+    const NAME: &str = "what_is_there_but_not_listed_is_not_deleted";
+    let folder = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    // Only this name does not list anything.
+    let damaged = folder.join("not-listed/synced/damaged");
+    if runs_with_fault(NAME, damaged.to_str().unwrap(), "getdents64:retval=0") {
+        return;
+    }
+    let mut device = Device::new("not-listed");
+    fs::create_dir(device.path.join("d")).unwrap();
+    device.write("d/x", "x");
+    device.sync();
+    fs::rename(device.path.join("d"), device.path.join("damaged")).unwrap();
+    device.folder.verify();
+    let result = device.try_scan();
+    // Otherwise nobody could delete what is in it either.
+    fs::rename(device.path.join("damaged"), device.path.join("d")).unwrap();
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("\"x\""), "{error}");
+}
+
 /// The user makes a new folder, moves something synced into it and gives it to another program, all between
 /// two scans. No scan has seen where it went, so it looks deleted, and the others lose it.
 #[test]

@@ -8,6 +8,7 @@ mod state;
 use std::{
     fmt::{self, Display, Formatter},
     io::{self, ErrorKind},
+    path::PathBuf,
 };
 
 use blake3::Hash;
@@ -29,6 +30,8 @@ pub enum Error {
     Failed(io::Error),
     /// Something on this computer is not possible, for example because the disk is full.
     Disk(io::Error),
+    /// The user wants nothing to be sent or changed now, see [`Remote::paused_by`].
+    Paused,
 }
 
 impl Display for Error {
@@ -42,6 +45,7 @@ impl Display for Error {
             Self::Refused(refusal) => write!(f, "the server refused: {refusal:?}"),
             Self::Failed(error) => write!(f, "no valid answer from the server: {error}"),
             Self::Disk(error) => write!(f, "{error}"),
+            Self::Paused => write!(f, "the sync is paused"),
         }
     }
 }
@@ -69,6 +73,7 @@ pub struct Remote {
     agent: Agent,
     url: String,
     authorization: String,
+    pause: Option<PathBuf>,
 }
 
 impl Remote {
@@ -79,6 +84,22 @@ impl Remote {
             agent: agent(),
             url: url.into(),
             authorization: format!("Bearer {}", Hash::from_bytes(*token)),
+            pause: None,
+        }
+    }
+
+    /// As long as there is a file `pause`, nothing is sent, and the device changes nothing in its
+    /// folder. What has begun already is still finished, but not the rest of a large file.
+    pub fn paused_by(self, pause: PathBuf) -> Self {
+        let pause = Some(pause);
+        Self { pause, ..self }
+    }
+
+    /// Fails if it is paused, also if nobody can say whether it is.
+    pub(crate) fn check_pause(&self) -> Result<(), Error> {
+        match self.pause.as_ref().map(|pause| pause.try_exists()) {
+            None | Some(Ok(false)) => Ok(()),
+            _ => Err(Error::Paused),
         }
     }
 
@@ -114,6 +135,7 @@ impl Remote {
     }
 
     fn ask<T: DeserializeOwned>(&self, what: &str, value: &impl Serialize) -> Result<T, Error> {
+        self.check_pause()?;
         ask(&self.agent, &self.url, what, &self.authorization, value)
     }
 }

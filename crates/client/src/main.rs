@@ -23,7 +23,13 @@ usage: client login <url> <account> <device>
            Keeps the folder the same as the server until it is stopped, which is safe at any time.
            It has to be the same folder every time, but it may have been moved.
        client status
-           Says what is not synced, and why.";
+           Says what is not synced, and why.
+       client pause
+           Until `client resume`, nothing is sent and nothing in the folder is changed, also after a
+           restart. What is on its way at that moment is still finished, but not the rest of a large
+           file.
+       client resume
+           Ends the pause.";
 
 const PACE: Pace = Pace {
     scan: Duration::from_secs(10),
@@ -37,6 +43,8 @@ fn main() -> ExitCode {
         ["login", url, account, device] => login(url, account, device),
         ["sync", _] => sync(args[1].as_ref()),
         ["status"] => status().map_err(Error::Disk),
+        ["pause"] => pause().map_err(Error::Disk),
+        ["resume"] => resume().map_err(Error::Disk),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::FAILURE;
@@ -103,6 +111,7 @@ fn sync(folder: &Path) -> Result<(), Error> {
         // Only what is new, because it tries again and again.
         let now = match result {
             Ok(()) => "synced".into(),
+            Err(Error::Paused) => Error::Paused.to_string(),
             Err(error) => format!("not everything is synced: {error}"),
         };
         if now != said {
@@ -116,8 +125,9 @@ fn sync(folder: &Path) -> Result<(), Error> {
 fn open(state: &Path, folder: &Path, login: &Login) -> io::Result<Device> {
     let Login { url, number, token } = login;
     // Another login may be one to another account, where nothing of the old state is true.
-    let state = state.join(format!("{number}.sqlite"));
-    Device::open(&state, folder, Remote::new(url, token.as_bytes()), *number)
+    let path = state.join(format!("{number}.sqlite"));
+    let server = Remote::new(url, token.as_bytes()).paused_by(status::pause(state));
+    Device::open(&path, folder, server, *number)
         .map_err(|error| io::Error::new(error.kind(), format!("cannot sync {folder:?}: {error}")))
 }
 
@@ -125,6 +135,20 @@ fn status() -> io::Result<()> {
     let state = state_folder()?;
     let status = status::read(&state, Login::read(&state)?.number)?;
     io::stdout().write_all(status.as_bytes())
+}
+
+fn pause() -> io::Result<()> {
+    let state = state_folder()?;
+    File::create(status::pause(&state))?;
+    storage::sync_folder(&state)
+}
+
+fn resume() -> io::Result<()> {
+    let state = state_folder()?;
+    match fs::remove_file(status::pause(&state)) {
+        Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
+        _ => storage::sync_folder(&state),
+    }
 }
 
 struct Login {

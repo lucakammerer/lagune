@@ -20,7 +20,7 @@ use crate::{Error, Folder, Remote, folder::names, state::State};
 /// that saves all the time does not keep the device busy.
 const REST: Duration = Duration::from_millis(500);
 
-/// Called after every sync, and without a result before each step of it.
+/// Called after every sync and when a pause begins, and without a result before each step of a sync.
 pub type Report<'a> = dyn FnMut(&Device, Option<&Result<(), Error>>) + 'a;
 
 /// How often a running device does what no event asks for.
@@ -181,10 +181,19 @@ impl Device {
         // The first scan after a start reads everything anyway.
         let mut verified = Instant::now();
         loop {
+            let paused = self.server.check_pause();
+            if paused.is_err() {
+                report(self, Some(&paused));
+                while self.server.check_pause().is_err() {
+                    thread::sleep(REST);
+                }
+            }
             let result = self.sync_and_report(&mut |device| report(device, None));
             report(self, Some(&result));
-            if let Err(error @ Error::Refused(Refusal::Denied)) = result {
-                return error;
+            match result {
+                Err(error @ Error::Refused(Refusal::Denied)) => return error,
+                Err(Error::Paused) => continue,
+                _ => {}
             }
             thread::sleep(REST);
             self.folder.wait(pace.scan);
@@ -330,6 +339,9 @@ impl Device {
 
     /// Does the next step, on either side. False if there is none that is possible now.
     fn step(&mut self) -> Result<bool, Error> {
+        if self.changes_left() > 0 {
+            self.server.check_pause()?;
+        }
         while let Some(aside) = self.asides.pop_front() {
             if self.set_aside(&aside)? {
                 return Ok(true);
@@ -521,7 +533,11 @@ impl Device {
                     let message = format!("the server does not have the content of {op:?}");
                     return Ok(self.leave_out(id, io::Error::other(message).into()));
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    // It is still to be done.
+                    self.downloads.push_front(op);
+                    return Err(error);
+                }
             }
         }
         let mut read = Download {
@@ -533,7 +549,10 @@ impl Device {
         match (chunks.error, result) {
             // The server lost it, or it is damaged there. Others may still be fine.
             (Some(error @ Error::Refused(Refusal::Missing(_))), _) => Ok(self.leave_out(id, error)),
-            (Some(error), _) => Err(error),
+            (Some(error), _) => {
+                self.downloads.push_front(op);
+                Err(error)
+            }
             (None, Err(error)) => Ok(self.leave_out(id, Error::Disk(error))),
             (None, Ok(false)) => self.scan_again(id),
             (None, Ok(true)) => {
@@ -605,11 +624,14 @@ impl Read for Download<'_> {
             if len > 0 || buffer.is_empty() {
                 return Ok(len);
             }
-            let Some(hash) = self.chunks.hashes.next() else {
-                return Ok(0);
+            let bytes = match self.chunks.hashes.next() {
+                Some(hash) => self.server.get(&hash).map(Some),
+                // The file is about to get its place, and the last chunk may have taken long.
+                None => self.server.check_pause().map(|()| None),
             };
-            match self.server.get(&hash) {
-                Ok(bytes) => self.chunks.current = io::Cursor::new(bytes),
+            match bytes {
+                Ok(Some(bytes)) => self.chunks.current = io::Cursor::new(bytes),
+                Ok(None) => return Ok(0),
                 Err(error) => {
                     self.chunks.error = Some(error);
                     return Err(io::Error::other("the download stopped"));

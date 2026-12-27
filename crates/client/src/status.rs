@@ -44,6 +44,11 @@ fn is_locked(state: &Path) -> io::Result<bool> {
     }
 }
 
+/// As long as this file is there, the sync is paused.
+pub fn pause(state: &Path) -> PathBuf {
+    state.join("paused")
+}
+
 /// The file. Its date is when the sync began that it is about.
 fn path(state: &Path, number: i64) -> PathBuf {
     state.join(format!("{number}.status"))
@@ -64,11 +69,17 @@ impl Status {
         }
     }
 
-    /// `result` is that of the last sync, or none during a sync.
+    /// `result` is that of the last sync, or none during a sync. A pause between two syncs changes
+    /// nothing about what is known.
     pub fn update(&mut self, device: &Device, result: Option<&Result<(), Error>>) {
         let is_new = |(_, since): &(String, Instant)| since.elapsed() < INTERVAL;
         let is_over = device.changes_left() == 0;
-        if result.is_none() && (is_over || self.written.as_ref().is_some_and(is_new)) {
+        let is_enough = match result {
+            None => is_over || self.written.as_ref().is_some_and(is_new),
+            Some(Err(Error::Paused)) => is_over,
+            Some(_) => false,
+        };
+        if is_enough {
             return;
         }
         let text = describe(device, result);
@@ -95,7 +106,7 @@ fn describe(device: &Device, result: Option<&Result<(), Error>>) -> String {
     let mut left_out: Vec<_> = device.folder().not_synced().collect();
     left_out.sort_unstable();
     let mut text = match result {
-        None => format!(
+        None | Some(Err(Error::Paused)) => format!(
             "Not everything is synced yet. Changes left: {}\n",
             device.changes_left()
         ),
@@ -112,10 +123,11 @@ fn describe(device: &Device, result: Option<&Result<(), Error>>) -> String {
 
 /// What is known about the device `number`, whether it runs or not.
 pub fn read(state: &Path, number: i64) -> io::Result<String> {
-    let is_running = is_locked(state)?;
-    let first = match is_running {
-        true => "`client sync` is running.",
-        false => "`client sync` is not running, so nothing is synced now.",
+    let first = match (is_locked(state)?, pause(state).try_exists()?) {
+        (true, false) => "`client sync` is running.",
+        (false, false) => "`client sync` is not running, so nothing is synced now.",
+        (true, true) => "`client sync` is running, but paused until `client resume`.",
+        (false, true) => "`client sync` is not running, and it is paused until `client resume`.",
     };
     let file = match File::open(path(state, number)) {
         Err(error) if error.kind() == ErrorKind::NotFound => {

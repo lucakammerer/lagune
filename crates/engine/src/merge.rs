@@ -422,8 +422,10 @@ impl Synced {
             let keeps_content = known.map(|known| known.kind) != Some(node.kind)
                 && (is_folder(node) || old_contents.contains(&id));
             let Some(old) = old else {
-                // Unless the deletion did not arrive here, it is new.
-                if !keeps_place || !keeps_content {
+                // Unless the deletion did not arrive here, it is new. A folder may have stayed after that
+                // because of what is ignored in it.
+                let has_stayed = known.is_none() && is_folder(node);
+                if !has_stayed && (!keeps_place || !keeps_content) {
                     self.forget(id);
                     if let Some(node) = local.get(id) {
                         let old_name = self.names.get(&id).filter(|_| is_detour(id, &node.name));

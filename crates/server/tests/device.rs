@@ -2599,6 +2599,51 @@ fn new_rules_do_not_wait_for_deleted_ones_that_are_back() {
     assert_eq!(first.files(), files);
 }
 
+/// Others deleted the folder. One device still has it, because of what is ignored in it, but it has not
+/// become a new folder by that. The rules went with the folder in one case.
+#[test]
+fn a_restored_server_does_not_bring_back_a_folder_that_was_left() {
+    let cases = [false, true].map(|is_old| [".gitignore", "web/.gitignore"].map(|it| (is_old, it)));
+    for (is_old, rules) in cases.into_iter().flatten() {
+        let name = rules.replace('/', "-");
+        let (process, folder) = start(&format!("restored-left-{is_old}-{name}"));
+        let mut server = Restorable::new(process, &folder);
+        let [mut first, mut second] =
+            ["first", "second"].map(|name| Computer::new(server.process(), &folder, name));
+        if !is_old {
+            first.write("old", "old");
+            first.sync();
+            second.sync();
+            server.back_up();
+        }
+        fs::create_dir(first.path("web")).unwrap();
+        first.write(rules, ".env\n");
+        first.write("web/x", "x");
+        first.sync_after_restart().unwrap();
+        second.sync_after_restart().unwrap();
+        second.write("web/.env", "secret");
+        second.sync();
+        if is_old {
+            server.back_up();
+        }
+        fs::remove_dir_all(first.path("web")).unwrap();
+        first.sync_after_restart().unwrap();
+        second.sync_after_restart().unwrap();
+        let [files, others] = [first.files(), second.files()];
+        assert!(others.contains_key("web/.env") && !others.contains_key("web/x"));
+
+        server.restore();
+        for _ in 0..2 {
+            second.sync_after_restart().unwrap();
+            first.sync_after_restart().unwrap();
+        }
+        let observer = Observer::new(server.process());
+        assert!(!observer.has("secret"));
+        assert_eq!(second.files(), others, "{is_old}, {rules}");
+        assert_eq!(first.files(), files, "{is_old}, {rules}");
+    }
+}
+
 /// The second device knew more than what it had in its folder, both when the backup was made and when
 /// it was restored. What it did not have yet is no change by its user, but what only it still has is
 /// not old either.

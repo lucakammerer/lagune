@@ -448,9 +448,10 @@ fn a_device_with_a_damaged_state_deletes_nothing() {
         // an old one, and with that it does not sync anyway.
         let query = "SELECT count(*) FROM state WHERE part = 2";
         let database = Connection::open(&path).unwrap();
-        let on_server: i64 = database.query_row(query, (), |row| row.get(0)).unwrap();
+        let on_server = database.query_row(query, (), |row| row.get::<_, i64>(0));
         drop(database);
-        if on_server == 200 {
+        // It is an error if the page looks empty now.
+        if on_server == Ok(200) {
             continue;
         }
         hidden += 1;
@@ -1210,6 +1211,9 @@ fn a_device_that_forgot_its_last_number_is_heard_at_once() {
         first.sync();
     }
     let many = start.elapsed();
+    // A number is the time in milliseconds, but always a new one. So those of a fast computer are ahead of
+    // the clock by now, and nobody restores a backup that soon.
+    thread::sleep(Duration::from_millis(600).saturating_sub(many));
 
     first.device = None;
     fs::copy(&backup, &state).unwrap();

@@ -1188,8 +1188,8 @@ impl Folder {
         }
         // Each name of a hard link keeps the id that it had. So does each place of a mounted folder.
         let old = |id: &FileId| self.local().get(*id).or_else(|| synced.get(*id));
-        let is_place = |old: &Node| (old.parent, OsStr::new(&old.name)) == place;
-        let is_here = |id: &FileId| old(id).is_some_and(is_place);
+        let is_place = |id, old: &Node| (old.parent, self.real_name(id, old)) == place;
+        let is_here = |id: &FileId| old(id).is_some_and(|old| is_place(*id, old));
         // This looks at all others too.
         if may_be_twice && !free.iter().any(is_here) {
             free.retain(|&id| !self.is_elsewhere(id, &key, place, synced, now));
@@ -1227,7 +1227,8 @@ impl Folder {
         let Some(old) = before.or_else(|| synced.get(id)) else {
             return false;
         };
-        if (old.parent, OsStr::new(&old.name)) == place {
+        let name = self.real_name(id, old);
+        if (old.parent, name) == place {
             return false;
         }
         let tree = match before {
@@ -1235,10 +1236,19 @@ impl Folder {
             _ if !now.has_found(old.parent) => return true,
             _ => &now.local,
         };
-        let look = |folder: OwnedFd| self.look(&folder, old.name.as_ref());
+        let look = |folder: OwnedFd| self.look(&folder, name);
         let folder = self.folder(tree, old.parent);
         let found = folder.and_then(|folder| folder.map_or(Ok(None), look));
         found.is_ok_and(|found| found.is_some_and(|(found, _)| found == *key))
+    }
+
+    /// What `id`, which is `node` in the tree, is called on the disk. If that is no text, the tree has a
+    /// name that only looks similar.
+    fn real_name<'a>(&'a self, id: FileId, node: &'a Node) -> &'a OsStr {
+        match self.left_out().get(&id) {
+            Some(Reason::Name(name)) => name,
+            _ => OsStr::new(&node.name),
+        }
     }
 
     /// What `name` in `folder` is, without following a link. `None` if there is nothing.

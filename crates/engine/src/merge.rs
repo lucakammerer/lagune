@@ -400,13 +400,13 @@ impl Synced {
     /// them, and `journal` is everything that led to `common`. From now on, those that arrived on the
     /// local side count as changes by its user, so [`merge`] sends them again.
     ///
-    /// Whatever has the id of something in `common` that was deleted on both sides, but is ignored or
-    /// out of sight now, needs a new id before, see [`Synced::separate`]. `local` has to be scanned
-    /// again after this.
+    /// Whatever has an id from `common` and [`Synced::is_another`] needs a new one before, see
+    /// [`Synced::separate`]. `local` and `ignored` are from a scan after that. Scan again after this.
     pub fn rewind<'a>(
         &mut self,
         remote: &Tree,
         local: &Tree,
+        ignored: &BTreeSet<FileId>,
         common: &Tree,
         journal: impl IntoIterator<Item = &'a Op>,
     ) {
@@ -416,12 +416,37 @@ impl Synced {
             }
             old.is_none()
         });
-        // The next merge needs these, and by then the old name can be forgotten.
-        for (id, node) in self.nodes.iter() {
-            if local.get(*id).is_some_and(|it| is_detour(*id, &it.name)) {
-                self.names.entry(*id).or_insert_with(|| node.name.clone());
-            }
-        }
+        // Also notes the names of what is on a detour. The next merge needs them, and by then the old
+        // ones can be forgotten.
+        let different = remote.differences(local);
+        let local = &Local::new(self, local, ignored, &different);
+        let place = |id| self.place(id, remote);
+        let is_shared = |id| self.is_shared(id);
+        let places = self.nodes.iter().filter_map(|(&id, _)| {
+            let (parent, name, is_folder) = place(id)?;
+            // Its user can have made the folder again.
+            let parent = local.folder_now(parent, place, is_shared)?;
+            Some((id, (parent, name, is_folder)))
+        });
+        let places: Vec<_> = places.collect();
+        // A folder whose place another synced one has now was not made again. As soon as the remote side
+        // has forgotten that one, nothing else tells.
+        let is_replaced = |&(id, (parent, name, is_folder)): &(FileId, (FileId, &str, bool))| {
+            let new = local.tree.at(parent, name);
+            is_folder && new.is_some_and(|new| new != id && is_shared(new))
+        };
+        let replaced = places.iter().filter(|place| is_replaced(place));
+        let replaced: Vec<_> = replaced.map(|(id, _)| *id).collect();
+        let places: BTreeSet<_> = places.into_iter().map(|(_, place)| place).collect();
+        let is_synced = |id, node: &Node| {
+            is_shared(id) || places.contains(&(node.parent, &*node.name, is_folder(node)))
+        };
+        let visible = local.tree.iter();
+        let visible = visible.filter_map(|(id, _)| Some((id, local.get(id)?)));
+        let synced: Vec<_> = visible.filter(|&(id, node)| is_synced(id, node)).collect();
+        // Before anything else is noted about a file that left its place.
+        self.update_exceptions(local);
+
         // What may still be from before, if the last changes did not arrive here.
         let [mut old_places, mut old_contents] = [const { BTreeSet::new() }; 2];
         for op in journal {
@@ -464,12 +489,6 @@ impl Synced {
                 let has_stayed = known.is_none() && is_folder(node);
                 if !has_stayed && (!keeps_place || !keeps_content) {
                     self.forget(id);
-                    if let Some(node) = local.get(id) {
-                        let old_name = self.names.get(&id).filter(|_| is_detour(id, &node.name));
-                        let name = old_name.unwrap_or(&node.name);
-                        let exception = Exception::new(node.parent, name, false);
-                        self.exceptions.insert(id, exception);
-                    }
                 }
                 continue;
             };
@@ -483,6 +502,16 @@ impl Synced {
                 self.left.insert(id);
             }
             self.nodes.insert(id, new);
+        }
+        let replaced = replaced.into_iter();
+        let replaced = replaced.filter(|id| self.nodes.contains_key(id));
+        self.left.extend(replaced);
+        for (id, node) in synced {
+            if !self.nodes.contains_key(&id) {
+                // The rules did not decide about it before either.
+                let exception = Exception::new(node.parent, &node.name, false);
+                self.exceptions.insert(id, exception);
+            }
         }
     }
 

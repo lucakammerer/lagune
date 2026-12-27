@@ -551,19 +551,22 @@ impl Device {
             return self.receive(later);
         }
 
+        self.scan()?;
         let before = self.synced.clone();
-        // Of what was deleted since then, something may still be here, but ignored. It is something else.
-        let is_ignored = |id| self.folder.ignored().contains(&id);
-        let is_other = |id| self.folder.local().get(id).is_none() || is_ignored(id);
-        let is_deleted = |id| self.synced.get(id).is_none() && self.remote.get(id).is_none();
+        // Of what was deleted since then, something may still be here, because its user had moved it to
+        // where it is ignored. It is something else, also if it is somewhere else by now.
+        let (local, ignored) = (self.folder.local(), self.folder.ignored());
+        let is_another = |id| self.synced.is_another(id, &self.remote, local, ignored);
         let ids = common.iter().map(|(id, _)| id);
-        let others = ids.filter(|&id| is_deleted(id) && self.folder.knows(id) && is_other(id));
-        for id in others.collect::<Vec<_>>() {
-            self.give_new_id(id);
-        }
+        let others = ids.filter(|&id| self.folder.knows(id) && is_another(id));
+        let others: Vec<_> = others.collect();
+        others.into_iter().for_each(|id| self.give_new_id(id));
+        self.note_changes(&before);
+        self.scan()?;
+        let before = self.synced.clone();
         let ops = journal.iter().map(|(_, op)| op);
-        let local = self.folder.local();
-        self.synced.rewind(&self.remote, local, &common, ops);
+        let (local, ignored) = (self.folder.local(), self.folder.ignored());
+        self.synced.rewind(&self.remote, local, ignored, &common, ops);
         self.note_changes(&before);
 
         let lost = mem::replace(&mut self.remote, common);

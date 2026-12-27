@@ -2677,6 +2677,41 @@ fn a_restored_server_changes_nothing_about_what_is_ignored() {
     assert_eq!(first.files(), expected);
 }
 
+/// Its user had taken a file out of the sync, and the backup still has it. Then they put it where the rules
+/// of another user forbid it, which this device does not have yet. It is no new version of the old file.
+#[test]
+fn what_was_out_of_the_sync_follows_the_rules_of_others_after_a_restore() {
+    let (process, folder) = start("restored-other-rules");
+    let mut server = Restorable::new(process, &folder);
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(server.process(), &folder, name));
+    first.write(".gitignore", "out\n");
+    first.write("a", "old");
+    fs::create_dir(first.path("web")).unwrap();
+    first.write("web/x", "x");
+    first.sync();
+    second.sync();
+    server.back_up();
+
+    fs::create_dir(first.path("out")).unwrap();
+    fs::rename(first.path("a"), first.path("out/a")).unwrap();
+    first.sync_after_restart().unwrap();
+    second.sync_after_restart().unwrap();
+    assert!(!second.path("a").exists());
+
+    server.restore();
+    second.write("web/.gitignore", ".env\n");
+    second.sync_after_restart().unwrap();
+    fs::rename(first.path("out/a"), first.path("web/.env")).unwrap();
+    first.write("web/.env", "secret");
+    for _ in 0..2 {
+        first.sync_after_restart().unwrap();
+        second.sync_after_restart().unwrap();
+    }
+    assert!(!Observer::new(server.process()).has("secret"));
+    assert_eq!(fs::read(first.path("web/.env")).unwrap(), b"secret");
+}
+
 /// The user had deleted the rules after the backup and writes new ones. The device sends both at once, so
 /// it must not wait until it has the old ones again. No other device is there to delete those.
 #[test]

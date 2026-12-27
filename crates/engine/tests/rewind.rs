@@ -50,7 +50,7 @@ fn rules_that_never_arrived_are_not_back_after_a_restore() {
     };
     assert!(is_ignored(&synced, &remote));
 
-    synced.rewind(&remote, &local, &backup, &journal);
+    synced.rewind(&remote, &local, &ignored, &backup, &journal);
     assert!(is_ignored(&synced, &backup), "before the next merge");
     let merged = sync(&mut synced, &backup, &local);
     assert_eq!(merged, Tree::default());

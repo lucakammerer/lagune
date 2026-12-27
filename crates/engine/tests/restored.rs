@@ -29,7 +29,7 @@ fn what_was_synced_against_a_rule_stays_synced_on_a_detour() {
     synced.apply(&detour);
 
     let restored = Tree::default();
-    synced.rewind(&remote, &local, &restored, []);
+    synced.rewind(&remote, &local, &nothing, &restored, []);
     let rules = Rules::new(IgnoreFiles {
         gitignore: b"*",
         ..IgnoreFiles::default()

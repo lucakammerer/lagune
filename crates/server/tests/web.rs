@@ -463,11 +463,22 @@ fn others_get_answers_while_browsers_upload_slowly() {
     thread::spawn(move || sender.send(client::login(&url, "bob", PASSWORD, "laptop").is_ok()));
     assert_eq!(answer.recv_timeout(Duration::from_secs(10)), Ok(true));
 
-    // Nor may silent ones keep the places of others for ever.
-    let timeout = Some(Duration::from_secs(100));
-    uploads[0].set_read_timeout(timeout).unwrap();
+    // Nor may silent ones keep the places of others for ever. Which of them got one is not certain.
+    for upload in &uploads {
+        upload.set_nonblocking(true).unwrap();
+    }
+    let start = Instant::now();
+    let first = loop {
+        let mut answered = uploads.iter_mut().filter(|it| it.peek(&mut [0]).is_ok());
+        if let Some(upload) = answered.next() {
+            break upload;
+        }
+        assert!(start.elapsed() < Duration::from_secs(100));
+        thread::sleep(Duration::from_millis(100));
+    };
+    first.set_nonblocking(false).unwrap();
     let mut start = [0; 12];
-    uploads[0].read_exact(&mut start).unwrap();
+    first.read_exact(&mut start).unwrap();
     assert_eq!(&start, b"HTTP/1.1 500");
 }
 
@@ -1488,8 +1499,17 @@ fn a_page_under_another_name_gets_nothing() {
     assert_eq!(answer.status, 200);
 
     // No page can put ours into a frame, to make its visitor click on what they do not see.
-    for (what, headers) in [("GET /", &[][..]), ("GET /web/deleted", &[APP][..])] {
-        let answer = ask(&process, what, headers, b"");
+    // The website is not in every checkout, but then its address has a policy too.
+    for (what, status) in [
+        ("/app", Some(200)),
+        ("/", None),
+        ("/web/deleted", Some(401)),
+    ] {
+        let answer = ask(&process, &format!("GET {what}"), &[APP], b"");
+        assert!(
+            status.is_none_or(|status| answer.status == status),
+            "{what}"
+        );
         let policy = &answer.headers["content-security-policy"];
         assert!(policy.contains("frame-ancestors 'none'"), "{what}");
     }

@@ -6,7 +6,8 @@ use engine::Map;
 use proptest::{collection::vec, prelude::*};
 
 const MAPS: usize = 3;
-const KEYS: u8 = 40;
+/// Enough for the map to consist of several parts.
+const KEYS: u8 = 100;
 
 #[derive(Clone, Debug)]
 enum Step {
@@ -15,6 +16,8 @@ enum Step {
     Change(u8, u8),
     /// This one becomes a clone of another one.
     Clone(usize),
+    /// This one shares with another one what is the same.
+    Share(usize),
 }
 
 fn step() -> impl Strategy<Value = (usize, Step)> {
@@ -23,6 +26,7 @@ fn step() -> impl Strategy<Value = (usize, Step)> {
         2 => (0..KEYS).prop_map(Step::Remove),
         2 => (0..KEYS, 0..3u8).prop_map(|(key, value)| Step::Change(key, value)),
         1 => (0..MAPS).prop_map(Step::Clone),
+        1 => (0..MAPS).prop_map(Step::Share),
     ];
     (0..MAPS, step)
 }
@@ -50,6 +54,10 @@ proptest! {
                 Step::Clone(other) => {
                     maps[index] = maps[other].clone();
                     expected[index] = expected[other].clone();
+                }
+                Step::Share(other) => {
+                    let other = maps[other].clone();
+                    maps[index].share(&other);
                 }
             }
             for (map, model) in maps.iter().zip(&expected) {

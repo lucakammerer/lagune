@@ -33,6 +33,8 @@ use rustix::{
     path::Arg,
 };
 
+use crate::keys::{Changes, Key, Keys};
+
 /// What has no place yet, or was just taken out of it. It is never synced.
 const UNFINISHED: &str = ".cloud-unfinished";
 /// What this program is still making, in that folder. Its user has never seen it.
@@ -41,14 +43,6 @@ const PARTIAL: &str = "partial";
 const COMPLETE: &str = "complete";
 /// Where the user finds what nobody can assign after the process was killed.
 const RECOVERED: &str = "recovered";
-
-/// What the file system calls a file or folder for as long as it exists. Unlike the inode number,
-/// nothing else ever gets it.
-pub(crate) type Key = Vec<u8>;
-
-/// What changed about which file has which id. `None` if it is no longer so, and true if it only is as
-/// soon as the file gets its place.
-pub(crate) type Changes = BTreeMap<(FileId, Key), Option<bool>>;
 
 /// Why something is not synced although no rule says so.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -84,24 +78,34 @@ impl Display for Reason {
 }
 
 /// Seconds and nanoseconds, by the clock of the file system.
-type Time = (i64, u64);
+type Time = (i64, u32);
 
 /// What usually shows that a file was changed.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stamp {
     size: i64,
-    modified: Time,
+    /// In seconds.
+    modified: i64,
     /// Programs can set `modified` to whatever they like, but not this one.
-    changed: Time,
+    changed: i64,
+    /// What both have in addition. There is one stamp for every file, and like this it is smaller.
+    nanoseconds: [u32; 2],
 }
 
 impl Stamp {
     fn of(stat: &Stat) -> Self {
         Self {
             size: stat.st_size,
-            modified: (stat.st_mtime, stat.st_mtime_nsec),
-            changed: (stat.st_ctime, stat.st_ctime_nsec),
+            modified: stat.st_mtime,
+            changed: stat.st_ctime,
+            // Always less than a billion.
+            nanoseconds: [stat.st_mtime_nsec, stat.st_ctime_nsec].map(|it| it as u32),
         }
+    }
+
+    fn changed(&self) -> Time {
+        let [_, nanoseconds] = self.nanoseconds;
+        (self.changed, nanoseconds)
     }
 }
 
@@ -111,15 +115,7 @@ pub struct Folder {
     /// The file system that it is on.
     disk: u64,
     found: Found,
-    /// The key of everything that was ever found or created here and is not known to be deleted. It
-    /// may be in an ignored folder, where nobody looks.
-    keys: BTreeMap<FileId, Key>,
-    /// More than one only for the names of a hard link.
-    ids: BTreeMap<Key, BTreeSet<FileId>>,
-    /// What is complete and about to get its place. If the process is killed, nobody knows whether it
-    /// did, so until the next scan `ids` has both this key and the old one.
-    prepared: BTreeMap<FileId, Key>,
-    changes: Changes,
+    keys: Keys,
     /// Something was found or done here, but nobody knows whether it survives a power failure.
     is_unsafe: bool,
     /// The key of the folder [`UNFINISHED`], see [`Folder::mark`].
@@ -161,10 +157,7 @@ impl Folder {
             disk: fstat(&root)?.st_dev,
             root,
             found: Found::new(),
-            keys: BTreeMap::new(),
-            ids: BTreeMap::new(),
-            prepared: BTreeMap::new(),
-            changes: Changes::new(),
+            keys: Keys::default(),
             is_unsafe: true,
             mark: None,
             only_looks: false,
@@ -175,16 +168,12 @@ impl Folder {
     }
 
     /// Opens a folder that a process before this one has synced. `mark` is what [`Folder::mark`] said
-    /// then, and `known` which file has which id, with false, or true if it was only prepared.
+    /// then, and `keys` which file has which id.
     ///
     /// # Errors
     /// If it is another folder now, for example because its disk is not mounted. Everything would look
     /// deleted.
-    pub(crate) fn open_again(
-        path: &Path,
-        mark: Key,
-        known: impl IntoIterator<Item = ((FileId, Key), bool)>,
-    ) -> io::Result<Self> {
+    pub(crate) fn open_again(path: &Path, mark: Key, keys: Keys) -> io::Result<Self> {
         let mut folder = Self::open(path)?;
         let found = match open_folder(&folder.root, UNFINISHED) {
             Err(Errno::NOENT) => None,
@@ -198,14 +187,7 @@ impl Folder {
             return Err(io::Error::new(ErrorKind::NotFound, message));
         }
         folder.mark = found;
-        for ((id, key), is_prepared) in known {
-            folder.ids.entry(key.clone()).or_default().insert(id);
-            let keys = match is_prepared {
-                true => &mut folder.prepared,
-                false => &mut folder.keys,
-            };
-            keys.insert(id, key);
-        }
+        folder.keys = keys;
         Ok(folder)
     }
 
@@ -221,7 +203,7 @@ impl Folder {
         let stamps = self.found.stamps.iter();
         let contents = stamps.filter_map(|(&id, stamp)| {
             let content = self.unchanged(id, stamp)?;
-            Some((self.keys.get(&id)?.clone(), (*stamp, content)))
+            Some((self.keys.get(id)?.clone(), (*stamp, content)))
         });
         contents.collect()
     }
@@ -258,17 +240,22 @@ impl Folder {
 
     /// What has to be stored since the last call, before anything else is told about these ids.
     pub(crate) fn take_changes(&mut self) -> Changes {
-        mem::take(&mut self.changes)
+        self.keys.take_changes()
     }
 
     /// Whether something here has the id `id`, or had it and may be in an ignored folder.
     pub(crate) fn knows(&self, id: FileId) -> bool {
-        self.keys.contains_key(&id)
+        self.keys.get(id).is_some()
     }
 
     /// Whether `id` is where and as it was at the last scan.
     pub(crate) fn is_current(&mut self, id: FileId) -> io::Result<bool> {
         Ok(self.find(id)?.is_some())
+    }
+
+    /// See [`Tree::share`].
+    pub(crate) fn share(&mut self, tree: &Tree) {
+        self.found.local.share(tree);
     }
 
     /// The folder at the last scan, with what [`Folder::apply`] did since.
@@ -311,47 +298,8 @@ impl Folder {
     /// it is in the tree.
     pub fn change_id(&mut self, old: FileId, new: FileId) {
         self.found.distrust(old);
-        if let Some(key) = self.forget(old) {
-            self.know(new, key);
-        }
-    }
-
-    fn know(&mut self, id: FileId, key: Key) {
-        self.forget(id);
-        self.add(id, key.clone(), false);
-        self.keys.insert(id, key);
-    }
-
-    fn forget(&mut self, id: FileId) -> Option<Key> {
-        let key = self.keys.remove(&id)?;
-        self.remove(id, &key);
-        Some(key)
-    }
-
-    fn add(&mut self, id: FileId, key: Key, is_prepared: bool) {
-        self.ids.entry(key.clone()).or_default().insert(id);
-        self.changes.insert((id, key), Some(is_prepared));
-    }
-
-    fn remove(&mut self, id: FileId, key: &Key) {
-        if let Some(ids) = self.ids.get_mut(key) {
-            ids.remove(&id);
-            if ids.is_empty() {
-                self.ids.remove(key);
-            }
-        }
-        self.changes.insert((id, key.clone()), None);
-    }
-
-    /// Notes that what was prepared for `id` has its place, or that it never got it.
-    fn settle(&mut self, id: FileId, has_place: bool) {
-        let Some(key) = self.prepared.remove(&id) else {
-            return;
-        };
-        if has_place {
-            self.know(id, key);
-        } else {
-            self.remove(id, &key);
+        if let Some(key) = self.keys.forget(old) {
+            self.keys.know(new, key);
         }
     }
 
@@ -392,8 +340,21 @@ impl Folder {
     ) -> io::Result<()> {
         self.recover(synced, remote)?;
         self.receive(&BTreeSet::new())?;
-        let (now, is_complete) = self.walk(synced, remote, new_id)?;
-        let mut before = mem::replace(&mut self.found, now);
+        let mut before = self.found.clone();
+        if self.local().iter().next().is_none() && self.keys.iter().next().is_some() {
+            // The first scan after a restart finds more or less what the server has, so it compares the
+            // folder with that instead of building the same tree once more.
+            self.found.local = remote.clone();
+            self.found.distrust_all();
+        }
+        let (now, is_complete) = match self.walk(synced, remote, new_id) {
+            Ok(walked) => walked,
+            Err(error) => {
+                self.found = before;
+                return Err(error);
+            }
+        };
+        self.found = now;
         let result = self.give_back().and_then(|is_new| {
             if is_new {
                 self.found.distrust(FileId::ROOT);
@@ -416,8 +377,8 @@ impl Folder {
             is_used
         });
         // It is not there, so it never got its place, or its user has deleted it.
-        for id in self.prepared.keys().copied().collect::<Vec<_>>() {
-            self.settle(id, false);
+        for id in self.keys.prepared().keys().copied().collect::<Vec<_>>() {
+            self.keys.settle(id, false);
         }
         Ok(())
     }
@@ -435,14 +396,14 @@ impl Folder {
         // What only the process before this one has seen.
         let mut known = Vec::new();
         if before.iter().next().is_none() {
-            known.extend(self.keys.keys());
+            known.extend(self.keys.iter());
         }
         // There may be no event about some of the folders, so one more look has to do for them.
         let mut is_sure = self.found.unsettled.is_empty();
         loop {
             let is_missing = |id: &FileId| {
                 self.local().get(*id).is_none()
-                    && self.keys.contains_key(id)
+                    && self.keys.get(*id).is_some()
                     && (synced.get(*id).is_some() || remote.get(*id).is_some())
             };
             let expected = before.differences(self.local()).into_iter();
@@ -525,11 +486,11 @@ impl Folder {
             wait_for_event(&folder); // It says where it is now.
             return Ok(false);
         };
-        let mut ids = self.ids.get(&key).into_iter().flatten();
+        let mut ids = self.keys.ids(&key);
         let is_folder = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
         Ok(match is_folder {
-            true => ids.all(|id| self.local().get(*id).is_none()),
-            false => ids.any(|id| missing.contains(id)),
+            true => ids.all(|id| self.local().get(id).is_none()),
+            false => ids.any(|id| missing.contains(&id)),
         })
     }
 
@@ -558,14 +519,10 @@ impl Folder {
                 id = node.parent;
             }
         }
-        // What was in the folders that are read has to be found again, there or elsewhere.
+        // What is in these has to be found again, there or elsewhere. Until then, `now` still has it where
+        // it was, because it usually is, and what does not change needs no more memory.
+        let mut unread = now.unsettled.clone();
         let mut lost = Vec::new();
-        for &folder in &self.found.unsettled {
-            for (id, _) in self.local().children(folder) {
-                now.take(id);
-                lost.push(id);
-            }
-        }
         // With the rules of the folder above.
         let mut folders: Vec<(FileId, Option<Rules>)> = vec![(FileId::ROOT, None)];
         while let Some((parent, above)) = folders.pop() {
@@ -630,29 +587,54 @@ impl Folder {
             self.is_unsafe = true;
             // Names that only look similar must not take the place of real ones.
             entries.sort_by_key(|name| name.to_str().is_none());
+            let mut found = Vec::new();
             for name in entries {
                 if parent == FileId::ROOT && name == UNFINISHED {
                     continue;
                 }
-                let found = self.look(&folder, &name);
-                let found = found.map_err(|error| {
+                let looked = self.look(&folder, &name).map_err(|error| {
                     io::Error::new(error.kind(), format!("cannot look at {name:?}: {error}"))
                 });
-                let Some((key, stat)) = found? else {
-                    wait_for_event(&folder);
-                    continue;
-                };
+                match looked? {
+                    Some((key, stat)) => found.push((name, key, stat)),
+                    None => wait_for_event(&folder),
+                }
+            }
+            let places = found.iter().map(|(name, key, _)| (name.as_os_str(), key));
+            let places: BTreeMap<_, _> = places.collect();
+            let children = now.local.children(parent);
+            let gone = children.filter(|(id, node)| {
+                let key = places.get(OsStr::new(&node.name));
+                key.is_none() || key.copied() != self.keys.get(*id)
+            });
+            for id in gone.map(|(id, _)| id).collect::<Vec<_>>() {
+                now.take(id);
+                lost.push(id);
+            }
+            unread.remove(&parent);
+            for (name, key, stat) in found {
                 let mut shown = name.to_string_lossy().into_owned();
                 let file_type = FileType::from_raw_mode(stat.st_mode);
                 let is_folder = file_type == FileType::Directory;
                 let may_be_twice = !is_folder && stat.st_nlink > 1;
                 let place = (parent, &*shown);
-                let Some(id) = self.identify(&now.local, key, place, may_be_twice, new_id) else {
+                let is_used = |id| {
+                    let is_found = |node: &Node| !unread.contains(&node.parent);
+                    let is_elsewhere = |node: &Node| (node.parent, &*node.name) != place;
+                    let node = now.local.get(id);
+                    node.is_some_and(|node| is_found(node) && is_elsewhere(node))
+                };
+                let id = self.identify(&now.local, &is_used, key, place, may_be_twice, new_id);
+                let Some(id) = id else {
+                    if name.to_str().is_some() {
+                        lost.extend(now.take_at(parent, &shown));
+                    }
                     is_settled = false;
                     continue;
                 };
                 // What is ignored may be large, and its content does not matter.
                 let is_ignored = scan.is_ignored(&rules, id, parent, &shown, is_folder);
+                let mut new_stamp = None;
                 let content = match file_type {
                     _ if is_ignored => Ok(None),
                     _ if name.to_str().is_none() => Err(Reason::Name(name)),
@@ -665,12 +647,13 @@ impl Folder {
                             content => Ok(content),
                         };
                         if let Ok(None) = content {
+                            lost.extend(now.take_at(parent, &shown));
                             wait_for_event(&folder);
                             continue;
                         }
                         // Whatever changes it from now on also changes its stamp then.
-                        if content.is_ok() && start.is_some_and(|start| stamp.changed < start) {
-                            now.stamps.insert(id, stamp);
+                        if content.is_ok() && start.is_some_and(|start| stamp.changed() < start) {
+                            new_stamp = Some(stamp);
                         }
                         content.map_err(unreadable)
                     }
@@ -682,9 +665,7 @@ impl Folder {
                     Ok(Some(content)) => Kind::File(*content),
                     _ => Kind::File(Content([0; 32])),
                 };
-                while now.create(id, parent, &shown, kind).is_err() {
-                    shown.push(char::REPLACEMENT_CHARACTER);
-                }
+                now.put(id, parent, &mut shown, kind, new_stamp);
                 if is_ignored {
                     now.ignore(&rules, id, &shown, is_folder);
                     continue;
@@ -709,6 +690,11 @@ impl Folder {
                 now.unsettled.remove(&parent);
             }
         }
+        for folder in unread {
+            let children: Vec<_> = now.local.children(folder).map(|(id, _)| id).collect();
+            children.iter().for_each(|&id| now.take(id));
+            lost.extend(children);
+        }
         for id in lost {
             if now.local.get(id).is_none() {
                 now.close(id);
@@ -721,10 +707,10 @@ impl Folder {
             .collect();
         for id in linked {
             // One of these may have been the only one until now.
-            let names = self.keys.get(&id).and_then(|key| self.ids.get(key));
-            let names = names.into_iter().flatten();
+            let key = self.keys.get(id).into_iter();
+            let names = key.flat_map(|key| self.keys.ids(key));
             for id in names.filter(|id| !now.ignored.contains(id)) {
-                if let Some(node) = now.local.get(*id) {
+                if let Some(node) = now.local.get(id) {
                     is_complete &= !now.unsettled.insert(node.parent);
                 }
             }
@@ -738,7 +724,7 @@ impl Folder {
         // This file has no name and disappears at once.
         let flags = OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC;
         let file = openat(&self.root, ".", flags, Mode::empty()).ok()?;
-        Some(Stamp::of(&fstat(&file).ok()?).changed)
+        Some(Stamp::of(&fstat(&file).ok()?).changed())
     }
 
     /// The content of the file `id` when it was read last if it still has the same stamp.
@@ -748,22 +734,22 @@ impl Folder {
         {
             return Some(content);
         }
-        let (before, content) = self.read_before.get(self.keys.get(&id)?)?;
+        let (before, content) = self.read_before.get(self.keys.get(id)?)?;
         (before == stamp).then_some(*content)
     }
 
-    /// The id of what is at `place`. `None` if it is in `now` already: it was moved during the scan,
-    /// or it is a folder that is mounted twice.
+    /// The id of what is at `place`. `None` if that is used elsewhere in `now` already: it was moved
+    /// during the scan, or it is a folder that is mounted twice.
     fn identify(
         &mut self,
         now: &Tree,
+        is_used: &dyn Fn(FileId) -> bool,
         key: Key,
         place: (FileId, &str),
         may_be_twice: bool,
         new_id: &mut dyn FnMut(&str) -> FileId,
     ) -> Option<FileId> {
-        let known = self.ids.get(&key).into_iter().flatten().copied();
-        let (used, free): (Vec<_>, Vec<_>) = known.partition(|&id| now.get(id).is_some());
+        let (used, free): (Vec<_>, Vec<_>) = self.keys.ids(&key).partition(|&id| is_used(id));
         if !used.is_empty() && !may_be_twice {
             return None;
         }
@@ -774,15 +760,15 @@ impl Folder {
             (old.is_some_and(is_here), old.is_some())
         });
         if let Some(id) = id
-            && let Some(prepared) = self.prepared.get(&id)
+            && let Some(prepared) = self.keys.prepared().get(&id)
         {
-            self.settle(id, *prepared == key);
+            self.keys.settle(id, *prepared == key);
         }
         Some(id.unwrap_or_else(|| {
             let mut path = names(now, place.0);
             path.push(place.1);
             let id = new_id(&path.join("/"));
-            self.know(id, key);
+            self.keys.know(id, key);
             id
         }))
     }
@@ -797,10 +783,10 @@ impl Folder {
         if stat.st_dev != self.disk {
             // Something here may have the same key as something on that disk.
             let key = [stat.st_dev, stat.st_ino].map(u64::to_le_bytes).concat();
-            return Ok(Some(([&b"other disk"[..], &key].concat(), stat)));
+            return Ok(Some(([&b"other disk"[..], &key].concat().into(), stat)));
         }
         match name_to_handle_at(folder, name.as_ref(), 0) {
-            Ok((key, _)) => Ok(Some((key.handle, stat))),
+            Ok((key, _)) => Ok(Some((key.handle.into(), stat))),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
@@ -820,7 +806,7 @@ impl Folder {
                 Err(error) => return Err(error.into()),
             };
         }
-        let is_same = self.keys.get(&id) == Some(&key_of(&folder)?);
+        let is_same = self.keys.get(id) == Some(&key_of(&folder)?);
         Ok(is_same.then_some(folder))
     }
 
@@ -843,7 +829,7 @@ impl Folder {
     /// Whether `name` in `folder` is `id`, as it was at the last scan.
     fn is_at(&mut self, folder: &OwnedFd, name: &str, id: FileId) -> io::Result<bool> {
         let found = self.look(folder, name.as_ref())?;
-        if found.is_none_or(|(key, _)| self.keys.get(&id) != Some(&key)) {
+        if found.is_none_or(|(key, _)| self.keys.get(id) != Some(&key)) {
             return Ok(false);
         }
         match self.local().get(id).map(|node| node.kind) {
@@ -946,7 +932,7 @@ impl Folder {
             clear(&unfinished)?;
             return was_faster(error);
         }
-        self.settle(id, true);
+        self.keys.settle(id, true);
         Ok(self.is_safe(fsync(&folder)))
     }
 
@@ -994,7 +980,7 @@ impl Folder {
         if !self.is_safe(is_removed) {
             return Ok(false);
         }
-        self.settle(id, true);
+        self.keys.settle(id, true);
         Ok(true)
     }
 
@@ -1037,7 +1023,7 @@ impl Folder {
                 return Ok(false);
             }
         }
-        self.forget(id);
+        self.keys.forget(id);
         Ok(self.is_safe(fsync(&folder)))
     }
 
@@ -1075,10 +1061,9 @@ impl Folder {
                 Kind::File(content) => download(&unfinished, content, bytes, mode)?,
                 Kind::Folder => mkdirat(&unfinished, PARTIAL, Mode::from_raw_mode(0o777))?,
             }
-            self.settle(id, false);
+            self.keys.settle(id, false);
             if let Some((key, _)) = self.look(&unfinished, PARTIAL.as_ref())? {
-                self.add(id, key.clone(), true);
-                self.prepared.insert(id, key);
+                self.keys.prepare(id, key);
             }
             store(self.take_changes())
         };
@@ -1114,15 +1099,14 @@ impl Folder {
                 continue;
             };
             let key = self.look(&complete, &name)?.map(|(key, _)| key);
-            let ids = key.as_ref().and_then(|key| self.ids.get(key));
-            let ids: Vec<_> = ids.into_iter().flatten().copied().collect();
+            let ids: Vec<_> = key.iter().flat_map(|key| self.keys.ids(key)).collect();
             let old = ids.iter().filter_map(|id| synced.get(*id));
             let mut nodes = remote.iter().map(|(_, node)| node).chain(old);
             if nodes.any(|node| node.kind == Kind::File(content)) {
                 unlinkat(&complete, &*name, AtFlags::empty())?;
             } else {
                 // If a new version took its place, that one has its id.
-                ids.into_iter().for_each(|id| self.settle(id, true));
+                ids.into_iter().for_each(|id| self.keys.settle(id, true));
             }
         }
         Ok(())
@@ -1191,21 +1175,42 @@ impl Found {
         Ok(())
     }
 
-    fn create(
+    /// Notes that `id` was found in this place. If something else is there, `name` becomes longer.
+    fn put(
         &mut self,
         id: FileId,
         parent: FileId,
-        name: &str,
+        name: &mut String,
         kind: Kind,
-    ) -> Result<(), engine::Error> {
-        let name = name.into();
-        let op = Op::Create {
-            id,
-            parent,
-            name,
-            kind,
-        };
-        self.local.apply(&op)
+        stamp: Option<Stamp>,
+    ) {
+        let is_same = |node: &Node| (node.parent, &node.name, node.kind) == (parent, name, kind);
+        if self.local.get(id).is_some_and(is_same) {
+            self.decide_again(id);
+        } else {
+            self.take(id);
+            let create = |name: &String| Op::Create {
+                id,
+                parent,
+                name: name.clone(),
+                kind,
+            };
+            while self.local.apply(&create(name)).is_err() {
+                name.push(char::REPLACEMENT_CHARACTER);
+            }
+        }
+        match stamp {
+            Some(stamp) if self.stamps.get(&id) == Some(&stamp) => {}
+            Some(stamp) => self.stamps.insert(id, stamp),
+            None => _ = self.stamps.remove(&id),
+        }
+    }
+
+    /// Forgets whether and why `id` is not synced.
+    fn decide_again(&mut self, id: FileId) {
+        self.ignored.remove(&id);
+        self.left_out.remove(&id);
+        self.without_rule.remove(&id);
     }
 
     /// Whether `id` is a folder that is synced.
@@ -1218,10 +1223,15 @@ impl Found {
     /// Takes `id` out, but not what is in it.
     fn take(&mut self, id: FileId) {
         self.local.take(id);
-        self.ignored.remove(&id);
-        self.left_out.remove(&id);
-        self.without_rule.remove(&id);
+        self.decide_again(id);
         self.stamps.remove(&id);
+    }
+
+    /// The same for what is called `name` in `parent`, if anything is.
+    fn take_at(&mut self, parent: FileId, name: &str) -> Option<FileId> {
+        let id = self.local.at(parent, name)?;
+        self.take(id);
+        Some(id)
     }
 
     /// Forgets what is in `id`, because nobody looks there any more. If a folder from there turns up
@@ -1394,7 +1404,8 @@ fn hash(file: &File) -> io::Result<Content> {
 fn key_of(folder: &OwnedFd) -> io::Result<Key> {
     Ok(name_to_handle_at(folder, Path::new(""), AT_EMPTY_PATH)?
         .0
-        .handle)
+        .handle
+        .into())
 }
 
 /// Something in `folder` is gone, but maybe the system does not say so yet. It holds a lock from the

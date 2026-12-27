@@ -3,6 +3,7 @@
 mod connection;
 mod device;
 mod folder;
+mod keys;
 mod plan;
 mod state;
 

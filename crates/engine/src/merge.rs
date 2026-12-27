@@ -118,6 +118,25 @@ impl Synced {
         (record != Record::NOTHING).then_some(record)
     }
 
+    /// Adds what was stored about `id`.
+    pub fn load(&mut self, id: FileId, record: Record) {
+        if let Some(node) = record.node {
+            self.nodes.insert(id, node);
+        }
+        self.names.extend(record.name.map(|it| (id, it)));
+        self.undone.extend(record.undone.map(|it| (id, it)));
+        self.left.extend(record.has_left.then_some(id));
+        self.new_names.extend(record.new_name.map(|it| (id, it)));
+        self.exceptions.extend(record.exception.map(|it| (id, it)));
+        self.asides.extend(record.aside.map(|it| (id, it)));
+        self.expected.extend(record.is_expected.then_some(id));
+    }
+
+    /// Needs no memory of its own for what is the same in `tree`, see [`Map::share`].
+    pub fn share(&mut self, tree: &Tree) {
+        self.nodes.share(&tree.nodes);
+    }
+
     /// Everything whose record is another one than in `old`, after [`merge`] for example.
     pub fn changes_since(&self, old: &Self) -> BTreeSet<FileId> {
         fn add<T: PartialEq>(
@@ -472,27 +491,6 @@ impl Record {
         aside: None,
         is_expected: false,
     };
-}
-
-/// From all records.
-impl FromIterator<(FileId, Record)> for Synced {
-    fn from_iter<T: IntoIterator<Item = (FileId, Record)>>(records: T) -> Self {
-        let mut synced = Self::default();
-        for (id, record) in records {
-            if let Some(node) = record.node {
-                synced.nodes.insert(id, node);
-            }
-            synced.names.extend(record.name.map(|it| (id, it)));
-            synced.undone.extend(record.undone.map(|it| (id, it)));
-            synced.left.extend(record.has_left.then_some(id));
-            synced.new_names.extend(record.new_name.map(|it| (id, it)));
-            let exception = record.exception.map(|it| (id, it));
-            synced.exceptions.extend(exception);
-            synced.asides.extend(record.aside.map(|it| (id, it)));
-            synced.expected.extend(record.is_expected.then_some(id));
-        }
-        synced
-    }
 }
 
 /// The local tree, in which everything on a detour still has the name from before.

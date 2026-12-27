@@ -1647,6 +1647,35 @@ fn what_is_about_to_make_room_stays_ignored_when_it_is_saved_as_a_new_file() {
     }
 }
 
+/// The same if it has just made room when its user puts the folder where nobody looks.
+#[test]
+fn what_just_made_room_stays_ignored_when_its_folder_is_ignored_meanwhile() {
+    for (hidden, seed) in with_seeds([".git", "out/web"]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".cloudignore=out", "web/x=0"]);
+        add(&mut world, 0, &["web/.gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=secret", "out/"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove("web/.gitignore");
+        sync(&mut world);
+        add(&mut world, 0, &["web/.env=shared"]);
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.sync_one(1).unwrap();
+        assert!(world.disks[1].get("web/.env (conflict)").is_some());
+        world.disks[1].relocate("web", hidden);
+        sync(&mut world);
+        world.disks[1].relocate(hidden, "back");
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        let is_sent = world.kept.contains(&b"secret"[..]);
+        assert!(!is_sent, "{hidden}, seed {seed}");
+    }
+}
+
 /// The same if one of them takes the place of another one, as with old logs. Which one the engine looks
 /// at first depends on the ids, so on the seed.
 #[test]

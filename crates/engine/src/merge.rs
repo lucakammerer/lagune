@@ -507,9 +507,13 @@ impl Synced {
         let mut done = core::mem::take(&mut self.asides);
         done.retain(|id, exception| match node(*id) {
             Some(node) => is_in(node, exception),
-            // Which of its names it has there is not known. An older exception has the one that is sure.
-            None => is_hidden(exception) && !self.exceptions.contains_key(id),
+            None => is_hidden(exception),
         });
+        // Nobody can see which of its names something hidden has, so both count until it is seen.
+        let is_unsure = |id: &FileId, _: &mut Exception| {
+            node(*id).is_none() && self.exceptions.contains_key(id)
+        };
+        self.asides = done.extract_if(.., is_unsure).collect();
         self.exceptions.append(&mut done);
         self.exceptions.retain(|&id, exception| match node(id) {
             Some(node) => is_in(node, exception) || is_hidden(exception),

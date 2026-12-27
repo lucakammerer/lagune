@@ -146,6 +146,10 @@ impl Server {
             // What failed took the number back with it.
             is_latest(&journal.database, request.device, request.number)?;
         }
+        if matches!(result, Err(Error::Refused(Refusal::Ahead))) {
+            // This journal is an old one, so what it noted may have been needed since.
+            garbage::forget(&journal.database)?;
+        }
         result
     }
 

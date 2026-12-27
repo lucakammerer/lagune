@@ -2246,6 +2246,36 @@ fn a_change_through_another_name_of_a_hard_link_is_noticed() {
     }
 }
 
+/// Nothing here says that the file changed, so its folder has to be read every time, also when the file
+/// looks the same.
+#[test]
+fn a_change_through_a_name_outside_is_noticed_after_scans_without_one() {
+    let mut device = Device::new("name-outside");
+    let outside = device.path.with_file_name("outside").join("x");
+    fs::write(&outside, "0").unwrap();
+    fs::hard_link(&outside, device.path.join("x")).unwrap();
+    thread::sleep(Duration::from_millis(50));
+    for _ in 0..3 {
+        device.scan();
+    }
+    fs::write(&outside, "1").unwrap();
+    device.scan();
+    assert_eq!(device.found("x"), Kind::File(content("1")));
+}
+
+/// Otherwise it would be sent although its user has just said that it must not be.
+#[test]
+fn a_new_rule_applies_to_a_file_that_looks_unchanged() {
+    let mut device = Device::new("unchanged-rule");
+    device.write("x.log", "x");
+    thread::sleep(Duration::from_millis(50));
+    device.scan();
+    assert_eq!(device.found("x.log"), Kind::File(content("x")));
+    device.write(".cloudignore", "*.log\n");
+    device.scan();
+    assert!(device.folder.ignored().contains(&device.id("x.log")));
+}
+
 /// The number of folders that a user can watch is limited, and other programs need some too.
 #[test]
 fn without_events_everything_is_still_found() {

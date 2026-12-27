@@ -342,14 +342,15 @@ fn a_lost_journal_does_not_take_the_chunks_with_it() {
     fs::remove_dir_all(folder).unwrap();
 }
 
-/// A large upload is garbage in every collection until it is done, and a backup can be from that time.
+/// The same with a journal that is too old. What it noted as garbage may have been needed since, and
+/// the devices know that even if this journal does not.
 #[test]
-#[ignore = "open, see \"Garbage collection\" in DECISIONS.md"]
-fn an_old_journal_does_not_take_what_was_garbage_at_that_time() {
+fn an_old_journal_does_not_take_the_chunks_with_it() {
     let folder = empty_folder("old-journal");
     let journal = folder.join("journal.sqlite");
-    let [backup, right] = ["backup.sqlite", "right.sqlite"].map(|name| folder.join(name));
+    let [backup, right] = ["backup", "right"].map(|name| folder.join(name));
     let server = Server::open(&folder).unwrap();
+    // An upload that takes long, or one that was given up and is tried again later.
     server.store.put(b"a").unwrap();
     server.collect(0).unwrap();
     drop(server);
@@ -362,21 +363,32 @@ fn an_old_journal_does_not_take_what_was_garbage_at_that_time() {
         name: "x".into(),
         kind: Kind::File(Content(blake3::hash(b"a").into())),
     };
-    let request = Request {
+    let mut request = Request {
         device: 1,
         number: 1,
         cursor: Cursor::START,
         batch: vec![(op, vec![blake3::hash(b"a")])],
     };
-    server.handle(&request).unwrap();
-    server.collect(KEPT).unwrap();
+    let entries = server.handle(&request).unwrap();
     drop(server);
 
-    // Somebody has 30 days to notice that this is not the right one.
     fs::rename(&journal, &right).unwrap();
     fs::rename(&backup, &journal).unwrap();
     let server = Server::open(&folder).unwrap();
-    server.collect(KEPT + 1).unwrap();
-    assert!(is_there(&server, b"a"), "gone at once");
+    request.number = 2;
+    request.cursor = request.cursor.after(&entries[0]);
+    request.batch.clear();
+    let answer = server.handle(&request);
+    assert!(matches!(answer, Err(Error::Refused(Refusal::Ahead))));
+    for now in [10 * KEPT, 11 * KEPT - 1] {
+        server.collect(now).unwrap();
+        assert!(is_there(&server, b"a"), "at {now}");
+    }
+    drop(server);
+
+    fs::rename(&right, &journal).unwrap();
+    let server = Server::open(&folder).unwrap();
+    server.collect(13 * KEPT).unwrap();
+    assert!(is_there(&server, b"a"));
     fs::remove_dir_all(folder).unwrap();
 }

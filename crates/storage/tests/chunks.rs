@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, io::Read};
 
 use oorandom::Rand64;
 use storage::chunks;
@@ -32,6 +32,34 @@ fn chunks_are_the_whole_file_in_order() {
     }
 }
 
+/// Around the limits, and if the file arrives in small pieces.
+#[test]
+fn every_length_is_cut_the_same_way_however_it_is_read() {
+    let random = random(4096 * KIB + 1);
+    let zeros = vec![0; 4096 * KIB + 1];
+    for limit in [256 * KIB, 1024 * KIB, 4096 * KIB] {
+        for len in [limit - 1, limit, limit + 1] {
+            for bytes in [&random[..len], &zeros[..len]] {
+                let expected = cut(bytes);
+                assert!(expected.concat() == bytes, "{len}");
+                assert!(len > 256 * KIB || expected.len() == 1, "{len}");
+                let pieces = SmallPieces(bytes);
+                let pieces: Vec<_> = chunks(pieces).map(Result::unwrap).collect();
+                assert!(pieces == expected, "{len}");
+            }
+        }
+    }
+}
+
+struct SmallPieces<'a>(&'a [u8]);
+
+impl Read for SmallPieces<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let len = buffer.len().min(4099);
+        self.0.read(&mut buffer[..len])
+    }
+}
+
 /// With chunks of a fixed size, everything after the new byte would travel again.
 #[test]
 fn a_new_byte_changes_only_the_chunks_around_it() {
@@ -52,4 +80,11 @@ fn a_new_byte_changes_only_the_chunks_around_it() {
 fn the_places_to_cut_never_change() {
     let sizes: Vec<_> = cut(&random(6_000 * KIB)).iter().map(Vec::len).collect();
     assert_eq!(sizes, [1_931_098, 1_981_807, 661_913, 1_253_070, 316_112]);
+    // None of these is near the smallest or the largest size. This pattern has a place to cut every
+    // three bytes, and zeros have none.
+    let pattern = [54, 126, 59].repeat(200 * KIB);
+    let sizes: Vec<_> = cut(&pattern).iter().map(Vec::len).collect();
+    assert_eq!(sizes, [262_190, 262_191, 90_019]);
+    let sizes: Vec<_> = cut(&vec![0; 5000 * KIB]).iter().map(Vec::len).collect();
+    assert_eq!(sizes, [4096 * KIB, 904 * KIB]);
 }

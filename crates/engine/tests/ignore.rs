@@ -299,6 +299,138 @@ fn files_in_a_folder_left_out_of_a_sparse_checkout_count_as_tracked() {
     assert_eq!(git(&folder, &SOURCES), expected);
 }
 
+/// Whoever starts a repository in a folder of another one can still have files there that the outer one
+/// tracks.
+#[test]
+fn what_the_outer_repository_tracks_counts_in_the_inner_one() {
+    let folder = empty_folder("tracked_outside");
+    let inner = folder.join("sub");
+    git(&folder, &["init", "-q"]);
+    for path in ["sub/a.log", "sub/out/b", "sub/c"] {
+        write(&folder, path, "");
+    }
+    git(&folder, &["add", "."]);
+    git(&inner, &["init", "-q"]);
+    write(&inner, ".gitignore", "*.log\nout/\n");
+    write(&inner, "new.log", "");
+    write(&inner, "out/new", "");
+    let expected = paths(&["sub/.gitignore", "sub/a.log", "sub/c", "sub/out/b"]);
+    assert_eq!(git(&folder, &SOURCES), expected);
+    assert_eq!(synced(&folder), expected);
+}
+
+/// The random rules below have only a few brackets and names.
+#[test]
+fn brackets_match_the_same_bytes_as_in_git() {
+    let folder = empty_folder("brackets");
+    git(&folder, &["init", "-q"]);
+    let classes = [
+        "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space",
+        "upper", "xdigit",
+    ];
+    let mut patterns: Vec<_> = classes.map(|class| format!("[[:{class}:]]")).into();
+    patterns.extend(["[!-~]", "[+--]", "[\\]-a]", "[]-a]", "[[-\\]]"].map(String::from));
+    for (index, pattern) in patterns.iter().enumerate() {
+        write(&folder, &format!("{index}/.gitignore"), pattern);
+        for byte in (1..=127).filter(|byte| !b"./".contains(byte)) {
+            write(&folder, &format!("{index}/{}", char::from(byte)), "");
+        }
+    }
+    assert_eq!(synced(&folder), git(&folder, &SOURCES));
+}
+
+/// There the outer one says of everything that it may be tracked, but the inner one knows better.
+#[test]
+fn a_repository_in_a_folder_left_out_of_a_sparse_checkout_has_its_own_rules() {
+    let folder = empty_folder("sparse_outside");
+    git(&folder, &["init", "-q"]);
+    for path in ["in/a", "out/a"] {
+        write(&folder, path, "");
+    }
+    git(&folder, &["add", "."]);
+    let identity = ["-c", "user.name=x", "-c", "user.email=x"];
+    git(&folder, &[&identity[..], &["commit", "-qm", "x"]].concat());
+    let sparse = ["sparse-checkout", "set", "--cone", "--sparse-index", "in"];
+    git(&folder, &sparse);
+    let inner = folder.join("out/inner");
+    write(&inner, ".gitignore", ".env\n");
+    write(&inner, ".env", "password");
+    git(&inner, &["init", "-q"]);
+    assert_eq!(git(&inner, &SOURCES), paths(&[".gitignore"]));
+    assert_eq!(synced(&folder), paths(&["in/a", "out/inner/.gitignore"]));
+}
+
+/// Where names do not differ by case, it is the same folder. Git accepts no such path on any system.
+#[test]
+fn a_git_folder_is_not_synced_in_any_case() {
+    let rules = Rules::new(IgnoreFiles {
+        cloudignore: b"!.GIT\n",
+        ..IgnoreFiles::default()
+    });
+    for name in [".git", ".GIT", ".Git"] {
+        assert!(rules.is_ignored(name, true), "{name}");
+        assert!(rules.is_ignored(name, false), "{name}");
+    }
+    assert!(!rules.is_ignored(".gitx", true));
+}
+
+/// Git then reads the rules from its index.
+#[test]
+#[ignore = "the index has only the hash of the rules, so nobody tells the engine about them"]
+fn rules_left_out_of_a_sparse_checkout_still_count() {
+    let folder = empty_folder("sparse_rules");
+    git(&folder, &["init", "-q"]);
+    write(&folder, ".gitignore", ".env\n");
+    write(&folder, "src/a", "");
+    git(&folder, &["add", "."]);
+    let identity = ["-c", "user.name=x", "-c", "user.email=x"];
+    git(&folder, &[&identity[..], &["commit", "-qm", "x"]].concat());
+    git(&folder, &["sparse-checkout", "set", "--no-cone", "/src/"]);
+    assert!(!folder.join(".gitignore").exists());
+    write(&folder, ".env", "password");
+    write(&folder, "src/.env", "password");
+    let found = synced(&folder);
+    let listed = git(&folder, &SOURCES);
+    assert!(!listed.contains(".env") && !listed.contains("src/.env"));
+    assert_eq!(found, paths(&["src/a"]));
+}
+
+/// Programs on macOS write names in the long form and rules in the short one. Git there treats them
+/// as the same.
+#[test]
+#[ignore = "the engine compares bytes"]
+fn both_unicode_forms_of_a_name_are_the_same() {
+    let rules = Rules::new(IgnoreFiles {
+        gitignore: "Passw\u{f6}rter.txt\n".as_bytes(),
+        ..IgnoreFiles::default()
+    });
+    assert!(rules.is_ignored("Passw\u{f6}rter.txt", false));
+    assert!(rules.is_ignored("Passwo\u{308}rter.txt", false));
+}
+
+/// Git 2.52 changed what two stars mean there. Whatever version somebody has, nothing is sent that it
+/// ignores.
+#[test]
+fn two_stars_after_a_name_ignore_what_any_version_of_git_ignores() {
+    let folder = empty_folder("two_stars");
+    git(&folder, &["init", "-q"]);
+    write(&folder, "ignored/.gitignore", "a**/b\n");
+    write(&folder, "negated/.gitignore", "ab\nb\n!a**/b\n");
+    for path in ["ab", "ax/b", "ax/y/b", "c"] {
+        write(&folder, &format!("ignored/{path}"), "");
+        write(&folder, &format!("negated/{path}"), "");
+    }
+    let expected = paths(&[
+        "ignored/.gitignore",
+        "ignored/c",
+        "negated/.gitignore",
+        "negated/ax/b",
+        "negated/c",
+    ]);
+    assert_eq!(synced(&folder), expected);
+    assert!(expected.is_subset(&git(&folder, &SOURCES)));
+}
+
 /// Matching must not take forever, however many ways there are to do it.
 #[test]
 fn many_stars_are_fast() {
@@ -362,6 +494,16 @@ fn line() -> impl Strategy<Value = String> {
     ]);
     (start, prop::collection::vec(part, 0..5))
         .prop_map(|(start, parts)| start.to_owned() + &parts.concat())
+        .prop_filter("depends on the version of Git", |line| {
+            !has_two_stars_after_a_name(line)
+        })
+}
+
+/// See `two_stars_after_a_name_ignore_what_any_version_of_git_ignores`.
+fn has_two_stars_after_a_name(line: &str) -> bool {
+    let line = line.strip_prefix('!').unwrap_or(line);
+    let start = line.split(['*', '?', '[', '\\']).next().unwrap();
+    line[start.len()..].starts_with("**") && !start.is_empty() && !start.ends_with('/')
 }
 
 fn rules() -> impl Strategy<Value = String> {
@@ -418,5 +560,45 @@ proptest! {
             let is_synced = found.contains(path);
             prop_assert!(false, "{path:?}, synced: {is_synced}, rules: {:?}", folders[index]);
         }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig {
+        cases: 200,
+        failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("regressions"))),
+        ..ProptestConfig::default()
+    })]
+
+    /// Git has no such file, but its rules on the command line also decide before every `.gitignore`.
+    /// The simulator cannot judge this, because it asks the engine what is ignored.
+    #[test]
+    fn cloudignore_decides_like_rules_on_the_command_line(
+        lines in prop::collection::vec(line(), 0..4),
+        outer in rules(),
+        inner in rules(),
+    ) {
+        let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("command_line");
+        if !folder.exists() {
+            fs::create_dir_all(&folder).unwrap();
+            git(&folder, &["init", "-q"]);
+            for name in NAMES {
+                write(&folder, &format!("{name}/x/{name}"), "");
+                write(&folder, &format!("{name}/{name}"), "");
+                write(&folder, &format!("x/{name}"), "");
+            }
+        }
+        // These are only different in a file.
+        let is_plain = |line: &String| {
+            let in_file = line.contains(['\0', '\r', '\u{feff}']) || line.ends_with(' ');
+            !line.is_empty() && !line.starts_with('#') && !in_file
+        };
+        let lines: Vec<_> = lines.into_iter().filter(is_plain).collect();
+        write(&folder, ".cloudignore", &lines.join("\n"));
+        write(&folder, ".gitignore", &outer);
+        write(&folder, "a/.gitignore", &inner);
+        let mut args = vec!["ls-files", "-zo", "--exclude-per-directory=.gitignore"];
+        args.extend(lines.iter().flat_map(|line| ["-x", line]));
+        prop_assert_eq!(synced(&folder), git(&folder, &args));
     }
 }

@@ -14,16 +14,21 @@ pub const WRITES: &str = "?write,?writev,?pwrite64,?pwritev,?pwritev2,?fsync,?fd
 /// Starts this program again with the variable `name` set to `value`. Every system call of `calls` goes
 /// to the file `trace`. Whether it succeeded.
 pub fn strace(trace: &Path, calls: &str, args: &[&str], name: &str, value: &OsStr) -> bool {
-    let output = Command::new("strace")
+    let output = command(trace, calls, args, name, value).output();
+    output.expect("this test needs strace").status.success()
+}
+
+/// The same, but does not start it yet.
+pub fn command(trace: &Path, calls: &str, args: &[&str], name: &str, value: &OsStr) -> Command {
+    let mut command = Command::new("strace");
+    command
         .args(["-qq", "-y", "-o"])
         .arg(trace)
         .args(["-e", &format!("trace={calls}")])
         .args(args)
         .arg(env::current_exe().unwrap())
-        .env(name, value)
-        .output()
-        .expect("this test needs strace");
-    output.status.success()
+        .env(name, value);
+    command
 }
 
 /// How often each system call is in a trace. strace counts every one for itself.

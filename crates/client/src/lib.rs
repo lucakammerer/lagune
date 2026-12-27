@@ -3,19 +3,27 @@
 mod connection;
 mod device;
 mod folder;
+mod keys;
+mod plan;
 mod state;
 
-use std::io::{self, ErrorKind};
+use std::{
+    fmt::{self, Display, Formatter},
+    io::{self, ErrorKind},
+    path::PathBuf,
+};
 
 use blake3::Hash;
 use engine::{Content, Op};
-use protocol::{Batch, Refusal, Token, decode, encode};
+use protocol::{Batch, Cursor, Deleted, LIMIT, Refusal, Token, Version, decode, encode};
 use serde::{Serialize, de::DeserializeOwned};
 use ureq::Agent;
 
 use connection::agent;
-pub use device::Device;
+pub use device::{Device, Pace, Report};
 pub use folder::{Folder, Reason};
+pub use plan::Plan;
+pub use state::is_running;
 
 #[derive(Debug)]
 pub enum Error {
@@ -26,6 +34,24 @@ pub enum Error {
     Failed(io::Error),
     /// Something on this computer is not possible, for example because the disk is full.
     Disk(io::Error),
+    /// The user wants nothing to be sent or changed now, see [`Remote::paused_by`].
+    Paused,
+}
+
+impl Display for Error {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        match self {
+            Self::Refused(Refusal::Denied) => write!(
+                f,
+                "the server denies access: the account or the password is wrong, or this device was \
+                 revoked"
+            ),
+            Self::Refused(refusal) => write!(f, "the server refused: {refusal:?}"),
+            Self::Failed(error) => write!(f, "no valid answer from the server: {error}"),
+            Self::Disk(error) => write!(f, "{error}"),
+            Self::Paused => write!(f, "the sync is paused"),
+        }
+    }
 }
 
 impl From<io::Error> for Error {
@@ -47,10 +73,12 @@ pub fn login(url: &str, name: &str, password: &str, device: &str) -> Result<(i64
 }
 
 /// The connection of a device that is logged in.
+#[derive(Clone)]
 pub struct Remote {
     agent: Agent,
     url: String,
     authorization: String,
+    pause: Option<PathBuf>,
 }
 
 impl Remote {
@@ -61,13 +89,39 @@ impl Remote {
             agent: agent(),
             url: url.into(),
             authorization: format!("Bearer {}", Hash::from_bytes(*token)),
+            pause: None,
         }
     }
 
-    /// Everything that happened after entry `seen` of the journal, and the number of the device that
-    /// did it. `number` is higher than that of every earlier request.
-    pub fn sync(&self, number: i64, seen: i64, batch: &Batch) -> Result<Vec<(i64, Op)>, Error> {
-        self.ask("sync", &(number, seen, batch))
+    /// As long as there is a file `pause`, nothing is sent, and the device changes nothing in its
+    /// folder. What has begun already is still finished, but not the rest of a large file.
+    pub fn paused_by(self, pause: PathBuf) -> Self {
+        let pause = Some(pause);
+        Self { pause, ..self }
+    }
+
+    /// Fails if it is paused, also if nobody can say whether it is.
+    pub(crate) fn check_pause(&self) -> Result<(), Error> {
+        match self.pause.as_ref().map(|pause| pause.try_exists()) {
+            None | Some(Ok(false)) => Ok(()),
+            _ => Err(Error::Paused),
+        }
+    }
+
+    /// Everything that happened after `cursor`, and the number of the device that did it. `number` is
+    /// higher than that of every earlier request.
+    pub fn sync(
+        &self,
+        number: i64,
+        cursor: Cursor,
+        batch: &Batch,
+    ) -> Result<Vec<(i64, Op)>, Error> {
+        self.ask("sync", &(number, cursor, batch))
+    }
+
+    /// The same, but changes nothing on the server, not even which request was the last one.
+    pub(crate) fn look(&self, cursor: Cursor) -> Result<Vec<(i64, Op)>, Error> {
+        self.sync(0, cursor, &Batch::new())
     }
 
     pub fn put(&self, bytes: &[u8]) -> Result<Hash, Error> {
@@ -85,6 +139,21 @@ impl Remote {
         self.ask("chunks", &content)
     }
 
+    /// Every version of what is or was at `path` in the synced folder, the newest first.
+    pub fn versions(&self, path: &str) -> Result<Vec<Version>, Error> {
+        self.ask("versions", &path)
+    }
+
+    /// The files that are not there any more, the one that was deleted last first.
+    pub fn deleted(&self) -> Result<Vec<Deleted>, Error> {
+        self.ask("deleted", &())
+    }
+
+    /// Brings one of [`Remote::versions`] back to `path` on the server. Every device gets it from there.
+    pub fn restore(&self, path: &str, version: i64) -> Result<(), Error> {
+        self.ask("restore", &(path, version))
+    }
+
     /// The number and the name of every device of the account.
     pub fn devices(&self) -> Result<Vec<(i64, String)>, Error> {
         self.ask("devices", &())
@@ -96,6 +165,7 @@ impl Remote {
     }
 
     fn ask<T: DeserializeOwned>(&self, what: &str, value: &impl Serialize) -> Result<T, Error> {
+        self.check_pause()?;
         ask(&self.agent, &self.url, what, &self.authorization, value)
     }
 }
@@ -121,6 +191,15 @@ fn ask<T: DeserializeOwned>(
     let mut answer = request
         .header("Authorization", authorization)
         .send(encode(question))?;
-    let body = answer.body_mut().with_config().limit(u64::MAX);
+    if answer.status() != 200 {
+        let message = format!("status {}", answer.status());
+        return Err(io::Error::new(ErrorKind::InvalidData, message).into());
+    }
+    let limit = match what {
+        "login" | "put" | "get" | "revoke" => LIMIT as u64,
+        // A list.
+        _ => u64::MAX,
+    };
+    let body = answer.body_mut().with_config().limit(limit);
     decode::<Result<T, _>>(&body.read_to_vec()?)?.map_err(Error::Refused)
 }

@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     iter,
+    ops::Range,
 };
 
 use engine::{FileId, RULE_FILES};
@@ -13,7 +14,7 @@ use crate::{
 /// A part of the synced folder that a change writes or relies on. Moving a file and editing it
 /// touch different parts, so two users can do both at once.
 #[derive(PartialEq, Eq)]
-enum Part {
+pub enum Part {
     Existence(FileId),
     Place(FileId),
     Content(FileId),
@@ -25,6 +26,8 @@ enum Part {
 
 struct Touch {
     device: usize,
+    /// Which change this belongs to.
+    change: usize,
     part: Part,
     is_write: bool,
 }
@@ -40,6 +43,17 @@ pub struct Users {
     pub have_rules: bool,
     /// They did since the last pause, so `wanted` is only one of many good outcomes.
     pub contradicted: bool,
+    /// What the changes were about that contradicted each other since the last pause. How the rest
+    /// has to end is still known.
+    pub disputed: Ids,
+    /// Everything a user ever wanted. What else there is comes from the engine.
+    pub known: Ids,
+    /// What a user deleted that was wanted. The other devices may not know that yet.
+    deleted: Ids,
+    /// What everybody had after the last pause.
+    pub settled: Items,
+    /// What every change was about.
+    changes: Vec<Ids>,
     /// The bytes that no user replaced or deleted after seeing them. Bytes that were written
     /// twice are left out, because it is not known which of the two a user meant.
     pub latest: BTreeSet<Vec<u8>>,
@@ -51,12 +65,26 @@ pub struct Users {
     pub collided: Ids,
     /// The names of what was on a detour when its user moved it to where it is ignored.
     pub names: BTreeSet<String>,
+    /// What a device got just before it was killed. It does not know that its user has seen it, so a
+    /// change of it contradicts the others. Usually `log` says so too, but not if it had been ignored
+    /// until the rules changed on another device.
+    pub not_recorded: Option<Vec<Part>>,
     written: BTreeSet<Vec<u8>>,
     log: Vec<Touch>,
     /// How long the log was when a device had last sent everything.
     sent: Vec<usize>,
     /// For every device: up to where in the log it has what each of the others did.
     arrived: Vec<Vec<usize>>,
+    /// For every device: where in the log is what its own user did, but what it does not have any more,
+    /// because its computer went back to a snapshot. That is like what others did.
+    forgotten: Vec<Range<usize>>,
+}
+
+/// What a computer that goes back to a snapshot knows then.
+#[derive(Clone)]
+pub struct Known {
+    sent: usize,
+    arrived: Vec<usize>,
 }
 
 impl Users {
@@ -68,19 +96,69 @@ impl Users {
             returned: Ids::new(),
             collided: Ids::new(),
             names: BTreeSet::new(),
+            not_recorded: None,
             contradicted: false,
+            disputed: Ids::new(),
+            known: Ids::new(),
+            deleted: Ids::new(),
+            settled: Items::new(),
+            changes: Vec::new(),
             latest: BTreeSet::new(),
             written: BTreeSet::new(),
             log: Vec::new(),
             sent: vec![0; devices],
             arrived: vec![vec![0; devices]; devices],
+            forgotten: vec![0..0; devices],
         }
+    }
+
+    pub fn known_by(&self, device: usize) -> Known {
+        Known {
+            sent: self.sent[device],
+            arrived: self.arrived[device].clone(),
+        }
+    }
+
+    /// The computer went back. What its user did since, or had not sent yet at that time, may be gone or
+    /// not. `unsent` is what the snapshot has of that, and what was only on this disk until now.
+    pub fn go_back(&mut self, device: usize, known: Known, unsent: Ids) {
+        let forgotten = known.sent..self.log.len();
+        let touches = self.log[forgotten.clone()].iter();
+        let own = touches.filter(|touch| touch.device == device);
+        let ids = own.flat_map(|touch| &self.changes[touch.change]);
+        self.disputed.extend(ids.chain(&unsent));
+        self.contradicted = true;
+        self.forgotten[device] = forgotten;
+        self.sent[device] = known.sent;
+        self.arrived[device] = known.arrived;
     }
 
     /// `device` has sent everything and has everything the server knows.
     pub fn synced(&mut self, device: usize) {
         self.sent[device] = self.log.len();
         self.arrived[device] = self.sent.clone();
+        self.forgotten[device] = 0..0;
+    }
+
+    /// `device` sent something that was ignored there until another user changed the rules. Its own user
+    /// may have created it long ago, but for the others it is new.
+    pub fn sent_new(&mut self, device: usize, id: FileId, item: &Item) {
+        let since_last = &self.log[self.sent[device]..];
+        let is_logged = since_last.iter().any(|touch| {
+            touch.device == device && touch.is_write && touch.part == Part::Existence(id)
+        });
+        if is_logged {
+            return;
+        }
+        let change = self.changes.len();
+        self.changes.push(Ids::from([id]));
+        let touches = all_parts(id, item).map(|part| Touch {
+            device,
+            change,
+            part,
+            is_write: true,
+        });
+        self.log.extend(touches);
     }
 
     /// The user of `device` wants to change `old` to `new`. False if that would contradict a
@@ -110,9 +188,11 @@ impl Users {
             writes.extend(all_parts(id, item));
             reads.push(Part::Existence(item.place.0));
         }
+        let change = self.changes.len();
         let touch = |is_write| {
             move |part| Touch {
                 device,
+                change,
                 part,
                 is_write,
             }
@@ -120,20 +200,42 @@ impl Users {
         let writes = writes.into_iter().map(touch(true));
         let touches: Vec<_> = writes.chain(reads.into_iter().map(touch(false))).collect();
         let contradicts = |(index, earlier): (usize, &Touch)| {
-            index >= self.arrived[device][earlier.device]
-                && earlier.device != device
+            let is_unknown = match earlier.device == device {
+                true => self.forgotten[device].contains(&index),
+                false => index >= self.arrived[device][earlier.device],
+            };
+            is_unknown
                 && touches
                     .iter()
                     .any(|touch| touch.part == earlier.part && (touch.is_write || earlier.is_write))
         };
-        if self.log.iter().enumerate().any(contradicts) {
+        let earlier = self.log.iter().enumerate().filter(|&it| contradicts(it));
+        let earlier: BTreeSet<_> = earlier.map(|(_, touch)| touch.change).collect();
+        let ids: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
+        let about = ids.into_iter().filter(|id| old.get(id) != new.get(id));
+        let about: Ids = about.collect();
+        // A conflict copy is not known yet. Another device can have made the same one.
+        let copies = about.iter().filter(|id| old.contains_key(id));
+        let copies = copies.filter(|id| !self.known.contains(id));
+        self.disputed.extend(copies);
+        let mut not_recorded = self.not_recorded.iter().flatten();
+        let is_not_recorded =
+            not_recorded.any(|part| touches.iter().any(|touch| touch.part == *part));
+        if is_not_recorded || !earlier.is_empty() {
             if !self.may_contradict {
                 return false;
             }
             self.contradicted = true;
+            self.disputed.extend(&about);
+            let earlier = earlier.iter().flat_map(|&change| &self.changes[change]);
+            self.disputed.extend(earlier);
         }
+        self.changes.push(about);
         self.log.extend(touches);
         self.record(old, new);
+        let wanted = self.wanted.keys();
+        let deleted = wanted.filter(|id| old.contains_key(id) && !new.contains_key(id));
+        self.deleted.extend(deleted);
         self.wanted
             .retain(|id, _| !old.contains_key(id) || new.contains_key(id));
         for (id, new) in new {
@@ -158,6 +260,7 @@ impl Users {
                 wanted.bytes = new.bytes.clone();
             }
         }
+        self.known.extend(self.wanted.keys());
         self.returned.extend(returning);
         self.note_collisions();
         true
@@ -212,8 +315,11 @@ impl Users {
             {
                 self.wanted.remove(&old);
             }
-            // If it was combined with a new folder of the server, that one is in there already.
-            self.wanted.entry(*new).or_insert_with(|| item.clone());
+            // If it was combined with a new folder of the server, that one is in there already. Or its user
+            // has deleted it since, and then both go as soon as that arrives.
+            if !self.deleted.contains(new) {
+                self.wanted.entry(*new).or_insert_with(|| item.clone());
+            }
         }
         for (&id, item) in on_disk.iter().filter(|(id, _)| only_here.contains(id)) {
             let old_parent = old_id(item.place.0);
@@ -249,7 +355,7 @@ impl Users {
 }
 
 /// Everything about `item`, as if it was deleted.
-fn all_parts(id: FileId, item: &Item) -> [Part; 4] {
+pub fn all_parts(id: FileId, item: &Item) -> [Part; 4] {
     let (parent, name) = item.place.clone();
     [
         Part::Existence(id),

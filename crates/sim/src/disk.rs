@@ -20,6 +20,22 @@ pub const NAMES_WITH_RULES: [&str; 9] = [
     ".git",
 ];
 
+/// Names that the engine itself gives, or that have no extension where one is expected. The last one
+/// only looks like that of a detour.
+pub const WIDE_NAMES: [&str; 10] = [
+    "a",
+    "b",
+    "a (conflict)",
+    "a (conflict 2)",
+    "a.txt",
+    "a (conflict).txt",
+    ".a",
+    "a.",
+    "...",
+    CHOSEN_DETOUR,
+];
+pub const CHOSEN_DETOUR: &str = ".cloud-x";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     /// Stays the same when the entry moves, and is never used again. A real device has to find
@@ -125,6 +141,64 @@ impl Disk {
         }
     }
 
+    /// The same with everything that is rare or impossible in [`Disk::change`]: deep folders, files that
+    /// are saved by replacing them, a file where a folder was, and copies.
+    pub fn change_widely(&mut self, rng: &mut Rand64) {
+        let kind = rng.rand_range(0..16);
+        if kind < 8 {
+            return self.change(&WIDE_NAMES, rng);
+        }
+        let Some(path) = self.any_entry(rng) else {
+            return;
+        };
+        let bytes = self.get(&path).and_then(|entry| entry.bytes.clone());
+        let new_bytes = Some(rng.rand_u64().to_string().into_bytes());
+        match kind {
+            8 => {
+                let mut path = self.any_place(&WIDE_NAMES, rng);
+                for _ in 0..rng.rand_range(2..6) {
+                    self.create(path.clone(), None, rng);
+                    if self.get(&path).is_some_and(|entry| entry.bytes.is_some()) {
+                        return;
+                    }
+                    path += "/";
+                    path += pick(&WIDE_NAMES, rng).map_or("", |name| name);
+                }
+                self.create(path, new_bytes, rng);
+            }
+            9..12 if bytes.is_none() => {
+                let to = self.any_place(&WIDE_NAMES, rng);
+                self.rename(&path, &to);
+            }
+            9..11 if !is_on_detour(&path) => {
+                self.remove(&path);
+                self.create(path, new_bytes, rng);
+            }
+            11 => {
+                let to = self.any_place(&WIDE_NAMES, rng);
+                self.create(to, bytes, rng);
+            }
+            12 | 13 => {
+                if let Some(to) = self.any_entry(rng).filter(|to| !is_on_detour(to)) {
+                    self.rename(&path, &to);
+                }
+            }
+            14 if !is_on_detour(&path) => {
+                self.entries.retain(|other, _| !is_within(other, &path));
+                let bytes = if bytes.is_some() { None } else { new_bytes };
+                self.create(path, bytes, rng);
+            }
+            _ => {
+                if let Some(Entry {
+                    bytes: Some(old), ..
+                }) = self.entries.get_mut(&path)
+                {
+                    *old = rng.rand_u64().to_string().into_bytes();
+                }
+            }
+        }
+    }
+
     fn any_entry(&self, rng: &mut Rand64) -> Option<String> {
         let paths: Vec<_> = self.entries.keys().collect();
         pick(&paths, rng).map(|path| path.to_string())
@@ -178,10 +252,6 @@ impl Disk {
 
     /// Not with something on a detour, because no user gives another file that name.
     pub fn swap(&mut self, one: &str, other: &str) {
-        let is_on_detour = |path: &str| {
-            let name = path.rsplit('/').next();
-            name.is_some_and(|name| name.starts_with(DETOUR))
-        };
         if [one, other].into_iter().any(is_on_detour) {
             return;
         }
@@ -218,6 +288,11 @@ fn rules(rng: &mut Rand64) -> String {
         format!("{negation}{start}{name}{end}\n")
     });
     lines.collect()
+}
+
+fn is_on_detour(path: &str) -> bool {
+    let name = path.rsplit('/').next();
+    name.is_some_and(|name| name.starts_with(DETOUR) && name != CHOSEN_DETOUR)
 }
 
 fn is_within(path: &str, folder: &str) -> bool {

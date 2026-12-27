@@ -1,16 +1,18 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
-    iter,
+    iter, mem,
 };
 
 use engine::{
-    Aside, FileId, IgnoreFiles, Kind, Node, Op, RULE_FILES, Rules, Scan, Synced, Tracked, Tree,
+    Aside, FileId, Held, IgnoreFiles, Kind, Node, Op, RULE_FILES, Rules, Scan, Synced, Tracked,
+    Tree,
 };
 use oorandom::Rand64;
+use protocol::Cursor;
 
 use crate::{
     DETOUR, Engine,
-    disk::{Disk, Entry},
+    disk::{Disk, Entry, Item, Items},
     path,
     real::Real,
     server,
@@ -21,17 +23,25 @@ use server::{Answer, Fault, Request, Server};
 /// the engine plans.
 pub struct Device {
     engine: Engine,
-    id: usize,
+    /// What the server calls it.
+    pub id: usize,
     synced: Synced,
-    /// The server, up to the entry `seen` of its journal.
+    /// The server, up to the last of `cursors`. There is one after every entry of its journal.
     remote: Tree,
-    seen: usize,
+    cursors: Vec<Cursor>,
+    /// The server has another journal, because it was restored from a backup. This is not stored.
+    is_restored: bool,
+    /// Every file that was synced here when the device noticed that, with its bytes. Not if it was only out
+    /// of date, see [`Device::outdated`].
+    pub had: Vec<(FileId, Vec<u8>)>,
     /// The number of the last request.
     sent: u64,
     /// The disk at the last scan. The user may have changed it since.
     local: Tree,
     /// Something in `local` counted as synced, but is not any more.
     is_outdated: bool,
+    /// What moved on the disk since the last scan. Other rules may match what is new in it.
+    moved: BTreeSet<FileId>,
     /// What is not synced. If it is a folder, it is empty in `local`, because nobody looked into it.
     ignored: BTreeSet<FileId>,
     /// The disk at the last scan, with the new names of what had to get out of the way since, and
@@ -54,26 +64,37 @@ pub struct Device {
     /// Deleted folders that come back because of what is new in them. The reason may be gone before
     /// they do.
     pub returning: Vec<FileId>,
+    /// What others have just created with an id that something else here may have. That one gets a new id
+    /// before the next plan. Stored together with `remote`.
+    others: BTreeSet<FileId>,
     /// How many new ids this device made.
     next_id: u128,
     /// What is left to get out of the way before anything is planned.
     asides: VecDeque<Aside>,
-    /// The files whose copy did not fit on the disk. The plan does without it, but must not replace
-    /// them.
-    held: BTreeSet<FileId>,
+    /// What could not get out of the way. The plan does without that.
+    held: Held,
     /// What is left of the plans for both sides.
     downloads: VecDeque<Op>,
     uploads: VecDeque<Op>,
-    /// Something in this plan did not fit on the disk, so what relies on it is not possible either.
-    /// It comes back with the next plan.
+    /// Something in this plan was not possible on the disk, so what relies on it is not either. It
+    /// comes back with the next plan.
     left_out: bool,
+    /// The same for the server.
+    not_sent: bool,
+    /// What of that waits for a download.
+    waiting: Vec<Op>,
+    /// What it created on the disk just before it was killed.
+    pub not_recorded: Option<FileId>,
     /// The same disk as a real folder, if there is one.
     pub real: Option<Real>,
+    /// There is no space on the disk until this changes.
+    pub is_full: bool,
 }
 
 type Place = (FileId, String);
 
 /// Something ignored that made room for something else, or lost its rules.
+#[derive(Clone)]
 pub struct Stay {
     /// Where it is. If the user moves it, only the rules count again.
     place: Place,
@@ -91,10 +112,13 @@ impl Device {
             id,
             synced: Synced::default(),
             remote: Tree::default(),
-            seen: 0,
+            cursors: Vec::new(),
+            is_restored: false,
+            had: Vec::new(),
             sent: 0,
             local: Tree::default(),
             is_outdated: false,
+            moved: BTreeSet::new(),
             ignored: BTreeSet::new(),
             scanned: Disk::default(),
             private: None,
@@ -103,30 +127,40 @@ impl Device {
             exempt: BTreeMap::new(),
             new_ids: Vec::new(),
             returning: Vec::new(),
+            others: BTreeSet::new(),
             next_id: 0,
             asides: VecDeque::new(),
-            held: BTreeSet::new(),
+            held: Held::default(),
             downloads: VecDeque::new(),
             uploads: VecDeque::new(),
             left_out: false,
+            not_sent: false,
+            waiting: Vec::new(),
+            not_recorded: None,
             real: None,
+            is_full: false,
+        }
+    }
+
+    /// What it has stored, for a process that starts later, after a new login with the number `id`.
+    pub fn stored(&self, id: usize) -> Self {
+        Self {
+            synced: self.synced.clone(),
+            remote: self.remote.clone(),
+            cursors: self.cursors.clone(),
+            shared: self.shared.clone(),
+            stays: self.stays.clone(),
+            exempt: self.exempt.clone(),
+            others: self.others.clone(),
+            ..Self::new(id, self.engine)
         }
     }
 
     pub fn scan(&mut self, disk: &Disk) -> Result<(), String> {
         self.local = Tree::default();
         self.is_outdated = false;
+        self.moved.clear();
         self.ignored.clear();
-        if !self.stays.is_empty() {
-            let items = disk.items();
-            let files = items.values().filter(|item| item.bytes.is_some());
-            let files: BTreeSet<_> = files.map(|item| &item.place).collect();
-            for (id, stay) in &mut self.stays {
-                let has_rules = stay.rules.as_ref().is_some_and(|it| files.contains(it));
-                let is_there = items.get(id).is_some_and(|item| item.place == stay.place);
-                stay.must_stay &= is_there && !has_rules;
-            }
-        }
         let decides = |name: &str| name == ".git" || RULE_FILES.contains(&name);
         let mut names = disk.iter().filter_map(|(path, _)| path.rsplit('/').next());
         if self.stays.is_empty() && !names.any(decides) {
@@ -162,11 +196,86 @@ impl Device {
                 folders.insert(path, (id, rules));
             }
         }
+        if !self.stays.is_empty() {
+            let items = disk.items();
+            self.note_replaced_stays(&items);
+            let files = items.values().filter(|item| item.bytes.is_some());
+            let files: BTreeSet<_> = files.map(|item| &item.place).collect();
+            for (id, stay) in &mut self.stays {
+                let has_rules = stay.rules.as_ref().is_some_and(|it| files.contains(it));
+                let is_there = items.get(id).is_some_and(|item| item.place == stay.place);
+                stay.must_stay &= is_there && !has_rules;
+            }
+        }
         self.exempt_replacements();
         if let Some(real) = &mut self.real {
             real.scan(disk, &self.synced, &self.remote, &self.local, &self.ignored)?;
         }
         Ok(())
+    }
+
+    /// What takes the place of something that stays ignored does so too, also if the folder was made
+    /// again. Nobody looks into an ignored folder, so one that its user moved in there may count as
+    /// deleted, and what has its place as the same one made again.
+    fn note_replaced_stays(&mut self, items: &Items) {
+        let ids = items.iter().map(|(id, item)| (&item.place, *id));
+        let ids: BTreeMap<_, _> = ids.collect();
+        // The first folder above that is still there, and the names from there on.
+        let last_place = |mut id: FileId, is_there: &dyn Fn(FileId) -> bool| {
+            let mut names = Vec::new();
+            while id != FileId::ROOT && !is_there(id) {
+                // A deleted folder that is only left because of what is ignored in it can have made room.
+                let is_deleted = self.remote.get(id).is_none();
+                let new_places = self.exempt.get(&id).filter(|_| is_deleted);
+                let last = match new_places.and_then(|places| places.last()) {
+                    Some(place) => place,
+                    None => self.shared.get(&id)?.as_ref()?,
+                };
+                let (parent, name) = last;
+                names.push(name.clone());
+                if names.len() > self.shared.len() + self.exempt.len() {
+                    return None; // They form a circle.
+                }
+                id = *parent;
+            }
+            Some((id, names.into_iter().rev()))
+        };
+        let folder_now = |id| {
+            let (above, mut names) = last_place(id, &|id| items.contains_key(&id))?;
+            names.try_fold(above, |folder, name| ids.get(&(folder, name)).copied())
+        };
+        let folder_seen = |id| {
+            let (above, mut names) = last_place(id, &|id| self.local.get(id).is_some())?;
+            names.try_fold(above, |folder, name| {
+                let new = self.local.at(folder, &name);
+                new.filter(|id| !self.shared.contains_key(id))
+            })
+        };
+        let mut new = Vec::new();
+        for (id, stay) in &self.stays {
+            let old_parent = stay.place.0;
+            let parents = BTreeSet::from([folder_now(old_parent), folder_seen(old_parent)]);
+            for parent in parents.into_iter().flatten() {
+                let place = (parent, stay.place.1.clone());
+                if let Some(&other) = ids.get(&place).filter(|other| *other != id) {
+                    let rules = stay.rules.clone();
+                    let stay = Stay {
+                        place,
+                        rules,
+                        // After a kill, nobody knows whether it is the same folder.
+                        must_stay: stay.must_stay && parent == old_parent,
+                    };
+                    new.push((other, stay));
+                }
+            }
+        }
+        for (id, stay) in new {
+            let is_in = |old: &Stay| items.get(&id).is_some_and(|item| item.place == old.place);
+            // It can have left the place of another one.
+            if !self.shared.contains_key(&id) && !self.stays.get(&id).is_some_and(is_in) {
+                self.stays.insert(id, stay);
+            }
+        }
     }
 
     /// What the rules on `disk` leave out, and everything in it. `is_synced` says what they do not
@@ -203,11 +312,7 @@ impl Device {
 
     /// What may be ignored. If another device took rules away, what they matched may stay so.
     pub fn may_ignore(&self, disk: &Disk, server: &Server) -> Result<BTreeSet<FileId>, String> {
-        self.ignored_on(
-            disk,
-            |id, _| server.has(id),
-            |id, place| self.stays(id, place),
-        )
+        self.ignored_on(disk, |id, _| server.has(id), |_, place| self.stays(place))
     }
 
     /// Whether `id` was synced last when it was in this place.
@@ -216,9 +321,25 @@ impl Device {
         node.is_some_and(|node| (node.parent, &node.name) == (place.0, &place.1))
     }
 
-    /// Whether `id` may stay ignored in this place without a rule.
-    pub fn stays(&self, id: FileId, place: &Place) -> bool {
-        self.stays.get(&id).is_some_and(|stay| stay.place == *place)
+    /// Whether both sides had exactly this when it was synced last.
+    pub fn is_sent(&self, id: FileId, item: &Item) -> bool {
+        let kind = server::kind(item.bytes.as_deref());
+        self.has_synced(id, &item.place) && self.synced.get(id).is_some_and(|it| it.kind == kind)
+    }
+
+    /// Whether its user has replaced or deleted this version since it was synced last, and the device has
+    /// not sent that yet.
+    pub fn has_replaced(&self, id: FileId, bytes: &[u8], disk: &Disk) -> bool {
+        let kind = server::kind(Some(bytes));
+        let is_synced = self.synced.get(id).is_some_and(|node| node.kind == kind);
+        let is_same = |entry: &Entry| entry.id == id && entry.bytes.as_deref() == Some(bytes);
+        is_synced && !disk.iter().any(|(_, entry)| is_same(entry))
+    }
+
+    /// Whether something may stay ignored in this place without a rule. Many programs save by replacing
+    /// a file with a new one, so it does not matter which one that is.
+    pub fn stays(&self, place: &Place) -> bool {
+        self.stays.values().any(|stay| stay.place == *place)
     }
 
     /// What must be ignored. That does not go for what is `shared` or `exempt`.
@@ -263,6 +384,28 @@ impl Device {
         }
     }
 
+    /// Notes what may stay ignored in a folder that has to make room, or must do so once it has.
+    fn note_stays_within(&mut self, aside: &Aside, is_done: bool) {
+        let is_folder = self.local.get(aside.id).map(|node| node.kind) == Some(Kind::Folder);
+        if !is_folder || !matches!(aside.op, Op::Move { .. }) {
+            return;
+        }
+        for &id in &self.ignored {
+            let above = |id: &FileId| Some(self.local.get(*id)?.parent);
+            if iter::successors(above(&id), above).any(|id| id == aside.id)
+                && let Some(node) = self.local.get(id)
+                && (is_done || !self.stays.contains_key(&id))
+            {
+                let stay = Stay {
+                    place: place(node),
+                    rules: None,
+                    must_stay: is_done,
+                };
+                self.stays.insert(id, stay);
+            }
+        }
+    }
+
     /// This device took the rules at `rules` away. Whatever was ignored because some rule matched it
     /// on the disk `before`, and none matches now, must stay ignored.
     fn note_lost_rules(&mut self, rules: &Place, before: &Disk, now: &Disk) -> Result<(), String> {
@@ -280,7 +423,9 @@ impl Device {
     /// What is here is something else from now on.
     pub fn give_new_id(&mut self, id: FileId, disk: &mut Disk) {
         self.next_id += 1;
-        let new = FileId((self.id as u128 + 1) << 64 | self.next_id);
+        // Real ids are random. If these followed each other, a copy of one could pass for one of another,
+        // see `copy` in the engine.
+        let new = FileId((self.id as u128 + 1) << 64 | self.next_id << 40);
         if disk.change_id(id, new) {
             if let Some(real) = &mut self.real {
                 real.change_id(id, new);
@@ -289,6 +434,13 @@ impl Device {
             self.synced.separate(id, new);
             if let Some(stay) = self.stays.remove(&id) {
                 self.stays.insert(new, stay);
+            }
+            // What is in a folder is still in the same one.
+            let stays = self.stays.values_mut();
+            let places = stays.flat_map(|stay| stay.rules.iter_mut().chain([&mut stay.place]));
+            let places = places.chain(self.exempt.values_mut().flatten());
+            for (parent, _) in places.filter(|(parent, _)| *parent == id) {
+                *parent = new;
             }
         }
         // What gets `id` now is not what the last scan saw.
@@ -300,16 +452,31 @@ impl Device {
         }
     }
 
-    /// The process was killed and starts again. `synced`, `remote`, `seen` and `sent` were stored.
+    /// The process was killed and starts again. `synced`, `remote`, `cursors` and `sent` were stored.
     ///
     /// The last change of the disk may not be in `synced`. The engine notices that both sides are
     /// alike, but only until the user changes that file, so it has to look at once. The first scan
     /// did not know that yet, so it can take something new for a new version of what was moved away.
     pub fn restart(&mut self, disk: &mut Disk) -> Result<(), String> {
+        self.restart_halfway(disk)?;
+        self.scan(disk)
+    }
+
+    /// Stops when `merge` has changed what is stored, but nothing else is done.
+    pub fn restart_halfway(&mut self, disk: &mut Disk) -> Result<(), String> {
+        self.is_restored = false;
         self.scan(disk)?;
         self.synced.restarted(&self.remote, &self.local);
-        self.plan(disk)?;
-        self.scan(disk)
+        self.plan(disk)
+    }
+
+    /// Makes a plan if there is none, but does nothing of it.
+    pub fn prepare(&mut self, disk: &mut Disk) -> Result<(), String> {
+        if self.asides.is_empty() && self.downloads.is_empty() && self.uploads.is_empty() {
+            self.forget_plans();
+            self.plan(disk)?;
+        }
+        Ok(())
     }
 
     fn plan(&mut self, disk: &mut Disk) -> Result<(), String> {
@@ -319,10 +486,18 @@ impl Device {
                 .filter(|&id| this.remote.get(id).is_some())
                 .collect()
         };
-        if self.is_outdated || !shared(self).is_empty() {
+        let mut others = mem::take(&mut self.others);
+        if !others.is_empty() {
+            let on_disk: BTreeSet<_> = disk.iter().map(|(_, entry)| entry.id).collect();
+            others.retain(|id| on_disk.contains(id));
+        }
+        if self.is_outdated || !others.is_empty() || !shared(self).is_empty() {
             // It was sent before there was a rule, but the answer came after the scan. Or others
             // brought back what its user had moved to where it is ignored. Or its user moved it on
             // from there before the device knew that it was deleted.
+            for id in others {
+                self.give_new_id(id, disk);
+            }
             self.scan(disk)?;
             for id in shared(self) {
                 let name = self.local.get(id).map(|node| &*node.name);
@@ -334,6 +509,8 @@ impl Device {
             self.scan(disk)?;
         }
         self.left_out = false;
+        self.not_sent = false;
+        self.waiting.clear();
         self.note_returning();
         let mut lost_rules = Vec::new();
         let (synced, local, ignored) = (&mut self.synced, &self.local, &self.ignored);
@@ -355,10 +532,20 @@ impl Device {
             self.give_new_id(id, disk);
         }
         self.update_shared()?;
-        self.stays.retain(|&id, stay| {
-            let node = self.local.get(id);
-            node.is_none_or(|node| (node.parent, &node.name) == (stay.place.0, &stay.place.1))
+        let taken: BTreeSet<_> = self.local.iter().map(|(_, node)| place(node)).collect();
+        // Nobody looks into an ignored folder, so what is in this place there may be a new version.
+        let is_hidden = |id| {
+            let is_seen = self.local.get(id).is_some() && !self.ignored.contains(&id);
+            id != FileId::ROOT && !is_seen
+        };
+        self.stays.retain(|&id, stay| match self.local.get(id) {
+            Some(node) => place(node) == stay.place || is_hidden(stay.place.0),
+            // Something else is there now.
+            None => !taken.contains(&stay.place),
         });
+        for aside in self.asides.clone() {
+            self.note_stays_within(&aside, false);
+        }
         let asides = self.asides.iter().map(|aside| &aside.op);
         for op in asides.chain(&self.downloads) {
             let node = self.local.get(op.id());
@@ -373,15 +560,35 @@ impl Device {
     }
 
     /// Many programs save by replacing a file with a new one. As soon as the old one is deleted,
-    /// nothing else knows its place.
+    /// nothing else knows its place. The same goes for what is in a folder that was made again.
     fn exempt_replacements(&mut self) {
-        let places: BTreeSet<_> = self.shared.values().flatten().collect();
+        let places = self.shared.iter();
+        let places = places.filter_map(|(id, place)| Some((place.clone()?, *id)));
+        let places: BTreeMap<_, _> = places.collect();
+        // What was in the place of `id` before.
+        let replaced = |id: FileId| {
+            let mut above = id;
+            let mut names = Vec::new();
+            while above != FileId::ROOT && !self.shared.contains_key(&above) {
+                let node = self.local.get(above)?;
+                names.push(node.name.clone());
+                above = node.parent;
+            }
+            let mut names = names.into_iter().rev();
+            names.try_fold(above, |folder, name| {
+                // A deleted folder has no place any more.
+                let is_there = folder == above || self.remote.get(folder).is_some();
+                places.get(&(folder, name)).copied().filter(|_| is_there)
+            })
+        };
         let new = self.local.iter().filter(|(id, _)| {
             let is_shared = self.shared.contains_key(id);
             !is_shared && !self.ignored.contains(id)
         });
         let new = new.map(|(id, node)| (id, place(node)));
-        let new: Vec<_> = new.filter(|(_, place)| places.contains(place)).collect();
+        let is_replacement =
+            |(id, place): &(FileId, Place)| places.contains_key(place) || replaced(*id).is_some();
+        let new: Vec<_> = new.filter(is_replacement).collect();
         for (id, place) in new {
             self.exempt.entry(id).or_default().push(place);
         }
@@ -455,30 +662,151 @@ impl Device {
         kept: &mut BTreeSet<Vec<u8>>,
         fault: Option<Fault>,
     ) -> Result<(), String> {
+        let answer = self.ask(self.cursor(), batch, server, kept, fault)?;
+        answer.map_or(Ok(()), |answer| self.receive(&answer))
+    }
+
+    fn ask(
+        &mut self,
+        seen: Cursor,
+        batch: Vec<(Op, Option<Vec<u8>>)>,
+        server: &mut Server,
+        kept: &mut BTreeSet<Vec<u8>>,
+        fault: Option<Fault>,
+    ) -> Result<Option<Answer>, String> {
         self.sent += 1;
         let request = Request {
             device: self.id,
             number: self.sent,
-            seen: self.seen,
+            seen,
             batch,
         };
-        match server.send(request, kept, fault)? {
-            Some(answer) => self.receive(&answer),
-            None => Ok(()),
+        server.send(request, kept, fault)
+    }
+
+    fn cursor(&self) -> Cursor {
+        self.cursors.last().copied().unwrap_or(Cursor::START)
+    }
+
+    /// The server was restored from an old backup, so this does the same as `compare` of the real
+    /// device. Nothing is recorded before all of it is known. If the device is killed before that, it
+    /// notices it again. False if there was no answer.
+    fn start_over(
+        &mut self,
+        disk: &mut Disk,
+        server: &mut Server,
+        kept: &mut BTreeSet<Vec<u8>>,
+        fault: Option<Fault>,
+    ) -> Result<bool, String> {
+        let answer = self.ask(Cursor::START, Vec::new(), server, kept, fault)?;
+        let Some(mut journal) = answer.and_then(|answer| answer.entries) else {
+            return Ok(false);
+        };
+        self.is_restored = false;
+        let mut common = Tree::default();
+        let mut cursor = Cursor::START;
+        let mut len = 0;
+        for (entry, seen) in journal.iter().zip(&self.cursors) {
+            let next = cursor.after(entry);
+            if next != *seen {
+                break;
+            }
+            let applied = common.apply(&entry.1);
+            applied.map_err(|error| format!("engine refused {entry:?}: {error:?}"))?;
+            (cursor, len) = (next, len + 1);
         }
+        let later = Answer {
+            device: self.id,
+            seen: cursor,
+            entries: Some(journal.split_off(len)),
+        };
+        if cursor == self.cursor() {
+            return self.receive(&later).map(|()| true);
+        }
+
+        self.scan(disk)?;
+        let (synced, local, ignored) = (&self.synced, &self.local, &self.ignored);
+        let is_another = |id| (self.engine.is_another)(synced, id, &self.remote, local, ignored);
+        let ids = disk.iter().map(|(_, entry)| entry.id);
+        let ids = ids.filter(|&id| common.get(id).is_some() && is_another(id));
+        for id in ids.collect::<Vec<_>>() {
+            self.give_new_id(id, disk);
+        }
+        self.scan(disk)?;
+        let items = disk.items();
+        let here = self.local.iter();
+        let here = here.filter(|(id, _)| !self.ignored.contains(id));
+        let here = here.filter_map(|(id, _)| Some((id, items.get(&id)?.bytes.clone()?)));
+        self.had = here.collect();
+        let entries = journal.iter().chain(later.entries.iter().flatten());
+        let outdated = self.outdated(entries, len);
+        self.had.retain(|(id, bytes)| {
+            let content = server::hash(bytes);
+            let node = self.synced.get(*id);
+            let is_synced = node.is_some_and(|node| node.kind == Kind::File(content));
+            !is_synced || !outdated.contains(&(*id, content.0))
+        });
+
+        let ops: Vec<_> = journal.into_iter().map(|(_, op)| op).collect();
+        let (synced, local, ignored) = (&mut self.synced, &self.local, &self.ignored);
+        (self.engine.rewind)(synced, &self.remote, local, ignored, &common, &ops);
+        self.remote = common;
+        self.cursors.truncate(len);
+        self.receive(&later)?;
+        self.scan(disk).map(|()| true)
+    }
+
+    /// The versions in the journal of a restored server that this device knew, and that somebody has replaced
+    /// or deleted there since. So whoever did that knew them too, and this device only has to follow. It
+    /// knew the first `seen` entries, and its own ones after them. If it had seen a version come back after
+    /// those, that is what the server has forgotten. The engine has no say in this, because it can be wrong.
+    fn outdated<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a (i64, Op)>,
+        seen: usize,
+    ) -> BTreeSet<(FileId, [u8; 32])> {
+        let mut known = BTreeMap::new();
+        let mut outdated = BTreeSet::new();
+        for (index, (device, op)) in entries.enumerate() {
+            let id = op.id();
+            if matches!(op, Op::Edit { .. } | Op::Delete { .. })
+                && let Some(content) = known.remove(&id)
+            {
+                let last = self.remote.get(id).map(|node| node.kind);
+                if index >= seen || last != Some(Kind::File(content)) {
+                    outdated.insert((id, content.0));
+                }
+            }
+            if let Some(content) = op.content() {
+                outdated.remove(&(id, content.0));
+                if index < seen || *device == self.id as i64 {
+                    known.insert(id, content);
+                }
+            }
+        }
+        outdated
     }
 
     pub fn receive(&mut self, answer: &Answer) -> Result<(), String> {
-        if answer.seen != self.seen {
+        if answer.seen != self.cursor() {
             // A later answer was faster.
             return Ok(());
         }
-        for (device, op) in &answer.entries {
+        let Some(entries) = &answer.entries else {
+            self.is_restored = true;
+            return Ok(());
+        };
+        let mut created = Vec::new();
+        for entry in entries {
+            let (device, op) = entry;
             self.remote
                 .apply(op)
                 .map_err(|error| format!("engine refused {op:?} from the server: {error:?}"))?;
-            self.seen += 1;
-            let is_own = *device == self.id;
+            self.cursors.push(self.cursor().after(entry));
+            let is_own = *device == self.id as i64;
+            if !is_own && matches!(op, Op::Create { .. }) {
+                created.push(op.id());
+            }
             if is_own {
                 // Not known yet if the answer to the upload got lost. The disk has or had it, so
                 // from here on only what the user does later counts as a change.
@@ -503,6 +831,9 @@ impl Device {
                 self.forget_plans();
             }
         }
+        let (synced, local, ignored) = (&self.synced, &self.local, &self.ignored);
+        created.retain(|&id| (self.engine.is_another)(synced, id, &self.remote, local, ignored));
+        self.others.extend(created);
         Ok(())
     }
 
@@ -515,13 +846,13 @@ impl Device {
 
     fn forget_plans(&mut self) {
         self.asides.clear();
-        self.held.clear();
+        self.held = Held::default();
         self.downloads.clear();
         self.uploads.clear();
     }
 
-    /// Does the next step, on either side. False if there is none, or if what is left does not fit
-    /// on the disk.
+    /// Does the next step, on either side. False if there is none, or if what is left is not
+    /// possible now.
     pub fn sync_one(
         &mut self,
         disk: &mut Disk,
@@ -530,39 +861,49 @@ impl Device {
         rng: &mut Rand64,
         fault: Option<Fault>,
     ) -> Result<bool, String> {
-        if self.asides.is_empty() && self.downloads.is_empty() && self.uploads.is_empty() {
-            self.forget_plans();
-            self.plan(disk)?;
+        if self.is_restored && !self.start_over(disk, server, kept, fault)? {
+            return Ok(true);
         }
-        let is_full = fault == Some(Fault::DiskFull);
-        let fits = |op: &Op| !is_full || !matches!(op, Op::Create { .. } | Op::Edit { .. });
+        self.prepare(disk)?;
+        let is_full = self.is_full || fault == Some(Fault::DiskFull);
+        let names_fail = fault == Some(Fault::NamesFail);
+        let is_possible = |op: &Op| match op {
+            Op::Create { .. } => !is_full && !names_fail,
+            Op::Edit { .. } => !is_full,
+            Op::Move { .. } => !names_fail,
+            Op::Delete { .. } => true,
+        };
         while let Some(aside) = self.asides.pop_front() {
-            // If an ignored folder gets another id, that needs no space.
-            if !is_full || aside.op.content().is_none() {
+            // If an ignored folder gets another id, nothing on the disk changes.
+            let is_new_id = matches!(aside.op, Op::Create { .. }) && aside.op.content().is_none();
+            if is_new_id || is_possible(&aside.op) {
                 self.set_aside(&aside, disk)?;
                 return Ok(true);
             }
-            self.held.insert(aside.id);
+            self.held.insert(&aside);
             if self.asides.is_empty() {
                 self.plan(disk)?;
             }
         }
-        // Neither side waits for the other.
+        // Neither side waits for the other, except for rules.
         let is_download = self.uploads.is_empty() || rng.rand_range(0..2) == 0;
-        while is_download && let Some(op) = self.downloads.pop_front() {
-            // Something further back may make room.
-            let is_held = self.held.contains(&op.id()) && !matches!(op, Op::Move { .. });
-            if is_held || !fits(&op) {
-                self.left_out = true;
-            } else if self.download(&op, disk, server, kept, fault)? {
-                return Ok(true);
+        for is_download in [is_download, !is_download] {
+            while is_download && let Some(op) = self.downloads.pop_front() {
+                // Something further back may make room.
+                if !self.held.allows_local(&op) || !is_possible(&op) {
+                    self.left_out = true;
+                } else if self.download(&op, disk, server, kept, fault)? {
+                    return Ok(true);
+                }
+            }
+            while !is_download && !self.uploads.is_empty() {
+                if self.upload(disk, server, kept, fault)? {
+                    return Ok(true);
+                }
             }
         }
-        if self.uploads.is_empty() {
-            return Ok(false);
-        }
-        self.upload(disk, server, kept, fault)?;
-        Ok(true)
+        // If a download ended a wait, a new plan has more to send: also what relied on that.
+        Ok(self.waiting.iter().any(|op| !self.waits_for_rules(op)))
     }
 
     /// Copies or renames something on the disk only, as if the user had done it.
@@ -628,8 +969,13 @@ impl Device {
             }
         }
         if id == aside.id {
+            // If it only gets its old name back, the rules may decide again.
+            if !old_path.contains(DETOUR) {
+                self.note_stays_within(aside, true);
+            }
             let before = old_rules.map(|rules| (rules, disk.clone()));
             disk.relocate(&old_path, &new_path);
+            self.moved.insert(id);
             if let Some((rules, before)) = before {
                 self.note_lost_rules(&rules, &before, disk)?;
             }
@@ -666,16 +1012,43 @@ impl Device {
         })
     }
 
-    /// Sends the next operation, or all of a detour at once.
+    fn waits_for_rules(&self, op: &Op) -> bool {
+        let waits_for_rules = self.engine.waits_for_rules;
+        waits_for_rules(&self.synced, op, &self.remote, &self.local, &self.held)
+    }
+
+    /// Sends the next operation, or all that belong together at once. False if that is left out, because
+    /// something is held or waits for rules, or because it relies on that.
     fn upload(
         &mut self,
         disk: &Disk,
         server: &mut Server,
         kept: &mut BTreeSet<Vec<u8>>,
         fault: Option<Fault>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.find_private()?;
-        let len = engine::batch_len(&self.uploads);
+        let len = engine::batch_len(&self.remote, &self.uploads);
+        let mut ops = self.uploads.iter().take(len);
+        let waiting = ops.clone().filter(|op| self.waits_for_rules(op));
+        let waiting: Vec<_> = waiting.cloned().collect();
+        let is_allowed = waiting.is_empty() && ops.clone().all(|op| self.held.allows_remote(op));
+        let mut after = self.not_sent.then(|| self.remote.clone());
+        if !is_allowed || !ops.all(|op| after.as_mut().is_none_or(|it| it.apply(op).is_ok())) {
+            self.uploads.drain(..len);
+            self.waiting.extend(waiting);
+            self.not_sent = true;
+            return Ok(false);
+        }
+        let has_moved = |op: &Op| {
+            let above = |id: &FileId| Some(self.local.get(*id)?.parent);
+            let node = self.local.get(op.id());
+            let mut folders = iter::successors(node.map(|node| node.parent), above);
+            matches!(op, Op::Create { .. }) && folders.any(|id| self.moved.contains(&id))
+        };
+        if self.uploads.iter().take(len).any(has_moved) {
+            // The rules may forbid it by now.
+            return self.scan(disk).map(|()| true);
+        }
         let mut batch = Vec::new();
         for op in self.uploads.iter().take(len) {
             let content = op.content();
@@ -690,7 +1063,7 @@ impl Device {
                 }
                 if bytes.map(server::hash) != content {
                     // Changed, moved or gone since the scan.
-                    return self.scan(disk);
+                    return self.scan(disk).map(|()| true);
                 }
             }
             if let Op::Create { id, .. } | Op::Edit { id, .. } = op
@@ -708,7 +1081,7 @@ impl Device {
             }
             batch.push((op.clone(), bytes.map(<[u8]>::to_vec)));
         }
-        self.send(batch, server, kept, fault)
+        self.send(batch, server, kept, fault).map(|()| true)
     }
 
     /// False, without any effect, if `op` relies on something that was left out.
@@ -726,6 +1099,15 @@ impl Device {
         {
             return Err(format!("{op:?}, but the server still has {:?}", node.name));
         }
+        let bytes = match op.content().map(|content| server.read(content)) {
+            Some(None) if server.was_restored() => {
+                // The plan is older than that. The device notices it with its next request.
+                self.left_out = true;
+                return Ok(false);
+            }
+            Some(bytes) => Some(bytes.ok_or("server lost a file")?.to_vec()),
+            None => None,
+        };
         let old_path = path(&self.local, id);
         let node = self.local.get(id);
         let old_rules = node.filter(|node| has_rules(node));
@@ -749,10 +1131,6 @@ impl Device {
             Op::Edit { .. } => true,
             Op::Delete { .. } => disk.is_empty_folder(&old_path),
         };
-        let bytes = match op.content() {
-            Some(content) => Some(server.read(content).ok_or("server lost a file")?.to_vec()),
-            None => None,
-        };
         if !is_current {
             // The user was faster. Whatever is there now must not be touched.
             if is_kept && !self.ignored.contains(&id) {
@@ -771,6 +1149,7 @@ impl Device {
             Op::Move { parent, name, .. } => {
                 self.move_shared(id, *parent, name);
                 disk.relocate(&old_path, &new_path);
+                self.moved.insert(id);
                 None
             }
             Op::Delete { .. } => {
@@ -782,6 +1161,8 @@ impl Device {
         self.do_for_real(op, real_bytes.as_deref(), true, disk)?;
         if fault != Some(Fault::Killed) {
             self.synced.apply(op);
+        } else if let Op::Create { .. } = op {
+            self.not_recorded = Some(id);
         }
         if before.is_some() || self.local.get(id).is_some_and(has_rules) {
             if let Some((rules, before)) = before.filter(|_| !matches!(op, Op::Edit { .. })) {
@@ -810,13 +1191,14 @@ impl Device {
             })
     }
 
-    /// Whether the disk still has `id` where and as it was at the last scan.
+    /// Whether the disk still has `id` where and as it was at the last scan. It has not if one of the
+    /// folders on the way there is another one now, even with the same name.
     fn is_current(&self, id: FileId, disk: &Disk) -> bool {
         let entry = disk.get(&path(&self.local, id));
         id == FileId::ROOT
-            || entry.is_some_and(|entry| {
+            || entry.zip(self.local.get(id)).is_some_and(|(entry, node)| {
                 let kind = server::kind(entry.bytes.as_deref());
-                entry.id == id && self.local.get(id).map(|node| node.kind) == Some(kind)
+                entry.id == id && node.kind == kind && self.is_current(node.parent, disk)
             })
     }
 }

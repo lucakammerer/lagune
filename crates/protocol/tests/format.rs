@@ -1,6 +1,6 @@
 use blake3::Hash;
 use engine::{Content, FileId, Kind, Op};
-use protocol::{Refusal, decode, encode};
+use protocol::{Cursor, Deleted, RESTORED, Refusal, Version, decode, encode};
 
 /// Devices and the server are not updated at the same time. If somebody only changes the order of
 /// the operations, an old device could read a deletion where a new one wrote something else.
@@ -41,6 +41,29 @@ fn what_is_sent_never_changes() {
     .concat();
     assert_eq!(encode(&Vec::from(&ops)), encoded);
     assert_eq!(decode::<Vec<Op>>(&encoded).unwrap(), ops);
+
+    // A device stores the checks, so another way to make them would look like another journal.
+    let cursor = Cursor::START.after(&(5, ops[4].clone()));
+    let hash = blake3::hash(&[&[0; 32][..], &[10, 3, 200, 1]].concat());
+    assert_eq!(encode(&cursor), [&[2][..], hash.as_bytes()].concat());
+    let next = cursor.after(&(5, ops[4].clone()));
+    let hash = blake3::hash(&[hash.as_bytes(), &[10, 3, 200, 1][..]].concat());
+    assert_eq!(encode(&next), [&[4][..], hash.as_bytes()].concat());
+
+    let version = Version {
+        number: 1,
+        device: RESTORED,
+        age: Some(5),
+        is_current: true,
+    };
+    assert_eq!(encode(&version), [2, 0, 1, 5, 1]);
+    let deleted = Deleted {
+        path: name(),
+        version: 1,
+        device: 2,
+        age: None,
+    };
+    assert_eq!(encode(&deleted), [2, 0xc3, 0xa4, 2, 4, 0]);
 
     let refused = |error| encode(&Err::<(), _>(Refusal::Op(error)));
     let errors = [

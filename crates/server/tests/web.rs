@@ -2,6 +2,8 @@
 //! `Sec-Fetch-Site`, so here the tests do.
 
 mod common;
+#[path = "common/cursor.rs"]
+mod cursor;
 
 use std::{
     collections::BTreeMap,
@@ -9,19 +11,22 @@ use std::{
     io::{self, Read, Write},
     net::TcpStream,
     path::{Path, PathBuf},
+    process::Command,
     sync::{
+        Barrier,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use blake3::Hash;
 use client::Remote;
 use common::{PASSWORD, Process, create_account, empty_folder};
-use engine::{Content, FileId, Kind, Op};
-use protocol::Refusal;
+use cursor::cursor_after;
+use engine::{Content, FileId, Kind, Op, Tree};
+use protocol::{Batch, Cursor, Refusal, Token};
 use serde_json::{Value, json};
 use ureq::{Agent, http::Request};
 
@@ -29,6 +34,10 @@ const WEB: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../web");
 
 /// Stands for the token in `recorded.json`, because every login gives another one.
 const TOKEN: &str = "7777777777777777777777777777777777777777777777777777777777777777";
+
+/// Stands for what the journal was like, and for every time.
+const SEEN: &str = "0-7777777777777777777777777777777777777777777777777777777777777777";
+const CHANGED: i64 = 1_766_880_000;
 
 const ROOT: &str = "00000000000000000000000000000000";
 
@@ -174,13 +183,30 @@ fn fill(process: &Process) {
         device.put(bytes).unwrap();
         batch.push(file(*id, *parent, name, bytes));
     }
-    device.sync(1, 0, &batch).unwrap();
+    device.sync(1, Cursor::START, &batch).unwrap();
 }
 
 fn unhex(hex: &str) -> Vec<u8> {
     let digits: Vec<_> = hex.chars().filter_map(|digit| digit.to_digit(16)).collect();
     let pairs = digits.chunks(2);
     pairs.map(|pair| (pair[0] * 16 + pair[1]) as u8).collect()
+}
+
+/// Replaces what is different every time.
+fn settle(value: &mut Value) {
+    match value {
+        Value::Array(values) => values.iter_mut().for_each(settle),
+        Value::Object(values) => {
+            for (name, value) in values {
+                match &**name {
+                    "seen" => *value = SEEN.into(),
+                    "changed" if value.is_number() => *value = CHANGED.into(),
+                    _ => settle(value),
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 /// The browser tests run where there is no Rust. There, a stand-in gives the answers that are in this
@@ -216,17 +242,19 @@ fn the_answers_for_the_browser_tests_are_real() {
             token = cookie.split(['=', ';']).nth(1).unwrap().into();
             *cookie = cookie.replace(&token, TOKEN);
         }
-        for different in ["date", "content-length", "transfer-encoding"] {
+        for different in ["date", "etag", "content-length", "transfer-encoding"] {
             answer.headers.remove(different);
         }
         let mut real_answer = json!({ "status": answer.status, "headers": answer.headers });
         let bytes = answer.body.unwrap();
         if let Some(file) = exchange["answer"]["file"].as_str() {
-            assert!(
-                bytes == fs::read(Path::new(WEB).join(file)).unwrap(),
-                "{file}"
-            );
+            assert!(bytes == page(file), "{file}");
             real_answer["file"] = file.into();
+        } else if let Ok(mut json) = serde_json::from_slice::<Value>(&bytes)
+            && json.is_object()
+        {
+            settle(&mut json);
+            real_answer["text"] = json.to_string().into();
         } else if let Ok(text) = str::from_utf8(&bytes) {
             real_answer["text"] = text.into();
         } else {
@@ -258,6 +286,15 @@ fn only_the_app_gets_an_answer_with_the_cookie() {
         &format!("GET /web/folder/{ROOT}"),
         &file,
         "POST /web/upload",
+        "POST /web/create",
+        "POST /web/move",
+        "POST /web/delete",
+        "POST /web/restore",
+        &format!("GET /web/versions/{:032x}", 4),
+        "GET /web/deleted",
+        "GET /web/recent",
+        "GET /web/search?q=e",
+        "GET /web/devices",
         "POST /web/logout",
         // Or a page of somebody else could sign in as them, and get what is uploaded then.
         "POST /web/login",
@@ -271,6 +308,10 @@ fn only_the_app_gets_an_answer_with_the_cookie() {
             assert!(!answer.headers.contains_key("access-control-allow-origin"));
         }
     }
+    // An old browser does not say this, and only names the page. That is not enough, even if it is ours.
+    let origin = process.url();
+    let headers = [("cookie", &*cookie), ("origin", &*origin)];
+    assert_eq!(ask(&process, "POST /web/logout", &headers, b"").status, 403);
     // The cookie of somebody else, and none at all.
     let bob = login(&process, "bob");
     let status = |headers: &[_]| ask(&process, &file, headers, b"").status;
@@ -323,7 +364,7 @@ fn an_uploaded_file_is_that_of_a_device() {
     assert!(chunks.len() > 1);
     let content = Content(blake3::hash(&bytes).into());
     assert_eq!(device.chunks(content).unwrap(), Some(chunks.clone()));
-    let journal = device.sync(1, 0, &Vec::new()).unwrap();
+    let journal = device.sync(1, Cursor::START, &Vec::new()).unwrap();
     assert_eq!(journal.len(), 2);
 
     // A damaged chunk is never bytes, and half a file does not look like a whole one.
@@ -355,7 +396,9 @@ fn the_same_upload_twice_is_one_file() {
     let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place)];
     let answer = ask(&process, "POST /web/upload", &headers, b"bytes");
     assert_eq!(answer.status, 409);
-    let journal = device(&process, "ada").sync(1, 0, &Vec::new()).unwrap();
+    let journal = device(&process, "ada")
+        .sync(1, Cursor::START, &Vec::new())
+        .unwrap();
     assert_eq!(journal.len(), 1);
 }
 
@@ -388,7 +431,9 @@ fn an_upload_that_breaks_off_is_no_file() {
         ask(&process, "POST /web/upload", &headers, b"whole").status,
         200
     );
-    let journal = device(&process, "ada").sync(1, 0, &Vec::new()).unwrap();
+    let journal = device(&process, "ada")
+        .sync(1, Cursor::START, &Vec::new())
+        .unwrap();
     assert_eq!(journal.len(), 1);
 }
 
@@ -453,7 +498,7 @@ fn a_revoked_browser_uploads_nothing() {
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
     assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
-    assert_eq!(laptop.sync(1, 0, &Vec::new()).unwrap(), []);
+    assert_eq!(laptop.sync(1, Cursor::START, &Vec::new()).unwrap(), []);
 }
 
 /// Only the head of an upload, so that the test decides when the bytes come.
@@ -487,7 +532,9 @@ fn half_a_file_never_looks_like_a_whole_one() {
     let parts = [some_bytes(1, 300_000), some_bytes(2, 300_000)];
     let chunks: Vec<_> = parts.iter().map(|part| laptop.put(part).unwrap()).collect();
     let (create, _) = file(20, 0, "file", &parts.concat());
-    laptop.sync(1, 0, &vec![(create, chunks.clone())]).unwrap();
+    laptop
+        .sync(1, Cursor::START, &vec![(create, chunks.clone())])
+        .unwrap();
     damage(&folder, &chunks[1]);
 
     let cookie = login(&process, "ada");
@@ -520,7 +567,9 @@ fn a_revoked_browser_gets_no_more_of_a_file() {
     let whole = chunk.repeat(16);
     let (create, _) = file(20, 0, "large", &whole);
     let chunks = vec![laptop.put(&chunk).unwrap(); 16];
-    laptop.sync(1, 0, &vec![(create, chunks)]).unwrap();
+    laptop
+        .sync(1, Cursor::START, &vec![(create, chunks)])
+        .unwrap();
 
     let cookie = login(&process, "ada");
     let mut stream = TcpStream::connect(&process.address).unwrap();
@@ -599,7 +648,7 @@ fn a_revoked_browser_creates_not_even_an_empty_file() {
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
     assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
-    assert_eq!(laptop.sync(1, 0, &Vec::new()).unwrap(), []);
+    assert_eq!(laptop.sync(1, Cursor::START, &Vec::new()).unwrap(), []);
 }
 
 /// Names are taken all the time, for example if somebody uploads a folder of photos again.
@@ -620,7 +669,9 @@ fn a_taken_name_takes_no_longer_than_a_free_one() {
             (op, Vec::new())
         })
         .collect();
-    device(&process, "ada").sync(1, 0, &batch).unwrap();
+    device(&process, "ada")
+        .sync(1, Cursor::START, &batch)
+        .unwrap();
 
     let cookie = login(&process, "ada");
     let time = |first_id: u128, name: &str, expected: u16| {
@@ -716,7 +767,9 @@ fn uploads_at_the_same_time_are_one_file_for_each_name() {
     let what = format!("GET /web/file/{:032x}", won[0]);
     let answer = ask(&process, &what, &[APP, ("cookie", &cookie)], b"");
     assert!(answer.body.unwrap() == some_bytes(won[0], len));
-    let journal = device(&process, "ada").sync(1, 0, &Vec::new()).unwrap();
+    let journal = device(&process, "ada")
+        .sync(1, Cursor::START, &Vec::new())
+        .unwrap();
     assert_eq!(journal.len(), 9);
 }
 
@@ -833,4 +886,1040 @@ fn an_upload_that_cannot_be_stored_is_no_file() {
     assert_eq!(answer.status, 200);
     let answer = ask(&process, &what, &headers[..2], b"");
     assert!(answer.body.unwrap() == bytes);
+}
+
+/// A browser that is logged in.
+struct Browser<'a> {
+    process: &'a Process,
+    cookie: String,
+}
+
+impl<'a> Browser<'a> {
+    fn new(process: &'a Process, name: &str) -> Self {
+        let cookie = login(process, name);
+        Self { process, cookie }
+    }
+
+    fn get(&self, path: &str) -> Answer {
+        let headers = [APP, ("cookie", &self.cookie)];
+        ask(self.process, &format!("GET /web/{path}"), &headers, b"")
+    }
+
+    fn json(&self, path: &str) -> Value {
+        let answer = self.get(path);
+        assert_eq!(answer.status, 200, "{path}");
+        serde_json::from_slice(&answer.body.unwrap()).unwrap()
+    }
+
+    fn folder(&self, id: u128) -> Value {
+        self.json(&format!("folder/{id:032x}"))
+    }
+
+    /// What its user sees when they look at any folder now.
+    fn seen(&self) -> Value {
+        self.folder(0)["seen"].clone()
+    }
+
+    fn bytes(&self, path: &str) -> Vec<u8> {
+        let answer = self.get(path);
+        assert_eq!(answer.status, 200, "{path}");
+        answer.body.unwrap()
+    }
+
+    /// The status, and why.
+    fn post(&self, path: &str, body: &Value) -> (u16, String) {
+        let headers = [
+            APP,
+            ("cookie", &*self.cookie),
+            ("content-type", "application/json"),
+        ];
+        let body = body.to_string();
+        let ask = ask(
+            self.process,
+            &format!("POST /web/{path}"),
+            &headers,
+            body.as_bytes(),
+        );
+        outcome(ask)
+    }
+
+    fn upload(&self, place: &Value, bytes: &[u8]) -> (u16, String) {
+        let place = place.to_string();
+        let headers = [APP, ("cookie", &*self.cookie), ("cloud-file", &*place)];
+        outcome(ask(self.process, "POST /web/upload", &headers, bytes))
+    }
+}
+
+fn outcome(answer: Answer) -> (u16, String) {
+    let body: Value = serde_json::from_slice(&answer.body.unwrap()).unwrap_or_default();
+    let why = body["error"].as_str().unwrap_or_default();
+    (answer.status, why.into())
+}
+
+fn done() -> (u16, String) {
+    (200, String::new())
+}
+
+fn refused(status: u16, why: &str) -> (u16, String) {
+    (status, why.into())
+}
+
+fn at(id: u128, parent: u128, name: &str) -> Value {
+    json!({ "id": format!("{id:032x}"), "parent": format!("{parent:032x}"), "name": name })
+}
+
+fn after(seen: &Value, id: u128) -> Value {
+    json!({ "id": format!("{id:032x}"), "seen": seen })
+}
+
+fn move_to(seen: &Value, id: u128, parent: u128, name: &str) -> Value {
+    let mut place = at(id, parent, name);
+    place["seen"] = seen.clone();
+    place
+}
+
+/// A device that has seen everything before it changes something.
+struct Laptop {
+    remote: Remote,
+    token: Token,
+    number: i64,
+    cursor: Cursor,
+    journal: Vec<(i64, Op)>,
+}
+
+impl Laptop {
+    fn new(process: &Process, name: &str) -> Self {
+        let (_, token) = client::login(&process.url(), name, PASSWORD, "laptop").unwrap();
+        Self {
+            remote: Remote::new(&process.url(), &token),
+            token,
+            number: 0,
+            cursor: Cursor::START,
+            journal: Vec::new(),
+        }
+    }
+
+    /// Whether the server took the batch, because this device had seen everything.
+    fn sync(&mut self, batch: &Batch) -> Result<bool, client::Error> {
+        self.number += 1;
+        let entries = self.remote.sync(self.number, self.cursor, batch)?;
+        self.cursor = cursor_after(self.cursor, &entries);
+        let taken = !batch.is_empty()
+            && entries
+                .iter()
+                .map(|(_, op)| op)
+                .eq(batch.iter().map(|(op, _)| op));
+        self.journal.extend(entries);
+        Ok(taken)
+    }
+
+    fn put(&mut self, bytes: &[u8]) {
+        self.remote.put(bytes).unwrap();
+    }
+
+    fn change(&mut self, batch: &Batch) {
+        self.sync(&Batch::new()).unwrap();
+        assert!(self.sync(batch).unwrap());
+    }
+
+    /// Everything that ever happened.
+    fn journal(&mut self) -> &[(i64, Op)] {
+        self.sync(&Batch::new()).unwrap();
+        &self.journal
+    }
+
+    /// Fails if the journal has something that is not possible.
+    fn tree(&mut self) -> Tree {
+        let mut tree = Tree::default();
+        for (_, op) in self.journal() {
+            tree.apply(op).unwrap();
+        }
+        tree
+    }
+}
+
+fn new_folder(id: u128, parent: u128, name: &str) -> (Op, Vec<Hash>) {
+    let op = Op::Create {
+        id: FileId(id),
+        parent: FileId(parent),
+        name: name.into(),
+        kind: Kind::Folder,
+    };
+    (op, Vec::new())
+}
+
+fn edit(id: u128, bytes: &[u8]) -> (Op, Vec<Hash>) {
+    let hash = blake3::hash(bytes);
+    let op = Op::Edit {
+        id: FileId(id),
+        content: Content(hash.into()),
+    };
+    (op, vec![hash])
+}
+
+fn place_op(id: u128, parent: u128, name: &str) -> (Op, Vec<Hash>) {
+    let op = Op::Move {
+        id: FileId(id),
+        parent: FileId(parent),
+        name: name.into(),
+    };
+    (op, Vec::new())
+}
+
+#[test]
+fn a_browser_makes_folders_and_moves_and_deletes() {
+    let folder = empty_folder("folders");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+
+    // The second one is after a lost answer. Another folder with the same name is something else.
+    for _ in 0..2 {
+        assert_eq!(browser.post("create", &at(1, 0, "a")), done());
+    }
+    assert_eq!(
+        browser.post("create", &at(2, 0, "a")),
+        refused(409, "taken")
+    );
+    assert_eq!(
+        browser.post("create", &at(1, 0, "b")),
+        refused(409, "taken")
+    );
+    assert_eq!(browser.post("create", &at(2, 1, "b")), done());
+    assert_eq!(browser.upload(&at(3, 2, "file"), b"bytes"), done());
+    assert_eq!(browser.upload(&at(4, 1, "file"), b"others"), done());
+    assert_eq!(laptop.journal().len(), 4);
+
+    // Nothing of this does anything.
+    let seen = &browser.seen();
+    let too_long = "a".repeat(256);
+    for name in ["", ".", "..", "a/b", ".git", &too_long] {
+        assert_eq!(
+            browser.post("create", &at(5, 1, name)),
+            refused(400, "name")
+        );
+        let ask = move_to(seen, 3, 1, name);
+        assert_eq!(browser.post("move", &ask), refused(400, "name"), "{name}");
+    }
+    assert_eq!(
+        browser.post("create", &at(5, 0, ".cloud-unfinished")).0,
+        400
+    );
+    for (id, parent, name, expected) in [
+        (3, 1, "file", refused(409, "taken")),
+        (1, 2, "new", refused(400, "itself")),
+        (1, 1, "new", refused(400, "itself")),
+        (9, 0, "new", refused(404, "")),
+        (0, 1, "new", refused(404, "")),
+        (3, 9, "new", refused(404, "")),
+        (3, 4, "new", refused(404, "")),
+    ] {
+        let ask = move_to(seen, id, parent, name);
+        assert_eq!(browser.post("move", &ask), expected, "{id} to {parent}");
+    }
+    for id in [0, 9] {
+        assert_eq!(browser.post("delete", &after(seen, id)), refused(404, ""));
+    }
+    assert_eq!(browser.post("create", &at(5, 9, "c")), refused(404, ""));
+    assert_eq!(laptop.journal().len(), 4);
+
+    // Twice each, with what was seen before.
+    for _ in 0..2 {
+        let ask = move_to(seen, 3, 0, "renamed");
+        assert_eq!(browser.post("move", &ask), done());
+    }
+    assert_eq!(laptop.journal().len(), 5);
+    let listed = browser.folder(0);
+    let names = listed["entries"].as_array().unwrap().iter();
+    let names: Vec<_> = names.map(|entry| entry["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["a", "renamed"]);
+    for _ in 0..2 {
+        assert_eq!(browser.post("delete", &after(seen, 1)), done());
+    }
+    let tree = laptop.tree();
+    assert_eq!(tree.iter().map(|(id, _)| id.0).collect::<Vec<_>>(), [3]);
+    // `file`, `b` and `a`, and nothing twice.
+    assert_eq!(laptop.journal().len(), 8);
+    assert_eq!(browser.bytes(&format!("file/{:032x}", 3)), b"bytes");
+}
+
+/// Whatever another device has done after somebody has looked must not be undone by them.
+#[test]
+fn what_nobody_has_seen_in_the_browser_stays() {
+    let folder = empty_folder("unseen");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"old");
+    laptop.put(b"new");
+    laptop.change(&vec![
+        new_folder(1, 0, "folder"),
+        new_folder(2, 1, "inside"),
+        file(3, 2, "file", b"old"),
+        file(4, 0, "elsewhere", b"old"),
+        new_folder(5, 0, "place"),
+    ]);
+
+    let changes = [
+        ("edited", edit(3, b"new")),
+        ("renamed", place_op(3, 2, "renamed")),
+        ("added", file(6, 2, "added", b"new")),
+        ("moved in", place_op(4, 1, "elsewhere")),
+        ("a folder renamed", place_op(2, 1, "other")),
+    ];
+    for (what, change) in changes {
+        let seen = &browser.seen();
+        laptop.change(&vec![change]);
+        let len = laptop.journal().len();
+        let delete = after(seen, 1);
+        assert_eq!(
+            browser.post("delete", &delete),
+            refused(409, "changed"),
+            "{what}"
+        );
+        assert_eq!(laptop.journal().len(), len, "{what}");
+    }
+
+    // The file itself, which was only changed and is where it was.
+    let seen = &browser.seen();
+    laptop.change(&vec![edit(3, b"old")]);
+    let len = laptop.journal().len();
+    let ask = move_to(seen, 3, 5, "moved");
+    assert_eq!(browser.post("move", &ask), refused(409, "changed"));
+    assert_eq!(
+        browser.post("delete", &after(seen, 3)),
+        refused(409, "changed")
+    );
+    let version = browser.upload(&after(seen, 3), b"from the browser");
+    assert_eq!(version, refused(409, "changed"));
+    // What nobody can have seen, for example from before the server was restored from a backup.
+    let end = seen.as_str().unwrap().split_once('-').unwrap().0;
+    let foreign = json!(format!("{end}-{}", "7".repeat(64)));
+    let future = json!(format!("1000-{}", "7".repeat(64)));
+    for seen in [&foreign, &future, &json!(""), &json!("-1-0")] {
+        let answer = browser.post("delete", &after(seen, 1));
+        assert_eq!(answer, refused(409, "changed"), "{seen}");
+    }
+    assert_eq!(laptop.journal().len(), len);
+
+    // What happened elsewhere is no reason, and after another look everything is possible.
+    let seen = &browser.seen();
+    laptop.change(&vec![new_folder(7, 0, "not in there")]);
+    assert_eq!(browser.upload(&after(seen, 3), b"from the browser"), done());
+    // Its own changes are none that it has not seen.
+    assert_eq!(browser.post("move", &move_to(seen, 3, 1, "moved")), done());
+    assert_eq!(browser.post("delete", &after(seen, 1)), done());
+    // But those of another browser are.
+    let other = Browser::new(&process, "ada");
+    assert_eq!(
+        other.post("move", &move_to(&other.seen(), 5, 0, "mine")),
+        done()
+    );
+    assert_eq!(
+        browser.post("delete", &after(seen, 5)),
+        refused(409, "changed")
+    );
+    laptop.tree();
+}
+
+#[test]
+fn a_file_has_versions_and_comes_back() {
+    let folder = empty_folder("versions");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    let start = now();
+    laptop.put(b"first");
+    laptop.change(&vec![
+        new_folder(1, 0, "folder"),
+        file(2, 1, "file", b"first"),
+    ]);
+    // The same bytes again are no version, whatever was seen.
+    let before = &json!(format!("0-{}", "0".repeat(64)));
+    assert_eq!(browser.upload(&after(before, 2), b"first"), done());
+    for _ in 0..2 {
+        let seen = &browser.seen();
+        assert_eq!(browser.upload(&after(seen, 2), b"the second"), done());
+    }
+    assert_eq!(laptop.journal().len(), 3);
+    for id in [1, 9] {
+        let answer = browser.upload(&after(&browser.seen(), id), b"no file");
+        assert_eq!(answer, refused(404, ""));
+    }
+
+    let entry = |folder: &Value| {
+        let file = &folder["entries"][0];
+        assert_eq!(file["name"], "file");
+        let changed = file["changed"].as_i64().unwrap();
+        assert!((start..=now()).contains(&changed), "{changed}");
+        file["size"].clone()
+    };
+    let listed = browser.folder(1);
+    assert_eq!(entry(&listed), 10);
+    assert_eq!(listed["path"][0]["size"], Value::Null);
+
+    let versions = browser.json(&format!("versions/{:032x}", 2));
+    assert_eq!(versions["path"], "folder/file");
+    let list = versions["versions"].as_array().unwrap();
+    let list: Vec<_> = list
+        .iter()
+        .map(|it| {
+            assert!((start..=now()).contains(&it["changed"].as_i64().unwrap()));
+            json!([it["version"], it["size"], it["device"], it["current"]])
+        })
+        .collect();
+    assert_eq!(
+        list,
+        [
+            json!([3, 10, BROWSER, true]),
+            json!([2, 5, "laptop", false])
+        ]
+    );
+    assert_eq!(
+        browser.bytes(&format!("file/{:032x}?version=2", 2)),
+        b"first"
+    );
+    assert_eq!(browser.bytes(&format!("file/{:032x}", 2)), b"the second");
+    // The first is a folder, the second is nothing.
+    for (version, status) in [("1", 404), ("9", 404), ("-1", 404), ("x", 400), ("", 400)] {
+        let answer = browser.get(&format!("file/{:032x}?version={version}", 2));
+        assert_eq!(answer.status, status, "{version}");
+    }
+    for id in [0, 1, 9] {
+        assert_eq!(browser.get(&format!("versions/{id:032x}")).status, 404);
+    }
+
+    let restore = |path: &str, version: i64| {
+        let ask = json!({ "path": path, "version": version });
+        browser.post("restore", &ask)
+    };
+    // Twice, because the first answer may have been lost.
+    for _ in 0..2 {
+        assert_eq!(restore("folder/file", 2), done());
+        assert_eq!(browser.bytes(&format!("file/{:032x}", 2)), b"first");
+    }
+    assert_eq!(laptop.journal().len(), 4);
+    assert_eq!(restore("folder/file", 9), refused(404, ""));
+    assert_eq!(restore("other", 2), refused(404, ""));
+
+    assert_eq!(browser.json("deleted"), json!({ "files": [] }));
+}
+
+/// What was deleted is in the list, with whoever did it, and can be brought back.
+#[test]
+fn deleted_files_come_back() {
+    let folder = empty_folder("deleted");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    let start = now();
+    laptop.put(b"bytes");
+    laptop.change(&vec![
+        new_folder(1, 0, "folder"),
+        file(2, 1, "a", b"bytes"),
+        file(3, 0, "b", b"bytes"),
+    ]);
+    let gone = vec![(Op::Delete { id: FileId(3) }, Vec::new())];
+    laptop.change(&gone);
+    assert_eq!(browser.post("delete", &after(&browser.seen(), 1)), done());
+
+    let deleted = browser.json("deleted");
+    let files = deleted["files"].as_array().unwrap().iter();
+    let files: Vec<_> = files
+        .map(|it| {
+            assert!((start..=now()).contains(&it["changed"].as_i64().unwrap()));
+            json!([it["path"], it["version"], it["size"], it["device"]])
+        })
+        .collect();
+    assert_eq!(
+        files,
+        [
+            json!(["folder/a", 2, 5, BROWSER]),
+            json!(["b", 3, 5, "laptop"])
+        ]
+    );
+
+    let ask = json!({ "path": "folder/a", "version": 2 }).to_string();
+    let headers = [
+        APP,
+        ("cookie", &*browser.cookie),
+        ("content-type", "application/json"),
+    ];
+    let answer = ask_text(&process, "POST /web/restore", &headers, &ask);
+    let id = answer["id"].as_str().unwrap();
+    assert_eq!(browser.bytes(&format!("file/{id}")), b"bytes");
+    let deleted = browser.json("deleted");
+    assert_eq!(deleted["files"].as_array().unwrap().len(), 1);
+    // `laptop` gets it like anything else from others.
+    let tree = laptop.tree();
+    assert_eq!(
+        tree.names(FileId(u128::from_str_radix(id, 16).unwrap())),
+        ["folder", "a"]
+    );
+}
+
+fn ask_text(process: &Process, what: &str, headers: &[(&str, &str)], body: &str) -> Value {
+    let answer = ask(process, what, headers, body.as_bytes());
+    assert_eq!(answer.status, 200);
+    serde_json::from_slice(&answer.body.unwrap()).unwrap()
+}
+
+fn now() -> i64 {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    now.unwrap().as_secs().cast_signed()
+}
+
+/// All of these ids, paths and versions are there, but in the account of somebody else.
+#[test]
+fn nobody_reaches_the_files_of_others() {
+    let folder = empty_folder("others");
+    create_account(&folder, "ada");
+    create_account(&folder, "bob");
+    let process = Process::start(&folder);
+    let ada = Browser::new(&process, "ada");
+    let bob = Browser::new(&process, "bob");
+    assert_eq!(ada.post("create", &at(1, 0, "folder")), done());
+    assert_eq!(ada.upload(&at(2, 1, "file"), b"secret"), done());
+    let mut laptop = Laptop::new(&process, "ada");
+    let journal = laptop.journal().to_vec();
+
+    let seen = &bob.seen();
+    for path in ["folder", "file", "versions"] {
+        for id in [1, 2] {
+            assert_eq!(bob.get(&format!("{path}/{id:032x}")).status, 404);
+        }
+    }
+    assert_eq!(bob.get(&format!("file/{:032x}?version=2", 2)).status, 404);
+    assert_eq!(bob.json("deleted"), json!({ "files": [] }));
+    // Also with what Ada has seen.
+    for seen in [seen, &ada.seen()] {
+        assert_eq!(bob.post("delete", &after(seen, 1)).0, 404);
+        assert_eq!(bob.post("move", &move_to(seen, 2, 0, "mine")).0, 404);
+        assert_eq!(bob.upload(&after(seen, 2), b"other").0, 404);
+    }
+    assert_eq!(bob.post("create", &at(3, 1, "in there")).0, 404);
+    assert_eq!(bob.upload(&at(3, 1, "in there"), b"bytes").0, 404);
+    let restore = json!({ "path": "folder/file", "version": 2 });
+    assert_eq!(bob.post("restore", &restore).0, 404);
+    assert_eq!(laptop.journal(), journal);
+    assert_eq!(Laptop::new(&process, "bob").journal(), []);
+
+    // Whoever has no session at all gets nothing, and neither does one that has ended.
+    let logout = [APP, ("cookie", &*ada.cookie)];
+    assert_eq!(ask(&process, "POST /web/logout", &logout, b"").status, 200);
+    let nobody = Browser {
+        process: &process,
+        cookie: "a=b".into(),
+    };
+    for stranger in [&ada, &nobody] {
+        let lists = ["deleted", "recent", "search?q=e", "devices"].map(String::from);
+        let gets = lists
+            .into_iter()
+            .chain(["folder", "file", "versions"].map(|path| format!("{path}/{:032x}", 2)));
+        for path in gets {
+            assert_eq!(stranger.get(&path).status, 401, "{path}");
+        }
+        let seen = &json!("0-");
+        for (path, body) in [
+            ("create", at(5, 0, "new")),
+            ("move", move_to(seen, 2, 0, "new")),
+            ("delete", after(seen, 2)),
+            ("restore", restore.clone()),
+        ] {
+            assert_eq!(stranger.post(path, &body).0, 401, "{path}");
+        }
+        assert_eq!(stranger.upload(&after(seen, 2), b"").0, 401);
+    }
+    assert_eq!(laptop.journal(), journal);
+}
+
+/// A form can be sent by any page and without asking first, but it cannot say that it is JSON.
+#[test]
+fn a_form_changes_nothing() {
+    let folder = empty_folder("form");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let body = at(1, 0, "folder").to_string();
+    for kind in [
+        "text/plain",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data",
+    ] {
+        // Even if the browser were wrong about where it comes from.
+        let headers = [APP, ("cookie", &*browser.cookie), ("content-type", kind)];
+        let answer = ask(&process, "POST /web/create", &headers, body.as_bytes());
+        assert_eq!(answer.status, 415, "{kind}");
+    }
+    let headers = [APP, ("cookie", &*browser.cookie)];
+    let answer = ask(&process, "POST /web/upload", &headers, b"bytes");
+    assert_eq!(answer.status, 400);
+    assert_eq!(Laptop::new(&process, "ada").journal(), []);
+}
+
+/// The name of a page can lead to the computer of its visitor, and then the browser takes a server there
+/// for the one of the page. Only the page itself gives it away.
+#[test]
+fn a_page_under_another_name_gets_nothing() {
+    let folder = empty_folder("rebinding");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let cookie = login(&process, "ada");
+    let host = "evil.example:8000";
+    let page = format!("http://{host}");
+    // Without TLS, a browser does not send `Sec-Fetch-Site` to such a name.
+    let headers = [("host", host), ("origin", &page), ("cookie", &cookie)];
+    let body = login_body();
+    for what in ["GET /web/deleted", "POST /web/login", "POST /web/create"] {
+        assert_eq!(ask(&process, what, &headers, &body).status, 403, "{what}");
+    }
+    // What devices ask needs a password too, and nobody may guess it through the browsers of others.
+    let login = protocol::encode(&("ada", PASSWORD, "laptop"));
+    for what in ["/login", "/sync", "/devices", "/deleted"] {
+        let answer = ask(&process, &format!("POST {what}"), &headers, &login);
+        assert_eq!(answer.status, 403, "{what}");
+        assert!(!answer.headers.contains_key("access-control-allow-origin"));
+    }
+    let answer = ask(&process, "POST /login", &[("host", host)], &login);
+    assert_eq!(answer.status, 200);
+
+    // No page can put ours into a frame, to make its visitor click on what they do not see.
+    for (what, headers) in [("GET /", &[][..]), ("GET /web/deleted", &[APP][..])] {
+        let answer = ask(&process, what, headers, b"");
+        let policy = &answer.headers["content-security-policy"];
+        assert!(policy.contains("frame-ancestors 'none'"), "{what}");
+    }
+}
+
+fn login_body() -> Vec<u8> {
+    let login = json!({ "name": "ada", "password": PASSWORD, "device": BROWSER });
+    login.to_string().into()
+}
+
+/// Two browsers and a device change the same folder at the same moment. A folder may only be deleted with
+/// what was seen in it.
+#[test]
+fn changes_at_the_same_moment_undo_nothing_unseen() {
+    let folder = empty_folder("same-moment");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let [first, second] = [(); 2].map(|()| Browser::new(&process, "ada"));
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"old");
+    laptop.put(b"new");
+    let (mut deleted, mut kept) = (0, 0);
+    for round in 0..60 {
+        let id = 10 * round + 10;
+        laptop.change(&vec![
+            new_folder(id, 0, &format!("folder {round}")),
+            file(id + 1, id, "file", b"old"),
+        ]);
+        let seen = &first.seen();
+        let start = &Barrier::new(3);
+        let (delete, version, added) = thread::scope(|scope| {
+            let delete = scope.spawn(|| {
+                start.wait();
+                first.post("delete", &after(seen, id))
+            });
+            let version = scope.spawn(|| {
+                start.wait();
+                second.upload(&after(seen, id + 1), b"from the browser")
+            });
+            let laptop = &mut laptop;
+            let added = scope.spawn(move || {
+                start.wait();
+                // A device sends again after it has seen what the others did, unless that is impossible.
+                loop {
+                    let new = vec![file(id + 2, id, "added", b"new"), edit(id + 1, b"new")];
+                    match laptop.sync(&new) {
+                        Ok(true) => return true,
+                        Ok(false) => {}
+                        Err(_) => return false,
+                    }
+                }
+            });
+            (
+                delete.join().unwrap(),
+                version.join().unwrap(),
+                added.join().unwrap(),
+            )
+        });
+        let tree = laptop.tree();
+        let is_there = |id| tree.get(FileId(id)).is_some();
+        if delete == done() {
+            deleted += 1;
+            assert_eq!(version.0, 404, "round {round}: {version:?}");
+            assert!(!added && !is_there(id) && !is_there(id + 1));
+        } else {
+            kept += 1;
+            assert_eq!(delete, refused(409, "changed"));
+            assert!(added && is_there(id) && is_there(id + 1) && is_there(id + 2));
+            let versions = second.json(&format!("versions/{:032x}", id + 1));
+            let sizes = versions["versions"].as_array().unwrap().iter();
+            let sizes: Vec<_> = sizes.map(|it| it["size"].as_i64().unwrap()).collect();
+            // The browser was first, or it has not changed anything.
+            let expected = match version.0 {
+                200 => vec![3, 16, 3],
+                409 => vec![3, 3],
+                _ => panic!("{version:?}"),
+            };
+            assert_eq!(sizes, expected, "round {round}");
+        }
+    }
+    println!("{deleted} deleted, {kept} kept");
+}
+
+/// `kill -9` while a browser deletes a folder: all of it is gone or nothing.
+#[test]
+fn a_folder_is_never_deleted_by_half() {
+    let folder = empty_folder("killed-deletion");
+    create_account(&folder, "ada");
+    let mut process = Process::start(&folder);
+    let cookie = login(&process, "ada");
+    let files = 3000;
+    let mut outcomes = [0, 0];
+    for round in 0..12_u32 {
+        let first = u128::from(round) * 10_000 + 1;
+        let mut batch = vec![new_folder(first, 0, &format!("folder {round}"))];
+        batch.extend((1..=files).map(|number| {
+            let (op, _) = file(first + number, first, &number.to_string(), b"");
+            (op, Vec::new())
+        }));
+        Laptop::new(&process, "ada").change(&batch);
+        let browser = Browser {
+            process: &process,
+            cookie: cookie.clone(),
+        };
+        let body = after(&browser.seen(), first).to_string();
+        let mut stream = TcpStream::connect(&process.address).unwrap();
+        let request = format!(
+            "POST /web/delete HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\n\
+             Cookie: {cookie}\r\nContent-Type: application/json\r\nConnection: close\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        // Another moment in every round.
+        thread::sleep(Duration::from_millis(4 * u64::from(round)));
+        drop(process);
+        let mut answer = Vec::new();
+        let _ = stream.read_to_end(&mut answer);
+
+        process = Process::start(&folder);
+        let tree = Laptop::new(&process, "ada").tree();
+        let left = tree.children(FileId(first)).count() as u128;
+        let is_there = tree.get(FileId(first)).is_some();
+        assert!(left == if is_there { files } else { 0 }, "{left} are left");
+        assert!(!answer.starts_with(b"HTTP/1.1 200") || !is_there);
+        outcomes[usize::from(is_there)] += 1;
+    }
+    println!("{outcomes:?} deleted and not deleted");
+}
+
+/// A folder can have 100,000 files. Whatever a browser asks about it, the devices go on.
+#[test]
+fn a_large_folder_holds_up_nobody() {
+    let folder = empty_folder("large-folder");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let mut laptop = Laptop::new(&process, "ada");
+    let mut batch = vec![new_folder(1, 0, "folder")];
+    batch.extend((0..100_000).map(|number| {
+        let (op, _) = file(10 + number, 1, &format!("file {number}"), b"");
+        (op, Vec::new())
+    }));
+    laptop.change(&batch);
+    let browser = &Browser::new(&process, "ada");
+    let seen = browser.seen();
+
+    for what in [
+        format!("folder/{:032x}", 1),
+        format!("versions/{:032x}", 10),
+        "deleted".into(),
+    ] {
+        let (took, slowest) = thread::scope(|scope| {
+            let asked = scope.spawn(|| {
+                let start = Instant::now();
+                assert_eq!(browser.get(&what).status, 200);
+                start.elapsed()
+            });
+            let mut slowest = Duration::ZERO;
+            while !asked.is_finished() {
+                let start = Instant::now();
+                laptop.sync(&Batch::new()).unwrap();
+                slowest = slowest.max(start.elapsed());
+            }
+            (asked.join().unwrap(), slowest)
+        });
+        println!("{what}: {took:?}, a device waited {slowest:?}");
+        assert!(slowest < took / 2, "{what}: {took:?}, but {slowest:?}");
+    }
+
+    let start = Instant::now();
+    assert_eq!(browser.post("delete", &after(&seen, 1)), done());
+    println!("deleted in {:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(20));
+    assert_eq!(laptop.tree(), Tree::default());
+}
+
+/// Its user can do something about that, so it is not the same as any other error.
+#[test]
+fn a_full_disk_is_said_to_be_full() {
+    let folder = empty_folder("full-disk");
+    create_account(&folder, "ada");
+    let mut strace = Command::new("strace");
+    // With `-D` this process becomes the server, so it can be killed as always.
+    strace.args(["-D", "-f", "-qq", "-o", "/dev/null"]);
+    strace.args(["-e", "trace=?rename,?renameat,?renameat2"]);
+    strace.args(["-e", "inject=?rename,?renameat,?renameat2:error=ENOSPC"]);
+    let process = Process::start_with(strace, &folder, "127.0.0.1:0", &[]);
+    let browser = Browser::new(&process, "ada");
+    assert_eq!(browser.upload(&at(1, 0, "file"), b"bytes").0, 507);
+    assert_eq!(browser.folder(0)["entries"], json!([]));
+}
+
+/// A file of ours as a browser gets it.
+fn page(file: &str) -> Vec<u8> {
+    let bytes = fs::read(Path::new(WEB).join(file)).unwrap();
+    if !file.ends_with(".html") {
+        return bytes;
+    }
+    let name = fs::read_to_string(Path::new(WEB).join("name.txt")).unwrap();
+    let page = String::from_utf8(bytes).unwrap();
+    page.replace("{{name}}", name.trim()).into()
+}
+
+/// A new file needs no change of the server, but it needs a type that it knows.
+#[test]
+fn every_file_of_the_app_and_the_website_is_there() {
+    let folder = empty_folder("pages");
+    let process = Process::start(&folder);
+    let mut files = vec![
+        ("index.html".to_string(), "/app".to_string()),
+        ("style.css".into(), "/app/style.css".into()),
+        ("design.css".into(), "/shared/design.css".into()),
+        ("site/index.html".into(), "/".into()),
+    ];
+    for (folder, address) in [
+        ("dist", "/app"),
+        ("fonts", "/shared/fonts"),
+        ("site", "/site"),
+    ] {
+        for entry in fs::read_dir(Path::new(WEB).join(folder))
+            .into_iter()
+            .flatten()
+        {
+            let name = entry.unwrap().file_name().into_string().unwrap();
+            if ![".html", ".md", ".txt"]
+                .iter()
+                .any(|end| name.ends_with(end))
+            {
+                files.push((format!("{folder}/{name}"), format!("{address}/{name}")));
+            }
+        }
+    }
+    files.retain(|(file, _)| Path::new(WEB).join(file).exists());
+    assert!(files.len() >= 4);
+    for (file, address) in files {
+        let answer = ask(&process, &format!("GET {address}"), &[], b"");
+        assert_eq!(answer.status, 200, "{address}");
+        let kind = match file.rsplit('.').next().unwrap() {
+            "html" => "text/html",
+            "css" => "text/css",
+            "js" => "text/javascript",
+            "woff2" => "font/woff2",
+            "webp" => "image/webp",
+            "jpg" | "jpeg" => "image/jpeg",
+            "svg" => "image/svg+xml",
+            other => panic!("what is {other}?"),
+        };
+        assert_eq!(answer.headers["content-type"], kind, "{file}");
+        assert!(answer.body.unwrap() == page(&file), "{file}");
+
+        // After an update it has another tag. A proxy that compresses it marks it as weak.
+        let tag = &answer.headers["etag"];
+        for (known, status) in [
+            (&**tag, 304),
+            (&format!("W/{tag}"), 304),
+            ("\"other\"", 200),
+        ] {
+            let headers = [("if-none-match", known)];
+            let answer = ask(&process, &format!("GET {address}"), &headers, b"");
+            assert_eq!(answer.status, status, "{address} {known}");
+            assert_eq!(answer.headers["cache-control"], "no-cache");
+        }
+    }
+}
+
+#[test]
+fn the_server_says_whether_it_works() {
+    let folder = empty_folder("health");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let answer = ask(&process, "GET /health", &[], b"");
+    assert_eq!(answer.status, 200);
+    assert_eq!(answer.body.unwrap(), b"ok");
+    // As if the disk were gone.
+    fs::write(folder.join("accounts.sqlite"), "").unwrap();
+    let answer = ask(&process, "GET /health", &[], b"");
+    assert_eq!(answer.status, 503);
+    assert_eq!(answer.body.unwrap(), b"not ready");
+}
+
+#[test]
+fn files_from_everywhere_are_found() {
+    let folder = empty_folder("everywhere");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"bytes");
+    laptop.put(b"new");
+    let mut batch = vec![
+        new_folder(1, 0, "Urlaub"),
+        new_folder(2, 1, "Bilder"),
+        file(3, 2, "U\u{308}bersicht.TXT", b"bytes"),
+        file(4, 2, "Berg.txt", b"bytes"),
+        file(5, 0, "gone.txt", b"bytes"),
+        new_folder(6, 0, "empty"),
+    ];
+    batch.extend((100..160).map(|id| file(id, 6, &format!("many {id}"), b"bytes")));
+    batch.push((Op::Delete { id: FileId(5) }, Vec::new()));
+    batch.push(edit(3, b"new"));
+    // This is no new content.
+    batch.push(place_op(4, 1, "Der Berg.txt"));
+    laptop.change(&batch);
+
+    let root = browser.folder(0);
+    let entries = root["entries"].as_array().unwrap().iter();
+    let files: Vec<_> = entries.map(|it| json!([it["name"], it["files"]])).collect();
+    assert_eq!(files, [json!(["Urlaub", 2]), json!(["empty", 60])]);
+
+    let recent = browser.json("recent");
+    let recent = recent["files"].as_array().unwrap();
+    assert_eq!(recent.len(), 50);
+    let first = &recent[0];
+    assert_eq!(first["path"], "Urlaub/Bilder/U\u{308}bersicht.TXT");
+    assert_eq!(first["parent"], format!("{:032x}", 2));
+    assert_eq!(first["size"], 3);
+    let ids = recent[1..].iter().map(|it| it["id"].as_str().unwrap());
+    let ids: Vec<_> = ids
+        .map(|id| u128::from_str_radix(id, 16).unwrap())
+        .collect();
+    assert_eq!(ids, (111..160).rev().collect::<Vec<_>>());
+
+    let found = |text: &str| {
+        let found = browser.json(&format!("search?q={text}"));
+        let found = found["found"].as_array().unwrap().iter();
+        let paths = found.map(|it| it["path"].as_str().unwrap().to_string());
+        paths.collect::<Vec<_>>()
+    };
+    let overview = "Urlaub/Bilder/U\u{308}bersicht.TXT";
+    // As one character, as two, and in capitals.
+    for text in ["%C3%BCber", "u%CC%88BER", "%C3%9Cbersicht.txt"] {
+        assert_eq!(found(text), [overview], "{text}");
+    }
+    assert_eq!(found("be"), ["Urlaub/Der Berg.txt", overview]);
+    assert_eq!(found("berg+x"), [] as [&str; 0]);
+    assert_eq!(found("der%20b"), ["Urlaub/Der Berg.txt"]);
+    assert_eq!(found("der+b"), ["Urlaub/Der Berg.txt"]);
+    assert_eq!(found("bil"), ["Urlaub/Bilder"]);
+    assert_eq!(found("gone"), [] as [&str; 0]);
+    assert_eq!(found(""), [] as [&str; 0]);
+    assert_eq!(found("many").len(), 50);
+    assert_eq!(browser.get("search").status, 400);
+
+    // Whoever runs the server can do this meanwhile.
+    create_account(&folder, "bob");
+    let bob = Browser::new(&process, "bob");
+    assert_eq!(bob.json("recent"), json!({ "files": [] }));
+    assert_eq!(bob.json("search?q=e"), json!({ "found": [] }));
+    assert_eq!(bob.json("devices"), json!({ "devices": [] }));
+}
+
+/// The server must not say that a device has everything if it cannot know that.
+#[test]
+fn a_device_is_only_said_to_be_late() {
+    let folder = empty_folder("late-devices");
+    create_account(&folder, "ada");
+    let mut process = Process::start(&folder);
+    let cookie = login(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    let devices = |process: &Process| {
+        let browser = Browser {
+            process,
+            cookie: cookie.clone(),
+        };
+        let devices = browser.json("devices")["devices"].clone();
+        // The browser itself syncs nothing.
+        assert_eq!(devices.as_array().unwrap().len(), 1);
+        assert_eq!(devices[0]["name"], "laptop");
+        (devices[0]["seen"].as_i64(), devices[0]["current"].clone())
+    };
+    assert_eq!(devices(&process), (None, Value::Null));
+
+    let start = now();
+    laptop.sync(&Batch::new()).unwrap();
+    let (seen, current) = devices(&process);
+    assert!((start..=now()).contains(&seen.unwrap()));
+    assert_eq!(current, Value::Null);
+
+    let browser = Browser {
+        process: &process,
+        cookie: cookie.clone(),
+    };
+    assert_eq!(browser.post("create", &at(1, 0, "folder")), done());
+    assert_eq!(devices(&process), (seen, false.into()));
+    // The first answer says what happened. The next request says that it has arrived.
+    laptop.sync(&Batch::new()).unwrap();
+    assert_eq!(devices(&process).1, json!(false));
+    laptop.sync(&Batch::new()).unwrap();
+    assert_eq!(devices(&process).1, Value::Null);
+
+    drop(process);
+    process = Process::start(&folder);
+    let (later, current) = devices(&process);
+    assert_eq!((later, current), (seen, Value::Null));
+}
+
+/// Nobody has to do anything when the program gets newer.
+#[test]
+fn an_account_from_before_the_web_app_works() {
+    let folder = empty_folder("before");
+    create_account(&folder, "ada");
+    let mut process = Process::start(&folder);
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"bytes");
+    laptop.change(&vec![file(1, 0, "file", b"bytes")]);
+    drop(process);
+    for (database, change) in [
+        (
+            folder.join("accounts.sqlite"),
+            "ALTER TABLE devices DROP COLUMN heard; ALTER TABLE devices DROP COLUMN is_browser;",
+        ),
+        (
+            account(&folder).join("journal.sqlite"),
+            "DROP INDEX journal_by_id; ALTER TABLE contents DROP COLUMN size;",
+        ),
+    ] {
+        let database = rusqlite::Connection::open(database).unwrap();
+        database.execute_batch(change).unwrap();
+    }
+
+    process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let root = browser.folder(0);
+    assert_eq!(root["entries"][0]["size"], Value::Null);
+    assert!(root["entries"][0]["changed"].is_number());
+    assert_eq!(browser.json("devices")["devices"][0]["name"], "laptop");
+    let seen = &root["seen"];
+    assert_eq!(browser.upload(&after(seen, 1), b"new"), done());
+    assert_eq!(browser.folder(0)["entries"][0]["size"], 3);
+    // Its token is still good.
+    laptop.remote = Remote::new(&process.url(), &laptop.token);
+    assert_eq!(laptop.journal().len(), 2);
 }

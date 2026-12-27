@@ -47,6 +47,8 @@ pub struct Users {
     pub disputed: Ids,
     /// Everything a user ever wanted. What else there is comes from the engine.
     pub known: Ids,
+    /// What a user deleted that was wanted. The other devices may not know that yet.
+    deleted: Ids,
     /// What everybody had after the last pause.
     pub settled: Items,
     /// What every change was about.
@@ -87,6 +89,7 @@ impl Users {
             contradicted: false,
             disputed: Ids::new(),
             known: Ids::new(),
+            deleted: Ids::new(),
             settled: Items::new(),
             changes: Vec::new(),
             latest: BTreeSet::new(),
@@ -193,6 +196,9 @@ impl Users {
         self.changes.push(about);
         self.log.extend(touches);
         self.record(old, new);
+        let wanted = self.wanted.keys();
+        let deleted = wanted.filter(|id| old.contains_key(id) && !new.contains_key(id));
+        self.deleted.extend(deleted);
         self.wanted
             .retain(|id, _| !old.contains_key(id) || new.contains_key(id));
         for (id, new) in new {
@@ -272,8 +278,11 @@ impl Users {
             {
                 self.wanted.remove(&old);
             }
-            // If it was combined with a new folder of the server, that one is in there already.
-            self.wanted.entry(*new).or_insert_with(|| item.clone());
+            // If it was combined with a new folder of the server, that one is in there already. Or its user
+            // has deleted it since, and then both go as soon as that arrives.
+            if !self.deleted.contains(new) {
+                self.wanted.entry(*new).or_insert_with(|| item.clone());
+            }
         }
         for (&id, item) in on_disk.iter().filter(|(id, _)| only_here.contains(id)) {
             let old_parent = old_id(item.place.0);

@@ -167,6 +167,13 @@ fn catches_an_engine_that_takes_a_backup_for_what_it_had() {
     assert!(failures.any(|failure| failure.contains("which is ignored")));
 }
 
+/// A user has an empty folder that is ignored, and gets a new one with the same name, so both become one.
+/// But another user has deleted the new one since. The simulator wanted it back because of the ignored one.
+#[test]
+fn what_became_one_with_a_deleted_folder_goes_with_it() {
+    assert_eq!(check(7043531, Engine::default()), Ok(()));
+}
+
 /// Something is synced only since the rules changed on another device. The next one gets it and is
 /// killed before it records that. If its user moves it to where it is ignored, it comes back. If they
 /// move it elsewhere, that is a conflict.

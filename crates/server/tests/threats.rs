@@ -8,6 +8,7 @@ mod cursor;
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::Command,
     sync::mpsc,
     thread,
     time::Duration,
@@ -163,4 +164,37 @@ fn a_thief_does_not_keep_the_owner_out() {
     }
     let laptop = Remote::new(&process.url(), &token);
     laptop.revoke(thief).unwrap();
+}
+
+/// A device may send as much as it wants. If it is a stolen one, its owner has to be able to lock it out
+/// all the same, or it fills again whatever somebody frees. Here only the WAL of the accounts finds no
+/// space, because that is where a revocation is written first.
+#[test]
+#[ignore = "how to keep space for the databases is still open, see A2 in the threat model"]
+fn a_device_can_be_revoked_on_a_full_disk() {
+    let folder = empty_folder("full-disk");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let [(_, phone), (stolen, token)] = ["phone", "laptop"]
+        .map(|device| client::login(&process.url(), "ada", PASSWORD, device).unwrap());
+    drop(process);
+
+    let mut command = Command::new("strace");
+    // With `-D` the server is our child, so it is what gets killed at the end.
+    command.args(["-D", "-f", "-qq", "-o"]);
+    command.arg(folder.join("trace"));
+    command.arg("-P").arg(folder.join("accounts.sqlite-wal"));
+    command.args(["-e", "trace=write,pwrite64"]);
+    command.args(["-e", "inject=write,pwrite64:error=ENOSPC"]);
+    command.args([env!("CARGO_BIN_EXE_server"), "serve"]);
+    command.arg(&folder).arg("127.0.0.1:0");
+    let process = Process::spawn(command);
+    let [phone, laptop] = [phone, token].map(|token| Remote::new(&process.url(), &token));
+    laptop.devices().unwrap();
+    let revoked = phone.revoke(stolen);
+    let is_locked_out = laptop.devices().is_err();
+    assert!(
+        is_locked_out,
+        "the thief goes on, and the owner got {revoked:?}"
+    );
 }

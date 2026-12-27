@@ -37,6 +37,10 @@ static HALF: Semaphore = Semaphore::const_new(256);
 /// a thread meanwhile. Not a part of [`HALF`], so that this holds up no sync.
 static LISTS: Semaphore = Semaphore::const_new(64);
 
+/// How many questions about the files of one account are answered at once. Each keeps a thread while it
+/// waits for the disk or for the journal of the account, however quick it is itself.
+pub const PLACES: usize = 32;
+
 type Shared = State<Arc<Accounts>>;
 type Answer = Result<Response, Error>;
 
@@ -82,11 +86,26 @@ async fn login(State(accounts): Shared, Small(body): Small) -> Answer {
     .await
 }
 
+/// A place among those of the account, and then one of `shared`. In this order, so that nobody keeps a
+/// place that others need while they wait for their own account.
+///
+/// The result has to live until the work is done, even if whoever asked hangs up.
+async fn wait_for_place(
+    accounts: Arc<Accounts>,
+    token: Token,
+    shared: Option<&'static Semaphore>,
+) -> Result<impl Send + 'static, Error> {
+    let (_, server) = aside(move || accounts.enter(&token)).await?;
+    let own = server.places.clone().acquire_owned().await;
+    let shared = match shared {
+        Some(places) => Some(places.acquire().await),
+        None => None,
+    };
+    Ok((own, shared))
+}
+
 async fn sync(State(accounts): Shared, question: Question) -> Answer {
-    let permit = HALF.acquire().await;
-    let work = move |device, server: &Server, (number, cursor, batch)| {
-        // As above, not released before this is done.
-        let _permit = permit;
+    let work = |device, server: &Server, (number, cursor, batch)| {
         server.handle(&Request {
             device,
             number,
@@ -94,12 +113,12 @@ async fn sync(State(accounts): Shared, question: Question) -> Answer {
             batch,
         })
     };
-    answer_device(accounts, question, work).await
+    answer_device(accounts, question, Some(&HALF), work).await
 }
 
 async fn put(State(accounts): Shared, question: Question) -> Answer {
     let work = |_, server: &Server, bytes: Vec<u8>| server.store.put(&bytes).map_err(Error::from);
-    answer_device(accounts, question, work).await
+    answer_device(accounts, question, None, work).await
 }
 
 async fn get(State(accounts): Shared, question: Question) -> Answer {
@@ -112,12 +131,12 @@ async fn get(State(accounts): Shared, question: Question) -> Answer {
             }
         })
     };
-    answer_device(accounts, question, work).await
+    answer_device(accounts, question, None, work).await
 }
 
 async fn chunks(State(accounts): Shared, question: Question) -> Answer {
     let work = |_, server: &Server, content| server.chunks(content);
-    answer_device(accounts, question, work).await
+    answer_device(accounts, question, None, work).await
 }
 
 async fn versions(State(accounts): Shared, question: Question) -> Answer {
@@ -126,7 +145,7 @@ async fn versions(State(accounts): Shared, question: Question) -> Answer {
         let _permit = permit;
         server.versions(&path)
     };
-    answer_device(accounts, question, work).await
+    answer_device(accounts, question, None, work).await
 }
 
 async fn restore(State(accounts): Shared, question: Question) -> Answer {
@@ -136,7 +155,7 @@ async fn restore(State(accounts): Shared, question: Question) -> Answer {
         let _permit = permit;
         server.restore(device, &path, version)
     };
-    answer_device(accounts, question, work).await
+    answer_device(accounts, question, None, work).await
 }
 
 async fn devices(State(accounts): Shared, Question(token, body): Question) -> Answer {
@@ -147,17 +166,21 @@ async fn revoke(State(accounts): Shared, Question(token, body): Question) -> Ans
     answer(body, move |device| accounts.revoke(&token, device)).await
 }
 
-/// What a device asks about the files of its account. `work` gets the number of the device too.
+/// What a device asks about the files of its account, with one of `places` if they are not `None`. `work`
+/// gets the number of the device too.
 async fn answer_device<Q, A>(
     accounts: Arc<Accounts>,
     Question(token, body): Question,
+    places: Option<&'static Semaphore>,
     work: impl FnOnce(i64, &Server, Q) -> Result<A, Error> + Send + 'static,
 ) -> Answer
 where
     Q: DeserializeOwned,
     A: Serialize,
 {
+    let place = wait_for_place(accounts.clone(), token, places).await?;
     answer(body, move |question| {
+        let _place = place;
         let (device, server) = accounts.enter(&token)?;
         let result = work(device, &server, question);
         // It may have been revoked meanwhile, because a disk can hang and verifying files can take

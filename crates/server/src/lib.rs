@@ -7,7 +7,7 @@ mod network;
 use std::{
     io::{self, ErrorKind},
     path::Path,
-    sync::{Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use blake3::{Hash, Hasher};
@@ -15,6 +15,7 @@ use engine::{Content, FileId, Kind, Op, Tree, is_never_synced};
 use protocol::{Batch, Cursor, RESTORED, Refusal, Version};
 use rusqlite::{Connection, OptionalExtension, Row, types::Type};
 use storage::Store;
+use tokio::sync::Semaphore;
 
 use history::{History, seconds};
 
@@ -64,6 +65,8 @@ pub struct Server {
     // Closed before the store, whose lock is also that of the journal.
     journal: Mutex<Journal>,
     pub store: Store,
+    /// See [`network::wait_for_place`].
+    places: Arc<Semaphore>,
 }
 
 struct Journal {
@@ -110,7 +113,11 @@ impl Server {
         }
         let current = Some(replay(&database, &mut |_, _| {})?);
         let journal = Mutex::new(Journal { database, current });
-        Ok(Self { journal, store })
+        Ok(Self {
+            journal,
+            store,
+            places: Arc::new(Semaphore::new(network::PLACES)),
+        })
     }
 
     /// Everything that happened after the cursor of the request, and which device did it.

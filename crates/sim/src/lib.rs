@@ -1072,6 +1072,10 @@ mod tests {
             if takes_name {
                 let new = world.disks[1].get("a (conflict)");
                 assert_eq!(new.and_then(|new| new.bytes.as_deref()), Some(&b"new"[..]));
+            } else if !is_same_file {
+                // Its user moved it, and it is another file than the one that came.
+                let moved = world.disks[1].get("new");
+                assert_eq!(moved.and_then(|it| it.bytes.as_deref()), Some(&b"second"[..]));
             }
         }
     }

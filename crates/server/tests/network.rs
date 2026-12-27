@@ -8,7 +8,7 @@ use std::{
     fs,
     io::{BufRead, BufReader, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc, Mutex, PoisonError,
@@ -26,6 +26,7 @@ use cursor::cursor_after;
 use engine::{Content, FileId, Kind, Op};
 use protocol::{Cursor, Refusal};
 use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
+use rusqlite::Connection;
 use server::Accounts;
 use tokio::{io::copy_bidirectional, net, runtime::Runtime};
 use tokio_rustls::{
@@ -467,16 +468,21 @@ fn strangers_lock_nobody_out() {
     drop(strangers);
 }
 
-/// Replaces the only chunk of the only account by a pipe. Whoever reads it waits until somebody
-/// writes into it. So a test knows how far the server is, and nothing takes long.
-fn make_pipe(folder: &Path, chunk: &Hash) -> impl AsRef<Path> {
-    let name = chunk.to_string();
+/// Where the server keeps the files of its only account.
+fn only_account(folder: &Path) -> PathBuf {
     let mut entries = fs::read_dir(folder).unwrap();
     let account = entries.find_map(|entry| {
         let path = entry.unwrap().path();
         path.is_dir().then_some(path)
     });
-    let pipe = account.unwrap().join(&name[..2]).join(name);
+    account.unwrap()
+}
+
+/// Replaces the only chunk of the only account by a pipe. Whoever reads it waits until somebody
+/// writes into it. So a test knows how far the server is, and nothing takes long.
+fn make_pipe(folder: &Path, chunk: &Hash) -> impl AsRef<Path> {
+    let name = chunk.to_string();
+    let pipe = only_account(folder).join(&name[..2]).join(name);
     fs::remove_file(&pipe).unwrap();
     let mut command = Command::new("mkfifo");
     assert!(
@@ -523,6 +529,83 @@ fn the_work_for_a_device_ends_when_it_is_revoked() {
     let answer = answer.recv_timeout(Duration::from_secs(20));
     assert!(answer.is_ok(), "the server still reads");
     assert_eq!(phone.sync(1, Cursor::START, &Vec::new()).unwrap(), []);
+}
+
+/// Each request keeps one of the 512 threads while the disk hangs, or while something else of the account
+/// has its journal. Nothing of that is the business of another account.
+#[test]
+fn one_account_does_not_take_all_threads() {
+    let _many = MANY.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut held_up = Vec::new();
+    for what in ["get", "put", "chunks", "sync"] {
+        let folder = empty_folder(&format!("all-threads-{what}"));
+        create_account(&folder, "ada");
+        // Each request is one, and the pipe that it waits for is another one.
+        let process = start_with_files(&folder, 2048);
+        let url = process.url();
+        let (_, ada) = client::login(&url, "ada", PASSWORD, "laptop").unwrap();
+        let chunk = Remote::new(&url, &ada).put(b"bytes").unwrap();
+        make_pipe(&folder, &chunk);
+        let journal = only_account(&folder).join("journal.sqlite");
+        let journal = Connection::open(journal).unwrap();
+        create_account(&folder, "bob");
+        let (_, bob) = client::login(&url, "bob", PASSWORD, "laptop").unwrap();
+
+        let ask = |what: &str, question: &[u8]| {
+            let mut stream = TcpStream::connect(&process.address).unwrap();
+            let head = format!(
+                "POST /{what} HTTP/1.1\r\nHost: cloud\r\nAuthorization: Bearer {}\r\n\
+                 Content-Length: {}\r\n\r\n",
+                Hash::from_bytes(ada),
+                question.len()
+            );
+            stream
+                .write_all(&[head.as_bytes(), question].concat())
+                .unwrap();
+            stream
+        };
+        let edit = Op::Edit {
+            id: FileId(1),
+            content: Content(chunk.into()),
+        };
+        let mut requests = Vec::new();
+        let question = match what {
+            "get" => protocol::encode(&chunk),
+            // The server looks whether it has them already.
+            "put" => protocol::encode(&b"bytes".to_vec()),
+            "sync" => protocol::encode(&(1i64, Cursor::START, vec![(edit, vec![chunk])])),
+            _ => {
+                // SQLite waits 5 seconds for this, and the server has the journal meanwhile.
+                journal.execute_batch("BEGIN IMMEDIATE").unwrap();
+                let nothing = protocol::Batch::new();
+                let sync = |number: i64| {
+                    ask(
+                        "sync",
+                        &protocol::encode(&(number, Cursor::START, &nothing)),
+                    )
+                };
+                requests.extend((1..=4).map(sync));
+                thread::sleep(Duration::from_millis(500));
+                protocol::encode(&Content(chunk.into()))
+            }
+        };
+        requests.extend((0..600).map(|_| ask(what, &question)));
+        // Until as many of them as possible wait.
+        thread::sleep(Duration::from_secs(1));
+
+        // In a thread, because without a free one in the server, bob waits for all of them.
+        let (sender, answer) = mpsc::channel();
+        thread::spawn(move || {
+            let bob = Remote::new(&url, &bob);
+            sender.send(bob.sync(1, Cursor::START, &Vec::new()))
+        });
+        let answer = answer.recv_timeout(Duration::from_secs(3));
+        if !matches!(answer, Ok(Ok(_))) {
+            held_up.push((what, answer));
+        }
+        drop(requests);
+    }
+    assert!(held_up.is_empty(), "{held_up:?}");
 }
 
 /// The disk can hang. What is asked then is answered long after that.

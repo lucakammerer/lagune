@@ -4,8 +4,9 @@
 The plan asks for a green gate without defining one. It is formatting, clippy with warnings as errors, all tests and a minute of simulation with fresh seeds, with `--locked` so a stale lockfile fails.
 
 ## The gate on GitHub
-- **`.github/workflows/gate.yml` runs `./gate.sh` and nothing else**, for every push to main and every pull request. It only prepares the computer, so there is no second list of checks.
+- **`.github/workflows/gate.yml` runs `./gate.sh` and nothing else**, for every pull request and every push to `work/ci*`. It only prepares the computer, so there is no second list of checks.
 - **Minutes are the limit.** GitHub Free gives $12 a month, which is 2,000 minutes with two cores, for all private repositories together, and every run is rounded up. How long a run takes depends on which computer GitHub gives it: about three minutes with the cache, up to five without. The first 36 pushes to main came within 44 hours. At that pace a month costs 1,800 to 2,400 minutes, and the other projects need about 400, so it is too much already, and there is nothing left for a run of every push to every branch: branches run the gate on another computer, and `gh workflow run gate --ref <branch>` starts one here. If the minutes run out, GitHub checks nothing until the next month, main included.
+- **A push to main starts no run for now.** With every push, that would be about 2,300 minutes a month of 2,000 free ones, and that is not decided yet.
 - **On main a run that has started is never cancelled.** If several pushes wait, only the newest one is checked, which contains the others.
 - **The tests are built with `opt-level = 1` there**, which saves over a minute and a half. Overflow checks and debug assertions stay on. `./gate.sh` on the server still runs them without.
 - **The files of the tests are on an `ext4` in memory there**, which saves another 40 seconds, because the tests sync all the time. The system calls and the file system are the same, and no test can notice whether something survives a power failure.

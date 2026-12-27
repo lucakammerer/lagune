@@ -75,7 +75,7 @@ impl State {
             Ok(database)
         };
         let state = Self {
-            database: open().map_err(|error| match error.sqlite_error_code() {
+            database: open().map_err(|error: rusqlite::Error| match error.sqlite_error_code() {
                 Some(ErrorCode::DatabaseBusy) => {
                     let message = "another process syncs with this login already";
                     io::Error::new(ErrorKind::WouldBlock, message)

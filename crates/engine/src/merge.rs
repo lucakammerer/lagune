@@ -336,6 +336,28 @@ impl Synced {
         }
     }
 
+    /// Another device has just created `id` in `remote`. Whether something else on this disk has that id,
+    /// and needs a new one, see [`Synced::separate`]. When its user took it out of the sync, that deleted
+    /// it for the others, and since then it is another file. It may be where only new rules in `remote`
+    /// forbid it, so [`merge`] must not take it for a new version. `local` and `ignored` are from the last
+    /// scan.
+    ///
+    /// Not if both are alike, or if a conflict keeps it here: two devices can have made the same copy.
+    pub fn is_another(
+        &self,
+        id: FileId,
+        remote: &Tree,
+        local: &Tree,
+        ignored: &BTreeSet<FileId>,
+    ) -> bool {
+        let node = local.get(id).filter(|_| !ignored.contains(&id));
+        let is_same = node.is_some_and(|node| {
+            let is_kept = self.exception(id, node.parent, &node.name) == Some(false);
+            is_kept || remote.get(id) == Some(node)
+        });
+        !self.is_shared(id) && !is_same
+    }
+
     /// The device was killed, and `local` is what the first scan after that found. If another device
     /// moved or deleted something and it has left its old place here too, this device may have done
     /// that without recording it. So what has the old place now is no new version of it, and a new scan

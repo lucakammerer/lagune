@@ -58,6 +58,9 @@ pub struct Device {
     /// Deleted folders that come back because of what is new in them. The reason may be gone before
     /// they do.
     pub returning: Vec<FileId>,
+    /// What others have just created with an id that something else here may have. That one gets a new id
+    /// before the next plan. Stored together with `remote`.
+    others: BTreeSet<FileId>,
     /// How many new ids this device made.
     next_id: u128,
     /// What is left to get out of the way before anything is planned.
@@ -116,6 +119,7 @@ impl Device {
             exempt: BTreeMap::new(),
             new_ids: Vec::new(),
             returning: Vec::new(),
+            others: BTreeSet::new(),
             next_id: 0,
             asides: VecDeque::new(),
             held: Held::default(),
@@ -139,6 +143,7 @@ impl Device {
             shared: self.shared.clone(),
             stays: self.stays.clone(),
             exempt: self.exempt.clone(),
+            others: self.others.clone(),
             ..Self::new(id, self.engine)
         }
     }
@@ -435,10 +440,18 @@ impl Device {
                 .filter(|&id| this.remote.get(id).is_some())
                 .collect()
         };
-        if self.is_outdated || !shared(self).is_empty() {
+        let mut others = mem::take(&mut self.others);
+        if !others.is_empty() {
+            let on_disk: BTreeSet<_> = disk.iter().map(|(_, entry)| entry.id).collect();
+            others.retain(|id| on_disk.contains(id));
+        }
+        if self.is_outdated || !others.is_empty() || !shared(self).is_empty() {
             // It was sent before there was a rule, but the answer came after the scan. Or others
             // brought back what its user had moved to where it is ignored. Or its user moved it on
             // from there before the device knew that it was deleted.
+            for id in others {
+                self.give_new_id(id, disk);
+            }
             self.scan(disk)?;
             for id in shared(self) {
                 let name = self.local.get(id).map(|node| &*node.name);
@@ -621,12 +634,16 @@ impl Device {
             // A later answer was faster.
             return Ok(());
         }
+        let mut created = Vec::new();
         for (device, op) in &answer.entries {
             self.remote
                 .apply(op)
                 .map_err(|error| format!("engine refused {op:?} from the server: {error:?}"))?;
             self.seen += 1;
             let is_own = *device == self.id;
+            if !is_own && matches!(op, Op::Create { .. }) {
+                created.push(op.id());
+            }
             if is_own {
                 // Not known yet if the answer to the upload got lost. The disk has or had it, so
                 // from here on only what the user does later counts as a change.
@@ -651,6 +668,9 @@ impl Device {
                 self.forget_plans();
             }
         }
+        let (local, ignored) = (&self.local, &self.ignored);
+        created.retain(|&id| self.synced.is_another(id, &self.remote, local, ignored));
+        self.others.extend(created);
         Ok(())
     }
 

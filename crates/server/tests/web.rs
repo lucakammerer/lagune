@@ -1676,7 +1676,7 @@ fn a_full_disk_is_said_to_be_full() {
     strace.args(["-D", "-f", "-qq", "-o", "/dev/null"]);
     strace.args(["-e", "trace=?rename,?renameat,?renameat2"]);
     strace.args(["-e", "inject=?rename,?renameat,?renameat2:error=ENOSPC"]);
-    let process = Process::start_with(strace, &folder, "127.0.0.1:0");
+    let process = Process::start_with(strace, &folder, "127.0.0.1:0", &[]);
     let browser = Browser::new(&process, "ada");
     assert_eq!(browser.upload(&at(1, 0, "file"), b"bytes").0, 507);
     assert_eq!(browser.folder(0)["entries"], json!([]));

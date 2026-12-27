@@ -1386,18 +1386,22 @@ fn a_renamed_hard_link_is_not_the_one_whose_name_is_no_text() {
 /// one would take longer than the first, which has to give each of them an id.
 #[test]
 fn a_file_with_many_names_does_not_hold_up_a_scan() {
-    let mut device = Device::new("many-names");
-    device.write("0", "x");
-    for number in 1..1500 {
-        let name = device.path.join(number.to_string());
-        fs::hard_link(device.path.join("0"), name).unwrap();
+    // The second end is no text.
+    for (test, end) in [("many-names", &b""[..]), ("many-names-no-text", b"\xff")] {
+        let mut device = Device::new(test);
+        let path = |number: usize| {
+            let name = [number.to_string().as_bytes(), end].concat();
+            device.path.join(OsStr::from_bytes(&name))
+        };
+        fs::write(path(0), "x").unwrap();
+        (1..1500).for_each(|number| fs::hard_link(path(0), path(number)).unwrap());
+        let [first, second] = [(); 2].map(|()| {
+            let start = Instant::now();
+            device.scan();
+            start.elapsed()
+        });
+        assert!(second < first, "{test}: {first:?}, then {second:?}");
     }
-    let [first, second] = [(); 2].map(|()| {
-        let start = Instant::now();
-        device.scan();
-        start.elapsed()
-    });
-    assert!(second < first, "{first:?}, then {second:?}");
 }
 
 /// The user writes the rule before the file. The scan has read the rules before both, and comes to

@@ -1170,8 +1170,9 @@ impl Folder {
     ) -> Option<FileId> {
         // There can be thousands of names, and what follows looks at all of them for each one.
         if may_be_twice
-            && let Some(name) = place.1.to_str()
-            && let Some(id) = self.local().at(place.0, name)
+            && let Some(id) = self.local().at(place.0, &place.1.to_string_lossy())
+            && let Some(node) = self.local().get(id)
+            && self.real_name(id, node) == place.1
             && let prepared = self.keys.prepared().get(&id)
             && [self.keys.get(id), prepared].contains(&Some(&key))
             && !now.is_used(id, place)

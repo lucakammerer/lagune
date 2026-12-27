@@ -235,11 +235,17 @@ fn create(id: u128, parent: FileId, name: &str, bytes: Option<&str>) -> Op {
 /// Runs the test `name` again in a process in which `fault` happens to every system call for `path`.
 /// False in that process.
 fn runs_with_fault(name: &str, path: &str, fault: &str) -> bool {
+    runs_with_faults(name, &["-P", path], fault)
+}
+
+/// The same for every system call that `filter` takes.
+fn runs_with_faults(name: &str, filter: &[&str], fault: &str) -> bool {
     if env::var_os("HAS_FAULT").is_some() {
         return false;
     }
     let output = Command::new("strace")
-        .args(["-f", "-qq", "-P", path, "-e", &format!("inject={fault}")])
+        .args(["-f", "-qq", "-e", &format!("inject={fault}")])
+        .args(filter)
         .arg("-o")
         .arg(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.trace")))
         .arg(env::current_exe().unwrap())
@@ -1468,6 +1474,67 @@ fn a_file_that_moves_during_a_scan_never_looks_deleted() {
         }
         device.scan();
         assert_eq!(device.paths(), device.paths_on_disk());
+    }
+}
+
+/// The first look can watch every folder. The second one finds new folders and reaches the limit for that.
+/// Then a file moves to one of them that was read already, and no event says so.
+#[test]
+fn a_file_that_moves_to_a_folder_that_nobody_watches_never_looks_deleted() {
+    const NAME: &str = "a_file_that_moves_to_a_folder_that_nobody_watches_never_looks_deleted";
+    // Four for the first scan, and three for the first look of the second one.
+    let fault = "inotify_add_watch:error=ENOSPC:when=8+";
+    if runs_with_faults(NAME, &["-e", "trace=inotify_add_watch"], fault) {
+        return;
+    }
+    let mut device = Device::with_three_folders("moves-to-unwatched");
+    let synced: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
+    for folder in FOLDERS {
+        device.write(&format!("{folder}/new"), folder);
+    }
+    let path = device.path.clone();
+    let (mut first_look, mut second_look) = (0, BTreeSet::new());
+    let (mut has_moved, mut last_id) = (false, 100);
+    let mut new_id = |name: &str| {
+        match name.split_once('/') {
+            Some((folder, "new")) if FOLDERS.contains(&folder) => {
+                first_look += 1;
+                if first_look == FOLDERS.len() {
+                    for folder in FOLDERS {
+                        fs::write(path.join(folder).join("again"), folder).unwrap();
+                    }
+                    // So many that one of them is read before the last of the others.
+                    for number in 0..40 {
+                        let folder = path.join(format!("new-{number}"));
+                        fs::create_dir(&folder).unwrap();
+                        fs::write(folder.join("new"), "").unwrap();
+                    }
+                    fs::write(path.join(".gitignore"), "nothing").unwrap();
+                }
+            }
+            Some((folder, "again")) => {
+                second_look.insert(folder.to_owned());
+            }
+            Some((to, "new")) if !has_moved => {
+                let mut folders = FOLDERS.into_iter();
+                let from = folders.find(|folder| !second_look.contains(*folder));
+                if let Some(from) = from {
+                    fs::rename(path.join(from).join("x"), path.join(to).join("x")).unwrap();
+                    has_moved = true;
+                }
+            }
+            _ => {}
+        }
+        last_id += 1;
+        FileId(last_id)
+    };
+    let folder = &mut device.folder;
+    folder
+        .scan(&device.synced, &device.remote, &mut new_id)
+        .unwrap();
+    assert!(has_moved);
+    for id in synced {
+        assert!(device.folder.local().get(id).is_some(), "{id:?} is gone");
     }
 }
 

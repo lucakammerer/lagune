@@ -659,12 +659,13 @@ impl Folder {
         expected: &[FileId],
         mut is_complete: bool,
     ) -> io::Result<()> {
-        // There may be no event about some of the folders, or the system dropped some. One more look for
-        // what is missing has to do for them, because that can happen in every look if a program writes all the time.
-        let is_told = self.folders().all(|id| self.found.settled.contains(&id));
         // What the look before did not find either.
         let mut missed = None;
         loop {
+            // There may be no event about some of the folders, also about new ones that only this look
+            // found, or the system dropped some. One more look for what is missing has to do for them,
+            // because that can happen in every look if a program writes all the time.
+            let is_told = self.folders().all(|id| self.found.settled.contains(&id));
             let is_missing = |id: &FileId| self.local().get(*id).is_none();
             let missing: BTreeSet<_> = expected.iter().copied().filter(is_missing).collect();
             if is_complete {

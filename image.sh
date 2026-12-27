@@ -53,7 +53,8 @@ start() {
   fail "the proxy does not reach it"
 }
 
-docker build --quiet --tag "$image" . > /dev/null
+docker build --progress plain --tag "$image" . > "$work/build" 2>&1 || { tail -80 "$work/build"; fail "no image"; }
+echo "built after $SECONDS s"
 echo "size: $(docker image inspect -f '{{.Size}}' "$image") bytes"
 is "not root" "$(docker image inspect -f '{{.Config.User}}' "$image" | grep -cE '^(0|root)?(:|$)' || true)" 0
 [ -z "$(docker compose -f compose.yaml config --format json | jq -r '.services[].ports // empty')" ] ||

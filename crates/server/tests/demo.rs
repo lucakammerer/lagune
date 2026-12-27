@@ -121,3 +121,19 @@ fn an_address_may_try_ten_times_to_sign_in() {
         assert_eq!(ask(&process.address, "203.0.113.7"), "400");
     }
 }
+
+/// Docker asks this about the container, and nobody gets there before the answer is good.
+#[test]
+fn the_health_check_tells_whether_the_server_answers() {
+    let folder = empty_folder("health");
+    let process = Process::start(&folder);
+    let address = process.address.clone();
+    let is_healthy = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
+        command.args(["health", &address]);
+        run(command).status.success()
+    };
+    assert!(is_healthy());
+    drop(process);
+    assert!(!is_healthy());
+}

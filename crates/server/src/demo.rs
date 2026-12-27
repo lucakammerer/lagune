@@ -99,7 +99,9 @@ fn fill(folder: &Path, files: &Path, name: &str, password: &str) -> Result<(), E
             cursor,
             batch,
         })?;
-        cursor = entries.iter().fold(cursor, Cursor::after);
+        cursor = entries
+            .iter()
+            .fold(cursor, |cursor, entry| cursor.after(entry));
     }
     Ok(())
 }

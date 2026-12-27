@@ -1,0 +1,339 @@
+//! Devices do anything between any two steps of a collection, and it between any two steps of theirs.
+//! The same seed always leads to the same history.
+
+use std::{
+    collections::HashSet,
+    env, fs, mem,
+    path::{Path, PathBuf},
+    process,
+};
+
+use blake3::Hash;
+use engine::{Content, FileId, Kind, Op};
+use oorandom::Rand64;
+use protocol::{Batch, Cursor, RESTORED, Refusal};
+
+use super::KEPT;
+use crate::{Error, Request, Server, lock};
+
+const DEVICES: usize = 3;
+/// So few that files share them, and that one which was garbage is needed again.
+const CHUNKS: [&[u8]; 6] = [b"a", b"b", b"c", b"d", b"e", b"f"];
+const NAMES: [&str; 3] = ["x", "y", "z"];
+
+/// In memory if possible, because every step waits for the disk. Removed at the end, but not if the
+/// test failed.
+fn empty_folder(test: &str) -> PathBuf {
+    let memory = Path::new("/dev/shm");
+    let parent = if memory.is_dir() {
+        memory.into()
+    } else {
+        env::temp_dir()
+    };
+    let folder = parent.join(format!("cloud-{test}-{}", process::id()));
+    let _ = fs::remove_dir_all(&folder);
+    fs::create_dir(&folder).unwrap();
+    folder
+}
+
+fn is_there(server: &Server, chunk: &[u8]) -> bool {
+    server.store.get(&blake3::hash(chunk)).is_ok()
+}
+
+/// What a device or the collection is about to do. Everything that can wait for a lock or the disk is
+/// one step.
+#[derive(Default)]
+enum Next {
+    #[default]
+    Nothing,
+    Put(Vec<Hash>, Batch),
+    Hold(Batch),
+    Verify(Held, Batch),
+    Answer(Held, Result<(), Error>, Batch),
+}
+
+type Held = std::sync::Arc<[Hash]>;
+
+#[derive(Default)]
+enum Collection {
+    #[default]
+    Nothing,
+    Listed(HashSet<Hash>),
+    Condemned(Vec<Hash>),
+}
+
+struct World {
+    folder: PathBuf,
+    /// `None` only while it restarts.
+    server: Option<Server>,
+    rng: Rand64,
+    now: i64,
+    number: i64,
+    devices: [Next; DEVICES],
+    collection: Collection,
+    /// How many chunks were removed, and how many files arrived.
+    removed: usize,
+    accepted: usize,
+}
+
+impl World {
+    fn new(folder: &Path, seed: u128) -> Self {
+        Self {
+            folder: folder.into(),
+            server: Some(Server::open(folder).unwrap()),
+            rng: Rand64::new(seed),
+            now: 0,
+            number: 0,
+            devices: Default::default(),
+            collection: Collection::default(),
+            removed: 0,
+            accepted: 0,
+        }
+    }
+
+    fn server(&self) -> &Server {
+        self.server.as_ref().unwrap()
+    }
+
+    fn pick(&mut self, len: usize) -> usize {
+        self.rng.rand_range(0..len as u64) as usize
+    }
+
+    fn cursor(&self) -> Cursor {
+        let journal = lock(&self.server().journal);
+        let (_, cursors) = journal.current.as_ref().unwrap();
+        *cursors.last().unwrap()
+    }
+
+    /// Anything that a user can do with the file of one of the names.
+    fn change(&mut self) -> Batch {
+        let name = NAMES[self.pick(NAMES.len())];
+        let there = {
+            let journal = lock(&self.server().journal);
+            let (tree, _) = journal.current.as_ref().unwrap();
+            tree.at(FileId::ROOT, name)
+        };
+        if let Some(id) = there
+            && self.pick(3) == 0
+        {
+            return vec![(Op::Delete { id }, Vec::new())];
+        }
+        let chunks: Vec<_> = (0..self.pick(4))
+            .map(|_| CHUNKS[self.pick(CHUNKS.len())])
+            .collect();
+        let content = Content(blake3::hash(&chunks.concat()).into());
+        let hashes = chunks.iter().map(|chunk| blake3::hash(chunk)).collect();
+        let op = match there {
+            Some(id) => Op::Edit { id, content },
+            None => Op::Create {
+                id: FileId(self.rng.rand_u64().into()),
+                parent: FileId::ROOT,
+                name: name.into(),
+                kind: Kind::File(content),
+            },
+        };
+        vec![(op, hashes)]
+    }
+
+    fn step_of_device(&mut self, device: usize) {
+        self.devices[device] = match mem::take(&mut self.devices[device]) {
+            Next::Nothing => Next::Hold(self.change()),
+            Next::Put(mut missing, batch) => match missing.pop() {
+                // It gives up, and what it has sent is garbage.
+                Some(_) if self.pick(8) == 0 => Next::Nothing,
+                Some(hash) => {
+                    let mut chunks = CHUNKS.iter();
+                    let chunk = chunks.find(|chunk| blake3::hash(chunk) == hash);
+                    self.server().store.put(chunk.unwrap()).unwrap();
+                    Next::Put(missing, batch)
+                }
+                None => Next::Hold(batch),
+            },
+            // What `Server::handle` does.
+            Next::Hold(batch) => Next::Verify(self.server().hold(&batch), batch),
+            Next::Verify(held, batch) => Next::Answer(held, self.server().verify(&batch, device as i64 + 1, i64::MAX), batch),
+            Next::Answer(_held, Err(Error::Refused(Refusal::Missing(missing))), batch) => {
+                Next::Put(missing, batch)
+            }
+            Next::Answer(_held, verified, batch) => {
+                verified.unwrap();
+                self.number += 1;
+                let request = Request {
+                    device: device as i64 + 1,
+                    number: self.number,
+                    cursor: self.cursor(),
+                    batch,
+                };
+                let answer = lock(&self.server().journal).answer(&request);
+                match answer {
+                    Ok(_) => self.accepted += 1,
+                    // Another device was faster.
+                    Err(Error::Refused(Refusal::Op(_))) => {}
+                    Err(error) => panic!("{error:?}"),
+                }
+                Next::Nothing
+            }
+        };
+    }
+
+    /// What `Server::collect` does.
+    fn step_of_collection(&mut self) {
+        self.collection = match mem::take(&mut self.collection) {
+            Collection::Nothing => Collection::Listed(self.server().store.list().unwrap()),
+            Collection::Listed(chunks) => {
+                self.now += self.pick(2 * KEPT as usize) as i64;
+                Collection::Condemned(self.server().condemn(chunks, self.now).unwrap())
+            }
+            Collection::Condemned(mut chunks) => match chunks.pop() {
+                Some(chunk) => {
+                    self.removed += usize::from(self.server().remove(&chunk).unwrap());
+                    Collection::Condemned(chunks)
+                }
+                None => Collection::Nothing,
+            },
+        };
+    }
+
+    fn restore(&mut self) {
+        let path = NAMES[self.pick(NAMES.len())];
+        let versions = self.server().versions(path).unwrap();
+        if !versions.is_empty() {
+            let version = &versions[self.pick(versions.len())];
+            let restored = self.server().restore(RESTORED, path, version.number);
+            restored.unwrap();
+        }
+    }
+
+    /// As after `kill -9`.
+    fn restart(&mut self) {
+        self.devices = Default::default();
+        self.collection = Collection::Nothing;
+        self.server = None;
+        self.server = Some(Server::open(&self.folder).unwrap());
+    }
+
+    fn step(&mut self) {
+        match self.pick(64) {
+            0 => self.restart(),
+            1..4 => self.restore(),
+            4..24 => self.step_of_collection(),
+            _ => {
+                let device = self.pick(DEVICES);
+                self.step_of_device(device);
+            }
+        }
+    }
+
+    /// All chunks of every version, also of those that were replaced or deleted. Takes them from the
+    /// entries of the journal, not from the table that the collection reads.
+    fn reachable(&self) -> HashSet<Hash> {
+        let look = Request {
+            device: i64::MAX,
+            number: 0,
+            cursor: Cursor::START,
+            batch: Batch::new(),
+        };
+        let entries = lock(&self.server().journal).answer(&look).unwrap();
+        let contents = entries.iter().filter_map(|(_, op)| op.content());
+        let chunks = contents.map(|content| self.server().chunks(content).unwrap().unwrap());
+        chunks.flatten().collect()
+    }
+}
+
+#[test]
+fn collection_never_removes_a_reachable_chunk() {
+    let folder = empty_folder("simulation");
+    let (mut removed, mut accepted) = (0, 0);
+    for seed in 0..60 {
+        let account = folder.join(seed.to_string());
+        fs::create_dir(&account).unwrap();
+        let mut world = World::new(&account, seed);
+        for step in 0..300 {
+            world.step();
+            for chunk in world.reachable() {
+                let read = world.server().store.get(&chunk);
+                assert!(read.is_ok(), "seed {seed}, step {step}: {read:?}");
+            }
+        }
+
+        // When nobody does anything any more, exactly the garbage goes.
+        world.restart();
+        world.server().collect(world.now).unwrap();
+        world.server().collect(world.now + KEPT).unwrap();
+        let left = world.server().store.list().unwrap();
+        assert_eq!(left, world.reachable(), "seed {seed}");
+        removed += world.removed;
+        accepted += world.accepted;
+        fs::remove_dir_all(account).unwrap();
+    }
+    // Otherwise the histories show nothing.
+    assert!(removed > 100, "{removed} chunks were removed");
+    assert!(accepted > 1000, "{accepted} changes were accepted");
+    fs::remove_dir(folder).unwrap();
+}
+
+/// Sending a large file over a slow line takes days. The bytes may also be much older than that, if
+/// they were part of an upload before.
+#[test]
+fn garbage_stays_for_thirty_days_after_it_was_noticed() {
+    let folder = empty_folder("thirty-days");
+    let server = Server::open(&folder).unwrap();
+    server.store.put(b"a").unwrap();
+    for (now, is_left) in [(5, true), (KEPT + 4, true), (KEPT + 5, false)] {
+        server.collect(now).unwrap();
+        assert_eq!(is_there(&server, b"a"), is_left, "at {now}");
+    }
+    // It has as much time as the first time.
+    server.store.put(b"a").unwrap();
+    for (now, is_left) in [
+        (KEPT + 6, true),
+        (2 * KEPT + 5, true),
+        (2 * KEPT + 6, false),
+    ] {
+        server.collect(now).unwrap();
+        assert_eq!(is_there(&server, b"a"), is_left, "at {now}");
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// Whoever restores a server may start it before the journal is back, or with one that is too old. All
+/// chunks look like garbage then, however long they have been there.
+#[test]
+fn a_lost_journal_does_not_take_the_chunks_with_it() {
+    let folder = empty_folder("lost-journal");
+    let journal = folder.join("journal.sqlite");
+    let backup = folder.join("backup.sqlite");
+    let server = Server::open(&folder).unwrap();
+    server.store.put(b"a").unwrap();
+    let op = Op::Create {
+        id: FileId(1),
+        parent: FileId::ROOT,
+        name: "x".into(),
+        kind: Kind::File(Content(blake3::hash(b"a").into())),
+    };
+    let request = Request {
+        device: 1,
+        number: 1,
+        cursor: Cursor::START,
+        batch: vec![(op, vec![blake3::hash(b"a")])],
+    };
+    server.handle(&request).unwrap();
+    server.collect(0).unwrap();
+    drop(server);
+
+    fs::rename(&journal, &backup).unwrap();
+    let server = Server::open(&folder).unwrap();
+    for now in [10 * KEPT, 11 * KEPT - 1] {
+        server.collect(now).unwrap();
+        assert!(is_there(&server, b"a"), "at {now}");
+    }
+    drop(server);
+
+    fs::rename(&backup, &journal).unwrap();
+    let server = Server::open(&folder).unwrap();
+    for now in [11 * KEPT, 13 * KEPT] {
+        server.collect(now).unwrap();
+        assert!(is_there(&server, b"a"), "at {now}");
+    }
+    fs::remove_dir_all(folder).unwrap();
+}

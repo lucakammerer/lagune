@@ -8,6 +8,7 @@ use std::{
     fs::File,
     io::{ErrorKind, Read, Write},
     net::{Shutdown, TcpListener, TcpStream},
+    process::Command,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
@@ -572,8 +573,9 @@ fn damaged_requests_do_no_harm() {
     create_account(&folder, "bob");
     let log = folder.join("log");
     let start = || {
-        let errors = File::create(&log).unwrap().into();
-        Process::start_with(&folder, "127.0.0.1:0", errors)
+        let mut command = Command::new("env");
+        command.stderr(File::create(&log).unwrap());
+        Process::start_with(command, &folder, "127.0.0.1:0")
     };
     let process = start();
     let url = process.url();

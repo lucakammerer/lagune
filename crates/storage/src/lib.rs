@@ -1,6 +1,7 @@
 //! Cuts files into chunks and keeps each of them once, under its BLAKE3 hash.
 
 use std::{
+    collections::HashSet,
     fs::{self, File},
     io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
@@ -99,6 +100,32 @@ impl Store {
         let bytes = self.get(hash)?;
         sync_folder(&self.place(hash).0)?;
         Ok(bytes)
+    }
+
+    /// All chunks, also damaged ones. Those that are put meanwhile may be missing.
+    pub fn list(&self) -> io::Result<HashSet<Hash>> {
+        let mut chunks = HashSet::new();
+        for start in 0..=u8::MAX {
+            let folder = self.folder.join(format!("{start:02x}"));
+            for entry in fs::read_dir(&folder)? {
+                let path = entry?.path();
+                let name = path.file_name().unwrap_or_default();
+                // Whatever is not in the place of a chunk is not ours.
+                let is_chunk = |hash: &Hash| {
+                    let (folder, name) = self.place(hash);
+                    folder.join(name) == path
+                };
+                let hash = Hash::from_hex(name.as_encoded_bytes()).ok();
+                chunks.extend(hash.filter(is_chunk));
+            }
+        }
+        Ok(chunks)
+    }
+
+    /// The caller has to know that nobody needs the chunk. It may come back after a power failure.
+    pub fn remove(&self, hash: &Hash) -> io::Result<()> {
+        let (folder, name) = self.place(hash);
+        fs::remove_file(folder.join(name))
     }
 
     /// The folder and the name of a chunk.

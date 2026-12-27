@@ -1,6 +1,6 @@
 //! The server over HTTP. See the crate `protocol` for what is said.
 
-use std::{io, pin::pin, sync::Arc, time::Duration};
+use std::{io, pin::pin, sync::Arc, thread, time::Duration};
 
 use axum::{
     Router,
@@ -44,9 +44,20 @@ pub const PLACES: usize = 32;
 type Shared = State<Arc<Accounts>>;
 type Answer = Result<Response, Error>;
 
-/// Answers devices for ever. Prints the address when it is ready, because with port 0 the system
-/// chooses one.
+/// Between two collections of garbage. Each looks at the names of all chunks, and nothing is urgent.
+const PAUSE: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Answers devices for ever, and collects garbage meanwhile. Prints the address when it is ready,
+/// because with port 0 the system chooses one.
 pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
+    let accounts = Arc::new(accounts);
+    let collected = accounts.clone();
+    thread::spawn(move || {
+        loop {
+            thread::sleep(PAUSE);
+            collected.collect();
+        }
+    });
     let limited = || DefaultBodyLimit::max(LIMIT);
     let router = Router::new()
         .route("/sync", post(sync))
@@ -61,7 +72,7 @@ pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
         .layer(DefaultBodyLimit::disable())
         // Anybody can send this, on many connections at once.
         .route("/login", post(login).layer(DefaultBodyLimit::max(SMALL)))
-        .with_state(Arc::new(accounts));
+        .with_state(accounts);
     Runtime::new()?.block_on(async {
         let listener = TcpListener::bind(address).await?;
         println!("listening on {}", listener.local_addr()?);

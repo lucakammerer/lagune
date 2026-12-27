@@ -1,6 +1,7 @@
 //! The server: what every device has to know, in the order in which it happened.
 
 mod accounts;
+mod garbage;
 mod history;
 mod network;
 
@@ -17,6 +18,7 @@ use rusqlite::{Connection, OptionalExtension, Row, types::Type};
 use storage::Store;
 use tokio::sync::Semaphore;
 
+use garbage::Uses;
 use history::{History, seconds};
 
 pub use accounts::Accounts;
@@ -64,6 +66,7 @@ impl From<rusqlite::Error> for Error {
 pub struct Server {
     // Closed before the store, whose lock is also that of the journal.
     journal: Mutex<Journal>,
+    uses: Mutex<Uses>,
     pub store: Store,
     /// See [`network::wait_for_place`].
     places: Arc<Semaphore>,
@@ -100,6 +103,12 @@ const TABLES: &str = "
         device INTEGER PRIMARY KEY,
         latest INTEGER NOT NULL
     ) STRICT;
+    -- The chunks that no content had in the last collection, and the time of the first one that found
+    -- that, in seconds since 1970.
+    CREATE TABLE IF NOT EXISTS garbage (
+        chunk BLOB PRIMARY KEY,
+        since INTEGER NOT NULL
+    ) STRICT, WITHOUT ROWID;
     COMMIT;
 ";
 
@@ -115,6 +124,7 @@ impl Server {
         let journal = Mutex::new(Journal { database, current });
         Ok(Self {
             journal,
+            uses: Mutex::default(),
             store,
             places: Arc::new(Semaphore::new(network::PLACES)),
         })
@@ -126,6 +136,8 @@ impl Server {
     /// undo what it does not know. Nor if a later request was faster, even one that was refused: the
     /// device gave up on this one, and its user may have taken the change back.
     pub fn handle(&self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
+        // Until the journal names them, only this keeps the chunks from being collected.
+        let _held = self.hold(&request.batch);
         // This can take minutes, so others must not wait for it.
         let verified = self.verify(&request.batch, request.device, request.number);
         let mut journal = lock(&self.journal);
@@ -161,7 +173,8 @@ impl Server {
             if batch.is_empty() {
                 return Ok(());
             }
-            // As in `handle`, others do not wait for this. Only a revocation stops it.
+            // As in `handle`. Only a revocation stops it.
+            let _held = self.hold(&batch);
             self.verify(&batch, device, i64::MAX)?;
             let mut journal = lock(&self.journal);
             if is_retired(&journal.database, device)? {
@@ -193,11 +206,7 @@ impl Server {
             .prepare_cached("SELECT chunks FROM contents WHERE content = ?1")?
             .query_row([content.0], |row| row.get(0))
             .optional()?;
-        let hashes = |chunks: Vec<u8>| {
-            let (hashes, _) = chunks.as_chunks();
-            hashes.iter().copied().map(Hash::from_bytes).collect()
-        };
-        Ok(chunks.map(hashes))
+        Ok(chunks.map(|chunks| hashes(&chunks).collect()))
     }
 
     /// Reads all chunks of the batch, because what the journal names must be there.
@@ -287,6 +296,12 @@ impl Journal {
         let entries = entries.query_map([cursor.seen], read)?;
         Ok(entries.collect::<Result<_, _>>()?)
     }
+}
+
+/// What is in the column `chunks` of a content.
+fn hashes(chunks: &[u8]) -> impl Iterator<Item = Hash> {
+    let (hashes, _) = chunks.as_chunks();
+    hashes.iter().copied().map(Hash::from_bytes)
 }
 
 /// Whether the device has to send the chunk again.

@@ -750,8 +750,7 @@ impl World {
             now.get(id).is_some_and(|now| {
                 // An ignored file may have to make room for one that is not, and may be synced later.
                 // A deleted folder that comes back may have been faster than a new one.
-                let may_make_room =
-                    self.users.collided.contains(id) || taken.contains(&item.place);
+                let may_make_room = self.users.collided.contains(id) || taken.contains(&item.place);
                 let made_room = now.place.0 == item.place.0 && now.place.1.contains("(conflict");
                 (now.place == item.place || may_make_room && made_room) && now.bytes == item.bytes
             })

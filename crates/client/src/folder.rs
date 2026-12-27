@@ -310,7 +310,7 @@ impl Folder {
 
     /// Opens the folder without a lock and without any change in it, also while another process syncs it.
     /// Only for [`Folder::only_look`]. `mark` is `None` if it was never synced.
-    pub(crate) fn look(
+    pub(crate) fn open_to_look(
         path: &Path,
         mark: Option<Key>,
         known: impl IntoIterator<Item = ((FileId, Key), bool)>,

@@ -443,8 +443,13 @@ impl Synced {
         let mut replaced = Vec::new();
         for (&id, exception) in self.exceptions.iter().chain(&self.asides) {
             // What is still about to get out of the way has not had its new place yet.
-            let is_left = node(id)
-                .is_none_or(|node| !self.asides.contains_key(&id) && !is_in(node, exception));
+            let is_waiting = |node: &Node| {
+                self.asides.get(&id).is_some_and(|aside| {
+                    let may_come = aside.parent == node.parent && makes_room_as(node, &aside.name);
+                    aside != exception || may_come
+                })
+            };
+            let is_left = node(id).is_none_or(|node| !is_in(node, exception) && !is_waiting(node));
             if is_left
                 && exception.is_ignored
                 // Also if the server has deleted the folder.
@@ -1178,21 +1183,29 @@ fn build(nodes: BTreeMap<FileId, Node>, remote: &Tree, local: &Local) -> (Tree, 
 /// The name of `node` with a remark that nothing else is called. The extension of a file stays, so
 /// that it still opens with the same program. What is too long for a file system is cut.
 fn conflict_name(node: &Node, is_taken: impl Fn(&str) -> bool) -> String {
+    let mut name = with_remark(node, " (conflict)");
+    let mut number = 1;
+    while is_taken(&name) {
+        number += 1;
+        name = with_remark(node, &format!(" (conflict {number})"));
+    }
+    name
+}
+
+/// Whether `name` is one that [`conflict_name`] can give to `node`.
+fn makes_room_as(node: &Node, name: &str) -> bool {
+    let start = name.rfind(" (conflict");
+    let remark = start.and_then(|start| name[start..].split_inclusive(')').next());
+    remark.is_some_and(|remark| with_remark(node, remark) == name)
+}
+
+fn with_remark(node: &Node, remark: &str) -> String {
     let (stem, extension) = match node.name.rfind('.') {
         Some(dot) if dot > 0 && node.kind != Kind::Folder => node.name.split_at(dot),
         _ => (&*node.name, ""),
     };
-    let with = |remark: &str| {
-        let space = MAX_NAME.saturating_sub(remark.len());
-        let extension = &extension[..extension.floor_char_boundary(space)];
-        let stem = &stem[..stem.floor_char_boundary(space - extension.len())];
-        format!("{stem}{remark}{extension}")
-    };
-    let mut name = with(" (conflict)");
-    let mut number = 1;
-    while is_taken(&name) {
-        number += 1;
-        name = with(&format!(" (conflict {number})"));
-    }
-    name
+    let space = MAX_NAME.saturating_sub(remark.len());
+    let extension = &extension[..extension.floor_char_boundary(space)];
+    let stem = &stem[..stem.floor_char_boundary(space - extension.len())];
+    format!("{stem}{remark}{extension}")
 }

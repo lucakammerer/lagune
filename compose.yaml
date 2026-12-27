@@ -1,0 +1,27 @@
+# For the platform, see the deployment notes. Its proxy ends TLS and reaches the server over the network of this
+# service. Never add `ports` here: then anybody could reach the server without TLS and without the
+# proxy, and claim any address when signing in.
+services:
+  cloud:
+    # The commit it was built from.
+    image: ghcr.io/lucakammerer/cloud-rust:${CLOUD_VERSION:?}
+    environment:
+      # Tells the platform which port gets the domain.
+      PLATFORM_URL_8000: /
+      CLOUD_ACCOUNT: ${CLOUD_ACCOUNT:-ada}
+      # The platform makes it up and shows it under "Environment Variables". Only the first start uses it.
+      CLOUD_PASSWORD: ${PLATFORM_PASSWORD}
+    volumes:
+      - cloud-data:/data
+    restart: unless-stopped
+    mem_limit: 512m
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  cloud-data:

@@ -21,7 +21,7 @@ use tokio::{
     net::TcpListener, runtime::Runtime, sync::Semaphore, task::spawn_blocking, time::timeout,
 };
 
-use crate::{Accounts, Error, Request, Server, is_missing, web};
+use crate::{Accounts, Error, Request, Server, is_missing, sign_ins, web};
 
 /// What the server reads from anybody.
 pub const SMALL: usize = 64 * 1024;
@@ -55,6 +55,27 @@ const PAUSE: Duration = Duration::from_secs(6 * 60 * 60);
 /// because with port 0 the system chooses one. For `days` see
 /// [`Server::collect`](crate::Server::collect).
 pub fn serve(accounts: Accounts, address: &str, days: Option<u32>) -> Result<(), Error> {
+    listen(accounts, address, days, |router| router)
+}
+
+/// [`serve`] with a limit on how often one address may try to sign in. Only for a server that nobody but
+/// its proxy can reach, because that one says who asks.
+pub fn serve_the_internet(
+    accounts: Accounts,
+    address: &str,
+    days: Option<u32>,
+) -> Result<(), Error> {
+    listen(accounts, address, days, |router| {
+        router.layer(from_fn(sign_ins::limit))
+    })
+}
+
+fn listen(
+    accounts: Accounts,
+    address: &str,
+    days: Option<u32>,
+    protect: impl FnOnce(Router) -> Router,
+) -> Result<(), Error> {
     let accounts = Arc::new(accounts);
     let collected = accounts.clone();
     thread::spawn(move || {
@@ -82,6 +103,7 @@ pub fn serve(accounts: Accounts, address: &str, days: Option<u32>) -> Result<(),
         .route("/health", when_get(health))
         .merge(web::routes())
         .with_state(accounts);
+    let router = protect(router);
     Runtime::new()?.block_on(async {
         let listener = TcpListener::bind(address).await?;
         println!("listening on {}", listener.local_addr()?);

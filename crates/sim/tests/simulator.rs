@@ -111,7 +111,8 @@ fn what_a_computer_brings_back_from_a_snapshot_passes() {
 }
 
 /// This engine deletes what got a new id after a computer went back, as soon as the server has it. The same
-/// bytes are often still in another file, so only its user would notice.
+/// bytes are often still in another file, so only its user would notice. The simulator does before anything is
+/// sent. For what gets lost without a deletion, see `catches_the_loss_of_what_got_a_new_id` in `lib.rs`.
 #[test]
 fn catches_an_engine_that_loses_what_got_a_new_id_after_a_computer_went_back() {
     let engine = Engine {
@@ -129,7 +130,7 @@ fn catches_an_engine_that_loses_what_got_a_new_id_after_a_computer_went_back() {
     };
     let seeds = (0..100_000u64).filter(|seed| seed / 4 % 13 == 12 && seed / 2 % 2 == 0);
     let mut failures = seeds.filter_map(|seed| check(seed, engine).err());
-    let is_noticed = |failure: String| failure.contains("nobody disputes FileId(");
+    let is_noticed = |failure: String| failure.contains("but the user still has");
     assert!(failures.any(is_noticed));
 }
 

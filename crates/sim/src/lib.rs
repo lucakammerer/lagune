@@ -856,6 +856,34 @@ mod tests {
         assert!(result.is_err_and(|violation| violation.contains("nobody disputes")));
     }
 
+    /// The computer goes back to before its `a` was sent, so that gets a new id and a conflict name. When it
+    /// goes back again, the server has had that file, so it still has to be there.
+    #[test]
+    fn catches_the_loss_of_what_got_a_new_id() {
+        for is_lost in [false, true] {
+            let mut world = World::new(Engine::default(), 2, Rand64::new(0));
+            let put = |disk: &mut Disk, id, bytes: &str| {
+                let bytes = Some(bytes.into());
+                disk.put("a".into(), Entry { id, bytes });
+            };
+            change(&mut world, |disk, _| put(disk, FileId(1 << 100), "old"));
+            world.take_snapshot(0);
+            world.settle().unwrap();
+            change(&mut world, |disk, _| put(disk, FileId(1 << 100), "new"));
+            world.settle().unwrap();
+            world.go_back(0).unwrap();
+            world.settle().unwrap();
+            let id = world.disks[1].get("a (conflict)").unwrap().id;
+            world.go_back(0).unwrap();
+            if is_lost {
+                world.disks[1].remove("a (conflict)");
+            }
+            let message = format!("nobody disputes {id:?}: disks have None");
+            let is_noticed = world.settle().is_err_and(|it| it.starts_with(&message));
+            assert_eq!(is_noticed, is_lost);
+        }
+    }
+
     /// The first user deletes the folder `a` and creates `b`. Before that arrives, but after the
     /// last scan, the second one puts something in the way.
     #[test]

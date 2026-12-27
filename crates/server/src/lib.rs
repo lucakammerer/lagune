@@ -4,6 +4,7 @@ mod accounts;
 mod garbage;
 mod history;
 mod network;
+mod sign_ins;
 
 use std::{
     io::{self, ErrorKind},
@@ -22,7 +23,7 @@ use garbage::Uses;
 use history::{History, seconds};
 
 pub use accounts::Accounts;
-pub use network::serve;
+pub use network::{serve, serve_the_internet};
 
 /// Asks what happened since the device had seen the journal up to `cursor`.
 pub struct Request {

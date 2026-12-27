@@ -1,0 +1,93 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+2 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>
+endobj
+3 0 obj
+<< /Length 572 >>
+stream
+BT
+/F2 22 Tf
+72 760 Td
+(Caches in a Nutshell) Tj
+/F1 12 Tf
+0 -34 Td
+(A cache keeps recently used memory blocks close to the CPU.) Tj
+0 -20 Td
+(It exploits temporal locality: data used now is likely used again soon.) Tj
+0 -20 Td
+(It also exploits spatial locality: neighbouring data is likely used next.) Tj
+0 -20 Td
+() Tj
+0 -20 Td
+(An address is split into tag, index and block offset.) Tj
+0 -20 Td
+(With 64 byte blocks the offset has 6 bits.) Tj
+0 -20 Td
+() Tj
+0 -20 Td
+(Average memory access time:) Tj
+0 -20 Td
+(AMAT = hit time + miss rate x miss penalty) Tj
+0 -20 Td
+ET
+endstream
+endobj
+4 0 obj
+<< /Type /Page /Parent 7 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 3 0 R >>
+endobj
+5 0 obj
+<< /Length 430 >>
+stream
+BT
+/F2 22 Tf
+72 760 Td
+(Write Policies) Tj
+/F1 12 Tf
+0 -34 Td
+(Write-through updates memory on every store.) Tj
+0 -20 Td
+(Write-back marks the line dirty and writes it on eviction.) Tj
+0 -20 Td
+() Tj
+0 -20 Td
+(Replacement) Tj
+0 -20 Td
+() Tj
+0 -20 Td
+(LRU evicts the least recently used line.) Tj
+0 -20 Td
+(FIFO evicts the oldest line regardless of use.) Tj
+0 -20 Td
+(Random replacement needs no bookkeeping at all.) Tj
+0 -20 Td
+ET
+endstream
+endobj
+6 0 obj
+<< /Type /Page /Parent 7 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 1 0 R /F2 2 0 R >> >> /Contents 5 0 R >>
+endobj
+7 0 obj
+<< /Type /Pages /Kids [4 0 R 6 0 R] /Count 2 >>
+endobj
+8 0 obj
+<< /Type /Catalog /Pages 7 0 R >>
+endobj
+xref
+0 9
+0000000000 65535 f 
+0000000009 00000 n 
+0000000079 00000 n 
+0000000154 00000 n 
+0000000777 00000 n 
+0000000913 00000 n 
+0000001394 00000 n 
+0000001530 00000 n 
+0000001593 00000 n 
+trailer
+<< /Size 9 /Root 8 0 R >>
+startxref
+1642
+%%EOF

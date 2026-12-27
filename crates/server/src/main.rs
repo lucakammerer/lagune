@@ -1,4 +1,13 @@
-use std::{env, io, path::Path, process::ExitCode};
+mod demo;
+
+use std::{
+    env,
+    io::{self, Read, Write},
+    net::TcpStream,
+    path::Path,
+    process::ExitCode,
+    time::Duration,
+};
 
 use server::{Accounts, Error};
 
@@ -10,7 +19,13 @@ usage: server create <folder> <account>
            way, so let nobody but a proxy with TLS on the same computer reach it. That one must not
            limit the size of a request or the time until an answer.
            Every version of a file stays for ever, unless you give the number of days after which a
-           version that was replaced or deleted may go. It takes 30 days more until it is gone.";
+           version that was replaced or deleted may go. It takes 30 days more until it is gone.
+       server demo <folder> <address> <files>
+           Serves one account with made-up files, see Dockerfile. If the folder is empty, it makes the
+           account first, with the name and the password from CLOUD_ACCOUNT and CLOUD_PASSWORD. Here
+           nobody but the proxy may reach the address, because that one says who tries to sign in.
+       server health <address>
+           Fails if the server there does not answer or cannot read its database.";
 
 fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
@@ -21,6 +36,8 @@ fn main() -> ExitCode {
         ["serve", folder, address, days] if let Ok(days) = days.parse() => {
             serve(folder, address, Some(days))
         }
+        ["demo", folder, address, files] => demo(folder, address, files),
+        ["health", address] => health(address),
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::FAILURE;
@@ -28,6 +45,10 @@ fn main() -> ExitCode {
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
+        Err(Error::Storage(error)) => {
+            eprintln!("{error}");
+            ExitCode::FAILURE
+        }
         Err(error) => {
             eprintln!("{error:?}");
             ExitCode::FAILURE
@@ -47,4 +68,25 @@ fn create(folder: &Path, name: &str) -> Result<(), Error> {
         return Err(io::Error::other("no password").into());
     }
     Accounts::open(folder)?.create(name, password)
+}
+
+fn demo(folder: &str, address: &str, files: &str) -> Result<(), Error> {
+    let [name, password] =
+        ["CLOUD_ACCOUNT", "CLOUD_PASSWORD"].map(|name| env::var(name).unwrap_or_default());
+    let accounts = demo::open(folder.as_ref(), files.as_ref(), &name, &password)?;
+    server::serve_the_internet(accounts, address, None)
+}
+
+/// The image has no other program that could ask.
+fn health(address: &str) -> Result<(), Error> {
+    let mut stream = TcpStream::connect(address)?;
+    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.write_all(b"GET /health HTTP/1.1\r\nhost: health\r\nconnection: close\r\n\r\n")?;
+    let mut answer = [0; 12];
+    stream.read_exact(&mut answer)?;
+    if answer == *b"HTTP/1.1 200" {
+        Ok(())
+    } else {
+        Err(io::Error::other(String::from_utf8_lossy(&answer)).into())
+    }
 }

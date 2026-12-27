@@ -3080,6 +3080,27 @@ fn a_closed_folder_in_place_of_a_deleted_one_does_not_hold_up_a_restored_server(
     assert!(!second.path("data").exists(), "it is back: {results:?}");
 }
 
+/// The first backup is from before the device sent anything, and there was nothing to send again.
+#[test]
+#[ignore = "nothing that is stored tells this apart from a device that has lost its state"]
+fn a_backup_after_an_empty_one_stops_nobody() {
+    let (process, folder) = start("restored-empty");
+    let mut server = Restorable::new(process, &folder);
+    let mut first = Computer::new(server.process(), &folder, "first");
+    server.copy("server", "older");
+    first.write("a", "a");
+    first.sync_after_restart().unwrap();
+    server.copy("server", "newer");
+    server.copy("older", "server");
+    fs::remove_file(first.path("a")).unwrap();
+    first.sync_after_restart().unwrap();
+    server.copy("newer", "server");
+    first.write("later", "later");
+    first.sync_after_restart().unwrap();
+    let files = first.files();
+    assert!(files.contains_key("a") && files.contains_key("later"), "{files:?}");
+}
+
 /// What is left of the plan relies on a folder that the server has lost in the meantime.
 #[test]
 fn a_server_can_be_restored_in_the_middle_of_a_sync() {

@@ -586,13 +586,13 @@ proptest! {
         prop_assert!(is_tree(&nodes(&merged)));
         check_conflict(&old, &one, &other, &nodes(&merged));
         check_conflict(&old, &other, &one, &nodes(&merged));
-        // Something new that its user called like the detour of a file looks like a new version of that one
-        // as soon as it is on its detour. Then it gets the old name of the file, so merging anew leads
-        // elsewhere. Both sides still have to become `merged`.
-        let detour = format!(".cloud-{:032x}", 1);
-        let takes_detour = |op: &Op| matches!(op, Op::Move { id: FileId(1), name, .. } if name.starts_with(&detour));
-        let is_like_detour = local.iter().any(|(id, node)| !old.contains_key(&id) && node.name == detour);
-        let is_unclear = is_like_detour && plan(&local, &merged).iter().any(takes_detour);
+        // Only if there is something new called like the detour of file 1, and that goes on it, see
+        // `what_is_called_like_a_detour_gets_the_name_of_the_file`. No other file has such a name here.
+        let is_like_detour = |(id, node): (FileId, &Node)| {
+            id != FileId(1) && !old.contains_key(&id) && node.name == format!(".cloud-{:032x}", 1)
+        };
+        let is_unclear = local.iter().any(is_like_detour)
+            && plan(&local, &merged).iter().any(|op| takes_detour(op, FileId(1)));
         exchange(&mut synced, &mut remote, &mut local, &merged, &turns, !is_unclear);
     }
 
@@ -762,6 +762,50 @@ proptest! {
         let local = changed(&remote, &later);
         prop_assert_eq!(merge(&mut synced, &remote, &local, &NONE, &Held::default()), Ok(local));
     }
+}
+
+fn takes_detour(op: &Op, file: FileId) -> bool {
+    let detour = format!(".cloud-{:032x}", file.0);
+    matches!(op, Op::Move { id, name, .. } if *id == file && name.starts_with(&detour))
+}
+
+/// A user gives something new the name that another file has on its detour later. A program that saves the
+/// file while it is there leaves the same, so nobody can tell them apart, and the new one gets the old name
+/// of the file. Merging anew leads elsewhere then, but only to another name. An input of
+/// `large_trees_become_alike` that was found by chance.
+#[test]
+fn what_is_called_like_a_detour_gets_the_name_of_the_file() {
+    let file = FileId(1);
+    let before = [
+        folder(1, 0, "a (conflict)"),
+        folder(14, 0, "a"),
+        folder(13, 14, "a"),
+    ];
+    let old = changed(&Tree::default(), &before);
+    let to = |id, parent, name: &str| Op::Move {
+        id: FileId(id),
+        parent: FileId(parent),
+        name: name.into(),
+    };
+    let swap = [to(1, 0, "away"), to(13, 0, "a (conflict)"), to(1, 14, "a")];
+    let mut remote = changed(&old, &swap);
+    let mut local = changed(&old, &[folder(2, 13, &format!(".cloud-{:032x}", 1))]);
+    let mut synced = synced_with(&old);
+    let merged = merge(&mut synced, &remote, &local, &NONE, &Held::default()).unwrap();
+
+    let downloads = plan(&local, &merged);
+    let detour = downloads.iter().position(|op| takes_detour(op, file));
+    let (mut stopped, mut there) = (synced.clone(), local.clone());
+    for op in &downloads[..=detour.expect("one of them needs a detour")] {
+        assert_eq!(there.apply(op), Ok(()));
+        stopped.apply(op);
+    }
+    let id = FileId(2);
+    let op = to(2, 13, "a (conflict)");
+    let again = merge(&mut stopped, &remote, &there, &NONE, &Held::default());
+    assert_eq!(again, Err(vec![Aside { id, op }]));
+
+    exchange(&mut synced, &mut remote, &mut local, &merged, &[], false);
 }
 
 /// What a device stores of [`Synced`], one record for each file.

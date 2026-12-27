@@ -89,6 +89,12 @@ fn rules_that_went_away_from_two_places_are_both_missed() {
     }
 }
 
+/// Something that had to stay ignored was sent. The gate found this one by chance.
+#[test]
+fn what_stays_ignored_is_not_sent_in_rare_histories() {
+    assert_eq!(check(13376203788795816594, Engine::default()), Ok(()));
+}
+
 /// Something ignored takes the place of a deleted folder, or one where nothing was ever synced. Or
 /// the simulator itself lost track of what is ignored and of what the users want. Too rare for
 /// `SEEDS`.

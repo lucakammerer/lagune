@@ -101,13 +101,36 @@ fn what_is_new_may_stay_ignored_in_rare_histories() {
     assert_eq!(check(10832737709357988170, Engine::default()), Ok(()));
 }
 
-/// A computer goes back to a snapshot and brings back what a user has deleted since. The simulator took
-/// that for a mistake once.
+/// A computer goes back to a snapshot and brings back what a user has deleted since. Or it goes back twice,
+/// and what got a new id in between was never sent. The simulator took both for a mistake once.
 #[test]
 fn what_a_computer_brings_back_from_a_snapshot_passes() {
-    for seed in [30625, 55637, 80441, 422756, 479696] {
+    for seed in [30625, 55637, 80441, 422756, 479696, 1245, 4624, 6445, 26984] {
         assert_eq!(check(seed, Engine::default()), Ok(()));
     }
+}
+
+/// This engine deletes what got a new id after a computer went back, as soon as the server has it. The same
+/// bytes are often still in another file, so only its user would notice.
+#[test]
+fn catches_an_engine_that_loses_what_got_a_new_id_after_a_computer_went_back() {
+    let engine = Engine {
+        merge: |synced, remote, local, ignored, held| {
+            let mut merged = engine::merge(synced, remote, local, ignored, held)?;
+            // A device counts them, and all others are random.
+            let is_new = |id: &FileId| id.0 < 1 << 80 && remote.get(*id).is_some();
+            let ids: Vec<_> = local.iter().map(|(id, _)| id).filter(is_new).collect();
+            for id in ids {
+                let _ = merged.apply(&Op::Delete { id });
+            }
+            Ok(merged)
+        },
+        ..Engine::default()
+    };
+    let seeds = (0..100_000u64).filter(|seed| seed / 4 % 13 == 12 && seed / 2 % 2 == 0);
+    let mut failures = seeds.filter_map(|seed| check(seed, engine).err());
+    let is_noticed = |failure: String| failure.contains("nobody disputes FileId(");
+    assert!(failures.any(is_noticed));
 }
 
 /// Something ignored takes the place of a deleted folder, or one where nothing was ever synced. Or

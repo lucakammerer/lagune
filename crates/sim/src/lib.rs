@@ -352,7 +352,12 @@ impl World {
         let (stored, disk, known) = &self.snapshots[device];
         let items = disk.items().into_iter();
         let unsent = items.filter(|(id, item)| !stored.is_sent(*id, item));
-        let unsent = unsent.map(|(id, _)| id).collect();
+        let unsent = unsent.map(|(id, _)| id);
+        // What nobody else ever had is gone with this disk. That can be something that got a new id when the
+        // computer had gone back before. No user did that, so the log does not know it.
+        let only_here = self.disks[device].items().into_keys();
+        let only_here = only_here.filter(|&id| !self.server.had(id));
+        let unsent = unsent.chain(only_here).collect();
         self.users.go_back(device, known.clone(), unsent);
         self.has_gone_back = true;
         self.devices[device] = stored.stored(old + self.devices.len());

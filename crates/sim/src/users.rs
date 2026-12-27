@@ -120,7 +120,7 @@ impl Users {
     }
 
     /// The computer went back. What its user did since, or had not sent yet at that time, may be gone or
-    /// not, and `unsent` is what the snapshot has of that.
+    /// not. `unsent` is what the snapshot has of that, and what was only on this disk until now.
     pub fn go_back(&mut self, device: usize, known: Known, unsent: Ids) {
         let forgotten = known.sent..self.log.len();
         let touches = self.log[forgotten.clone()].iter();

@@ -907,8 +907,12 @@ fn plan_does_not_name_what_has_no_place_in_the_folder() {
     desktop.wait_for_status(&["\"d\"", "has its place"]);
     assert_eq!(desktop.plan(), NOTHING);
     allow(0o700);
+    // From then on it is a new folder like any other, and two of those do not become one.
     wait_until("not everything is synced", || {
-        laptop.path("d/own").exists() && desktop.path("d/x").exists()
+        [&laptop, &desktop].iter().all(|computer| {
+            let is_there = |path| computer.path(path).exists();
+            is_there("d/x") && is_there("d (conflict)/own")
+        })
     });
 }
 

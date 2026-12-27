@@ -693,6 +693,7 @@ impl Folder {
     /// `remote` or at the last scan, something is mounted now, or there is a new version that nobody can
     /// read.
     fn check_missing(&self, synced: &Synced, remote: &Tree, before: &Tree) -> io::Result<()> {
+        let mut asked = BTreeSet::new();
         for (id, there) in remote.iter() {
             // What only the server has does not look deleted.
             let Some(old) = synced.get(id) else {
@@ -701,7 +702,7 @@ impl Folder {
             if self.local().get(id).is_some() {
                 continue;
             }
-            self.check_place(id, before.get(id).unwrap_or(old))?;
+            self.check_place(id, old, before, &mut asked)?;
             // It may have moved to a new folder that is not synced yet, and that one is hidden now.
             let last = iter::successors(before.get(id), |node| before.get(node.parent));
             for node in [old, there].into_iter().chain(last) {
@@ -721,17 +722,30 @@ impl Folder {
         Ok(())
     }
 
-    /// Fails if `id` is still where it was as `node`, or if nobody can say. If a part of a folder is
-    /// damaged, `ext4` lists the rest and reports nothing. Asked for a name in there it does, unless the
-    /// system still knows the answer.
-    fn check_place(&self, id: FileId, node: &Node) -> io::Result<()> {
+    /// Fails if `id`, which was synced as `old`, is still where it was before, or if nobody can say. If a
+    /// part of a folder is damaged, `ext4` lists the rest and reports nothing. Asked for a name in there it
+    /// does, unless the system still knows the answer. `asked` are those that are not there any more.
+    fn check_place(
+        &self,
+        mut id: FileId,
+        old: &Node,
+        before: &Tree,
+        asked: &mut BTreeSet<FileId>,
+    ) -> io::Result<()> {
+        let mut node = before.get(id).unwrap_or(old);
+        // If its folder is missing too, that is what has to be asked for.
+        while node.parent != FileId::ROOT && self.local().get(node.parent).is_none() {
+            id = node.parent;
+            let Some(folder) = before.get(id) else {
+                return Ok(()); // It was synced, so this happens for itself.
+            };
+            node = folder;
+        }
+        // Nobody looked into an ignored folder, so what is in there does not look deleted.
+        if self.ignored().contains(&node.parent) || !asked.insert(id) {
+            return Ok(());
+        }
         let Node { parent, name, .. } = node;
-        if *parent != FileId::ROOT && self.local().get(*parent).is_none() {
-            return Ok(()); // That is missing too, and asked for itself.
-        }
-        if self.ignored().contains(parent) {
-            return Ok(()); // Nobody looked in there, so nothing in it looks deleted.
-        }
         let found = self.folder(self.local(), *parent).and_then(|folder| {
             let folder = folder.map(|folder| self.look(&folder, name.as_ref()));
             folder.transpose()

@@ -990,7 +990,7 @@ mod tests {
                 world.catch_up(0).unwrap();
                 world.catch_up(1).unwrap();
             }
-            for (device, id, bytes) in [(0, 1, "first"), (1, second, "second")] {
+            for (device, id, bytes) in [(0usize, 1, "first"), (1, second, "second")] {
                 let (id, bytes) = (FileId(id), Some(bytes.into()));
                 world.disks[device].put("a".into(), Entry { id, bytes });
             }

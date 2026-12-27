@@ -765,8 +765,11 @@ pub fn merge(
     for id in ids {
         if local.get(id).is_none()
             && let Some((parent, name, was_folder)) = synced.place(id, remote)
-            && let place = |id| synced.place(id, remote)
-            && let Some(parent) = local.folder_now(parent, place, |id| synced.is_shared(id))
+            && let Some(parent) = local.folder_now(
+                parent,
+                |id| synced.place(id, remote),
+                |id| synced.is_shared(id),
+            )
             && let Some(new) = local.tree.at(parent, name)
             && !ignored.contains(&new)
             && local.tree.get(new).map(is_folder) == Some(was_folder)

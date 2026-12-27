@@ -2218,6 +2218,75 @@ fn a_pause_also_begins_after_something_that_is_not_possible() {
     assert_eq!(after, before - 1);
 }
 
+/// Its user goes on during the pause, and what could not get out of the way before can do so after it.
+#[test]
+fn a_pause_forgets_nothing_that_could_not_get_out_of_the_way() {
+    let (process, folder) = start("pause-held");
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(&process, &folder, name));
+    fs::create_dir(first.path("d")).unwrap();
+    first.write("d/a", "old");
+    first.sync();
+    second.sync();
+    first.write("d/a", "first");
+    for number in 0..5 {
+        first.write(&number.to_string(), "new");
+    }
+    first.sync();
+    second.write("d/a", "second");
+    let closed = second.path("d");
+    let mode = |mode| fs::set_permissions(&closed, Permissions::from_mode(mode));
+    mode(0o500).unwrap();
+
+    let pause = folder.join("paused");
+    let server = Remote::new(&second.url, &second.token).paused_by(pause.clone());
+    let [state, synced] = ["state", "synced"].map(|name| second.folder.join(name));
+    second.device = None;
+    let open = || Device::open(&state, &synced, server.clone(), second.number);
+    let mut device = wait_for_lock(open).unwrap();
+    let pace = Pace {
+        scan: HOUR,
+        verification: HOUR,
+    };
+    let (sender, syncs) = mpsc::channel();
+    let mut was_paused = false;
+    let to_pause = pause.clone();
+    thread::spawn(move || {
+        device.keep_synced(&pace, &mut |device, result| match result {
+            None if !was_paused && !device.problems().is_empty() => {
+                File::create(&to_pause).unwrap();
+                was_paused = true;
+            }
+            None => {}
+            Some(result) => {
+                let is_paused = matches!(result, Err(Error::Paused));
+                let _ = sender.send((is_paused, device.changes_left()));
+            }
+        })
+    });
+    let (is_paused, left) = syncs.recv_timeout(LONG).unwrap();
+    assert!(is_paused && left > 0, "{is_paused}, {left}");
+    assert_eq!(second.files()["d/a"].as_deref(), Some("second"));
+
+    second.write("d/a", "second, during the pause");
+    mode(0o700).unwrap();
+    fs::remove_file(&pause).unwrap();
+    let start = Instant::now();
+    loop {
+        first.sync();
+        let files = first.files();
+        if files.contains_key("d/a (conflict)") && files == second.files() {
+            assert_eq!(files["d/a"].as_deref(), Some("first"));
+            let copy = files["d/a (conflict)"].as_deref();
+            assert_eq!(copy, Some("second, during the pause"));
+            assert_eq!(files.len(), 8, "{files:?}");
+            return;
+        }
+        assert!(start.elapsed() < LONG, "{files:?}, {:?}", second.files());
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Users of three devices do anything at any time, also while their device does not run.
 #[test]
 fn devices_have_the_same_files_in_the_end() {

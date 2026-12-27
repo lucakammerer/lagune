@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="de" data-app="folder">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{name}}: Deine Dateien. Dein Server.</title>
+    <meta
+      name="description"
+      content="{{name}} hält einen Ordner auf all deinen Linux-Rechnern gleich und hebt ältere Versionen auf."
+    />
+    <link rel="icon" href="/site/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/shared/design.css" />
+    <link rel="stylesheet" href="/site/site.css" />
+  </head>
+  <body>
+    <a class="skip" href="#inhalt">Zum Inhalt</a>
+    <header class="sn">
+      <span class="brand">
+        <span class="mark">
+          <svg
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <path d="M3 6h6l2 2h10v11H3z" />
+          </svg>
+        </span>
+        {{name}}
+      </span>
+      <nav aria-label="Hauptmenü">
+        <a class="to-features" href="#funktionen">Funktionen</a>
+        <a class="btn" href="/app">App öffnen</a>
+      </nav>
+    </header>
+    <main id="inhalt" tabindex="-1">
+      <div class="top">
+        <div class="lead">
+          <h1>Deine Dateien.<br />Dein Server.</h1>
+          <p>
+            {{name}} hält einen Ordner auf all deinen Linux&#8209;Rechnern gleich und hebt ältere
+            Versionen auf.
+          </p>
+          <a class="btn" href="/app">App öffnen</a>
+        </div>
+        <div class="shot"></div>
+      </div>
+      <section id="funktionen" aria-label="Funktionen">
+        <div class="fe">
+          <div>
+            <h2>Ein ganz normaler Ordner</h2>
+            <p>
+              Du arbeitest wie immer, auch ohne Internet. Abgeglichen wird, sobald du wieder online
+              bist.
+            </p>
+          </div>
+          <div class="demo"><div class="detail"></div></div>
+        </div>
+        <div class="fe">
+          <div>
+            <h2>Zurück zu gestern</h2>
+            <p>Zu jeder Datei siehst du ältere Versionen und kannst sie zurückholen.</p>
+          </div>
+          <div class="demo"><div class="detail"></div></div>
+        </div>
+        <div class="fe">
+          <div>
+            <h2>Im Zweifel beide</h2>
+            <p>Ändern zwei Geräte dieselbe Datei, bleiben beide Fassungen erhalten.</p>
+          </div>
+          <div class="demo"><div class="detail"></div></div>
+        </div>
+      </section>
+      <div class="end">
+        <h2>Deine Dateien, bei dir</h2>
+        <a class="btn" href="/app">App öffnen</a>
+      </div>
+    </main>
+    <footer class="fo">
+      <span>{{name}}</span>
+      <a href="https://lucakammerer.de">Luca Kammerer</a>
+      <a href="https://lucakammerer.de/impressum">Impressum</a>
+      <a href="https://lucakammerer.de/datenschutz">Datenschutz</a>
+    </footer>
+  </body>
+</html>

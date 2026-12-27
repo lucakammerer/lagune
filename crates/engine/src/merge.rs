@@ -229,10 +229,13 @@ impl Synced {
 
     /// Whether `id` in this place is ignored, if the rules do not decide that.
     pub(crate) fn exception(&self, id: FileId, parent: FileId, name: &str) -> Option<bool> {
+        // On a detour, it still has the place from before.
+        let old_name = self.names.get(&id).filter(|_| is_detour(id, name));
         let mut exceptions = [&self.asides, &self.exceptions].into_iter();
         let exception = exceptions.find_map(|exceptions| {
             let exception = exceptions.get(&id)?;
-            ((exception.parent, &*exception.name) == (parent, name)).then_some(exception)
+            let is_name = exception.name == name || Some(&exception.name) == old_name;
+            (exception.parent == parent && is_name).then_some(exception)
         })?;
         (!self.is_over(exception)).then_some(exception.is_ignored)
     }
@@ -367,6 +370,12 @@ impl Synced {
             }
             old.is_none()
         });
+        // The next merge needs these, and by then the old name can be forgotten.
+        for (id, node) in &self.nodes {
+            if local.get(*id).is_some_and(|it| is_detour(*id, &it.name)) {
+                self.names.entry(*id).or_insert_with(|| node.name.clone());
+            }
+        }
         // What may still be from before, if the last changes did not arrive here.
         let [mut old_places, mut old_contents] = [const { BTreeSet::new() }; 2];
         for op in journal {
@@ -408,7 +417,9 @@ impl Synced {
                 if !keeps_place || !keeps_content {
                     self.forget(id);
                     if let Some(node) = local.get(id) {
-                        let exception = Exception::new(node.parent, &node.name, false);
+                        let old_name = self.names.get(&id).filter(|_| is_detour(id, &node.name));
+                        let name = old_name.unwrap_or(&node.name);
+                        let exception = Exception::new(node.parent, name, false);
                         self.exceptions.insert(id, exception);
                     }
                 }

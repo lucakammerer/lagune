@@ -208,6 +208,13 @@ impl Device {
     }
 
     fn sync_and_report(&mut self, report: &mut dyn FnMut(&Self)) -> Result<(), Error> {
+        let result = self.do_steps(report);
+        // Also after a pause began or the server got lost. It can take days until the next request, and
+        // by then the user may have changed what was done last.
+        result.and(self.commit())
+    }
+
+    fn do_steps(&mut self, report: &mut dyn FnMut(&Self)) -> Result<(), Error> {
         self.began = SystemTime::now();
         self.interrupted.clear();
         self.scan()?;
@@ -226,7 +233,6 @@ impl Device {
                 break;
             }
         }
-        self.commit()?;
         self.problem.take().map_or(Ok(()), Err)
     }
 
@@ -429,20 +435,20 @@ impl Device {
 
     /// Does the next step, on either side. False if there is none that is possible now.
     fn step(&mut self) -> Result<bool, Error> {
-        if self.changes_left() > 0 {
+        while self.changes_left() > 0 {
+            // Again after everything that was not possible, because that can take long too.
             self.server.check_pause()?;
-        }
-        while let Some(aside) = self.asides.pop_front() {
-            if self.set_aside(&aside)? {
-                return Ok(true);
+            if let Some(aside) = self.asides.pop_front() {
+                if self.set_aside(&aside)? {
+                    return Ok(true);
+                }
+                self.held.insert(&aside);
+                if self.asides.is_empty() {
+                    self.plan()?;
+                }
+                continue;
             }
-            self.held.insert(&aside);
-            if self.asides.is_empty() {
-                self.plan()?;
-            }
-        }
-        // Neither side waits for the other.
-        while !self.downloads.is_empty() || !self.uploads.is_empty() {
+            // Neither side waits for the other.
             self.is_upload_next = !self.is_upload_next;
             let is_upload =
                 self.downloads.is_empty() || self.is_upload_next && !self.uploads.is_empty();

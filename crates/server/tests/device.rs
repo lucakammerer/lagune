@@ -6,7 +6,8 @@ use std::{
     cell::Cell,
     collections::BTreeMap,
     fs::{self, File},
-    io::{self, ErrorKind, Write},
+    io::{self, ErrorKind, Read, Write},
+    net::{TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
@@ -597,6 +598,77 @@ fn a_file_that_changes_all_the_time_holds_up_no_other_one() {
     first.sync();
     second.sync();
     assert_eq!(first.files(), second.files());
+}
+
+/// Passes everything on to `server`, and creates `pause` when a device asks for a chunk.
+fn pause_during_a_download(server: String, pause: PathBuf) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        for mut device in listener.incoming().map(Result::unwrap) {
+            let mut server = TcpStream::connect(&server).unwrap();
+            let mut answers = (server.try_clone().unwrap(), device.try_clone().unwrap());
+            thread::spawn(move || io::copy(&mut answers.0, &mut answers.1));
+            let pause = pause.clone();
+            thread::spawn(move || {
+                let mut buffer = [0; 10_000];
+                while let Ok(len @ 1..) = device.read(&mut buffer) {
+                    if buffer.starts_with(b"POST /get ") {
+                        File::create(&pause).unwrap();
+                    }
+                    server.write_all(&buffer[..len]).unwrap();
+                }
+            });
+        }
+    });
+    address
+}
+
+/// The server lost a chunk, and the pause begins while the device asks for it. What comes next in the
+/// plan does not need the server.
+#[test]
+fn a_pause_also_begins_after_something_that_is_not_possible() {
+    const FOLDERS: usize = 50;
+    let (process, folder) = start("pause");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("lost", "lost");
+    for number in 0..FOLDERS {
+        fs::create_dir(first.path(&number.to_string())).unwrap();
+    }
+    first.sync();
+    let lost = blake3::hash(b"lost").to_string();
+    let found = Command::new("find")
+        .arg(folder.join("server"))
+        .args(["-type", "f", "-name", &format!("*{}", &lost[2..]), "-print"])
+        .arg("-delete")
+        .output();
+    assert!(!found.unwrap().stdout.is_empty(), "the chunk is not there");
+
+    let mut second = Computer::new(&process, &folder, "second");
+    let pause = folder.join("paused");
+    let server = process.url().replace("http://", "");
+    let url = format!("http://{}", pause_during_a_download(server, pause.clone()));
+    let server = Remote::new(&url, &second.token).paused_by(pause.clone());
+    let [state, synced] = ["state", "synced"].map(|name| second.folder.join(name));
+    second.device = None;
+    let mut device = Device::open(&state, &synced, server, second.number).unwrap();
+    // How much was left before the last step, and after it.
+    let mut before = 0;
+    let pace = Pace {
+        scan: HOUR,
+        verification: HOUR,
+    };
+    let (sender, paused) = mpsc::channel();
+    thread::spawn(move || {
+        device.keep_synced(&pace, &mut |device, result| match result {
+            None => before = device.changes_left(),
+            Some(_) => drop(sender.send((before, device.changes_left()))),
+        })
+    });
+    let (before, after) = paused.recv_timeout(LONG).unwrap();
+    assert!(pause.exists());
+    // The file was left out, and nothing came after it.
+    assert_eq!(after, before - 1);
 }
 
 /// Users of three devices do anything at any time, also while their device does not run.

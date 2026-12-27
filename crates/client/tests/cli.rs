@@ -553,6 +553,51 @@ fn a_pause_begins_between_two_changes_in_the_folder() {
     assert_eq!(count(), FOLDERS + 1);
 }
 
+/// A pause can last for days, in which the user goes on and the computer is switched off.
+#[test]
+fn what_arrived_just_before_a_pause_is_known_after_a_restart() {
+    const FILES: usize = 300;
+    let (folder, _process, address) = start("cli-pause-restart");
+    let url = format!("http://{address}");
+    let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
+    for computer in [&laptop, &desktop] {
+        assert!(computer.login(&url, PASSWORD).status.success());
+    }
+    let write_all = |computer: &Computer, bytes: &str| {
+        (0..FILES).for_each(|number| computer.write(&number.to_string(), bytes));
+    };
+    write_all(&desktop, "1");
+    let _on_desktop = desktop.sync();
+    let on_laptop = laptop.sync();
+    let has_all = |computer: &Computer, bytes| {
+        let files = computer.files();
+        files.len() == FILES && files.values().all(|it| it == bytes)
+    };
+    wait_until("not everything arrives", || has_all(&laptop, "1"));
+    laptop.wait_for_status(&["Everything is synced."]);
+    laptop.run("pause");
+    write_all(&desktop, "2");
+    wait_until("not everything is sent", || desktop.plan() == NOTHING);
+
+    laptop.run("resume");
+    let count = || laptop.files().values().filter(|it| *it == "2").count();
+    wait_until("it gets nothing", || count() > 10);
+    laptop.run("pause");
+    let arrived = wait_until_still("it goes on", count);
+    assert!(arrived < FILES, "it got everything");
+    for (name, _) in laptop.files().iter().filter(|(_, bytes)| *bytes == "2") {
+        laptop.write(name, "3");
+    }
+    drop(on_laptop);
+    let _on_laptop = laptop.sync();
+    laptop.run("resume");
+    wait_until("not everything is synced", || laptop.plan() == NOTHING);
+    let files = laptop.files();
+    assert_eq!(files.len(), FILES, "{files:?}");
+    let edited = files.values().filter(|it| *it == "3").count();
+    assert_eq!(edited, arrived, "{files:?}");
+}
+
 const NOTHING: &str = "Nothing is left to be done.\n";
 
 #[test]

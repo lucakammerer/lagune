@@ -280,9 +280,21 @@ struct World {
     /// The server was restored from it since the last pause. So what a user did before may be gone,
     /// whether somebody disputes it or not.
     is_restored: bool,
-    /// What the devices still had when they noticed that. No user has replaced or deleted it since, or had
-    /// done so without having sent it.
+    /// What the devices still had when they noticed that. No user has replaced or deleted it since.
     had: BTreeSet<Vec<u8>>,
+    /// What of that a user had replaced or deleted before, and on which device, as long as that one has not
+    /// sent it.
+    unsent: BTreeSet<(usize, FileId, Vec<u8>)>,
+}
+
+/// Whether the file no longer has these bytes after this operation.
+fn replaces(op: &Op, id: FileId, bytes: &[u8]) -> bool {
+    let is_other = match op {
+        Op::Edit { content, .. } => *content != server::hash(bytes),
+        Op::Delete { .. } => true,
+        _ => false,
+    };
+    is_other && op.id() == id
 }
 
 impl World {
@@ -304,6 +316,7 @@ impl World {
             backup: Data::default(),
             is_restored: false,
             had: BTreeSet::new(),
+            unsent: BTreeSet::new(),
         }
     }
 
@@ -321,21 +334,41 @@ impl World {
 
     /// Without rules, everything is sent because its user just created it.
     fn note_sent(&mut self) {
-        if !self.users.have_rules {
-            return;
-        }
         let new = self.server.since(self.noted);
         self.noted += new.len();
         for (device, op) in new {
+            let device = *device as usize;
+            // From now on it is so for all, also if the server forgets it again.
+            let unsent = std::mem::take(&mut self.unsent).into_iter();
+            let (sent, unsent): (BTreeSet<_>, BTreeSet<_>) =
+                unsent.partition(|(other, id, bytes)| *other == device && replaces(op, *id, bytes));
+            self.unsent = unsent;
+            for (_, _, bytes) in sent {
+                self.had.remove(&bytes);
+            }
             if let Op::Create {
                 id, parent, name, ..
             } = op
+                && self.users.have_rules
             {
                 let place = (*parent, name.clone());
                 let item = Item { place, bytes: None };
-                self.users.sent_new(*device as usize, *id, &item);
+                self.users.sent_new(device, *id, &item);
             }
         }
+    }
+
+    /// Whether the journal has that this device replaced or deleted the file after it last had these bytes.
+    fn has_sent(&self, device: usize, id: FileId, bytes: &[u8]) -> bool {
+        let content = Some(server::hash(bytes));
+        let journal = self.server.since(0);
+        let last = journal
+            .iter()
+            .rposition(|(_, op)| op.id() == id && op.content() == content);
+        last.is_some_and(|last| {
+            let mut later = journal[last + 1..].iter();
+            later.any(|(other, op)| *other as usize == device && replaces(op, id, bytes))
+        })
     }
 
     fn take_snapshot(&mut self, device: usize) {
@@ -458,15 +491,22 @@ impl World {
             &mut self.rng,
             fault,
         )?;
-        // What another user has replaced or deleted will be so for all, also if this device sends it again
-        // before the other one sends that.
-        let had = std::mem::take(&mut self.devices[device].had).into_iter();
-        let had = had.filter(|(id, bytes)| {
-            let devices = self.devices.iter().zip(&self.disks).enumerate();
-            let mut others = devices.filter(|(other, _)| *other != device);
-            !others.any(|(_, (other, disk))| other.has_replaced(*id, bytes, disk))
-        });
-        self.had.extend(had.map(|(_, bytes)| bytes));
+        for (id, bytes) in std::mem::take(&mut self.devices[device].had) {
+            // Another user may have replaced or deleted it already. The other device can still send that,
+            // also after this one has sent it again.
+            let others = self.devices.iter().zip(&self.disks).enumerate();
+            let others = others.filter(|(other, (this, disk))| {
+                *other != device && this.has_replaced(id, &bytes, disk)
+            });
+            let others: Vec<_> = others.map(|(other, _)| other).collect();
+            // The answer to that may have got lost.
+            if others.iter().any(|&other| self.has_sent(other, id, &bytes)) {
+                continue;
+            }
+            let unsent = others.into_iter().map(|other| (other, id, bytes.clone()));
+            self.unsent.extend(unsent);
+            self.had.insert(bytes);
+        }
         self.change_ids(device)?;
         if fault == Some(Fault::Killed) {
             self.kill(device)?;
@@ -616,6 +656,7 @@ impl World {
         self.users.returned = left;
         self.users.collided.clear();
         let is_lost = |bytes: &&Vec<u8>| self.server.read(server::hash(bytes)) != Some(bytes);
+        self.unsent.clear();
         let had = std::mem::take(&mut self.had);
         let mut had = had.iter().filter(|bytes| !on_disk.contains(bytes));
         if let Some(bytes) = had.find(is_lost) {

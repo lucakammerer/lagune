@@ -171,6 +171,27 @@ fn only_what_a_user_has_deleted_may_be_gone_after_a_restore() {
     }
 }
 
+/// The user of device 1 has deleted the file, but nobody has sent that. So nothing else than a mistake can
+/// take it from device 0.
+#[test]
+fn what_a_user_has_deleted_is_not_gone_elsewhere_before_that_is_sent() {
+    for ((), seed) in with_seeds([()]) {
+        let mut world = world(Engine::default(), seed, &["x=0"]);
+        add(&mut world, 0, &["a=1"]);
+        sync(&mut world);
+        world.restore();
+        world.disks[1].remove("a");
+        world.pull(0, None).unwrap();
+        world.step(0, None).unwrap();
+        assert!(on_server(&world).contains("a=1"));
+        world.restore();
+        // No user does this, so it is like a mistake of the engine.
+        world.disks[0].remove("a");
+        let result = world.settle();
+        assert!(result.is_err_and(|it| it.ends_with("which a device still had")));
+    }
+}
+
 /// Both versions are newer than the backup, and nobody can tell any more which one came first.
 #[test]
 fn a_device_with_an_older_version_keeps_it() {

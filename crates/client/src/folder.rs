@@ -1335,12 +1335,7 @@ impl Folder {
         store: &mut dyn FnMut(Changes) -> io::Result<()>,
     ) -> io::Result<bool> {
         let is_done = match op {
-            Op::Create {
-                id,
-                parent,
-                name,
-                kind,
-            } => self.create(*id, *parent, name, *kind, bytes, store)?,
+            Op::Create { .. } => self.create(op, bytes, None, store)?,
             Op::Edit { id, content } => self.replace(*id, *content, bytes, is_sent, store)?,
             Op::Move { id, parent, name } => {
                 store(self.take_changes())?;
@@ -1354,20 +1349,47 @@ impl Folder {
         Ok(is_done && self.found.local.apply(op).is_ok())
     }
 
-    fn create(
+    /// Does `op`, which creates a copy of the file `id`. Whoever may not read that one may not read the
+    /// copy either. Otherwise as [`Folder::apply_after`].
+    pub(crate) fn copy_after(
         &mut self,
         id: FileId,
-        parent: FileId,
-        name: &str,
-        kind: Kind,
-        bytes: &mut dyn Read,
+        op: &Op,
         store: &mut dyn FnMut(Changes) -> io::Result<()>,
     ) -> io::Result<bool> {
+        let Some((folder, name)) = self.find(id)? else {
+            return Ok(false);
+        };
+        let rights = Rights::of(&folder, &name);
+        let (Some(rights), Some(mut file)) = (rights, open_file(&folder, name.as_ref())?) else {
+            return Ok(false);
+        };
+        let is_done = self.create(op, &mut file, Some(&rights), store)?;
+        Ok(is_done && self.found.local.apply(op).is_ok())
+    }
+
+    fn create(
+        &mut self,
+        op: &Op,
+        bytes: &mut dyn Read,
+        rights: Option<&Rights>,
+        store: &mut dyn FnMut(Changes) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let Op::Create {
+            id,
+            parent,
+            name,
+            kind,
+        } = op
+        else {
+            return Ok(false);
+        };
+        let (id, parent) = (*id, *parent);
         let Some(folder) = self.free_place(parent, name)? else {
             return Ok(false);
         };
         may_change(&folder)?;
-        let unfinished = self.prepare(id, kind, bytes, None, store)?;
+        let unfinished = self.prepare(id, *kind, bytes, rights, store)?;
         // That can take minutes, and the user may have moved the folder out of here.
         let Some(folder) = self.free_place(parent, name)? else {
             clear(&unfinished)?;

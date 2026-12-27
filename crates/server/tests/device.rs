@@ -1263,6 +1263,30 @@ fn a_rule_that_is_written_while_a_file_is_sent_counts_for_it() {
     assert!(journal.is_empty(), "{journal:?}");
 }
 
+/// The copy has the same bytes, so nobody may read it who may not read the file.
+#[test]
+fn a_copy_after_a_conflict_is_as_private_as_the_file() {
+    let (process, folder) = start("private-copy");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    first.write("a", "old");
+    first.sync();
+    second.sync();
+    // Nothing else gives a file this mode.
+    set_mode(&second.path("a"), 0o601);
+    for (computer, bytes) in [(&mut first, "first"), (&mut second, "second")] {
+        computer.write("a", bytes);
+        computer.sync();
+    }
+    for name in ["a", "a (conflict)"] {
+        let mode = fs::metadata(second.path(name))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o601, "{name}");
+    }
+}
+
 /// The file system takes the name, but not with the remark that it needs after a conflict.
 #[test]
 fn a_conflict_about_a_long_name_holds_up_nothing() {

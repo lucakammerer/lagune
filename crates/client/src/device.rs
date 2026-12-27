@@ -566,10 +566,13 @@ impl Device {
                     true,
                 );
             }
-            let Some(mut file) = self.folder.read(*id)? else {
-                return Ok(false);
-            };
-            match apply(&mut self.folder, &mut self.state, op, &mut file, true) {
+            self.folder.secure()?;
+            let state = &mut self.state;
+            let copy = self.folder.copy_after(*id, op, &mut |changes| {
+                state.set_keys(changes);
+                state.commit()
+            });
+            match copy {
                 // Changed while it was copied.
                 Err(error) if error.kind() == ErrorKind::InvalidData => Ok(false),
                 result => result,

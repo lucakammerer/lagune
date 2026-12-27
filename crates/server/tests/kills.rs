@@ -20,6 +20,9 @@ const FOLDER: &str = "KILLED_SERVER";
 
 const DEVICE: i64 = 1;
 
+/// In seconds. Longer than any garbage stays.
+const LATER: i64 = 100 * 24 * 60 * 60;
+
 type Batch = Vec<(Op, Vec<&'static [u8]>)>;
 
 fn content(chunks: &[&[u8]]) -> Content {
@@ -126,6 +129,18 @@ fn run(folder: &Path) {
         })
     };
     // The same process goes on after an error, for example when the disk is no longer full.
+    try_once().or_else(|_| try_once()).unwrap();
+
+    // Garbage goes at the second of these times. What the files need has to stay, see `check`.
+    let try_once = || {
+        let garbage = [b"four", b"five"].map(|chunk| server.store.put(chunk));
+        server.collect(0)?;
+        server.collect(LATER)?;
+        for chunk in garbage {
+            assert!(server.store.get(&chunk?).is_err(), "still there");
+        }
+        Ok::<_, Error>(())
+    };
     try_once().or_else(|_| try_once()).unwrap();
 }
 
@@ -249,7 +264,7 @@ fn main() {
     let trace = folder.with_extension("trace");
     let counts = strace::count(&trace);
     let trace = fs::read_to_string(trace).unwrap();
-    for call in ["pwrite64", "fsync", "rename"] {
+    for call in ["pwrite64", "fsync", "rename", "unlink"] {
         assert!(counts.contains_key(call), "no {call} in {counts:?}");
     }
     // Being killed does not show this, only a power failure would.

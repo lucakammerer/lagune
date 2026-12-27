@@ -35,13 +35,21 @@ pub struct Process {
 }
 
 impl Process {
+    #[allow(dead_code, reason = "some tests start it in another way")]
     pub fn start(folder: &Path) -> Self {
         Self::start_at(folder, "127.0.0.1:0")
     }
 
+    #[allow(dead_code, reason = "some tests start it in another way")]
     pub fn start_at(folder: &Path, address: &str) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
-        command.arg("serve").args([folder, address.as_ref()]);
+        Self::start_with(Command::new("env"), folder, address)
+    }
+
+    /// With a program that starts the server in its own place.
+    #[allow(dead_code, reason = "most tests need nothing around it")]
+    pub fn start_with(mut command: Command, folder: &Path, address: &str) -> Self {
+        command.args([env!("CARGO_BIN_EXE_server"), "serve"]);
+        command.args([folder, address.as_ref()]);
         let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         let stdout = child.stdout.take().unwrap();

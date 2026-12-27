@@ -1,6 +1,6 @@
 //! The server over HTTP. See the crate `protocol` for what is said.
 
-use std::{io, sync::Arc};
+use std::{io, sync::Arc, thread, time::Duration};
 
 use axum::{
     Router,
@@ -24,9 +24,20 @@ use crate::{Accounts, Error, Request, is_missing};
 type Shared = State<Arc<Accounts>>;
 type Answer = Result<Response, Error>;
 
-/// Answers devices for ever. Prints the address when it is ready, because with port 0 the system
-/// chooses one.
+/// Between two collections of garbage. Each looks at the names of all chunks, and nothing is urgent.
+const PAUSE: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Answers devices for ever, and collects garbage meanwhile. Prints the address when it is ready,
+/// because with port 0 the system chooses one.
 pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
+    let accounts = Arc::new(accounts);
+    let collected = accounts.clone();
+    thread::spawn(move || {
+        loop {
+            thread::sleep(PAUSE);
+            collected.collect();
+        }
+    });
     let router = Router::new()
         .route("/sync", post(sync))
         .route("/put", post(put))
@@ -39,7 +50,7 @@ pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
         // A batch can be large, and only devices that are logged in get this far.
         .layer(DefaultBodyLimit::disable())
         .route("/login", post(login))
-        .with_state(Arc::new(accounts));
+        .with_state(accounts);
     Runtime::new()?.block_on(async {
         let listener = TcpListener::bind(address).await?;
         println!("listening on {}", listener.local_addr()?);

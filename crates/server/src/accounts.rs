@@ -15,7 +15,7 @@ use argon2::{
 use protocol::{Refusal, Token};
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::{Error, Server, lock, open_database, random};
+use crate::{Error, Server, history::seconds, lock, open_database, random};
 
 pub struct Accounts {
     folder: PathBuf,
@@ -110,6 +110,17 @@ impl Accounts {
             }
         };
         Ok((device, server))
+    }
+
+    /// Removes old garbage from every account that was used since the start. In the others there is no
+    /// new one.
+    pub(crate) fn collect(&self) {
+        let servers: Vec<_> = lock(&self.servers).values().cloned().collect();
+        for server in servers {
+            if let Err(error) = server.collect(seconds()) {
+                eprintln!("{error:?}");
+            }
+        }
     }
 
     /// The number and the name of every device of the account.

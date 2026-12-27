@@ -11,7 +11,7 @@ use std::{
     path::Path,
     process::{Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -547,10 +547,15 @@ fn a_revoked_device_gets_no_chunk_that_it_asked_for_before() {
     assert!(is_denied(answer));
 }
 
+/// Each connection is an open file of this process too, which can usually have 1,024. So only one test
+/// at a time has that many.
+static MANY: Mutex<()> = Mutex::new(());
+
 /// Each request holds one of the threads that wait for the disk, and to revoke the device needs one
 /// too.
 #[test]
 fn a_device_that_keeps_the_server_busy_can_be_revoked() {
+    let _many = MANY.lock().unwrap_or_else(PoisonError::into_inner);
     let folder = empty_folder("busy");
     create_account(&folder, "ada");
     // Each request is one, and the pipe that it waits for is another one.
@@ -587,6 +592,53 @@ fn a_device_that_keeps_the_server_busy_can_be_revoked() {
     let answer = answer.recv_timeout(Duration::from_secs(20));
     assert!(matches!(answer, Ok(Ok(()))), "{answer:?}");
     drop(requests);
+}
+
+/// Each reads the whole journal, and those of one account wait for each other. To revoke the device needs
+/// a thread too.
+#[test]
+fn many_requests_for_versions_do_not_hold_up_others() {
+    let _many = MANY.lock().unwrap_or_else(PoisonError::into_inner);
+    let folder = empty_folder("many-versions");
+    create_account(&folder, "ada");
+    create_account(&folder, "bob");
+    // Each request is one.
+    let process = start_with_files(&folder, 2048);
+    let [(_, ada), (_, bob)] =
+        ["ada", "bob"].map(|name| client::login(&process.url(), name, PASSWORD, "laptop").unwrap());
+    let create = |id: u128| Op::Create {
+        id: FileId(id),
+        parent: FileId::ROOT,
+        name: id.to_string(),
+        kind: Kind::Folder,
+    };
+    let batch = (1..=30_000).map(|id| (create(id), Vec::new())).collect();
+    let remote = Remote::new(&process.url(), &ada);
+    remote.sync(1, Cursor::START, &batch).unwrap();
+    let start = Instant::now();
+    assert_eq!(remote.versions("none").unwrap(), []);
+    println!("one takes {:?}", start.elapsed());
+
+    let question = protocol::encode(&"none");
+    let head = format!(
+        "POST /versions HTTP/1.1\r\nHost: cloud\r\nAuthorization: Bearer {}\r\n\
+         Content-Length: {}\r\n\r\n",
+        Hash::from_bytes(ada),
+        question.len()
+    );
+    let ask = |_| {
+        let mut stream = TcpStream::connect(&process.address).unwrap();
+        stream.write_all(&[head.as_bytes(), &question].concat()).unwrap();
+        stream
+    };
+    let requests: Vec<_> = (0..700).map(ask).collect();
+    // In a thread, because without a free one in the server, bob waits for all of them.
+    let (sender, answer) = mpsc::channel();
+    let bob = Remote::new(&process.url(), &bob);
+    thread::spawn(move || sender.send(bob.devices().is_ok()));
+    let answer = answer.recv_timeout(Duration::from_secs(5));
+    drop(requests);
+    assert_eq!(answer, Ok(true));
 }
 
 /// Whether this is the process in which the test `name` should happen. If not, runs it in one of its

@@ -33,6 +33,10 @@ const PATIENCE: Duration = Duration::from_secs(30);
 /// quick, such as revoking the device that asked for this.
 static HALF: Semaphore = Semaphore::const_new(256);
 
+/// For what only looks through the whole journal. Those of one account wait for each other, and each keeps
+/// a thread meanwhile. Not a part of [`HALF`], so that this holds up no sync.
+static LISTS: Semaphore = Semaphore::const_new(64);
+
 type Shared = State<Arc<Accounts>>;
 type Answer = Result<Response, Error>;
 
@@ -117,7 +121,11 @@ async fn chunks(State(accounts): Shared, question: Question) -> Answer {
 }
 
 async fn versions(State(accounts): Shared, question: Question) -> Answer {
-    let work = |_, server: &Server, path: String| server.versions(&path);
+    let permit = LISTS.acquire().await;
+    let work = move |_, server: &Server, path: String| {
+        let _permit = permit;
+        server.versions(&path)
+    };
     answer_device(accounts, question, work).await
 }
 

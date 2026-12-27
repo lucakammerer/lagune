@@ -38,7 +38,7 @@ h1:focus, .panel:focus { outline: none; }
 .note.open { grid-template-columns: minmax(0, 1fr) 290px; }
 .note > .in { max-width: none; padding-top: 30px; }
 .head { align-items: flex-end; }
-.head p { min-height: 21px; }
+.head p:empty { display: none; }
 .crumbs { display: flex; flex-wrap: wrap; color: var(--mute); margin-bottom: 4px; }
 .crumb { padding: 2px 0; border-radius: 6px; color: var(--mute); overflow-wrap: anywhere; text-align: left; }
 .crumb:hover { color: var(--ink); text-decoration: underline; text-underline-offset: 3px; }
@@ -140,8 +140,7 @@ h1:focus, .panel:focus { outline: none; }
 @media (max-width: 1120px) {
   .note.open .head { flex-direction: column; align-items: flex-start; }
   .note.open .g3 { grid-template-columns: minmax(0, 1fr); }
-  .note.open .files .size:not(button) { display: none; }
-  .note.open .files th.changed { width: 112px; }
+  .note.open .files .size:not(button), .note.open .files .changed { display: none; }
 }
 
 /* Phone and touch */
@@ -153,8 +152,11 @@ h1:focus, .panel:focus { outline: none; }
   .insp { border: 0; }
   .thumb, .thumb img, .thumb pre { height: 220px; }
   .files .size:not(button), .files td.size { display: none; }
-  .files th.changed { width: 112px; }
-  .files .act { width: 46px; padding: 0; }
+  /* Together, just enough for a name of normal length and a date, each on one line. */
+  .files th.changed { width: 96px; }
+  .files .changed { padding-left: 6px; }
+  .files .changed, .files td:first-child { padding-right: 0; }
+  .files .act { width: 44px; padding: 0; }
   .files .act.wide { width: 148px; }
   .deleted .changed { display: none; }
   .view { width: 100vw; max-width: none; height: 100dvh; max-height: none; border-radius: 0; padding: 14px; }

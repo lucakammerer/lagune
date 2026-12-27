@@ -409,17 +409,18 @@ async function showDevices() {
         devices = [];
     showSide();
     const line = document.getElementById("sync");
-    if (!line)
-        return;
+    if (line)
+        line.textContent = syncText();
+}
+function syncText() {
     const late = devices.find(({ current }) => current !== true);
     if (devices.length === 0)
-        line.textContent = "";
-    else if (!late)
-        line.textContent = words.allSynced;
-    else
-        line.textContent = late.current === false && late.seen !== null
-            ? words.deviceSeen(shown(late.name), ago(late.seen, language))
-            : "";
+        return "";
+    if (!late)
+        return words.allSynced;
+    if (late.current === null || late.seen === null)
+        return "";
+    return words.deviceSeen(shown(late.name), ago(late.seen, language));
 }
 /** The place is empty at first, so that nothing of the last view stays. */
 function page(place, { title, way, acts }, ...content) {
@@ -427,7 +428,8 @@ function page(place, { title, way, acts }, ...content) {
     const isSame = view.dataset["place"] === place;
     const { scrollTop } = view;
     const heading = create("h1", { id: "heading", tabIndex: -1, textContent: title });
-    const text = create("div", {}, heading, create("p", { id: "sync" }));
+    // What is known already, so that nothing jumps when the answer comes.
+    const text = create("div", {}, heading, create("p", { id: "sync", textContent: syncText() }));
     if (way)
         text.prepend(way);
     const head = create("div", { className: "head" }, text);
@@ -441,12 +443,9 @@ function page(place, { title, way, acts }, ...content) {
     const wasLink = activeElement?.matches("a");
     const isInside = view.contains(activeElement);
     const pressed = isInside && activeElement?.closest(".acts, .empty") ? activeElement.textContent : "";
-    const old = document.getElementById("sync")?.textContent ?? "";
     view.replaceChildren(note);
     view.dataset["place"] = place;
     view.scrollTop = isSame ? scrollTop : 0;
-    if (isSame)
-        element("sync", HTMLElement).textContent = old;
     if (row) {
         queueMicrotask(() => {
             const again = view.querySelector(`.in [data-id="${row.dataset["id"]}"]`);

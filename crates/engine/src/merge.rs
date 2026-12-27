@@ -240,10 +240,11 @@ impl Synced {
         (!self.is_over(exception)).then_some(exception.is_ignored)
     }
 
-    /// Whether there are new rules instead of those that went away.
+    /// Whether there are new rules instead of those that went away. What has left its place is not
+    /// there, see [`Synced::rewind`].
     fn is_over(&self, exception: &Exception) -> bool {
         let is_there = |file: &RuleFile| {
-            let node = self.get(file.id);
+            let node = self.get(file.id).filter(|_| !self.left.contains(&file.id));
             node.is_some_and(|node| (node.parent, &node.name) == (file.parent, &file.name))
         };
         !exception.until.is_empty() && exception.until.iter().all(is_there)

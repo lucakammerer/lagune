@@ -3040,6 +3040,46 @@ fn an_older_version_right_after_the_last_known_entry_is_not_the_answer_either() 
     lose_the_answer_and_restore_a_newer_backup(false);
 }
 
+/// Its user has deleted a folder, and by now there is a closed one in its place. The backup still has the
+/// old one. The device knows that it was deleted, so nothing only looks as if.
+#[test]
+fn a_closed_folder_in_place_of_a_deleted_one_does_not_hold_up_a_restored_server() {
+    let (process, folder) = start("restored-closed");
+    let mut server = Restorable::new(process, &folder);
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(server.process(), &folder, name));
+    let data = first.path("data");
+    fs::create_dir(&data).unwrap();
+    first.write("data/x", "x");
+    first.sync();
+    second.sync();
+    server.back_up();
+    fs::remove_dir_all(&data).unwrap();
+    first.sync_after_restart().unwrap();
+    second.sync_after_restart().unwrap();
+    fs::create_dir(&data).unwrap();
+    set_mode(&data, 0);
+    first.sync();
+    server.restore();
+    first.write("mine", "1");
+    second.write("other", "2");
+    let results = panic::catch_unwind(AssertUnwindSafe(|| {
+        [(); 3].map(|()| {
+            // It may say that something is not possible.
+            let result = first.sync_after_restart();
+            second.sync_after_restart().unwrap();
+            result.map_err(|error| error.to_string())
+        })
+    }));
+    // Otherwise nobody can delete it before the next run.
+    set_mode(&data, 0o700);
+    let results = results.unwrap();
+    second.sync();
+    assert!(first.path("other").exists(), "nothing arrives: {results:?}");
+    assert!(second.path("mine").exists(), "nothing is sent: {results:?}");
+    assert!(!second.path("data").exists(), "it is back: {results:?}");
+}
+
 /// What is left of the plan relies on a folder that the server has lost in the meantime.
 #[test]
 fn a_server_can_be_restored_in_the_middle_of_a_sync() {

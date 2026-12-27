@@ -729,6 +729,10 @@ impl Folder {
             else {
                 continue;
             };
+            // Known to be deleted, and only the server has it back, because it was restored from a backup.
+            if !self.keys.contains_key(&id) {
+                continue;
+            }
             // It may have moved to a new folder that is not synced yet, and that one is hidden now.
             let ways = [
                 self.now_on_the_way(id, |id| synced.get(id)),

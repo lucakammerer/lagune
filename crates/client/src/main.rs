@@ -33,6 +33,9 @@ usage: client login <url> <account> <device>
        client versions <path>
            Lists what the server has of a file, the newest version first, also if it was deleted. The
            path begins in the synced folder, for example photos/cat.jpg.
+       client deleted
+           Lists the deleted files, the last one first, each with the number of its last version and
+           the path where it was. `client restore` brings it back.
        client restore <path> <version>
            Brings one of these versions back, on all devices. What it replaces can be restored too.
            This computer gets it with the next sync. What was changed here and is not sent yet stays
@@ -57,6 +60,7 @@ fn main() -> ExitCode {
         ["sync", _] => sync(args[1].as_ref()),
         ["plan", _] => plan(args[1].as_ref()),
         ["versions", path] if !path.is_empty() => versions(path),
+        ["deleted"] => deleted(),
         ["restore", path, version] if let Ok(version) = version.parse() => restore(path, version),
         ["status"] => status().map_err(Error::Disk),
         ["pause"] => pause().map_err(Error::Disk),
@@ -165,27 +169,46 @@ fn versions(path: &str) -> Result<(), Error> {
         let message = format!("the server never had a file {path:?}");
         return Err(Error::Disk(io::Error::new(ErrorKind::NotFound, message)));
     }
-    let devices: HashMap<_, _> = server.devices()?.into_iter().collect();
+    let devices = server.devices()?.into_iter().collect();
     let mut text = String::new();
     for version in versions {
-        let age = version.age.map(Duration::from_secs);
-        let age = age.map_or("nobody knows when".into(), |age| {
-            format!("{} ago", status::in_words(age))
-        });
-        let origin = match devices.get(&version.device) {
-            _ if version.device == RESTORED => "restored".into(),
-            Some(name) => format!("from {name:?}"),
-            None => "from a device that was revoked".into(),
-        };
+        let origin = origin(version.age, version.device, &devices);
         let current = if version.is_current {
             ", as it is now"
         } else {
             ""
         };
-        text += &format!("{}: {age}, {origin}{current}\n", version.number);
+        text += &format!("{}: {origin}{current}\n", version.number);
     }
     let written = io::stdout().write_all(text.as_bytes());
     written.map_err(Error::Disk)
+}
+
+fn deleted() -> Result<(), Error> {
+    let state = state_folder().map_err(Error::Disk)?;
+    let server = Login::read(&state).map_err(Error::Disk)?.server();
+    let files = server.deleted()?;
+    let devices = server.devices()?.into_iter().collect();
+    let mut text = String::new();
+    for file in files {
+        let origin = origin(file.age, file.device, &devices);
+        text += &format!("{}: {:?}, deleted {origin}\n", file.version, file.path);
+    }
+    let written = io::stdout().write_all(text.as_bytes());
+    written.map_err(Error::Disk)
+}
+
+/// When something happened, and which device did it.
+fn origin(age: Option<u64>, device: i64, devices: &HashMap<i64, String>) -> String {
+    let age = age.map(Duration::from_secs);
+    let age = age.map_or("nobody knows when".into(), |age| {
+        format!("{} ago", status::in_words(age))
+    });
+    match devices.get(&device) {
+        _ if device == RESTORED => format!("{age}, restored"),
+        Some(name) => format!("{age}, from {name:?}"),
+        None => format!("{age}, from a device that was revoked"),
+    }
 }
 
 fn restore(path: &str, version: i64) -> Result<(), Error> {

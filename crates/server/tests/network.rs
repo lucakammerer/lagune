@@ -537,7 +537,9 @@ fn the_work_for_a_device_ends_when_it_is_revoked() {
 fn one_account_does_not_take_all_threads() {
     let _many = MANY.lock().unwrap_or_else(PoisonError::into_inner);
     let mut held_up = Vec::new();
-    for what in ["get", "put", "chunks", "sync", "versions", "restore"] {
+    for what in [
+        "get", "put", "chunks", "sync", "versions", "deleted", "restore",
+    ] {
         let folder = empty_folder(&format!("all-threads-{what}"));
         create_account(&folder, "ada");
         // Each request is one, and the pipe that it waits for is another one.
@@ -588,6 +590,7 @@ fn one_account_does_not_take_all_threads() {
                 thread::sleep(Duration::from_millis(500));
                 match what {
                     "versions" => protocol::encode(&"none"),
+                    "deleted" => protocol::encode(&()),
                     "restore" => protocol::encode(&("none", 1i64)),
                     _ => protocol::encode(&Content(chunk.into())),
                 }

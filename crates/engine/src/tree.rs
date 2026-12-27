@@ -160,6 +160,14 @@ impl Tree {
         children.filter_map(|((_, _, child), ())| Some((*child, self.nodes.get(child)?)))
     }
 
+    /// The names on the way from the root to `id`.
+    pub fn names(&self, id: FileId) -> Vec<&str> {
+        let nodes = iter::successors(self.get(id), |node| self.get(node.parent));
+        let mut names: Vec<_> = nodes.map(|node| &*node.name).collect();
+        names.reverse();
+        names
+    }
+
     pub(crate) fn first_child(&self, id: FileId) -> Option<FileId> {
         self.children(id).next().map(|(child, _)| child)
     }

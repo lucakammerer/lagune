@@ -836,11 +836,7 @@ impl World {
 
 /// Where `id` is in `tree`, from the root.
 fn path(tree: &Tree, id: FileId) -> String {
-    let mut names: Vec<_> = iter::successors(tree.get(id), |node| tree.get(node.parent))
-        .map(|node| &*node.name)
-        .collect();
-    names.reverse();
-    names.join("/")
+    tree.names(id).join("/")
 }
 
 #[cfg(test)]

@@ -41,7 +41,7 @@ fn what_a_request_under_way_needs_is_not_removed() {
     let server = Server::open(&folder).unwrap();
     server.store.put(b"some ").unwrap();
     server.store.put(b"garbage").unwrap();
-    server.collect(0).unwrap();
+    server.collect(0, None).unwrap();
 
     // The server waits for its bytes until somebody writes them.
     let name = blake3::hash(b"bytes").to_string();
@@ -63,7 +63,7 @@ fn what_a_request_under_way_needs_is_not_removed() {
         let answer = scope.spawn(|| server.handle(&request));
         // Waits until the server reads it.
         let mut slow = File::options().write(true).open(&slow).unwrap();
-        server.collect(LATER).unwrap();
+        server.collect(LATER, None).unwrap();
         slow.write_all(b"bytes").unwrap();
         drop(slow);
         assert_eq!(answer.join().unwrap().unwrap().len(), 1);
@@ -72,13 +72,20 @@ fn what_a_request_under_way_needs_is_not_removed() {
     server.store.get(&blake3::hash(b"garbage")).unwrap_err();
 }
 
+/// As if everything in the journal had happened long ago.
+fn make_old(account: &Path) {
+    let database = Connection::open(account.join("journal.sqlite")).unwrap();
+    database.execute("UPDATE journal SET time = 1", ()).unwrap();
+}
+
 fn note_garbage(account: &Path, chunk: &Hash) {
     let database = Connection::open(account.join("journal.sqlite")).unwrap();
     let noted = database.execute("INSERT INTO garbage VALUES (?1, 0)", [chunk.as_bytes()]);
     assert_eq!(noted.unwrap(), 1);
 }
 
-/// Nobody asks for it, so nobody would notice if it never happened.
+/// Nobody asks for it, so nobody would notice if it never happened. Nor that versions go which nobody
+/// allowed to.
 #[test]
 fn the_program_collects_on_its_own() {
     let folder = empty_folder("on-its-own");
@@ -86,24 +93,43 @@ fn the_program_collects_on_its_own() {
     let entries = fs::read_dir(&folder).unwrap().map(|e| e.unwrap().path());
     let account = entries.into_iter().find(|path| path.is_dir()).unwrap();
     let server = Server::open(&account).unwrap();
-    let [needed, garbage] = [b"needed", b"unused"].map(|chunk| server.store.put(chunk).unwrap());
+    let [needed, garbage, replaced] =
+        [b"needed", b"unused", b"before"].map(|chunk| server.store.put(chunk).unwrap());
+    let mut batch = create(&[b"before"]);
+    let content = Content(needed.into());
+    let id = FileId(1);
+    batch.push((Op::Edit { id, content }, vec![needed]));
+    let request = Request {
+        device: 1,
+        number: 1,
+        cursor: Cursor::START,
+        batch,
+    };
+    assert_eq!(server.handle(&request).unwrap().len(), 2);
     drop(server);
-    note_garbage(&account, &garbage);
+    make_old(&account);
 
-    // Every pause ends at once.
-    let mut command = Command::new("strace");
-    command.args(["-D", "-f", "-qq", "-o", "/dev/null", "-e", "signal=none"]);
-    command.args(["-e", "trace=clock_nanosleep"]);
-    command.args(["-e", "inject=clock_nanosleep:retval=0"]);
-    let process = Process::start_with(command, &folder, "127.0.0.1:0");
-    let (_, token) = client::login(&process.url(), "ada", PASSWORD, "laptop").unwrap();
-    let device = Remote::new(&process.url(), &token);
-    let entries = device.sync(1, Cursor::START, &create(&[b"needed"]));
-    assert_eq!(entries.unwrap().len(), 1);
-    let start = Instant::now();
-    while device.get(&garbage).is_ok() {
-        assert!(start.elapsed() < Duration::from_secs(60), "still there");
-        thread::sleep(Duration::from_millis(10));
+    for (gone, options) in [(garbage, &[][..]), (replaced, &["30"])] {
+        note_garbage(&account, &gone);
+        // Every pause ends at once.
+        let mut command = Command::new("strace");
+        command.args(["-D", "-f", "-qq", "-o", "/dev/null", "-e", "signal=none"]);
+        command.args(["-e", "trace=clock_nanosleep"]);
+        command.args(["-e", "inject=clock_nanosleep:retval=0"]);
+        let process = Process::start_with(command, &folder, "127.0.0.1:0", options);
+        let (_, token) = client::login(&process.url(), "ada", PASSWORD, "laptop").unwrap();
+        let device = Remote::new(&process.url(), &token);
+        let start = Instant::now();
+        while device.get(&gone).is_ok() {
+            assert!(start.elapsed() < Duration::from_secs(60), "still there");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(device.get(&needed).unwrap(), b"needed");
+        let is_kept = options.is_empty();
+        assert_eq!(device.get(&replaced).is_ok(), is_kept);
+        assert_eq!(
+            device.versions("a").unwrap().len(),
+            1 + usize::from(is_kept)
+        );
     }
-    assert_eq!(device.get(&needed).unwrap(), b"needed");
 }

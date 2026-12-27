@@ -48,14 +48,15 @@ type Answer = Result<Response, Error>;
 const PAUSE: Duration = Duration::from_secs(6 * 60 * 60);
 
 /// Answers devices for ever, and collects garbage meanwhile. Prints the address when it is ready,
-/// because with port 0 the system chooses one.
-pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
+/// because with port 0 the system chooses one. For `days` see
+/// [`Server::collect`](crate::Server::collect).
+pub fn serve(accounts: Accounts, address: &str, days: Option<u32>) -> Result<(), Error> {
     let accounts = Arc::new(accounts);
     let collected = accounts.clone();
     thread::spawn(move || {
         loop {
             thread::sleep(PAUSE);
-            collected.collect();
+            collected.collect(days);
         }
     });
     let limited = || DefaultBodyLimit::max(LIMIT);
@@ -65,6 +66,7 @@ pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
         .route("/get", post(get).layer(limited()))
         .route("/chunks", post(chunks).layer(limited()))
         .route("/versions", post(versions).layer(limited()))
+        .route("/deleted", post(deleted).layer(limited()))
         .route("/restore", post(restore).layer(limited()))
         .route("/devices", post(devices).layer(limited()))
         .route("/revoke", post(revoke).layer(limited()))
@@ -154,6 +156,11 @@ async fn chunks(State(accounts): Shared, question: Question) -> Answer {
 
 async fn versions(State(accounts): Shared, question: Question) -> Answer {
     let work = |_, server: &Server, path: String| server.versions(&path);
+    answer_device(accounts, question, Some(&LISTS), work).await
+}
+
+async fn deleted(State(accounts): Shared, question: Question) -> Answer {
+    let work = |_, server: &Server, ()| server.deleted();
     answer_device(accounts, question, Some(&LISTS), work).await
 }
 

@@ -6,13 +6,14 @@ use std::{
     io::{self, ErrorKind},
     os::unix::fs::OpenOptionsExt,
     path::Path,
+    thread,
     time::Duration,
 };
 
 use blake3::Hash;
 use engine::{FileId, Kind, Node, Op, Synced, Tree};
 use protocol::{Cursor, decode, encode};
-use rusqlite::{Connection, OptionalExtension, types::Value};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, types::Value};
 use rustix::{
     fs::{FlockOperation, fcntl_lock},
     io::Errno,
@@ -96,7 +97,7 @@ impl State {
             let database = Connection::open(path)?;
             // Whoever looks at a large folder needs a while.
             database.busy_timeout(Duration::from_secs(24 * 60 * 60))?;
-            database.pragma_update(None, "journal_mode", "WAL")?;
+            use_wal(&database)?;
             // The number of a request must survive a power failure before the request is sent.
             database.pragma_update(None, "synchronous", "FULL")?;
             database.execute_batch(
@@ -364,6 +365,46 @@ fn damaged() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "what the device knows is damaged")
 }
 
+/// If two processes do this with a new file at once, SQLite refuses one of them without waiting.
+fn use_wal(database: &Connection) -> rusqlite::Result<()> {
+    loop {
+        match database.pragma_update(None, "journal_mode", "WAL") {
+            Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn failed(error: rusqlite::Error) -> io::Error {
     io::Error::other(format!("cannot store what the device knows: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, fs, process, sync::Barrier};
+
+    use super::*;
+
+    /// As if the user asked for a plan just when the first sync begins.
+    #[test]
+    fn two_programs_can_begin_with_a_new_state_at_once() {
+        let folder = env::temp_dir().join(format!("cloud-new-state-{}", process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir(&folder).unwrap();
+        for round in 0..50 {
+            let path = folder.join(round.to_string());
+            let start = Barrier::new(2);
+            let look = || {
+                start.wait();
+                State::look(&path).map(drop)
+            };
+            let results = thread::scope(|scope| {
+                [scope.spawn(look), scope.spawn(look)].map(|thread| thread.join().unwrap())
+            });
+            assert!(results.iter().all(Result::is_ok), "{round}: {results:?}");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
 }

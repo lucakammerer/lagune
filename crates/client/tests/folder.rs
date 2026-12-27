@@ -1347,6 +1347,25 @@ fn a_hard_link_in_the_place_of_another_one_has_its_real_name() {
     assert_eq!(device.paths(), device.paths_on_disk());
 }
 
+/// The tree shows both by the same name. The synced one would count as the one that cannot be synced, and
+/// every scan would fail.
+#[test]
+fn a_hard_link_that_only_looks_like_a_synced_one_is_another_file() {
+    let mut device = Device::new("look-alike-link");
+    let name = "a\u{fffd}";
+    device.write(name, "1");
+    device.sync();
+    let id = device.id(name);
+    let no_text = device.path.join(OsStr::from_bytes(b"a\xff"));
+    fs::hard_link(device.path.join(name), no_text).unwrap();
+    for _ in 0..2 {
+        device.scan();
+        assert_eq!(device.id(name), id);
+        assert_eq!(device.found(name), Kind::File(content("1")));
+        assert_eq!(device.folder.ignored().len(), 1);
+    }
+}
+
 /// Backups and package managers do that. If each name looked at all others in every scan, the second
 /// one would take longer than the first, which has to give each of them an id.
 #[test]

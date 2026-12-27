@@ -1028,7 +1028,7 @@ impl Folder {
                 let is_folder = file_type == FileType::Directory;
                 let is_mounted = key.starts_with(MOUNTED);
                 let may_be_twice = !is_folder && stat.st_nlink > 1;
-                let place = (parent, &*shown);
+                let place = (parent, &*name);
                 // The same folder can be mounted in several places.
                 let is_shared = is_mounted || may_be_twice;
                 let id = self.identify(now, key, place, is_shared, synced, new_id);
@@ -1163,14 +1163,15 @@ impl Folder {
         &mut self,
         now: &Found,
         key: Key,
-        place: (FileId, &str),
+        place: (FileId, &OsStr),
         may_be_twice: bool,
         synced: &Synced,
         new_id: &mut dyn FnMut(&str) -> FileId,
     ) -> Option<FileId> {
         // There can be thousands of names, and what follows looks at all of them for each one.
         if may_be_twice
-            && let Some(id) = self.local().at(place.0, place.1)
+            && let Some(name) = place.1.to_str()
+            && let Some(id) = self.local().at(place.0, name)
             && let prepared = self.keys.prepared().get(&id)
             && [self.keys.get(id), prepared].contains(&Some(&key))
             && !now.is_used(id, place)
@@ -1187,7 +1188,8 @@ impl Folder {
         }
         // Each name of a hard link keeps the id that it had. So does each place of a mounted folder.
         let old = |id: &FileId| self.local().get(*id).or_else(|| synced.get(*id));
-        let is_here = |id: &FileId| old(id).is_some_and(|old| (old.parent, &*old.name) == place);
+        let is_place = |old: &Node| (old.parent, OsStr::new(&old.name)) == place;
+        let is_here = |id: &FileId| old(id).is_some_and(is_place);
         // This looks at all others too.
         if may_be_twice && !free.iter().any(is_here) {
             free.retain(|&id| !self.is_elsewhere(id, &key, place, synced, now));
@@ -1202,7 +1204,8 @@ impl Folder {
         }
         Some(id.unwrap_or_else(|| {
             let mut path = names(&now.local, place.0);
-            path.push(place.1);
+            let name = place.1.to_string_lossy();
+            path.push(&name);
             let id = new_id(&path.join("/"));
             self.keys.know(id, key);
             id
@@ -1216,7 +1219,7 @@ impl Folder {
         &self,
         id: FileId,
         key: &Key,
-        place: (FileId, &str),
+        place: (FileId, &OsStr),
         synced: &Synced,
         now: &Found,
     ) -> bool {
@@ -1224,7 +1227,7 @@ impl Folder {
         let Some(old) = before.or_else(|| synced.get(id)) else {
             return false;
         };
-        if (old.parent, &*old.name) == place {
+        if (old.parent, OsStr::new(&old.name)) == place {
             return false;
         }
         let tree = match before {
@@ -1735,9 +1738,10 @@ impl Found {
         id == FileId::ROOT || self.local.get(id).is_some_and(is_found)
     }
 
-    /// Whether a scan has found `id` already, and not at `place`.
-    fn is_used(&self, id: FileId, place: (FileId, &str)) -> bool {
-        let is_elsewhere = |node: &Node| (node.parent, &*node.name) != place;
+    /// Whether a scan has found `id` already, and not at `place`. What is no text is never what already
+    /// has the name that looks like it.
+    fn is_used(&self, id: FileId, place: (FileId, &OsStr)) -> bool {
+        let is_elsewhere = |node: &Node| (node.parent, OsStr::new(&node.name)) != place;
         self.has_found(id) && self.local.get(id).is_some_and(is_elsewhere)
     }
 

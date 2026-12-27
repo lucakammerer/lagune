@@ -505,13 +505,12 @@ impl Synced {
             }
         }
         let mut done = core::mem::take(&mut self.asides);
-        done.retain(|id, exception| match node(*id) {
-            Some(node) => is_in(node, exception),
-            None => is_hidden(exception),
-        });
-        // Nobody can see which of its names something hidden has, so both count until it is seen.
-        let is_unsure = |id: &FileId, _: &mut Exception| {
-            node(*id).is_none() && self.exceptions.contains_key(id)
+        let is_there = |id, exception: &Exception| node(id).is_some_and(|it| is_in(it, exception));
+        done.retain(|&id, exception| is_there(id, exception) || is_hidden(exception));
+        // Nobody can see which of its names something hidden had last, so both count until its folder is
+        // seen.
+        let is_unsure = |id: &FileId, exception: &mut Exception| {
+            !is_there(*id, exception) && self.exceptions.contains_key(id)
         };
         self.asides = done.extract_if(.., is_unsure).collect();
         self.exceptions.append(&mut done);

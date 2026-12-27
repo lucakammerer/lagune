@@ -1647,15 +1647,19 @@ fn what_is_about_to_make_room_stays_ignored_when_it_is_saved_as_a_new_file() {
     }
 }
 
-/// The same if it has just made room when its user puts the folder where nobody looks.
+/// The same if it has just made room when its user puts the folder where nobody looks. In there, a program
+/// can also save it as a new file, before the device looks again or after that.
 #[test]
 fn what_just_made_room_stays_ignored_when_its_folder_is_ignored_meanwhile() {
-    for (hidden, seed) in with_seeds([".git", "out/web"]) {
+    let hidden = [".git", "out/web"];
+    let cases: [_; 6] = std::array::from_fn(|case| (hidden[case % 2], case / 2));
+    for ((hidden, saves), seed) in with_seeds(cases) {
         let mut world = world(seed);
         add(&mut world, 0, &[".cloudignore=out", "web/x=0"]);
         add(&mut world, 0, &["web/.gitignore=.env"]);
         sync(&mut world);
-        add(&mut world, 1, &["web/.env=secret", "out/"]);
+        let first = if saves == 0 { "secret" } else { "old" };
+        add(&mut world, 1, &[&format!("web/.env={first}"), "out/"]);
         world.catch_up(1).unwrap();
         world.disks[0].remove("web/.gitignore");
         sync(&mut world);
@@ -1666,13 +1670,21 @@ fn what_just_made_room_stays_ignored_when_its_folder_is_ignored_meanwhile() {
         world.sync_one(1).unwrap();
         assert!(world.disks[1].get("web/.env (conflict)").is_some());
         world.disks[1].relocate("web", hidden);
-        sync(&mut world);
+        if saves != 1 {
+            sync(&mut world);
+        }
+        if saves > 0 {
+            let path = format!("{hidden}/.env (conflict)");
+            world.disks[1].relocate(&path, "backup");
+            add(&mut world, 1, &[&format!("{path}=secret")]);
+            sync(&mut world);
+        }
         world.disks[1].relocate(hidden, "back");
         world.catch_up(1).unwrap();
         sync(&mut world);
         assert!(world.disks[1].has(b"secret"));
         let is_sent = world.kept.contains(&b"secret"[..]);
-        assert!(!is_sent, "{hidden}, seed {seed}");
+        assert!(!is_sent, "{hidden}, case {saves}, seed {seed}");
     }
 }
 

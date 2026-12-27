@@ -64,6 +64,9 @@ const de = {
   drop: "Loslassen, um hier hochzuladen",
   allSynced: "Alles synchronisiert",
   deviceSeen: (device: string, ago: string) => `${name(device)} zuletzt ${ago}`,
+  seen: (ago: string) => `zuletzt ${ago}`,
+  seenNow: "gerade verbunden",
+  neverSeen: "Stand unbekannt",
 
   // What can be done
   open: "Öffnen",
@@ -72,7 +75,7 @@ const de = {
   download: "Herunterladen",
   rename: "Umbenennen",
   move: "Verschieben",
-  older: "Ältere Versionen",
+  versions: "Versionen",
   remove: "Löschen",
   pin: "Anheften",
   unpin: "Nicht mehr anheften",
@@ -93,6 +96,7 @@ const de = {
   moveTitle: (text: string) => `${name(text)} verschieben`,
   moveHere: "Hierher verschieben",
   backTo: (folder: string) => `Zurück zu ${name(folder)}`,
+  takenIn: (folder: string) => `In ${name(folder)} gibt es schon etwas mit diesem Namen.`,
   noFolders: "Hier sind keine weiteren Ordner.",
   whyNotInto: {
     "inside itself": "Ein Ordner passt nicht in sich selbst.",
@@ -121,6 +125,8 @@ const de = {
     number === 1 ? "1 Datei hochgeladen." : `${count(number)} Dateien hochgeladen.`,
   uploadOpen: (number: number) =>
     number === 1 ? "1 Datei wurde nicht hochgeladen." : `${count(number)} Dateien wurden nicht hochgeladen.`,
+  uploadAsks: (number: number) =>
+    number === 1 ? "1 Datei wartet auf deine Antwort." : `${count(number)} Dateien warten auf deine Antwort.`,
   stop: "Stoppen",
   stopAll: "Alle stoppen",
   decide: "Entscheiden",
@@ -141,7 +147,7 @@ const de = {
 
   // Searching and settings
   searchFor: "Dateien und Ordner suchen",
-  nothingFound: "Nichts gefunden",
+  nothingFound: "Nichts gefunden. Versuche einen Teil des Namens.",
   found: (number: number) => (number === 1 ? "1 Treffer" : `${count(number)} Treffer`),
   language: "Sprache",
   appearance: "Aussehen",
@@ -227,6 +233,9 @@ const en: Words = {
   drop: "Drop here to upload",
   allSynced: "Everything is synced",
   deviceSeen: (device, ago) => `${name(device)} last seen ${ago}`,
+  seen: (ago) => `last seen ${ago}`,
+  seenNow: "just connected",
+  neverSeen: "state unknown",
 
   open: "Open",
   openInTab: "Open in new tab",
@@ -234,7 +243,7 @@ const en: Words = {
   download: "Download",
   rename: "Rename",
   move: "Move",
-  older: "Older versions",
+  versions: "Versions",
   remove: "Delete",
   pin: "Pin",
   unpin: "Unpin",
@@ -255,6 +264,7 @@ const en: Words = {
   moveTitle: (text) => `Move ${name(text)}`,
   moveHere: "Move here",
   backTo: (folder) => `Back to ${name(folder)}`,
+  takenIn: (folder) => `There is something with this name in ${name(folder)} already.`,
   noFolders: "There are no more folders in here.",
   whyNotInto: {
     "inside itself": "A folder does not fit into itself.",
@@ -280,6 +290,8 @@ const en: Words = {
   uploaded: (number) => (number === 1 ? "1 file uploaded." : `${count(number)} files uploaded.`),
   uploadOpen: (number) =>
     number === 1 ? "1 file was not uploaded." : `${count(number)} files were not uploaded.`,
+  uploadAsks: (number) =>
+    number === 1 ? "1 file waits for your answer." : `${count(number)} files wait for your answer.`,
   stop: "Stop",
   stopAll: "Stop all",
   decide: "Decide",
@@ -299,7 +311,7 @@ const en: Words = {
     number === 1 ? "Also for the other file" : `Also for the ${count(number)} other files`,
 
   searchFor: "Search files and folders",
-  nothingFound: "Nothing found",
+  nothingFound: "Nothing found. Try a part of the name.",
   found: (number) => (number === 1 ? "1 result" : `${count(number)} results`),
   language: "Language",
   appearance: "Appearance",

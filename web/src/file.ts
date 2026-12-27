@@ -52,18 +52,19 @@ export function fileColumn(file: api.Entry, handlers: Handlers, signal: AbortSig
   download.append(icon("down"), words.download);
   const more = iconButton("more show", words.more(name), "more", () => handlers.openMenu(more));
   more.ariaHasPopup = "menu";
+  const shut = iconButton("more show shut-file", words.close, "close", handlers.close);
+  const title = create("h3", { textContent: name, ariaLevel: "2", tabIndex: -1 });
   const older = create("div", { className: "versions" });
   void showVersions(older, file, handlers, signal);
   const column = create(
     "aside",
     { className: "insp", ariaLabel: name },
-    create("div", { className: "insp-head with" }, create("h3", { textContent: name, ariaLevel: "2" }), more),
+    create("div", { className: "insp-head" }, title, more, shut),
     box,
     open,
     download,
-    create("h3", { textContent: words.older, ariaLevel: "2" }),
+    create("h3", { textContent: words.versions, ariaLevel: "2" }),
     older,
-    button("btn alt wide shut-file", words.close, handlers.close, "close"),
   );
   // The row of the menu knows by this where the focus comes from.
   column.dataset["id"] = file.id;
@@ -111,7 +112,10 @@ async function showVersions(
   place.replaceChildren(create("ul", { className: "plain", role: "list" }, ...rows));
 }
 
-/** As large as the window allows, for a file as it is now or as it was. */
+/**
+ * As large as the window allows, for a file as it is now or as it was. It has an entry of its own in
+ * the history of the browser, so that going back closes it, as people expect of what fills a phone.
+ */
 export function look(
   file: api.Entry,
   old?: { version: api.Version; time: string; restore: () => Promise<void> },
@@ -137,9 +141,13 @@ export function look(
   if (old) head.append(create("p", { className: "m", textContent: old.time }));
   dialog.append(create("div", { className: "view-head" }, head, acts), box);
   dialog.setAttribute("aria-labelledby", title.id);
-  dialog.addEventListener("close", () => closing.abort());
+  dialog.addEventListener("close", () => {
+    closing.abort();
+    if (Object(history.state).look) history.back();
+  });
   closeOutside(dialog);
   openDialog(dialog);
+  history.pushState({ ...Object(history.state), over: false, look: true }, "");
   const wanted = { ...file, size: old ? old.version.size : file.size };
   void show(box, version === undefined ? wanted : { ...wanted, version }, closing.signal, false);
 }

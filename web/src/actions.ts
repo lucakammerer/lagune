@@ -3,7 +3,7 @@
 
 import * as api from "./api.ts";
 import { type Current, failure, whyNotInto } from "./folder.ts";
-import { problem, sorted } from "./names.ts";
+import { problem, sorted, visible } from "./names.ts";
 import { ask, button, create, icon, newName, say, shown } from "./page.ts";
 import { language, words } from "./words.ts";
 
@@ -22,6 +22,12 @@ async function result(
   return undefined;
 }
 
+/** A name in which nobody sees anything is no name for somebody who types it. */
+function wrongName(name: string, parent: string): string | undefined {
+  const wrong = visible(name) === undefined ? "empty" : problem(name, parent);
+  return wrong && words.problem[wrong];
+}
+
 function nameField(label: string, value: string): { field: HTMLElement; input: HTMLInputElement } {
   const input = create("input", { className: "input", id: newName(), value, autocomplete: "off" });
   input.spellcheck = false;
@@ -37,9 +43,9 @@ export function newFolder(current: Current, render: Render): void {
     action: words.create,
     act: async () => {
       const name = input.value;
-      const wrong = problem(name, current.id);
+      const wrong = wrongName(name, current.id);
       input.focus();
-      if (wrong) return words.problem[wrong];
+      if (wrong) return wrong;
       return result(await current.createFolder(name), render, words.created(shown(name)));
     },
   });
@@ -56,9 +62,9 @@ export function rename(current: Current, entry: api.Entry, render: Render): void
     act: async () => {
       const name = input.value;
       if (name === entry.name) return undefined;
-      const wrong = problem(name, id);
+      const wrong = wrongName(name, id);
       input.focus();
-      if (wrong) return words.problem[wrong];
+      if (wrong) return wrong;
       return result(await current.move(entry, id, name), render, words.renamed(shown(name)));
     },
   });
@@ -86,12 +92,26 @@ export function remove(current: Current, entry: api.Entry, render: Render): void
   });
 }
 
+/** For a file or a folder that was dropped on `folder`. */
+export async function moveInto(
+  current: Current,
+  entry: api.Entry,
+  folder: api.Entry,
+  render: Render,
+): Promise<void> {
+  const why = await current.move(entry, folder.id, entry.name);
+  const name = shown(folder.name);
+  render(why);
+  if (why === "signed out") return;
+  say(why === "taken" ? words.takenIn(name) : why ? words.why[why] : words.moved(shown(entry.name), name));
+}
+
 /** Its user walks through the folders, one at a time, and says when they are there. */
 export function move(current: Current, entry: api.Entry, render: Render): void {
   const from = current.id;
   const way = create("nav", { className: "crumbs", ariaLabel: words.path });
   const list = create("ul", { className: "plain folders", role: "list" });
-  const reason = create("p", { className: "m fine", role: "status" });
+  const reason = create("p", { className: "m fine reason", role: "status" });
   let into: { id: string; folder: api.Folder } | undefined;
   let loading = new AbortController();
 

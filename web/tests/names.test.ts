@@ -117,6 +117,7 @@ test("sizes and dates in both languages", () => {
     assert.equal(plain(size(bytes, "en")), english);
     assert.equal(plain(size(bytes, "de")), german);
   }
+  assert.doesNotMatch(size(69, "de"), / /, "the number and its unit stay on one line");
   const at = (...time: [number, number, number, number, number]) => new Date(...time).getTime() / 1000;
   const now = new Date(2026, 11, 27, 0, 5);
   for (const [seconds, german, english, exact] of [

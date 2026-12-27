@@ -45,6 +45,7 @@ export const endUploads = () => queue.end();
 const isMoving = ({ state }) => state === "waiting" || state === "sending";
 function update() {
     isPlanned = false;
+    const hadFocus = place.contains(document.activeElement);
     const { items } = queue;
     const done = items.filter(({ state }) => state === "done");
     const open = items.filter(({ state }) => state !== "done" && state !== "left out");
@@ -63,15 +64,24 @@ function update() {
     }
     place.hidden = items.length === 0;
     const { sent, all } = queue.progress;
+    const isUndecided = open.every(({ state }) => state === "asking");
     title.textContent = isBusy
         ? words.uploading(done.length, done.length + open.length)
-        : words.uploadOpen(open.length);
+        : isUndecided
+            ? words.uploadAsks(open.length)
+            : words.uploadOpen(open.length);
     bar.hidden = !isBusy;
     bar.max = Math.max(1, all);
     bar.value = sent;
     stopAll.hidden = !isBusy;
     close.hidden = queue.isBusy;
     showRows(open.slice(0, MOST));
+    // What had the focus may be gone or hidden now.
+    const { activeElement } = document;
+    if (hadFocus && !(place.contains(activeElement) && activeElement?.checkVisibility())) {
+        const next = place.hidden ? null : place.querySelector("button:not([hidden])");
+        (next ?? document.getElementById("heading"))?.focus();
+    }
     askNext();
 }
 /** Only touches a row if something in it changes, so that the focus stays where it is. */
@@ -79,11 +89,8 @@ function showRows(items) {
     for (const [item, { row }] of rows) {
         if (items.includes(item))
             continue;
-        const hadFocus = row.contains(document.activeElement);
         row.remove();
         rows.delete(item);
-        if (hadFocus)
-            place.querySelector("button:not([hidden])")?.focus();
     }
     for (const item of items) {
         const state = [item.state, item.why, item.name].join();
@@ -161,7 +168,7 @@ function decide(item) {
         }
     };
     const isChanged = item.why === "changed";
-    const acts = create("div", { className: "acts" }, button("btn alt", words.leaveOut, () => choose("leave out")), button(there.folder ? "btn" : "btn alt", words.keepBoth, () => choose("keep both")));
+    const acts = create("div", { className: "acts stack" }, button("btn alt", words.leaveOut, () => choose("leave out")), button(there.folder ? "btn" : "btn alt", words.keepBoth, () => choose("keep both")));
     if (!there.folder)
         acts.append(button("btn", words.newVersion, () => choose("new version")));
     const dialog = create("dialog", { className: "dialog big" }, heading, create("p", { textContent: isChanged ? words.changedText : words.takenText }), create("div", { className: "facts" }, facts(words.there, there.size, there.changed), facts(words.yours, item.file.size, item.file.lastModified / 1000)), ...(others.length > 0 ? [forAll] : []), acts);

@@ -57,6 +57,7 @@ const isMoving = ({ state }: Item) => state === "waiting" || state === "sending"
 
 function update(): void {
   isPlanned = false;
+  const hadFocus = place.contains(document.activeElement);
   const { items } = queue;
   const done = items.filter(({ state }) => state === "done");
   const open = items.filter(({ state }) => state !== "done" && state !== "left out");
@@ -74,15 +75,24 @@ function update(): void {
   }
   place.hidden = items.length === 0;
   const { sent, all } = queue.progress;
+  const isUndecided = open.every(({ state }) => state === "asking");
   title.textContent = isBusy
     ? words.uploading(done.length, done.length + open.length)
-    : words.uploadOpen(open.length);
+    : isUndecided
+      ? words.uploadAsks(open.length)
+      : words.uploadOpen(open.length);
   bar.hidden = !isBusy;
   bar.max = Math.max(1, all);
   bar.value = sent;
   stopAll.hidden = !isBusy;
   close.hidden = queue.isBusy;
   showRows(open.slice(0, MOST));
+  // What had the focus may be gone or hidden now.
+  const { activeElement } = document;
+  if (hadFocus && !(place.contains(activeElement) && activeElement?.checkVisibility())) {
+    const next = place.hidden ? null : place.querySelector<HTMLElement>("button:not([hidden])");
+    (next ?? document.getElementById("heading"))?.focus();
+  }
   askNext();
 }
 
@@ -90,10 +100,8 @@ function update(): void {
 function showRows(items: Item[]): void {
   for (const [item, { row }] of rows) {
     if (items.includes(item)) continue;
-    const hadFocus = row.contains(document.activeElement);
     row.remove();
     rows.delete(item);
-    if (hadFocus) place.querySelector<HTMLElement>("button:not([hidden])")?.focus();
   }
   for (const item of items) {
     const state = [item.state, item.why, item.name].join();
@@ -175,7 +183,7 @@ function decide(item: Item): void {
   const isChanged = item.why === "changed";
   const acts = create(
     "div",
-    { className: "acts" },
+    { className: "acts stack" },
     button("btn alt", words.leaveOut, () => choose("leave out")),
     button(there.folder ? "btn" : "btn alt", words.keepBoth, () => choose("keep both")),
   );

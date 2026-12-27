@@ -1,418 +1,972 @@
-// Names and files can be from somebody who wants to attack whoever looks at them. So they only ever
-// become text, or an image without scripts. The rules in crates/server/src/web.rs let the browser
-// refuse everything else, should there be a mistake here.
+// The frame of the app: signing in, the sidebar, the tabs, and the view of the address. Names and
+// files can be from somebody who wants to attack whoever looks at them. So they only ever become text,
+// or an image or a PDF that the browser shows by itself. The rules in crates/server/src/web.rs let the
+// browser refuse everything else, should there be a mistake here.
 
+import * as actions from "./actions.ts";
 import * as api from "./api.ts";
+import { downloadLink, fileColumn, fileIcon, type Handlers, look } from "./file.ts";
+import { crumbs, Current, failure, parseAddress, writeAddress } from "./folder.ts";
+import { applyTheme, search, settings } from "./find.ts";
+import { ago, type By, date, size, sorted } from "./names.ts";
+import {
+  type Action,
+  button,
+  closeOutside,
+  create,
+  element,
+  icon,
+  type Icon,
+  iconButton,
+  newName,
+  openDialog,
+  openMenu,
+  say,
+  shown,
+} from "./page.ts";
+import { type Tab, Tabs } from "./tabs.ts";
+import { endUploads, isUploading, onArrival, upload } from "./transfer.ts";
+import { language, words } from "./words.ts";
 
-const TEXT_LIMIT = 1024 * 1024;
-const IMAGE_LIMIT = 32 * 1024 * 1024;
+/** More rows at once are too slow for the browser. The next ones come when their user gets there. */
+const ROWS = 300;
 
-/** No file system has longer names, so only somebody who wants to do harm sends one. */
-const LONGEST_NAME = 255;
+const NAME = document.documentElement.dataset["name"] ?? "";
+const HOME = writeAddress({ view: "folder", id: api.ROOT });
 
-/** Not the two joiners (U+200C and U+200D), which some languages and emojis need. */
-const HIDDEN =
-  /[\p{Cc}\p{Zl}\p{Zp}\u00ad\u061c\u180e\u200b\u200e\u200f\u202a-\u202e\u2060-\u206f\ufeff]/gu;
-
-const EMPTY = /^[\p{Z}\p{M}\u115f\u1160\u200c\u200d\u2800\u3164\uffa0]*$/u;
-
-/** More rows are too slow for the browser, and too many for a keyboard. */
-const PAGE_LENGTH = 1000;
-
-/** An SVG is shown as text. It can have scripts, which run if somebody opens it in a tab of its own. */
-const IMAGES = new Map([
-  ["avif", "image/avif"],
-  ["gif", "image/gif"],
-  ["jpeg", "image/jpeg"],
-  ["jpg", "image/jpeg"],
-  ["png", "image/png"],
-  ["webp", "image/webp"],
-]);
-
-const status = element("status", HTMLElement);
 const login = element("login", HTMLElement);
-const loginForm = element("login-form", HTMLFormElement);
-const loginName = element("login-name", HTMLInputElement);
-const loginPassword = element("login-password", HTMLInputElement);
-const loginError = element("login-error", HTMLElement);
-const files = element("files", HTMLElement);
-const path = element("path", HTMLElement);
-const heading = element("heading", HTMLElement);
-const upload = element("upload", HTMLButtonElement);
-const chosen = element("chosen", HTMLInputElement);
-const pages = element("pages", HTMLElement);
-const previous = element("previous", HTMLAnchorElement);
-const range = element("range", HTMLElement);
-const next = element("next", HTMLAnchorElement);
-const entries = element("entries", HTMLElement);
-const empty = element("empty", HTMLElement);
-const preview = element("preview", HTMLDialogElement);
-const previewName = element("preview-name", HTMLElement);
-const previewNote = element("preview-note", HTMLElement);
-const previewText = element("preview-text", HTMLElement);
-const previewImage = element("preview-image", HTMLImageElement);
-const download = element("download", HTMLAnchorElement);
+const app = element("app", HTMLElement);
+const side = element("side", HTMLElement);
+const strip = element("tabs", HTMLElement);
+const view = element("view", HTMLElement);
 
-/** Whoever goes elsewhere does not want the last answer any more. */
-let looking = new AbortController();
+const current = new Current();
+let tabs = new Tabs(HOME);
+let pins: { id: string; name: string }[] = [];
+let devices: api.Device[] = [];
+let sorting: { by: By; direction: "up" | "down" } = { by: "name", direction: "up" };
+
+/** What is on the screen. The next address ends everything that still loads for it. */
+let showing = new AbortController();
+/** The preview and the versions of the open file. */
 let reading = new AbortController();
-let sending = new AbortController();
 
-/** The whole folder, also what is on other pages. */
-let shown: { id: string; folder: api.Folder } | undefined;
-let isSigningIn = false;
+// What stays in this browser. The names of files go when somebody signs out, because the next one may
+// be somebody else. Pinned folders stay for the same account, but only as ids.
 
-/** Why an upload ends if its user wanted that, so nobody has to be told. */
-const SIGN_OUT = "sign out";
+const pinsOf = () => `pinned ${localStorage.getItem("account") ?? ""}`;
 
-function element<T extends HTMLElement>(id: string, type: new () => T): T {
-  const found = document.getElementById(id);
-  if (!(found instanceof type)) throw new Error(`no ${id} in the page`);
-  return found;
+function remember(): void {
+  localStorage.setItem("tabs", String(tabs));
+  localStorage.setItem(pinsOf(), JSON.stringify(pins));
 }
 
-function create<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  properties: Partial<HTMLElementTagNameMap[K]>,
-  ...children: Node[]
-): HTMLElementTagNameMap[K] {
-  const created = Object.assign(document.createElement(tag), properties);
-  created.append(...children);
-  return created;
-}
-
-/**
- * What a name looks like in the app. Some characters change the order of the others, so a program
- * could look like `exe.png`. Others cannot be seen, so two names could look the same, or a name could
- * look like several lines. Both ends of a very long one stay, because the last one says what it is.
- */
-function visible(name: string): string {
-  if (EMPTY.test(name)) return "Name without visible characters";
-  const characters = Array.from(name.replace(HIDDEN, "\ufffd"));
-  if (characters.length <= LONGEST_NAME) return characters.join("");
-  return [...characters.slice(0, 200), " … ", ...characters.slice(-50)].join("");
-}
-
-/** A name in a sentence. The quotes and the isolation keep it from looking like the rest of it. */
-function quoted(name: string): string {
-  return `“\u2068${visible(name)}\u2069”`;
-}
-
-/** The folder and the page that the address names, for example `#<id>/2`. */
-function here(): { id: string; page: number } {
-  const [id, page = ""] = location.hash.slice(1).split("/");
-  return { id: api.isId(id) ? id : api.ROOT, page: /^[1-9]\d{0,5}$/.test(page) ? Number(page) : 1 };
-}
-
-async function show(): Promise<void> {
-  looking.abort();
-  looking = new AbortController();
-  const { signal } = looking;
+function recall(): void {
+  tabs = new Tabs(HOME, localStorage.getItem("tabs"));
+  pins = [];
   try {
-    const { id } = here();
-    const folder = await api.folder(id, signal);
-    if (!signal.aborted) showFolder(id, folder);
-  } catch (error) {
-    if (signal.aborted) return;
-    failed(error, "This folder cannot be shown");
-    if (!isSignedOut(error)) showNothing();
+    const saved: unknown = JSON.parse(localStorage.getItem(pinsOf()) ?? "[]");
+    for (const { id, name } of Array.isArray(saved) ? saved.map(Object) : []) {
+      if (api.isId(id)) pins.push({ id, name: typeof name === "string" ? name : "" });
+    }
+  } catch {
+    // Somebody has changed it by hand.
+  }
+  for (const pin of pins.filter(({ name }) => !name)) {
+    void failure(async () => {
+      pin.name = (await api.folder(pin.id)).path.at(-1)?.name ?? "";
+      showSide();
+    });
   }
 }
 
-/** Without the folder there is still a way to the others. */
-function showNothing(): void {
-  showFolder(api.ROOT, { path: [], entries: [] });
-  shown = undefined;
-  heading.textContent = "Not available";
-  document.title = "Not available – Cloud";
-  path.querySelector("a")?.removeAttribute("aria-current");
-  empty.hidden = true;
-  upload.hidden = true;
+function forget(): void {
+  const ids = pins.map(({ id }) => ({ id }));
+  if (localStorage.getItem("account")) localStorage.setItem(pinsOf(), JSON.stringify(ids));
+  localStorage.removeItem("tabs");
+  localStorage.removeItem("account");
 }
 
-function showFolder(id: string, folder: api.Folder): void {
-  const way = [{ id: api.ROOT, name: "Files" }, ...folder.path];
-  const last = way.length - 1;
-  path.replaceChildren(
-    ...way.map(({ id, name }, index) => {
-      const link = create("a", { href: `#${id}`, textContent: visible(name) });
-      if (index === last) link.ariaCurrent = "page";
-      return create("li", {}, link);
+// Signing in and out
+
+function showLogin(message = ""): void {
+  current.close();
+  // The next one to sign in here may be somebody else, who must not get the rest of the files.
+  endUploads();
+  showing.abort();
+  reading.abort();
+  if (!app.hidden) forget();
+  for (const dialog of document.querySelectorAll("dialog")) dialog.close();
+  view.replaceChildren();
+  side.replaceChildren();
+  strip.replaceChildren();
+  devices = [];
+  app.hidden = true;
+
+  const field = (label: string, type: string, autocomplete: AutoFill) => {
+    const input = create("input", { className: "input", id: newName(), type, autocomplete });
+    input.required = true;
+    input.autocapitalize = "none";
+    const text = create("span", { textContent: label });
+    return { input, label: create("label", { className: "field" }, text, input) };
+  };
+  const user = field(words.user, "text", "username");
+  const password = field(words.password, "password", "current-password");
+  const wrong = create("p", { className: "bad wrong", id: newName(), role: "alert" });
+  password.input.setAttribute("aria-describedby", wrong.id);
+  const submit = create("button", { className: "btn wide", textContent: words.signIn });
+  const form = create(
+    "form",
+    {},
+    create("h1", { textContent: words.signIn }),
+    user.label,
+    password.label,
+    wrong,
+    submit,
+  );
+  let isRunning = false;
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    // Every login adds a device, so pressing Enter twice must not add two.
+    if (isRunning) return;
+    isRunning = true;
+    wrong.textContent = "";
+    password.input.ariaInvalid = null;
+    const why = await failure(() => api.login(user.input.value, password.input.value));
+    isRunning = false;
+    if (why) {
+      const isWrong = why === "signed out";
+      if (isWrong) password.input.ariaInvalid = "true";
+      const reason = why === "too often" ? words.why[why] : `${words.notSignedIn} ${words.why[why]}`;
+      wrong.textContent = isWrong ? words.wrongPassword : reason;
+      return;
+    }
+    localStorage.setItem("account", user.input.value);
+    say("");
+    await enter();
+  });
+  login.replaceChildren(create("div", { className: "login-in" }, brand(), form));
+  login.hidden = false;
+  document.title = `${words.signIn} · ${NAME}`;
+  wrong.textContent = message;
+  user.input.focus();
+}
+
+async function signOut(): Promise<void> {
+  const why = await failure(() => api.logout());
+  if (why && why !== "signed out") say(`${words.stillSignedIn} ${words.why[why]}`);
+  else {
+    showLogin();
+    // The next one here must not be sent to a folder of somebody else.
+    history.replaceState(null, "", HOME);
+  }
+}
+
+/** Whether that was the reason. Then the sign-in is there, and nothing of what was there before. */
+function isSignedOut(why: api.Why | undefined): boolean {
+  // Who only opens the page does not need to be told.
+  if (why === "signed out") showLogin(app.hidden ? "" : words.signedOut);
+  return why === "signed out";
+}
+
+// The frame
+
+function brand(): HTMLElement {
+  return create("div", { className: "brand" }, create("span", { className: "mark" }, icon("folder")), NAME);
+}
+
+function navLink(image: Icon, text: string, address: string, isOn: boolean): HTMLAnchorElement {
+  const link = create("a", { className: isOn ? "nav on" : "nav", href: address });
+  link.append(icon(image), create("span", { className: "cut", textContent: text }));
+  if (isOn) link.ariaCurrent = "page";
+  return link;
+}
+
+function showSide(): void {
+  const address = parseAddress(tabs.on.address);
+  const isPinned = address.view === "folder" && pins.some(({ id }) => id === address.id);
+  const find = button("search", words.search, () => openSearch(), "search");
+  find.append(create("kbd", { textContent: /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl K" }));
+  find.setAttribute("aria-keyshortcuts", "Meta+K Control+K");
+  const label = (text: string) => create("h2", { className: "lab", textContent: text });
+  const main = [
+    navLink("folder", words.files, HOME, address.view === "folder" && !isPinned),
+    navLink("clock", words.recent, "#recent", address.view === "recent"),
+    navLink("trash", words.trash, "#deleted", address.view === "deleted"),
+  ];
+  const pinned = pins.map(({ id, name }) => {
+    const isOn = address.view === "folder" && address.id === id;
+    return navLink("folder", shown(name), writeAddress({ view: "folder", id }), isOn);
+  });
+  const known = devices.map(({ name, seen, current }) => {
+    const said = current ? words.current : seen !== null && ago(seen, language);
+    const row = create("li", { className: "nav still" }, icon("device"));
+    row.append(create("span", { className: "cut", textContent: shown(name) }));
+    if (said) row.append(create("small", { textContent: said }));
+    return row;
+  });
+  const nav = create("nav", { ariaLabel: words.menu, className: "side-nav" }, ...main);
+  if (pinned.length > 0) nav.append(label(words.pinned), ...pinned);
+  const parts: HTMLElement[] = [brand(), find, nav];
+  if (known.length > 0) {
+    parts.push(label(words.devices), create("ul", { className: "plain", role: "list" }, ...known));
+  }
+  const open = button("nav", words.settings, () => settings(() => void signOut()), "settings");
+  // The sidebar is made anew while its user may be in it.
+  const all = () => [...side.querySelectorAll<HTMLElement>("a, button")];
+  const at = all().findIndex((one) => one === document.activeElement);
+  side.replaceChildren(...parts, create("div", { className: "foot" }, open));
+  if (at >= 0) all()[at]?.focus();
+}
+
+/** On a phone, the sidebar comes from the left, and goes with whatever is chosen in it. */
+function openSide(): void {
+  const dialog = create("dialog", { className: "sheet", ariaLabel: words.menu }, side);
+  dialog.append(iconButton("sheet-close", words.close, "close", () => dialog.close()));
+  const choose = (event: Event) => {
+    if (event.target instanceof Element && event.target.closest("a, button")) dialog.close();
+  };
+  // Before the button opens a dialog of its own.
+  side.addEventListener("click", choose, { capture: true });
+  dialog.addEventListener("close", () => {
+    side.removeEventListener("click", choose, { capture: true });
+    element("skip", HTMLElement).after(side);
+  });
+  closeOutside(dialog);
+  openDialog(dialog);
+}
+
+function openSearch(): void {
+  if (!app.hidden && !document.querySelector("dialog[open]")) search(go);
+}
+
+// The tabs
+
+function showTabs(focus?: Tab): void {
+  const rows = tabs.all.map((tab) => {
+    const isOn = tab === tabs.on;
+    const { view } = parseAddress(tab.address);
+    const image = view === "deleted" ? "trash" : view === "recent" ? "clock" : "folder";
+    const name = tab.name || words.files;
+    const select = button("", "", (event) => {
+      // Without a mouse there is no other way to its menu.
+      if (tab === tabs.on && "pointerType" in event && event.pointerType === "touch") tabMenu(tab, select);
+      else selectTab(tab);
+    }, image);
+    select.append(create("span", { className: "cut", textContent: name }));
+    if (isOn) select.ariaCurrent = "page";
+    select.setAttribute("aria-keyshortcuts", "Control+Shift+ArrowLeft Control+Shift+ArrowRight Delete");
+    const shut = iconButton("shut", words.closeTab(name), "close", () => closeTab(tab));
+    const row = create("li", { className: isOn ? "tab on" : "tab", draggable: true }, select, shut);
+    row.addEventListener("contextmenu", (event) => {
+      event.preventDefault();
+      tabMenu(tab, select);
+    });
+    row.addEventListener("keydown", (event) => {
+      const by = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
+      if (by !== 0 && event.ctrlKey && event.shiftKey) moveTab(tab, by);
+      else if (event.key === "Delete") closeTab(tab);
+      else return;
+      event.preventDefault();
+    });
+    row.addEventListener("dragstart", (event) => {
+      event.dataTransfer?.setData("text/x-tab", String(tab.key));
+      row.classList.add("drag");
+    });
+    row.addEventListener("dragend", () => showTabs());
+    row.addEventListener("dragover", (event) => {
+      if (event.dataTransfer?.types.includes("text/x-tab")) event.preventDefault();
+    });
+    row.addEventListener("drop", (event) => {
+      const key = Number(event.dataTransfer?.getData("text/x-tab"));
+      const dragged = tabs.all.find((other) => other.key === key);
+      if (!dragged) return;
+      event.preventDefault();
+      moveTab(dragged, tabs.all.indexOf(tab) - tabs.all.indexOf(dragged));
+    });
+    // The middle button, as in a browser.
+    row.addEventListener("auxclick", (event) => {
+      if (event.button === 1) closeTab(tab);
+    });
+    if (tab === focus) queueMicrotask(() => select.focus());
+    if (isOn) queueMicrotask(() => row.scrollIntoView({ block: "nearest", inline: "nearest" }));
+    return row;
+  });
+  strip.replaceChildren(
+    iconButton("menu-open", words.openMenu, "menu", openSide),
+    create("ul", { className: "tab-list", role: "list" }, ...rows),
+    iconButton("tab-new", words.newTab, "plus", () => {
+      tabs.open();
+      go(tabs.on.address);
     }),
   );
-  const name = visible(way[last]?.name ?? "");
-  heading.textContent = name;
-  document.title = `${name} – Cloud`;
+}
 
-  const { compare } = new Intl.Collator(undefined, { numeric: true });
-  folder.entries.sort(
-    (a, b) => Number(b.folder) - Number(a.folder) || compare(a.name, b.name),
-  );
-  shown = { id, folder };
-  showPage();
-  entries.hidden = folder.entries.length === 0;
-  empty.hidden = folder.entries.length > 0;
-  upload.hidden = false;
+function tabMenu(tab: Tab, anchor: Element): void {
+  const at = tabs.all.indexOf(tab);
+  const moves: Action[] = [];
+  if (at > 0) moves.push({ text: words.moveLeft, icon: "left", act: () => moveTab(tab, -1) });
+  if (at < tabs.all.length - 1) {
+    moves.push({ text: words.moveRight, icon: "right", act: () => moveTab(tab, 1) });
+  }
+  const close: Action = { text: words.close, icon: "close", act: () => closeTab(tab) };
+  openMenu(anchor, tab.name || words.files, moves, [close]);
+}
+
+function moveTab(tab: Tab, by: number): void {
+  tabs.move(tab, by);
+  remember();
+  showTabs(tab);
+}
+
+function selectTab(tab: Tab): void {
+  if (tab === tabs.on) return;
+  tabs.on = tab;
+  go(tab.address);
+}
+
+function closeTab(tab: Tab): void {
+  const wasOn = tab === tabs.on;
+  tabs.close(tab);
+  if (wasOn) go(tabs.on.address);
+  else {
+    remember();
+    showTabs(tabs.on);
+  }
+}
+
+// Going somewhere
+
+/** In the tab that is shown. */
+function go(address: string): void {
+  tabs.on.address = address;
+  history.pushState({ tab: tabs.on.key }, "", address);
+  void show();
+}
+
+/** For going back and forward, for links, and for what somebody types into the address. */
+function arrive(): void {
+  if (app.hidden) return;
+  const key: unknown = Object(history.state).tab;
+  tabs.on = tabs.all.find((tab) => tab.key === key) ?? tabs.on;
+  tabs.on.address = location.hash || HOME;
+  history.replaceState({ tab: tabs.on.key }, "");
+  void show();
+}
+
+/** Loads what the address of the tab names. `isSame` is for what its user already looks at. */
+async function show(isSame = false): Promise<void> {
+  showing.abort();
+  showing = new AbortController();
+  const { signal } = showing;
+  const address = parseAddress(tabs.on.address);
+  let why: api.Why | undefined;
+  let render = () => {};
+  if (address.view === "folder") {
+    const { id, file } = address;
+    // Opening or closing a file changes nothing in the list.
+    const isHere = !isSame && current.folder && current.id === id && view.dataset["place"] === id;
+    if (!isHere) {
+      let isStill = true;
+      why = await failure(async () => (isStill = await current.open(id)));
+      if (!isStill) return;
+    }
+    render = () => showFolder(file);
+  } else if (address.view === "recent") {
+    let files: api.Found[] = [];
+    why = await failure(async () => (files = await api.recent(signal))).catch(ended(signal));
+    render = () => showRecent(files, address.file);
+  } else {
+    let files: api.Deleted[] = [];
+    why = await failure(async () => (files = await api.deleted(signal))).catch(ended(signal));
+    render = () => showTrash(files);
+  }
+  if (signal.aborted || isSignedOut(why)) return;
+  const isFirst = app.hidden;
   login.hidden = true;
-  files.hidden = false;
+  login.replaceChildren();
+  app.hidden = false;
+  if (why && isSame) return say(words.why[why]);
+  if (why) showNothing(why);
+  else render();
+  tabs.on.name = why ? tabs.on.name : (view.querySelector("h1")?.textContent ?? "");
+  showFrame();
+  // A screen reader says where its user is now. What was open beside the list has its own place.
+  if (!isSame || isFirst) document.getElementById("heading")?.focus({ preventScroll: true });
+  void showDevices();
 }
 
-/** One part of a long list. The pages are links, so going back and bookmarks work. */
-function showPage(): void {
-  if (!shown) return;
-  const { id, folder } = shown;
-  const { length } = folder.entries;
-  const last = Math.max(1, Math.ceil(length / PAGE_LENGTH));
-  const page = Math.min(here().page, last);
-  const start = (page - 1) * PAGE_LENGTH;
-  const end = Math.min(start + PAGE_LENGTH, length);
-  entries.replaceChildren(...folder.entries.slice(start, end).map(row));
-  pages.hidden = last === 1;
-  previous.hidden = page === 1;
-  previous.href = `#${id}/${page - 1}`;
-  next.hidden = page === last;
-  next.href = `#${id}/${page + 1}`;
-  const [from, to, all] = [start + 1, end, length].map((number) => number.toLocaleString("en"));
-  // It also describes the heading, so it has to be empty if there is only one page.
-  range.textContent = last === 1 ? "" : `${from} to ${to} of ${all}`;
-}
-
-function row(entry: api.Entry): HTMLElement {
-  const textContent = visible(entry.name);
-  if (entry.folder) {
-    const link = create("a", { href: `#${entry.id}`, textContent });
-    return create("li", {}, link, create("span", { textContent: "Folder" }));
+function showFrame(): void {
+  document.title = `${tabs.on.name || words.files} · ${NAME}`;
+  const address = parseAddress(tabs.on.address);
+  if (address.view === "folder") {
+    const pin = pins.find(({ id }) => id === address.id);
+    if (pin && current.id === pin.id) pin.name = current.folder?.path.at(-1)?.name ?? pin.name;
   }
-  const button = create("button", { type: "button", textContent });
-  button.addEventListener("click", () => void showFile(entry));
-  return create("li", {}, button);
+  remember();
+  showSide();
+  showTabs();
 }
 
-async function showFile(entry: api.Entry): Promise<void> {
-  reading = new AbortController();
-  const { signal } = reading;
-  previewName.textContent = visible(entry.name);
-  previewNote.textContent = "Loading…";
-  download.href = api.fileUrl(entry.id);
-  // Where it is saved, it should not look like something else either.
-  download.download = visible(entry.name);
-  preview.showModal();
-  try {
-    const type = IMAGES.get(entry.name.split(".").at(-1)?.toLowerCase() ?? "");
-    const limit = type ? IMAGE_LIMIT : TEXT_LIMIT;
-    const { bytes, whole } = await api.start(entry.id, limit, signal);
-    if (signal.aborted) return;
-    if (!type) {
-      showText(bytes, whole);
-    } else if (whole) {
-      await showImage(new Blob([bytes], { type }), entry.name, signal);
-    } else {
-      previewNote.textContent = "This image is too large for a preview.";
-    }
-  } catch (error) {
-    if (signal.aborted) return;
-    if (isSignedOut(error)) preview.close();
-    failed(error, "This file cannot be shown");
-    previewNote.textContent = status.textContent;
-  }
+/** An error is no news if nobody waits for the answer any more. */
+function ended(signal: AbortSignal): (error: unknown) => undefined {
+  return (error) => {
+    if (!signal.aborted) throw error;
+  };
 }
 
-function showText(bytes: Uint8Array, whole: boolean): void {
-  const text = decode(bytes, whole);
-  if (text === undefined) {
-    previewNote.textContent = "There is no preview for this kind of file.";
-    return;
-  }
-  previewText.textContent = text;
-  previewText.hidden = false;
-  previewNote.textContent = whole ? "" : "Only the beginning is shown.";
-}
-
-/** Nothing if it is not text. The last character may be cut in half if the file goes on. */
-function decode(bytes: Uint8Array, whole: boolean): string | undefined {
-  try {
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes, { stream: !whole });
-    return text.includes("\0") ? undefined : text;
-  } catch {
-    return undefined;
-  }
-}
-
-async function showImage(image: Blob, name: string, signal: AbortSignal): Promise<void> {
-  previewImage.src = URL.createObjectURL(image);
-  previewImage.alt = visible(name);
-  try {
-    await previewImage.decode();
-  } catch {
-    if (!signal.aborted) previewNote.textContent = "This file is not an image, or it is damaged.";
-    return;
-  }
+/** What the server says about the devices, and nothing else, is what the line below the heading says. */
+async function showDevices(): Promise<void> {
+  const { signal } = showing;
+  const why = await failure(async () => (devices = await api.devices(signal))).catch(ended(signal));
   if (signal.aborted) return;
-  previewImage.hidden = false;
-  previewNote.textContent = "";
+  if (why) devices = [];
+  showSide();
+  const line = document.getElementById("sync");
+  if (!line) return;
+  const late = devices.find(({ current }) => current !== true);
+  if (devices.length === 0) line.textContent = "";
+  else if (!late) line.textContent = words.allSynced;
+  else line.textContent = late.current === false && late.seen !== null
+    ? words.deviceSeen(shown(late.name), ago(late.seen, language))
+    : "";
 }
 
-function isSignedOut(error: unknown): boolean {
-  return error instanceof api.Refused && error.status === 401;
+// The views
+
+interface Head {
+  title: string;
+  way?: HTMLElement;
+  acts?: HTMLElement[];
 }
 
-/** Also shows the login again if somebody signed this browser out meanwhile. */
-function failed(error: unknown, what: string): void {
-  if (!isSignedOut(error)) {
-    status.textContent = `${what}: ${reason(error)}`;
-    return;
-  }
-  // Who only opens the page does not need to be told.
-  if (!files.hidden) status.textContent = "You were signed out. Please sign in again.";
-  showLogin();
-}
-
-function reason(error: unknown): string {
-  if (!(error instanceof api.Refused)) return "there is no connection to the server.";
-  switch (error.status) {
-    case 400:
-      return "the server does not accept this name.";
-    case 401:
-      return "you were signed out.";
-    case 404:
-      return "it does not exist any more.";
-    case 409:
-      return "there is something with this name already. Nothing was replaced.";
-    default:
-      return "the server has a problem.";
-  }
-}
-
-/** Nothing of what was there before may stay in the page, or come later. */
-function showLogin(): void {
-  looking.abort();
-  // The next one to sign in here may be somebody else, who must not get the rest of the files.
-  sending.abort();
-  preview.close();
-  files.hidden = true;
-  shown = undefined;
-  entries.replaceChildren();
-  path.replaceChildren();
-  heading.textContent = "";
-  range.textContent = "";
-  login.hidden = false;
-  document.title = "Sign in – Cloud";
-  loginName.focus();
-}
-
-async function uploadAll(all: File[]): Promise<void> {
-  if (!shown) return;
-  // Not the one in the address: its answer may still be on the way.
-  const { id: parent, folder } = shown;
-  const taken = new Set(folder.entries.map((entry) => entry.name));
-  const failures: string[] = [];
-  let done = 0;
-  sending = new AbortController();
-  const { signal } = sending;
-  upload.disabled = true;
-  for (const [index, file] of all.entries()) {
-    status.textContent = `Uploading ${index + 1} of ${all.length}: ${quoted(file.name)}`;
-    try {
-      // The server would refuse it too, but only after all of it was sent.
-      if (taken.has(file.name)) throw new api.Refused(409);
-      await api.upload(parent, file, signal);
-      done += 1;
-    } catch (caught) {
-      const error = signal.aborted ? new api.Refused(401) : caught;
-      if (error instanceof api.Unsure) {
-        failures.push(
-          `The connection broke while ${quoted(file.name)} was sent. It may still arrive, so look into the folder before you try again.`,
-        );
-        continue;
-      }
-      failures.push(`${quoted(file.name)} was not uploaded: ${reason(error)}`);
-      if (!isSignedOut(error)) continue;
-      const others = all.slice(index + 1).map((other) => quoted(other.name));
-      if (others.length > 0) failures.push(`Nor were ${others.join(", ")}.`);
-      break;
-    }
-  }
-  upload.disabled = false;
-  // The browser took the focus away. Give it back, unless it is somewhere else by now.
-  if (document.activeElement === document.body) upload.focus();
-  const success = done === 1 ? "1 file uploaded." : `${done} files uploaded.`;
-  if (signal.reason === SIGN_OUT) return;
-  if (!signal.aborted) await show();
-  status.textContent = [success, ...failures].join("\n");
-}
-
-loginForm.addEventListener("submit", async (event) => {
-  event.preventDefault();
-  // Every login adds a device, so pressing Enter twice must not add two.
-  if (isSigningIn) return;
-  isSigningIn = true;
-  loginError.textContent = "";
-  loginPassword.ariaInvalid = null;
-  status.textContent = "Signing in…";
-  try {
-    await api.login(loginName.value, loginPassword.value);
-  } catch (error) {
-    status.textContent = "";
-    if (isSignedOut(error)) loginPassword.ariaInvalid = "true";
-    loginError.textContent = isSignedOut(error)
-      ? "The name or the password is wrong."
-      : `You are not signed in: ${reason(error)}`;
-    return;
-  } finally {
-    isSigningIn = false;
-  }
-  loginForm.reset();
-  status.textContent = "";
-  await show();
-  heading.focus();
-});
-
-element("logout", HTMLButtonElement).addEventListener("click", async () => {
-  try {
-    await api.logout();
-    sending.abort(SIGN_OUT);
-    status.textContent = "";
-    showLogin();
-  } catch (error) {
-    failed(error, "You are still signed in");
-  }
-});
-
-// The browser would write its own words on the input, in its own language.
-upload.addEventListener("click", () => chosen.click());
-chosen.addEventListener("change", () => {
-  const all = [...(chosen.files ?? [])];
-  // So that the same file can be chosen again.
-  chosen.value = "";
-  void uploadAll(all);
-});
-
-addEventListener("hashchange", async () => {
-  preview.close();
-  status.textContent = "";
-  // Another page of the same folder is here already.
-  if (shown?.id === here().id) showPage();
-  else await show();
-  // A screen reader says where we are now.
-  if (!files.hidden) heading.focus();
-});
-
-addEventListener("beforeunload", (event) => {
-  if (upload.disabled) event.preventDefault();
-});
-
-element("close", HTMLButtonElement).addEventListener("click", () => preview.close());
-
-preview.addEventListener("close", () => {
+/** The place is empty at first, so that nothing of the last view stays. */
+function page(place: string, { title, way, acts }: Head, ...content: HTMLElement[]): HTMLElement {
   reading.abort();
-  URL.revokeObjectURL(previewImage.src);
-  previewImage.removeAttribute("src");
-  previewImage.hidden = true;
-  previewText.textContent = "";
-  previewText.hidden = true;
-  previewName.textContent = "";
-  download.removeAttribute("download");
-  download.removeAttribute("href");
-});
+  const isSame = view.dataset["place"] === place;
+  const { scrollTop } = view;
+  const heading = create("h1", { id: "heading", tabIndex: -1, textContent: title });
+  const text = create("div", {}, heading, create("p", { id: "sync" }));
+  if (way) text.prepend(way);
+  const head = create("div", { className: "head" }, text);
+  if (acts) head.append(create("div", { className: "acts" }, ...acts));
+  const inside = create("div", { className: "in" }, head, ...content);
+  const note = create("div", { className: "note" }, inside);
+  // Whoever is in a row stays in it.
+  const { activeElement } = document;
+  const row = view.contains(activeElement) && activeElement?.closest<HTMLElement>("[data-id]");
+  const wasLink = activeElement?.matches("a");
+  const isInside = view.contains(activeElement);
+  const pressed = isInside && activeElement?.closest(".acts, .empty") ? activeElement.textContent : "";
+  const old = document.getElementById("sync")?.textContent ?? "";
+  view.replaceChildren(note);
+  view.dataset["place"] = place;
+  view.scrollTop = isSame ? scrollTop : 0;
+  if (isSame) element("sync", HTMLElement).textContent = old;
+  if (row) {
+    queueMicrotask(() => {
+      const again = view.querySelector(`.in [data-id="${row.dataset["id"]}"]`);
+      const target = again?.querySelector<HTMLElement>(wasLink ? "a" : ".more");
+      (target ?? element("heading", HTMLElement)).focus({ preventScroll: true });
+    });
+  } else if (isInside) {
+    const buttons = [...view.querySelectorAll<HTMLElement>(".acts button, .empty button")];
+    const same = buttons.find(({ textContent }) => pressed && textContent === pressed);
+    (same ?? heading).focus({ preventScroll: true });
+  }
+  return note;
+}
 
-await show();
+function empty(title: string, text: string | undefined, act: HTMLElement): HTMLElement {
+  const box = create("div", { className: "empty" }, create("h2", { textContent: title }));
+  if (text) box.append(create("p", { textContent: text }));
+  box.append(act);
+  return box;
+}
+
+const toFiles = () => button("btn", words.toFiles, () => go(HOME), "folder");
+
+/** Without the folder there is still a way to the others. */
+function showNothing(why: api.Why): void {
+  const again = why === "gone" ? toFiles() : button("btn", words.again, () => void show());
+  page("", { title: words.notShown }, empty(words.why[why], undefined, again));
+}
+
+function wayTo(path: api.Entry[]): HTMLElement | undefined {
+  if (path.length === 0) return undefined;
+  const above = [{ id: api.ROOT, name: words.files }, ...path.slice(0, -1)];
+  const { hidden, shown: near } = crumbs(above as api.Entry[], 3);
+  const nav = create("nav", { className: "crumbs", ariaLabel: words.path });
+  const name = (step: { id: string; name: string }) => (step.id === api.ROOT ? step.name : shown(step.name));
+  const address = ({ id }: { id: string }) => writeAddress({ view: "folder", id });
+  if (hidden.length > 0) {
+    const label = hidden.map(name).join(" / ");
+    const rest: HTMLButtonElement = button("crumb", "…", () => {
+      const steps = hidden.map((step): Action => {
+        return { text: name(step), icon: "folder", act: () => go(address(step)) };
+      });
+      openMenu(rest, words.path, steps);
+    });
+    rest.ariaLabel = label;
+    nav.append(rest);
+  }
+  for (const step of near) {
+    nav.append(create("a", { className: "crumb", href: address(step), textContent: name(step) }));
+  }
+  return nav;
+}
+
+/** Shows some of the rows, and the next ones when somebody gets to the end of them. */
+function inParts<T>(place: HTMLElement, items: T[], make: (item: T) => HTMLElement, atLeast = 0): HTMLElement[] {
+  let from = 0;
+  const add = (number: number) => {
+    place.append(...items.slice(from, from + number).map(make));
+    from += number;
+  };
+  add(Math.max(ROWS, atLeast + 1));
+  if (from >= items.length) return [];
+  const more = button("btn alt wide", words.showMore, () => {
+    const first = place.children.length;
+    const hadFocus = more === document.activeElement;
+    add(ROWS);
+    seen.disconnect();
+    // Somebody may be at the end again before the browser has looked. Then nothing changes for it, and
+    // it would never say so. When it begins anew, it always does.
+    if (from < items.length) seen.observe(more);
+    else more.remove();
+    if (hadFocus) place.children[first]?.querySelector("a")?.focus();
+  });
+  const seen = new IntersectionObserver(
+    (entries) => {
+      if (entries.some(({ isIntersecting }) => isIntersecting) && more !== document.activeElement) {
+        more.click();
+      }
+    },
+    { root: view, rootMargin: "1000px" },
+  );
+  seen.observe(more);
+  return [more];
+}
+
+/** The whole row can be pressed, not only the name. */
+function openByRow(row: HTMLElement): void {
+  row.addEventListener("click", (event) => {
+    if (event.target instanceof Element && event.target.closest("a, button")) return;
+    if (getSelection()?.isCollapsed !== false) row.querySelector("a")?.click();
+  });
+}
+
+function cell(text: string, className = ""): HTMLElement {
+  return create("td", { className, textContent: text });
+}
+
+const changedOf = ({ changed }: { changed: number | null }) =>
+  changed === null ? "" : date(changed, language);
+const sizeOf = ({ size: bytes }: { size: number | null }) =>
+  bytes === null ? "" : size(bytes, language);
+
+function table(heads: HTMLElement[], body: HTMLElement): HTMLElement {
+  const head = create("thead", {}, create("tr", {}, ...heads));
+  return create("table", { className: "table files" }, head, body);
+}
+
+function fileLink(entry: api.Entry, address: string, isOpen: boolean): HTMLElement {
+  const link = create("a", { className: "name", href: address }, fileIcon(entry.name));
+  link.append(create("span", { textContent: shown(entry.name) }));
+  if (isOpen) link.ariaCurrent = "true";
+  return link;
+}
+
+function moreButton(entry: api.Entry, act: (anchor: Element) => void): HTMLButtonElement {
+  const more = iconButton("more show", words.more(shown(entry.name)), "more", () => act(more));
+  more.ariaHasPopup = "menu";
+  return more;
+}
+
+function showFolder(open: string | undefined): void {
+  const { id, folder } = current;
+  if (!folder) return;
+  const isRoot = id === api.ROOT;
+  const title = isRoot ? words.files : shown(folder.path.at(-1)?.name ?? "");
+  const all = sorted(folder.entries, sorting.by, sorting.direction, language);
+  const folders = all.filter((entry) => entry.folder);
+  const files = all.filter((entry) => !entry.folder);
+  const chosen = files.find((file) => file.id === open);
+
+  const add = button("btn alt", words.folder, () => actions.newFolder(current, refresh), "plus");
+  add.ariaLabel = words.newFolder;
+  const send = button("btn", words.upload, choose, "up");
+  const content: HTMLElement[] = [];
+  if (folders.length > 0) {
+    const tiles = create("ul", { className: "g3 plain", role: "list" });
+    content.push(tiles, ...inParts(tiles, folders, (entry) => tile(entry)));
+  }
+  if (files.length > 0) {
+    const body = create("tbody");
+    const rows = inParts(
+      body,
+      files,
+      (entry) => fileRow(entry, entry === chosen),
+      chosen ? files.indexOf(chosen) : 0,
+    );
+    content.push(table([...sortHeads(), actionHead()], body), ...rows);
+  }
+  const way = wayTo(folder.path);
+  const isEmpty = folder.entries.length === 0;
+  // An empty folder has one main button, and that is in the middle.
+  if (isEmpty) content.push(empty(words.emptyFolder, words.emptyFolderText, send));
+  const head = { title, acts: isEmpty ? [add] : [add, send], ...(way ? { way } : {}) };
+  const note = page(id, head, ...content);
+  if (chosen) {
+    openColumn(note, chosen, {
+      close: () => go(writeAddress({ view: "folder", id })),
+      openMenu: (anchor) => fileMenu(chosen, anchor),
+      restore: async (path, version) => {
+        const why = await current.restore(path, version);
+        refresh(why);
+        if (why !== "signed out") say(why ? words.why[why] : words.restored(shown(chosen.name)));
+      },
+    });
+  }
+}
+
+function openColumn(note: HTMLElement, file: api.Entry, handlers: Handlers): void {
+  reading = new AbortController();
+  note.classList.add("open");
+  note.append(fileColumn(file, handlers, reading.signal));
+}
+
+/** Shows what `current` has now, after a change of its own. */
+function refresh(why?: api.Why): void {
+  if (isSignedOut(why)) return;
+  const address = parseAddress(tabs.on.address);
+  if (address.view !== "folder" || !current.folder) {
+    if (address.view !== "folder") void show(true);
+    return;
+  }
+  const { id, folder } = current;
+  const { file } = address;
+  const isThere = id === address.id && folder.entries.some((entry) => entry.id === file);
+  // Its folder or the open file may be gone, or somewhere else.
+  if (id !== address.id || (file && !isThere)) {
+    tabs.on.address = writeAddress({ view: "folder", id });
+    history.replaceState({ tab: tabs.on.key }, "", tabs.on.address);
+  }
+  showFolder(isThere ? file : undefined);
+  tabs.on.name = view.querySelector("h1")?.textContent ?? "";
+  showFrame();
+  void showDevices();
+}
+
+function sortHeads(): HTMLElement[] {
+  const heads: [By, string][] = [
+    ["name", words.name],
+    ["changed", words.changed],
+    ["size", words.size],
+  ];
+  return heads.map(([by, text]) => {
+    const isOn = sorting.by === by;
+    const sort = button("sort", text, () => {
+      // The newest and the largest are what people look for.
+      const first = by === "name" ? "up" : "down";
+      const other = sorting.direction === "up" ? "down" : "up";
+      sorting = { by, direction: isOn ? other : first };
+      const address = parseAddress(tabs.on.address);
+      showFolder(address.view === "folder" ? address.file : undefined);
+      view.querySelector<HTMLElement>(`th.${by} button`)?.focus();
+      void showDevices();
+    });
+    const head = create("th", { className: by, scope: "col" }, sort);
+    if (isOn) {
+      head.ariaSort = sorting.direction === "up" ? "ascending" : "descending";
+      sort.append(create("span", { ariaHidden: "true", textContent: sorting.direction === "up" ? "↑" : "↓" }));
+    }
+    return head;
+  });
+}
+
+function actionHead(): HTMLElement {
+  const text = create("span", { className: "sr", textContent: words.more("") });
+  return create("th", { className: "act", scope: "col" }, text);
+}
+
+function tile(entry: api.Entry): HTMLElement {
+  const link = create("a", {
+    className: "tile",
+    href: writeAddress({ view: "folder", id: entry.id }),
+  });
+  link.append(icon("folder", "ic"), create("b", { textContent: shown(entry.name) }));
+  if (entry.files !== undefined) {
+    link.append(create("span", { className: "m", textContent: words.fileCount(entry.files) }));
+  }
+  const row = create("li", { className: "with" }, link, moreButton(entry, (at) => folderMenu(entry, at)));
+  row.dataset["id"] = entry.id;
+  row.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    folderMenu(entry, row);
+  });
+  return row;
+}
+
+function fileRow(entry: api.Entry, isOpen: boolean): HTMLElement {
+  const address = writeAddress({ view: "folder", id: current.id, file: entry.id });
+  const more = moreButton(entry, (at) => fileMenu(entry, at));
+  const row = create(
+    "tr",
+    { className: isOpen ? "go sel" : "go" },
+    create("td", {}, fileLink(entry, address, isOpen)),
+    cell(changedOf(entry), "changed"),
+    cell(sizeOf(entry), "size"),
+    create("td", { className: "act" }, more),
+  );
+  row.dataset["id"] = entry.id;
+  openByRow(row);
+  row.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    fileMenu(entry, more);
+  });
+  return row;
+}
+
+function changes(entry: api.Entry): Action[][] {
+  return [
+    [
+      { text: words.rename, icon: "rename", act: () => actions.rename(current, entry, refresh) },
+      { text: words.move, icon: "move", act: () => actions.move(current, entry, refresh) },
+    ],
+    [
+      {
+        text: words.remove,
+        icon: "trash",
+        isDangerous: true,
+        act: () => actions.remove(current, entry, refresh),
+      },
+    ],
+  ];
+}
+
+function fileMenu(entry: api.Entry, anchor: Element): void {
+  const open = writeAddress({ view: "folder", id: current.id, file: entry.id });
+  const [first = [], last = []] = changes(entry);
+  openMenu(
+    anchor,
+    words.more(shown(entry.name)),
+    [
+      { text: words.open, icon: "look", act: () => look(entry) },
+      { text: words.download, icon: "down", act: () => downloadLink(entry.id, entry.name).click() },
+      { text: words.older, icon: "clock", act: () => go(open) },
+    ],
+    first,
+    last,
+  );
+}
+
+function folderMenu(entry: api.Entry, anchor: Element): void {
+  const address = writeAddress({ view: "folder", id: entry.id });
+  const isPinned = pins.some(({ id }) => id === entry.id);
+  const pin = () => {
+    pins = pins.filter(({ id }) => id !== entry.id);
+    if (!isPinned) pins.push({ id: entry.id, name: entry.name });
+    remember();
+    showSide();
+  };
+  const openTab = () => {
+    tabs.open(address);
+    go(address);
+  };
+  const [first = [], last = []] = changes(entry);
+  openMenu(
+    anchor,
+    words.more(shown(entry.name)),
+    [
+      { text: words.open, icon: "folder", act: () => go(address) },
+      { text: words.openInTab, icon: "plus", act: openTab },
+      { text: isPinned ? words.unpin : words.pin, icon: "pin", act: pin },
+    ],
+    first,
+    last,
+  );
+}
+
+/** Where something is, without its own name. */
+function placeOf(path: string): string {
+  return path.split("/").slice(0, -1).map(shown).join(" / ") || words.files;
+}
+
+function plainHeads(...texts: [string, string][]): HTMLElement[] {
+  return texts.map(([className, textContent]) => create("th", { className, scope: "col", textContent }));
+}
+
+function showRecent(files: api.Found[], open: string | undefined): void {
+  if (files.length === 0) {
+    page("recent", { title: words.recent }, empty(words.emptyRecent, words.emptyRecentText, toFiles()));
+    return;
+  }
+  const chosen = files.find((file) => file.id === open);
+  const body = create("tbody");
+  for (const file of files) {
+    const address = writeAddress({ view: "recent", file: file.id });
+    const more = moreButton(file, (anchor) => foundMenu(file, anchor));
+    const row = create(
+      "tr",
+      { className: file === chosen ? "go sel" : "go" },
+      create("td", {}, fileLink(file, address, file === chosen), create("div", { className: "m fine place", textContent: placeOf(file.path) })),
+      cell(changedOf(file), "changed"),
+      cell(sizeOf(file), "size"),
+      create("td", { className: "act" }, more),
+    );
+    row.dataset["id"] = file.id;
+    openByRow(row);
+    body.append(row);
+  }
+  const heads = plainHeads(["name", words.name], ["changed", words.changed], ["size", words.size]);
+  const note = page("recent", { title: words.recent }, table([...heads, actionHead()], body));
+  if (!chosen) return;
+  openColumn(note, chosen, {
+    close: () => go("#recent"),
+    openMenu: (anchor) => foundMenu(chosen, anchor),
+    restore: (path, version) => restore(path, version, chosen.name),
+  });
+}
+
+function foundMenu(file: api.Found, anchor: Element): void {
+  openMenu(anchor, words.more(shown(file.name)), [
+    { text: words.open, icon: "look", act: () => look(file) },
+    { text: words.download, icon: "down", act: () => downloadLink(file.id, file.name).click() },
+    {
+      text: words.openFolder,
+      icon: "folder",
+      act: () => go(writeAddress({ view: "folder", id: file.parent, file: file.id })),
+    },
+  ]);
+}
+
+/** From a list that is not a folder. */
+async function restore(path: string, version: number, name: string): Promise<void> {
+  const why = await failure(() => api.restore(path, version));
+  if (isSignedOut(why)) return;
+  await show(true);
+  say(why ? words.why[why] : words.restored(shown(name)));
+}
+
+function showTrash(files: api.Deleted[]): void {
+  if (files.length === 0) {
+    page("deleted", { title: words.trash }, empty(words.emptyTrash, undefined, toFiles()));
+    return;
+  }
+  const body = create("tbody");
+  const rows = inParts(body, files, (file) => {
+    const name = file.path.split("/").at(-1) ?? "";
+    const again = async () => {
+      back.disabled = true;
+      await restore(file.path, file.version, name);
+      // The row is gone, and with it the focus.
+      document.getElementById("heading")?.focus();
+    };
+    const back = button("btn alt", words.restore, () => void again());
+    back.ariaLabel = words.restoreThis(shown(name));
+    // The version alone says which file it is, because a deleted one has no id any more.
+    const { version, size, changed, device } = file;
+    const entry = { id: api.ROOT, name, folder: false, size, changed };
+    const time = changed === null ? words.unknownDate : date(changed, language, true);
+    const old = { version, size, changed, device, current: false };
+    const open = () => look(entry, { version: old, time, restore: again });
+    const text = button("name", "", open);
+    text.append(fileIcon(name), create("span", { textContent: shown(name) }));
+    const place = create("div", { className: "m fine place", textContent: placeOf(file.path) });
+    return create(
+      "tr",
+      {},
+      create("td", {}, text, place),
+      cell(changedOf(file), "changed"),
+      cell(sizeOf(file), "size"),
+      create("td", { className: "act wide" }, back),
+    );
+  });
+  const heads = plainHeads(["name", words.name], ["changed", words.deleted], ["size", words.size]);
+  const act = create("th", { className: "act wide", scope: "col" });
+  act.append(create("span", { className: "sr", textContent: words.restore }));
+  const all = table([...heads, act], body);
+  all.classList.add("deleted");
+  page("deleted", { title: words.trash }, all, ...rows);
+}
+
+// Uploading
+
+/** Into the folder that is shown now, also if its user goes elsewhere while they choose. */
+function choose(): void {
+  const { id, folder } = current;
+  if (!folder) return;
+  const chosen = create("input", { type: "file", multiple: true });
+  chosen.addEventListener("change", () => upload([...(chosen.files ?? [])], id, folder));
+  chosen.click();
+}
+
+function canDrop(event: DragEvent): boolean {
+  const isFolder = view.dataset["place"] === current.id && current.folder !== undefined;
+  return isFolder && event.dataTransfer?.types.includes("Files") === true;
+}
+
+let leaving: ReturnType<typeof setTimeout> | undefined;
+
+function setUp(): void {
+  document.documentElement.lang = language;
+  applyTheme();
+  strip.ariaLabel = words.tabs;
+  side.ariaLabel = words.menu;
+  const skip = element("skip", HTMLAnchorElement);
+  skip.textContent = words.skip;
+  skip.addEventListener("click", (event) => {
+    // The address is for the folder.
+    event.preventDefault();
+    document.getElementById("heading")?.focus();
+  });
+  view.dataset["drop"] = words.drop;
+  // Without this, the browser would open a file that misses its place, and the app would be gone.
+  document.addEventListener("dragover", (event) => {
+    if (!event.dataTransfer?.types.includes("Files")) return;
+    event.preventDefault();
+    const isPossible = canDrop(event) && !document.querySelector("dialog[open]");
+    event.dataTransfer.dropEffect = isPossible ? "copy" : "none";
+    view.classList.toggle("dropping", isPossible);
+    // There is no event for all the ways in which it can end.
+    clearTimeout(leaving);
+    leaving = setTimeout(() => view.classList.remove("dropping"), 300);
+  });
+  document.addEventListener("drop", (event) => {
+    if (!event.dataTransfer?.types.includes("Files")) return;
+    event.preventDefault();
+    view.classList.remove("dropping");
+    if (canDrop(event) && current.folder) upload([...event.dataTransfer.files], current.id, current.folder);
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key.toLowerCase() !== "k" || !(event.metaKey || event.ctrlKey) || event.altKey) return;
+    event.preventDefault();
+    openSearch();
+  });
+  addEventListener("popstate", arrive);
+  addEventListener("beforeunload", (event) => {
+    if (isUploading()) event.preventDefault();
+  });
+  onArrival((parents) => {
+    const address = parseAddress(tabs.on.address);
+    if (address.view === "recent" || (address.view === "folder" && parents.has(address.id))) {
+      void show(true);
+    }
+  });
+}
+
+/** With the tabs that were there, and in the place that the address of the page names. */
+async function enter(): Promise<void> {
+  recall();
+  const wanted = location.hash;
+  if (wanted && !localStorage.getItem("tabs")) tabs.on.address = wanted;
+  else if (wanted && wanted !== tabs.on.address) {
+    tabs.on = tabs.all.find(({ address }) => address === wanted) ?? tabs.open(wanted);
+  }
+  history.replaceState({ tab: tabs.on.key }, "", tabs.on.address);
+  await show();
+}
+
+setUp();
+await enter();

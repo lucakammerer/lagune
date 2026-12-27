@@ -20,9 +20,7 @@ use crate::{FileId, Kind, Op, Tree};
 pub fn plan(from: &Tree, target: &Tree) -> Vec<Op> {
     let mut now = from.clone();
     let mut ops = Vec::new();
-    let mut ids: Vec<FileId> = from.iter().chain(target.iter()).map(|(id, _)| id).collect();
-    ids.sort_unstable();
-    ids.dedup();
+    let mut ids = from.differences(target);
     // What is on a detour comes next, so that it is over soon.
     ids.reverse();
     while let Some(id) = ids.pop() {

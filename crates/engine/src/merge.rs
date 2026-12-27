@@ -10,7 +10,7 @@ use core::iter;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Content, FileId, Kind, Node, Op, RULE_FILES, Tree,
+    Content, FileId, Kind, Map, Node, Op, RULE_FILES, Tree,
     foreign::without_foreign,
     plan::{detour_id, is_detour},
 };
@@ -21,7 +21,7 @@ use crate::{
 /// moved another folder, both old and new places can be in here, even as a circle.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Synced {
-    nodes: BTreeMap<FileId, Node>,
+    pub(crate) nodes: Map<FileId, Node>,
     /// The name from before of everything that is on a detour on the disk. It is still needed when
     /// `nodes` has forgotten the file, because the other side deleted it.
     names: BTreeMap<FileId, String>,
@@ -150,7 +150,7 @@ impl Synced {
         } = self;
         let mut ids = left ^ &old.left;
         ids.append(&mut (expected ^ &old.expected));
-        add(&mut ids, &old.nodes, nodes);
+        ids.extend(nodes.differences(&old.nodes));
         add(&mut ids, &old.names, names);
         add(&mut ids, &old.undone, undone);
         add(&mut ids, &old.new_names, new_names);
@@ -249,13 +249,15 @@ impl Synced {
         !exception.until.is_empty() && exception.until.iter().all(is_there)
     }
 
-    /// The places of everything that is synced, whether it is a folder, and its id.
-    pub(crate) fn places(
+    /// The places of what is synced, whether it is a folder, and its id, if it can be in another one on
+    /// the server.
+    pub(crate) fn other_places(
         &self,
         remote: &Tree,
     ) -> impl Iterator<Item = ((FileId, &str, bool), FileId)> {
-        let ids = self.nodes.keys();
-        ids.filter_map(|&id| Some((self.place(id, remote)?, id)))
+        let ids = self.nodes.differences(&remote.nodes).into_iter();
+        let ids = ids.chain(self.undone.keys().copied());
+        ids.filter_map(|id| Some((self.place(id, remote)?, id)))
     }
 
     /// The places of everything that is ignored, whatever the rules say. What takes one is no new file
@@ -269,7 +271,7 @@ impl Synced {
     /// Where `id` was synced last, and whether it is a folder. What takes its place is no new file,
     /// because many programs save like that. A deleted folder has no place any more. It may only be
     /// on the disk because of what is ignored in it.
-    fn place(&self, id: FileId, remote: &Tree) -> Option<(FileId, &str, bool)> {
+    pub(crate) fn place(&self, id: FileId, remote: &Tree) -> Option<(FileId, &str, bool)> {
         let node = self.get(id)?;
         if self.left.contains(&id) || is_folder(node) && remote.get(id).is_none() {
             return None;
@@ -293,18 +295,24 @@ impl Synced {
         &self,
         remote: &Tree,
     ) -> impl Iterator<Item = ((FileId, &str), FileId)> {
-        let folders = self.nodes.iter().filter(|(_, node)| is_folder(node));
-        let deleted = folders.filter(|(id, _)| remote.get(**id).is_none());
-        deleted.filter_map(|(&id, _)| {
-            let (parent, name, _) = self.last_place(id)?;
-            Some(((parent, name), id))
+        let ids = self.nodes.differences(&remote.nodes).into_iter();
+        let deleted = ids.filter(|&id| remote.get(id).is_none());
+        deleted.filter_map(|id| {
+            let (parent, name, is_folder) = self.last_place(id)?;
+            is_folder.then_some(((parent, name), id))
         })
     }
 
     /// Records that a folder on the local side has another id now, see [`Aside`]. Otherwise what is
     /// in it would look moved.
     pub fn change_id(&mut self, old: FileId, new: FileId) {
-        let parents = self.nodes.values_mut().map(|node| &mut node.parent);
+        let nodes = self.nodes.iter();
+        let children = nodes.filter_map(|(&id, node)| (node.parent == old).then_some(id));
+        for id in children.collect::<Vec<_>>() {
+            if let Some(node) = self.nodes.get_mut(&id) {
+                node.parent = new;
+            }
+        }
         let old_parents = self.undone.values_mut().flatten().map(|(parent, _)| parent);
         let exceptions = self.exceptions.values_mut().chain(self.asides.values_mut());
         let exceptions = exceptions.flat_map(|exception| {
@@ -312,7 +320,7 @@ impl Synced {
             let parents = files.map(|file| &mut file.parent);
             parents.chain([&mut exception.parent])
         });
-        for parent in parents.chain(old_parents).chain(exceptions) {
+        for parent in old_parents.chain(exceptions) {
             if *parent == old {
                 *parent = new;
             }
@@ -338,7 +346,7 @@ impl Synced {
     /// is needed after the next [`merge`].
     pub fn restarted(&mut self, remote: &Tree, local: &Tree) {
         let place = |node: &Node| (node.parent, node.name.clone());
-        for (&id, node) in &self.nodes {
+        for (&id, node) in self.nodes.iter() {
             let old = match self.undone.get(&id) {
                 Some(old) => old.clone(),
                 None => Some(place(node)),
@@ -371,7 +379,7 @@ impl Synced {
             old.is_none()
         });
         // The next merge needs these, and by then the old name can be forgotten.
-        for (id, node) in &self.nodes {
+        for (id, node) in self.nodes.iter() {
             if local.get(*id).is_some_and(|it| is_detour(*id, &it.name)) {
                 self.names.entry(*id).or_insert_with(|| node.name.clone());
             }
@@ -393,8 +401,8 @@ impl Synced {
             }
         }
 
-        let mut ids: BTreeSet<FileId> = self.nodes.keys().copied().collect();
-        ids.extend(common.iter().map(|(id, _)| id));
+        let ids = self.nodes.iter().map(|(&id, _)| id);
+        let ids: BTreeSet<_> = ids.chain(common.iter().map(|(id, _)| id)).collect();
         for id in ids {
             let (known, old) = (remote.get(id), common.get(id));
             let Some(node) = self.nodes.get(&id) else {
@@ -485,7 +493,7 @@ impl Synced {
             (Some(remote), Some(local)) => {
                 // Without an old version, the remote place counts as the new one. Of two contents
                 // none may pass for the old one, so there is none, as in a folder.
-                let node = self.nodes.entry(id).or_insert_with(|| {
+                let mut node = self.nodes.get(&id).cloned().unwrap_or_else(|| {
                     self.undone.insert(id, None);
                     Node {
                         kind: Kind::Folder,
@@ -502,6 +510,7 @@ impl Synced {
                 if remote.kind == local.kind {
                     node.kind = remote.kind;
                 }
+                self.nodes.insert(id, node);
             }
             _ => {}
         }
@@ -604,7 +613,9 @@ impl FromIterator<(FileId, Record)> for Synced {
     fn from_iter<T: IntoIterator<Item = (FileId, Record)>>(records: T) -> Self {
         let mut synced = Self::default();
         for (id, record) in records {
-            synced.nodes.extend(record.node.map(|it| (id, it)));
+            if let Some(node) = record.node {
+                synced.nodes.insert(id, node);
+            }
             synced.names.extend(record.name.map(|it| (id, it)));
             synced.undone.extend(record.undone.map(|it| (id, it)));
             synced.left.extend(record.has_left.then_some(id));
@@ -627,9 +638,16 @@ struct Local<'a> {
 }
 
 impl<'a> Local<'a> {
-    fn new(synced: &mut Synced, tree: &'a Tree, ignored: &'a BTreeSet<FileId>) -> Self {
-        let on_detour: BTreeMap<_, _> = tree
+    /// The server has no detours, so only what is different there can be on one.
+    fn new(
+        synced: &mut Synced,
+        tree: &'a Tree,
+        ignored: &'a BTreeSet<FileId>,
+        different: &[FileId],
+    ) -> Self {
+        let on_detour: BTreeMap<_, _> = different
             .iter()
+            .filter_map(|&id| Some((id, tree.get(id)?)))
             .filter_map(|(id, node)| {
                 let old = if is_detour(id, &node.name) {
                     id
@@ -760,19 +778,23 @@ pub fn merge(
     ignored: &BTreeSet<FileId>,
     held: &Held,
 ) -> Result<Tree, Vec<Aside>> {
-    let remote: &Tree = &without_foreign(remote);
-    let mut ids: Vec<FileId> = synced.nodes.keys().copied().collect();
-    ids.extend(remote.iter().chain(local.iter()).map(|(id, _)| id));
-    ids.sort_unstable();
-    ids.dedup();
-    let local = &Local::new(synced, local, ignored);
+    let different = remote.differences(local);
+    let local = &Local::new(synced, local, ignored, &different);
     synced.note_new_names(local);
     synced.restore_old_places(local);
     synced.update_exceptions(local);
-    let mut nodes = BTreeMap::new();
+    // Everything else is alike on both sides and was so at the last sync, so it stays as it is. Nor is
+    // the folder missing in which it is, because both sides have that too.
+    let mut ids: BTreeSet<FileId> = different.into_iter().collect();
+    ids.extend(remote.nodes.differences(&synced.nodes));
+    ids.extend(ignored.iter().chain(synced.undone.keys()));
+    ids.extend(&synced.left);
+    let remote = &without_foreign(remote, &mut ids);
+    let mut nodes = remote.nodes.clone();
     let mut overruled = Vec::new();
     let mut conflicts = Vec::new();
-    for id in ids {
+    for &id in &ids {
+        nodes.remove(&id);
         if local.get(id).is_none()
             && let Some((parent, name, was_folder)) = synced.place(id, remote)
             && let Some(parent) = local.folder_now(parent, |id| synced.place(id, remote))
@@ -805,7 +827,7 @@ pub fn merge(
         };
         nodes.insert(id, node);
     }
-    overruled.extend(connect(synced, &mut nodes, remote, local));
+    overruled.extend(connect(synced, &ids, &mut nodes, remote, local));
     for id in overruled {
         // From now on it is new on the side that deleted it. Otherwise what is below a moved
         // folder would look deleted again as soon as that folder is back.
@@ -824,7 +846,7 @@ pub fn merge(
         .collect();
     let result = if copies.is_empty() {
         let is_possible = |aside: &Aside| !held.names.contains(&aside.id);
-        let (merged, mut asides) = build(nodes, remote, local);
+        let (merged, mut asides) = build(&ids, &nodes, remote, local);
         asides.retain(is_possible);
         if asides.is_empty() {
             (_, asides) = add_ignored(synced, &merged, local.tree, ignored);
@@ -847,8 +869,11 @@ pub fn merge(
     } else {
         Err(copies)
     };
-    let merged = result.iter().flat_map(Tree::iter).map(|(id, _)| id);
-    synced.expected = merged.filter(|&id| local.get(id).is_none()).collect();
+    let is_new = |id: &FileId| {
+        let merged = result.as_ref().ok();
+        merged.is_some_and(|merged| merged.get(*id).is_some()) && local.get(*id).is_none()
+    };
+    synced.expected = ids.into_iter().filter(is_new).collect();
     for aside in result.as_ref().err().into_iter().flatten() {
         let (Op::Create {
             id, parent, name, ..
@@ -1106,19 +1131,20 @@ fn outlives_deletion(synced: &Synced, remote: &Tree, local: &Local, id: FileId) 
             })
 }
 
-/// Makes sure that every node can be reached from the root. A deleted folder comes back if
+/// Makes sure that all of `ids` can be reached from the root. A deleted folder comes back if
 /// something is in it, and if both sides moved folders into each other, a local move is undone.
 /// Returns the folders that came back.
 fn connect(
     synced: &mut Synced,
-    nodes: &mut BTreeMap<FileId, Node>,
+    ids: &BTreeSet<FileId>,
+    nodes: &mut Map<FileId, Node>,
     remote: &Tree,
     local: &Local,
 ) -> Vec<FileId> {
     let mut restored = Vec::new();
     let mut connected = BTreeSet::from([FileId::ROOT]);
-    let ids: Vec<FileId> = nodes.keys().copied().collect();
-    for id in ids {
+    let ids = ids.iter().filter(|id| nodes.contains_key(id));
+    for id in ids.copied().collect::<Vec<_>>() {
         let mut way = BTreeSet::new();
         let mut above = id;
         while !connected.contains(&above) {
@@ -1144,19 +1170,18 @@ fn connect(
                 above = id;
                 continue;
             }
-            let node = nodes.entry(above).or_insert_with(|| {
+            let node = nodes.get(&above).cloned().unwrap_or_else(|| {
                 restored.push(above);
                 let folder = remote.get(above).or(local.get(above));
-                folder
-                    .expect("the side with the child has the folder")
-                    .clone()
+                let folder = folder.expect("the side with the child has the folder");
+                nodes.insert(above, folder.clone());
+                folder.clone()
             });
             let parent = node.parent;
             if (nodes.get(&parent)).is_some_and(|node| node.kind != Kind::Folder) {
                 // One side replaced the folder by a file with the same id, which should not happen.
-                nodes
-                    .entry(above)
-                    .and_modify(|node| node.parent = FileId::ROOT);
+                let parent = FileId::ROOT;
+                nodes.insert(above, Node { parent, ..node });
                 break;
             }
             above = parent;
@@ -1170,7 +1195,7 @@ fn connect(
 /// made already.
 fn copy(
     synced: &Synced,
-    nodes: &BTreeMap<FileId, Node>,
+    nodes: &Map<FileId, Node>,
     remote: &Tree,
     local: &Local,
     taken: &mut BTreeSet<(FileId, String)>,
@@ -1189,7 +1214,7 @@ fn copy(
     // A copy may be gone again, so a free id does not mean that no later one has the version. Ids
     // are random, so nothing else is this close.
     let is_made = nodes
-        .range(FileId(first)..)
+        .iter_from(&FileId(first))
         .take_while(|(other, _)| other.0 - first < 1 << 32)
         .any(|(_, other)| other.kind == node.kind);
     if is_made {
@@ -1217,20 +1242,26 @@ fn copy(
     Some(Aside { id, op })
 }
 
-/// Builds the tree from the root down. If two nodes have the same place, the one that is there on
-/// the remote side keeps it, and the other one needs a new name on the local side first. So does
-/// what is on a detour there, unless its place is on the remote side.
-fn build(nodes: BTreeMap<FileId, Node>, remote: &Tree, local: &Local) -> (Tree, Vec<Aside>) {
+/// Builds the tree of `nodes`, which are those of `remote` except for `ids`. If two nodes have the same
+/// place, the one that is there on the remote side keeps it, and the other one needs a new name on the
+/// local side first. So does what is on a detour there, unless its place is on the remote side.
+fn build(
+    ids: &BTreeSet<FileId>,
+    nodes: &Map<FileId, Node>,
+    remote: &Tree,
+    local: &Local,
+) -> (Tree, Vec<Aside>) {
+    let mut merged = remote.clone();
     let mut children: BTreeMap<FileId, Vec<(FileId, Node)>> = BTreeMap::new();
-    for (id, node) in nodes {
-        children.entry(node.parent).or_default().push((id, node));
+    for &id in ids {
+        merged.take(id);
+        if let Some(node) = nodes.get(&id) {
+            let siblings = children.entry(node.parent).or_default();
+            siblings.push((id, node.clone()));
+        }
     }
-    let mut merged = Tree::default();
     let mut renames = Vec::new();
-    let mut parents = vec![FileId::ROOT];
-    while let Some(parent) = parents.pop() {
-        let nodes = children.remove(&parent).unwrap_or_default();
-        parents.extend(nodes.iter().map(|&(id, _)| id));
+    for (parent, nodes) in children {
         let (first, rest): (Vec<_>, Vec<_>) = nodes
             .into_iter()
             .partition(|(id, node)| remote.at(parent, &node.name) == Some(*id));
@@ -1243,27 +1274,30 @@ fn build(nodes: BTreeMap<FileId, Node>, remote: &Tree, local: &Local) -> (Tree, 
             let ends_detour = local.on_detour.contains_key(&id)
                 && is_local_place(id, &node.name)
                 && remote.at(parent, &node.name) != Some(id);
-            let is_taken = ends_detour && local.tree.at(parent, &node.name).is_some();
-            if is_taken || merged.create(id, parent, &node.name, node.kind).is_err() {
+            if merged.at(parent, &node.name).is_some()
+                || ends_detour && local.tree.at(parent, &node.name).is_some()
+            {
                 without_name.push((id, node));
-            } else if ends_detour {
-                let name = node.name;
+                continue;
+            }
+            if ends_detour {
+                let name = node.name.clone();
                 let op = Op::Move { id, parent, name };
                 renames.push(Aside { id, op });
             }
+            merged.put(id, node);
         }
         for (id, node) in without_name {
             let name = conflict_name(&node, |name| {
                 let mut trees = [&merged, remote, local.tree].into_iter();
                 trees.any(|tree| tree.at(parent, name).is_some())
             });
-            merged
-                .create(id, parent, &name, node.kind)
-                .expect("the name is free and the parent is a folder");
             if is_local_place(id, &node.name) {
+                let name = name.clone();
                 let op = Op::Move { id, parent, name };
                 renames.push(Aside { id, op });
             }
+            merged.put(id, Node { name, ..node });
         }
     }
     (merged, renames)

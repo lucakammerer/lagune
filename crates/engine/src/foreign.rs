@@ -1,4 +1,4 @@
-use alloc::{borrow::Cow, vec};
+use alloc::{collections::BTreeSet, vec::Vec};
 
 use crate::{FileId, Tree, ignore::is_git_folder};
 
@@ -13,22 +13,19 @@ pub fn is_never_synced(parent: FileId, name: &str) -> bool {
 }
 
 /// `remote` without what is never synced and what is in it. On a disk, a `.git` could take the place of
-/// a repository, and Git runs the commands that its `config` names.
-pub(crate) fn without_foreign(remote: &Tree) -> Cow<'_, Tree> {
-    let mut nodes = remote.iter().map(|(_, node)| node);
-    if !nodes.any(|node| is_never_synced(node.parent, &node.name)) {
-        return Cow::Borrowed(remote);
+/// a repository, and Git runs the commands that its `config` names. `ids` is everything that is not
+/// alike and synced on both sides, so all of this is in it. What is in it gets added.
+pub(crate) fn without_foreign(remote: &Tree, ids: &mut BTreeSet<FileId>) -> Tree {
+    let mut tree = remote.clone();
+    let is_foreign = |id: &FileId| {
+        let node = remote.get(*id);
+        node.is_some_and(|node| is_never_synced(node.parent, &node.name))
+    };
+    let mut foreign: Vec<_> = ids.iter().copied().filter(is_foreign).collect();
+    while let Some(id) = foreign.pop() {
+        foreign.extend(remote.children(id).map(|(id, _)| id));
+        ids.insert(id);
+        tree.take(id);
     }
-    let mut tree = Tree::default();
-    let mut folders = vec![FileId::ROOT];
-    while let Some(folder) = folders.pop() {
-        for (id, node) in remote.children(folder) {
-            if !is_never_synced(folder, &node.name) {
-                tree.create(id, folder, &node.name, node.kind)
-                    .expect("it is the same in the other tree");
-                folders.push(id);
-            }
-        }
-    }
-    Cow::Owned(tree)
+    tree
 }

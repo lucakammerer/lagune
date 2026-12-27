@@ -982,7 +982,8 @@ In the folder:
 /// file of its user, or one that they deleted.
 #[test]
 fn plan_takes_nothing_that_sync_does_for_a_change_by_the_user() {
-    const FILES: usize = 150;
+    // So many that a plan comes while they arrive, also on a fast computer.
+    const FILES: usize = 1000;
     let (folder, _process, address) = start("cli-plan-meanwhile");
     let url = format!("http://{address}");
     let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));

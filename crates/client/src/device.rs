@@ -310,6 +310,9 @@ impl Device {
                 break;
             }
         }
+        // Each step has changed one of the trees, but in the end they are the same almost everywhere.
+        self.synced.share(&self.remote);
+        self.folder.share(&self.remote);
         self.problem.take().map_or(Ok(()), Err)
     }
 

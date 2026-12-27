@@ -824,7 +824,10 @@ impl Stored {
                 None => self.records.remove(&id),
             };
         }
-        self.synced = self.records.clone().into_iter().collect();
+        self.synced = Synced::default();
+        for (id, record) in &self.records {
+            self.synced.load(*id, record.clone());
+        }
         assert_eq!(self.synced, *synced);
     }
 }

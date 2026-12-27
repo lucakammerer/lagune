@@ -22,6 +22,7 @@ tokio = { version = "1.55.0", features = ["net", "rt-multi-thread", "sync", "tim
 [dev-dependencies]
 client = { path = "../client" }
 oorandom = "11.1.5"
+peak_alloc = "0.3.0"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 tokio = { version = "1.55.0", features = ["io-util"] }
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs"] }

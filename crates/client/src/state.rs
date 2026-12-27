@@ -10,7 +10,7 @@ use std::{
 };
 
 use blake3::Hash;
-use engine::{FileId, Kind, Node, Op, Record, Synced, Tree};
+use engine::{FileId, Kind, Node, Op, Synced, Tree};
 use protocol::{Cursor, decode, encode};
 use rusqlite::{Connection, OptionalExtension, types::Value};
 use rustix::{
@@ -20,7 +20,7 @@ use rustix::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::folder::{Changes, Key};
+use crate::keys::{Changes, Key, Keys};
 
 /// What an entry is about. The numbers are stored.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -65,7 +65,7 @@ pub(crate) struct Loaded {
     pub pending: Vec<Op>,
     /// `None` if there was no process before this one.
     pub mark: Option<Key>,
-    pub keys: Vec<((FileId, Key), bool)>,
+    pub keys: Keys,
 }
 
 impl State {
@@ -128,25 +128,32 @@ impl State {
             storage::sync_folder(folder.parent().expect("it is a file"))?;
         }
         state.check()?;
+        // Of each part, only one entry at a time is in memory as it is stored.
         let mut nodes = BTreeMap::<_, Vec<_>>::new();
-        for (key, value) in state.read(Part::Remote)? {
-            let node: Node = decode(&value)?;
-            nodes
-                .entry(node.parent)
-                .or_default()
-                .push((id(&key)?, node));
-        }
-        let synced = state.read(Part::Synced)?.into_iter();
-        let synced = synced.map(|(key, record)| Ok((id(&key)?, decode::<Record>(&record)?)));
-        let keys = state.read(Part::Key)?.into_iter().map(|(key, value)| {
+        state.read(Part::Remote, |key, value| {
+            let node: Node = decode(value)?;
+            let siblings = nodes.entry(node.parent).or_default();
+            siblings.push((id(key)?, node));
+            Ok(())
+        })?;
+        let remote = tree(nodes)?;
+        let mut synced = Synced::default();
+        state.read(Part::Synced, |key, value| {
+            synced.load(id(key)?, decode(value)?);
+            Ok(())
+        })?;
+        synced.share(&remote);
+        let mut keys = Keys::default();
+        state.read(Part::Key, |key, value| {
             let (id_part, key) = key.split_at_checked(16).ok_or_else(damaged)?;
-            Ok(((id(id_part)?, key.to_vec()), decode(&value)?))
-        });
+            keys.load(id(id_part)?, key.into(), decode(value)?);
+            Ok(())
+        })?;
         let seen: i64 = state.single(SEEN)?.unwrap_or_default();
         let check = state.value(Part::Check, &seen.to_be_bytes())?;
         let loaded = Loaded {
-            synced: synced.collect::<io::Result<_>>()?,
-            remote: tree(nodes)?,
+            synced,
+            remote,
             cursor: Cursor {
                 seen,
                 check: check.unwrap_or(Cursor::START.check),
@@ -154,7 +161,7 @@ impl State {
             sent: state.single(SENT)?.unwrap_or_default(),
             pending: state.single(PENDING)?.unwrap_or_default(),
             mark: state.single(MARK)?,
-            keys: keys.collect::<io::Result<_>>()?,
+            keys,
         };
         Ok((state, loaded))
     }
@@ -182,14 +189,25 @@ impl State {
         answer.map_err(failed)
     }
 
-    fn read(&self, part: Part) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let read = || {
-            let query = "SELECT key, value FROM state WHERE part = ?1 ORDER BY key";
-            let mut entries = self.database.prepare(query)?;
-            let entries = entries.query_map([part as i64], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            entries.collect::<Result<_, _>>()
-        };
-        read().map_err(failed)
+    /// Calls `each` with every key and value of `part`, sorted by the key.
+    fn read(
+        &self,
+        part: Part,
+        mut each: impl FnMut(&[u8], &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let query = "SELECT key, value FROM state WHERE part = ?1 ORDER BY key";
+        let mut entries = self.database.prepare(query).map_err(failed)?;
+        let mut entries = entries.query([part as i64]).map_err(failed)?;
+        while let Some(entry) = entries.next().map_err(failed)? {
+            let bytes = |index| {
+                entry
+                    .get_ref(index)?
+                    .as_blob()
+                    .map_err(rusqlite::Error::from)
+            };
+            each(bytes(0).map_err(failed)?, bytes(1).map_err(failed)?)?;
+        }
+        Ok(())
     }
 
     fn single<T: DeserializeOwned>(&self, name: &[u8]) -> io::Result<Option<T>> {
@@ -208,8 +226,12 @@ impl State {
 
     /// The check after each entry of the journal that this device has seen.
     pub fn checks(&self) -> io::Result<Vec<Hash>> {
-        let checks = self.read(Part::Check)?.into_iter();
-        checks.map(|(_, check)| decode(&check)).collect()
+        let mut checks = Vec::new();
+        self.read(Part::Check, |_, check| {
+            checks.push(decode(check)?);
+            Ok(())
+        })?;
+        Ok(checks)
     }
 
     fn set(&mut self, part: Part, key: Vec<u8>, value: Option<&impl Serialize>) {

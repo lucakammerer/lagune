@@ -3,11 +3,11 @@ use core::iter;
 
 use serde::{Deserialize, Serialize};
 
-use crate::Map;
+use crate::{Map, map::hash};
 
 /// Identifies a file or folder for its whole life, whatever its name or place. The caller
 /// chooses it, because the engine has no source of randomness.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FileId(pub u128);
 
 impl FileId {
@@ -104,8 +104,23 @@ pub enum Error {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Tree {
     pub(crate) nodes: Map<FileId, Node>,
-    /// Which node is at a parent and name. Always mirrors `nodes`.
-    places: Map<(FileId, String), FileId>,
+    /// Which nodes are in a parent. Always mirrors `nodes`, which has the names, because they would need
+    /// too much memory here.
+    places: Map<(FileId, NameKey, FileId), ()>,
+}
+
+/// The first bytes of a name and the hash of all of it. Finds the name and sorts it, but others can have
+/// the same.
+type NameKey = ([u8; 8], u64);
+
+fn name_key(name: &str) -> NameKey {
+    let mut first = [0; 8];
+    iter::zip(&mut first, name.bytes()).for_each(|(to, byte)| *to = byte);
+    (first, hash(name))
+}
+
+fn place_key(id: FileId, node: &Node) -> (FileId, NameKey, FileId) {
+    (node.parent, name_key(&node.name), id)
 }
 
 impl Tree {
@@ -122,16 +137,27 @@ impl Tree {
         self.nodes.differences(&other.nodes)
     }
 
-    /// What is called `name` in `parent`.
-    pub fn at(&self, parent: FileId, name: &str) -> Option<FileId> {
-        self.places.get(&(parent, String::from(name))).copied()
+    /// See [`Map::share`].
+    pub fn share(&mut self, other: &Self) {
+        self.nodes.share(&other.nodes);
+        self.places.share(&other.places);
     }
 
-    /// What is directly in the folder `id`, by name.
+    /// What is called `name` in `parent`.
+    pub fn at(&self, parent: FileId, name: &str) -> Option<FileId> {
+        let key = name_key(name);
+        let from_first = self.places.iter_from(&(parent, key, FileId(0)));
+        let mut ids = from_first
+            .take_while(|((other, other_key, _), ())| (*other, *other_key) == (parent, key))
+            .map(|((_, _, id), ())| *id);
+        ids.find(|id| self.nodes.get(id).is_some_and(|node| node.name == name))
+    }
+
+    /// What is directly in the folder `id`. Sorted by the first bytes of the name.
     pub fn children(&self, id: FileId) -> impl Iterator<Item = (FileId, &Node)> {
-        let from_first_child = self.places.iter_from(&(id, String::new()));
-        let children = from_first_child.take_while(move |((parent, _), _)| *parent == id);
-        children.filter_map(|(_, &child)| Some((child, self.nodes.get(&child)?)))
+        let from_first_child = self.places.iter_from(&(id, ([0; 8], 0), FileId(0)));
+        let children = from_first_child.take_while(move |((parent, ..), ())| *parent == id);
+        children.filter_map(|((_, _, child), ())| Some((*child, self.nodes.get(child)?)))
     }
 
     pub(crate) fn first_child(&self, id: FileId) -> Option<FileId> {
@@ -198,13 +224,13 @@ impl Tree {
     /// Takes `id` out, whatever is in it. That is not reachable any more until `id` is created again.
     pub fn take(&mut self, id: FileId) -> Option<Node> {
         let node = self.nodes.remove(&id)?;
-        self.places.remove(&(node.parent, node.name.clone()));
+        self.places.remove(&place_key(id, &node));
         Some(node)
     }
 
     /// The place has to be free.
     pub(crate) fn put(&mut self, id: FileId, node: Node) {
-        self.places.insert((node.parent, node.name.clone()), id);
+        self.places.insert(place_key(id, &node), ());
         self.nodes.insert(id, node);
     }
 

@@ -14,6 +14,7 @@ use std::{
 use blake3::{Hash, Hasher};
 use engine::{Aside, Content, FileId, Held, Kind, Node, Op, RULE_FILES, Synced, Tree};
 use protocol::{Batch, Cursor, Refusal};
+use rustix::time::{ClockId, clock_gettime};
 
 use crate::{
     Error, Folder, Plan, Remote,
@@ -26,12 +27,17 @@ use crate::{
 /// that saves all the time does not keep the device busy.
 const REST: Duration = Duration::from_millis(500);
 
+/// How many times longer than it takes to look for changes that caused no event the device then does
+/// without that, so it never needs more than a hundredth of a processor for it.
+const PATIENCE: u32 = 100;
+
 /// Called after every sync and when a pause begins, and without a result before each step of a sync.
 pub type Report<'a> = dyn FnMut(&Device, Option<&Result<(), Error>>) + 'a;
 
 /// How often a running device does what no event asks for.
 pub struct Pace {
-    /// Syncs: others may have changed something, and not every change in the folder causes an event.
+    /// Asks whether others changed something, and syncs even if they did not, because not every change
+    /// in the folder causes an event. The latter less often if it takes long.
     pub scan: Duration,
     /// Reads all files again, see [`Folder::verify`].
     pub verification: Duration,
@@ -281,6 +287,8 @@ impl Device {
     pub fn keep_synced(&mut self, pace: &Pace, report: &mut Report) -> Error {
         // The first scan after a start reads everything anyway.
         let mut verified = Instant::now();
+        // Whether nothing asked for the next sync, and what the last one like that took.
+        let (mut is_routine, mut effort) = (false, Duration::ZERO);
         loop {
             let paused = self.server.check_pause();
             if paused.is_err() {
@@ -289,18 +297,48 @@ impl Device {
                     thread::sleep(REST);
                 }
             }
-            let result = self.sync_and_report(&mut |device| report(device, None));
+            let start = cpu_time();
+            let mut reports = 0;
+            let result = self.sync_and_report(&mut |device| {
+                reports += 1;
+                report(device, None);
+            });
             report(self, Some(&result));
-            match result {
+            // Every step comes with one more report. What was found then says nothing about the next one.
+            if mem::take(&mut is_routine) && reports < 2 {
+                effort = cpu_time() - start;
+            }
+            let is_away = match result {
                 Err(error @ Error::Refused(Refusal::Denied)) => return error,
                 Err(Error::Paused) => continue,
-                _ => {}
-            }
+                result => matches!(result, Err(Error::Failed(_))),
+            };
             thread::sleep(REST);
-            self.folder.wait(pace.scan);
+            is_routine = self.rest(pace.scan, effort * PATIENCE, is_away);
             if verified.elapsed() >= pace.verification {
                 self.folder.verify();
                 verified = Instant::now();
+                is_routine = false;
+            }
+        }
+    }
+
+    /// Returns when something has happened in the folder or on the server, or if it was away, when it
+    /// is back. In any case after `longest`, but not before `interval`. True if it was only that.
+    fn rest(&self, interval: Duration, longest: Duration, is_away: bool) -> bool {
+        let start = Instant::now();
+        loop {
+            if self.folder.wait(interval) {
+                return false;
+            }
+            if start.elapsed() >= longest {
+                return true;
+            }
+            match self.server.look(self.cursor) {
+                Ok(entries) if entries.is_empty() && !is_away => {}
+                Err(Error::Failed(_)) if is_away => {}
+                // The next sync finds out what it is.
+                _ => return false,
             }
         }
     }
@@ -839,6 +877,12 @@ fn is_possible(remote: &Tree, ops: &[Op]) -> bool {
 /// Whether `node` says what is ignored.
 fn has_rules(node: &Node) -> bool {
     node.kind != Kind::Folder && RULE_FILES.contains(&&*node.name)
+}
+
+/// How long this thread has been running. Unlike a clock, it does not count what others do meanwhile.
+fn cpu_time() -> Duration {
+    let time = clock_gettime(ClockId::ThreadCPUTime);
+    time.try_into().expect("it never runs backwards")
 }
 
 /// Nothing else ever has it.

@@ -360,16 +360,19 @@ impl Folder {
         self.found.settled.clear();
     }
 
-    /// Returns when something has happened since the last scan, or after `timeout`. Maybe earlier.
-    pub(crate) fn wait(&self, timeout: Duration) {
+    /// Returns when something has happened since the last scan, or after `timeout`. Says whether
+    /// something may have happened.
+    pub(crate) fn wait(&self, timeout: Duration) -> bool {
         let Some(events) = &self.events else {
-            return thread::sleep(timeout);
+            thread::sleep(timeout);
+            return false;
         };
-        // If this fails, the next scan just comes earlier.
-        let _ = poll(
+        let count = poll(
             &mut [PollFd::new(events, PollFlags::IN)],
             Timespec::try_from(timeout).ok().as_ref(),
         );
+        // If this fails, the next scan just comes earlier.
+        count != Ok(0)
     }
 
     /// Finds what changed since the last scan. Reads the folders in which something happened, and in

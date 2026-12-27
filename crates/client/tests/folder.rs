@@ -1228,7 +1228,7 @@ fn a_new_name_of_a_hard_link_is_not_the_old_file() {
 }
 
 /// Backups and package managers do that. If each name looked at all others in every scan, the second
-/// one would take several times as long as the first, which has to read everything.
+/// one would take longer than the first, which has to give each of them an id.
 #[test]
 fn a_file_with_many_names_does_not_hold_up_a_scan() {
     let mut device = Device::new("many-names");
@@ -1242,7 +1242,7 @@ fn a_file_with_many_names_does_not_hold_up_a_scan() {
         device.scan();
         start.elapsed()
     });
-    assert!(second < first * 2, "{first:?}, then {second:?}");
+    assert!(second < first, "{first:?}, then {second:?}");
 }
 
 /// The user writes the rule before the file. The scan has read the rules before both, and comes to

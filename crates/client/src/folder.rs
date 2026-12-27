@@ -1087,10 +1087,10 @@ impl Folder {
                 now.settled.insert(parent);
             }
         }
-        for id in linked {
-            // One of these may have been the only one until now.
-            let names = self.keys.get(&id).and_then(|key| self.ids.get(key));
-            let names = names.into_iter().flatten();
+        // One of the names may have been the only one until now.
+        let linked: BTreeSet<_> = linked.iter().filter_map(|id| self.keys.get(id)).collect();
+        for key in linked {
+            let names = self.ids.get(key).into_iter().flatten();
             for id in names.filter(|id| !now.ignored.contains(id)) {
                 if let Some(node) = now.local.get(*id) {
                     is_complete &= !now.settled.remove(&node.parent);
@@ -1152,7 +1152,19 @@ impl Folder {
         synced: &Synced,
         new_id: &mut dyn FnMut(&str) -> FileId,
     ) -> Option<FileId> {
-        let known = self.ids.get(&key).into_iter().flatten().copied();
+        let ids = self.ids.get(&key);
+        // There can be thousands of names, and what follows looks at all of them for each one.
+        if may_be_twice
+            && let Some(id) = self.local().at(place.0, place.1)
+            && ids.is_some_and(|ids| ids.contains(&id))
+            && now.get(id).is_none()
+        {
+            if let Some(prepared) = self.prepared.get(&id) {
+                self.settle(id, *prepared == key);
+            }
+            return Some(id);
+        }
+        let known = ids.into_iter().flatten().copied();
         let (used, mut free): (Vec<_>, Vec<_>) = known.partition(|&id| now.get(id).is_some());
         if !used.is_empty() && !may_be_twice {
             return None;
@@ -1160,7 +1172,7 @@ impl Folder {
         // Each name of a hard link keeps the id that it had. So does each place of a mounted folder.
         let old = |id: &FileId| self.local().get(*id).or_else(|| synced.get(*id));
         let is_here = |id: &FileId| old(id).is_some_and(|old| (old.parent, &*old.name) == place);
-        // There can be thousands of names, and this looks at all others.
+        // This looks at all others too.
         if may_be_twice && !free.iter().any(is_here) {
             free.retain(|&id| !self.is_elsewhere(id, &key, place, synced, now));
         }

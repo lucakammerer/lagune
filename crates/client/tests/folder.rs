@@ -25,7 +25,10 @@ use std::{
 
 use client::{Folder, Reason};
 use engine::{Content, FileId, Kind, Node, Op, Synced, Tree};
-use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+use rustix::{
+    fs::inotify::{self, CreateFlags, WatchFlags},
+    time::{ClockId, clock_gettime},
+};
 
 const FOLDERS: [&str; 3] = ["d", "e", "f"];
 
@@ -747,6 +750,40 @@ fn a_change_is_found_by_reading_only_its_folder() {
     }
 }
 
+/// How long this thread has been running. Unlike a clock, it does not count what other programs do.
+fn cpu_time() -> Duration {
+    clock_gettime(ClockId::ThreadCPUTime).try_into().unwrap()
+}
+
+/// Also if there are rules, and something that they leave out.
+#[test]
+fn a_change_among_many_files_does_not_cost_as_much_as_a_look_at_all() {
+    let mut device = Device::new("many-files");
+    for folder in 0..50 {
+        fs::create_dir(device.path.join(folder.to_string())).unwrap();
+        for file in 0..100 {
+            device.write(&format!("{folder}/{folder}-{file}"), "");
+        }
+    }
+    device.write(".gitignore", "*.log\n");
+    device.write("7/out.log", "");
+    device.sync();
+    let time = |device: &mut Device| {
+        let start = cpu_time();
+        device.scan();
+        cpu_time() - start
+    };
+    device.folder.verify();
+    let for_all = time(&mut device);
+    device.write("3/3-3", "edited");
+    let for_one = time(&mut device);
+    assert_eq!(device.found("3-3"), Kind::File(content("edited")));
+    assert!(
+        for_one < for_all / 10,
+        "took {for_one:?}, and {for_all:?} for all"
+    );
+}
+
 #[test]
 fn everything_is_scanned_if_the_system_dropped_events() {
     let limit = fs::read_to_string("/proc/sys/fs/inotify/max_queued_events").unwrap();
@@ -821,6 +858,33 @@ fn a_file_that_moves_during_a_scan_never_looks_deleted() {
         }
         device.scan();
         assert_eq!(device.paths(), device.paths_on_disk());
+    }
+}
+
+/// What was in the new folder is known already, but no longer from the moment when that is ignored.
+#[test]
+fn a_folder_that_leaves_an_ignored_one_during_a_scan_is_not_empty() {
+    let mut device = Device::with_three_folders("leaves-ignored");
+    let synced: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
+    let path = device.path.clone();
+    fs::create_dir(path.join("out")).unwrap();
+    fs::rename(path.join("d"), path.join("out/d")).unwrap();
+    device.scan();
+    device.write(".gitignore", "out\n");
+    device.write("e/new", "e");
+    let mut last_id = 100;
+    let mut new_id = |_: &str| {
+        // The topmost folder is read before the others.
+        let _ = fs::rename(path.join("out/d"), path.join("e/d"));
+        last_id += 1;
+        FileId(last_id)
+    };
+    let folder = &mut device.folder;
+    folder
+        .scan(&device.synced, &device.remote, &mut new_id)
+        .unwrap();
+    for id in synced {
+        assert!(device.folder.local().get(id).is_some(), "{id:?} is gone");
     }
 }
 

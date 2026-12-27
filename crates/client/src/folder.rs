@@ -372,7 +372,10 @@ impl Folder {
 
     /// Does an operation only in [`Folder::local`], until the next scan.
     pub(crate) fn pretend(&mut self, op: &Op) -> Result<(), engine::Error> {
-        self.found.apply(op)
+        self.found.apply(op)?;
+        // There is no event about that, so the scan would take it for what it has read.
+        self.found.distrust(op.id());
+        Ok(())
     }
 
     /// By what this folder is recognised after a restart, if that has changed. Its own key would not be

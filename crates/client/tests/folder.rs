@@ -1103,6 +1103,25 @@ fn what_moved_into_a_closed_folder_does_not_look_deleted() {
     assert!(result.is_err(), "the scan says nothing");
 }
 
+/// The same, but one scan has seen where it went. Since then the folder got another name too, so nothing is
+/// left in any place where the file was.
+#[test]
+fn what_is_in_a_folder_that_was_renamed_and_closed_does_not_look_deleted() {
+    let mut device = Device::new("renamed-and-closed");
+    device.write("a", "a");
+    device.sync();
+    fs::create_dir(device.path.join("d")).unwrap();
+    fs::rename(device.path.join("a"), device.path.join("d/a")).unwrap();
+    device.scan();
+    fs::rename(device.path.join("d"), device.path.join("e")).unwrap();
+    device.set_mode("e", 0);
+    let result = device.try_scan();
+    device.set_mode("e", 0o700);
+    assert!(result.is_err(), "the scan says nothing");
+    device.scan();
+    assert_eq!(device.paths(), ["e", "e/a"].map(String::from).into());
+}
+
 /// A scan does not read again what looks unchanged. A file that nobody can read would then count as
 /// synced from the second scan on, with a content that it never had.
 #[test]
@@ -1272,40 +1291,38 @@ fn a_rule_from_the_time_of_the_scan_counts() {
     }
 }
 
-/// Such as a compiler. While something is missing, the scan looks for it behind every event, and that takes
+/// Such as compilers. While something is missing, the scan looks for it behind every event, and that takes
 /// longer than to create the next file.
 #[test]
 #[ignore = "only as many events as at the start could count, but then one more look has to do: a decision"]
-fn a_program_with_temporary_files_does_not_hold_up_a_scan() {
+fn programs_with_temporary_files_do_not_hold_up_a_scan() {
+    const TIME: Duration = Duration::from_secs(10);
     let mut device = Device::new("temporary-files");
-    let deep = device.path.join("1/2/3/4/5/6");
+    // The scan has to open each of these folders.
+    let deep = device.path.join("1/2/3/4/5/6/7/8/9/10/11/12");
     fs::create_dir_all(&deep).unwrap();
     device.write("gone", "x");
     device.sync();
     fs::remove_file(device.path.join("gone")).unwrap();
     let is_over = AtomicBool::new(false);
-    let was_faster = thread::scope(|scope| {
-        let program = scope.spawn(|| {
-            let start = Instant::now();
-            for number in 0.. {
-                let path = deep.join(number.to_string());
-                fs::write(&path, "").unwrap();
-                fs::remove_file(&path).unwrap();
-                if is_over.load(Ordering::Relaxed) {
-                    return true;
+    let start = Instant::now();
+    let time = thread::scope(|scope| {
+        // With a single one it depends on chance.
+        for name in ["a", "b", "c", "d"] {
+            let (path, is_over) = (deep.join(name), &is_over);
+            scope.spawn(move || {
+                while !is_over.load(Ordering::Relaxed) && start.elapsed() < TIME {
+                    fs::write(&path, "").unwrap();
+                    fs::remove_file(&path).unwrap();
                 }
-                if start.elapsed() > Duration::from_secs(10) {
-                    return false;
-                }
-            }
-            unreachable!()
-        });
+            });
+        }
         thread::sleep(Duration::from_millis(100));
         device.scan();
         is_over.store(true, Ordering::Relaxed);
-        program.join().unwrap()
+        start.elapsed()
     });
-    assert!(was_faster, "the scan waited for the program");
+    assert!(time < TIME, "the scan waited for the programs: {time:?}");
 }
 
 /// Folders appear faster than they can be watched, go away and come back, and files are saved in

@@ -868,6 +868,44 @@ fn plan_names_what_would_happen_and_does_none_of_it() {
     drop((on_laptop, on_desktop));
 }
 
+/// The ignored folder needs another id then, and for that the plan scans once more. The copy that it has
+/// planned before in another folder must not pass for one that is there.
+#[test]
+fn plan_names_a_copy_beside_a_folder_that_only_gets_another_id() {
+    let (folder, _process, address) = start("cli-plan-copy");
+    let url = format!("http://{address}");
+    let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
+    for computer in [&laptop, &desktop] {
+        assert!(computer.login(&url, PASSWORD).status.success());
+    }
+    fs::create_dir(laptop.path("d")).unwrap();
+    laptop.write("d/both", "both");
+    let on_laptop = laptop.sync();
+    wait_until("not everything is sent", || laptop.plan() == NOTHING);
+    let on_desktop = desktop.sync();
+    wait_until("not everything arrives", || desktop.path("d/both").exists());
+    wait_until("not everything arrives", || desktop.plan() == NOTHING);
+    drop(on_laptop);
+    desktop.write("d/both", "on the desktop");
+    fs::create_dir(desktop.path("cache")).unwrap();
+    desktop.write("cache/theirs", "theirs");
+    wait_until("not everything is sent", || desktop.plan() == NOTHING);
+    drop(on_desktop);
+    laptop.write("d/both", "on the laptop");
+    laptop.write(".cloudignore", "cache\n");
+    fs::create_dir(laptop.path("cache")).unwrap();
+    laptop.write("cache/own", "own");
+    let plan = "On the server:
+  \".cloudignore\": new
+  \"d/both (conflict)\": new
+In the folder:
+  \"cache/theirs\": new
+  \"d/both\": new version
+  \"d/both (conflict)\": new
+";
+    assert_eq!(laptop.plan(), plan);
+}
+
 /// Before that, such a plan was not possible at all, and the program ended.
 #[test]
 fn plan_does_not_name_what_has_no_place_in_the_folder() {
@@ -890,8 +928,12 @@ fn plan_does_not_name_what_has_no_place_in_the_folder() {
     desktop.wait_for_status(&["\"d\"", "has its place"]);
     assert_eq!(desktop.plan(), NOTHING);
     allow(0o700);
+    // From then on it is a new folder like any other, and two of those do not become one.
     wait_until("not everything is synced", || {
-        laptop.path("d/own").exists() && desktop.path("d/x").exists()
+        [&laptop, &desktop].iter().all(|computer| {
+            let is_there = |path| computer.path(path).exists();
+            is_there("d/x") && is_there("d (conflict)/own")
+        })
     });
 }
 

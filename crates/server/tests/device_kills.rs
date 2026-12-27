@@ -76,7 +76,10 @@ fn check_files_are_safe_before_they_count(folder: &Path, url: &str, (number, tok
 }
 
 /// The disk cannot read one new file any more, from its first read on or from a later one: while its
-/// chunks are looked for or while they are sent. All others get to the server nevertheless.
+/// chunks are looked for or while they are sent. All others get to the server in the end.
+///
+/// The device syncs twice here. So this does not show that an error while a file is sent leaves out only
+/// that file: if it ended the whole sync, the next one would find it while it looks for the chunks.
 fn check_what_cannot_be_read_holds_up_nothing(folder: &Path, logins: &[Login; 2]) {
     let folders = ["first", "second"].map(|name| folder.join(name));
     let [first, second] = &folders;

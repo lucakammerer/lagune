@@ -3098,7 +3098,10 @@ fn a_backup_after_an_empty_one_stops_nobody() {
     first.write("later", "later");
     first.sync_after_restart().unwrap();
     let files = first.files();
-    assert!(files.contains_key("a") && files.contains_key("later"), "{files:?}");
+    assert!(
+        files.contains_key("a") && files.contains_key("later"),
+        "{files:?}"
+    );
 }
 
 /// What is left of the plan relies on a folder that the server has lost in the meantime.

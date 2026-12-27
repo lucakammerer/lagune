@@ -828,6 +828,71 @@ fn a_running_device_notices_what_git_tracks_from_now_on() {
     });
 }
 
+/// Looking for what causes no event takes long if there is much to look at, here in the index of a
+/// large repository. Then the device does that less often, but what others changed arrives as soon as
+/// before, also if the server was away.
+#[test]
+fn a_running_device_with_much_to_look_at_rests_too() {
+    let (process, folder) = start("much-to-look-at");
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(&process, &folder, name));
+    let git = |args: &[&str]| {
+        let mut command = Command::new("git");
+        command.arg("-C").arg(first.path("")).args(args);
+        command.stdin(Stdio::piped()).spawn().unwrap()
+    };
+    assert!(git(&["init", "--quiet"]).wait().unwrap().success());
+    let mut index = git(&["update-index", "--index-info"]);
+    let mut entries = String::new();
+    for number in 1..=400_000 {
+        entries += &format!("100644 {number:040x}\tsource/{number}\n");
+    }
+    let mut stdin = index.stdin.take().unwrap();
+    stdin.write_all(entries.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(index.wait().unwrap().success());
+
+    let pace = Pace {
+        scan: Duration::from_millis(100),
+        verification: HOUR,
+    };
+    // It looks again after about 40 seconds.
+    let wait_for_rest = |syncs: &Receiver<()>| {
+        let mut needless = 0;
+        while syncs.recv_timeout(Duration::from_secs(5)).is_ok() {
+            needless += 1;
+            assert!(needless < 6, "it never rests");
+        }
+    };
+    let wait_until = |problem: &str, is_so: &mut dyn FnMut() -> bool| {
+        let start = Instant::now();
+        while !is_so() {
+            assert!(start.elapsed() < Duration::from_secs(15), "{problem}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let address = process.address.clone();
+    let mut process = Some(process);
+    first.while_running(pace, |first, syncs| {
+        wait_for_rest(syncs);
+        second.write("from afar", "a");
+        second.sync();
+        let path = first.path("from afar");
+        wait_until("nothing arrives", &mut || path.exists());
+
+        wait_for_rest(syncs);
+        drop(process.take());
+        first.write("from here", "b");
+        wait_for_rest(syncs);
+        process = Some(Process::start_at(&folder.join("server"), &address));
+        let path = second.path("from here");
+        wait_until("nothing is sent", &mut || {
+            second.sync_after_restart().unwrap();
+            path.exists()
+        });
+    });
+}
+
 /// Writes to a file through memory, as some databases do. The system says nothing about that before
 /// the file is closed.
 const WRITER: &str = "

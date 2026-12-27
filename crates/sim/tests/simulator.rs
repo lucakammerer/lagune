@@ -465,7 +465,8 @@ fn command_line() {
 #[test]
 fn the_engine_passes_on_real_folders() {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    for seed in 0..100 {
+    // In the last one, a user puts a new folder in the place of another one, and a file from that into it.
+    for seed in (0..100).chain([7445419526923727074]) {
         assert_eq!(check_on_disk(seed, folder), Ok(()));
     }
 }

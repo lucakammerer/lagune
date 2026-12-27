@@ -1,9 +1,9 @@
-//! The time to plan must grow with the number of changes, not with its square. The limit is the
-//! one for the release build, and a debug build has to keep it too.
+//! The time to plan must grow with the number of changes, not with its square, and hardly with the
+//! number of files. The limit is the one for the release build, and a debug build has to keep it too.
 
-use std::time::Duration;
+use std::{collections::BTreeSet, time::Duration};
 
-use engine::{Content, FileId, Kind, Op, Tree, batch_len, plan};
+use engine::{Content, FileId, Held, Kind, Op, Synced, Tree, batch_len, merge, plan, with_ignored};
 use rustix::time::{ClockId, clock_gettime};
 
 const FILES: u128 = 10_000;
@@ -61,6 +61,65 @@ fn every_file_takes_the_name_of_the_next_one_in_a_circle() {
 #[test]
 fn every_two_files_swap_names() {
     rename_all(|id| ((id - 1) ^ 1) + 1, FILES / 2 * 3);
+}
+
+/// Everything that a device does for one change if it knows many files already, compared with what it
+/// does when all of them are new. Looking for what differs is all that may take longer with each file.
+#[test]
+fn one_change_does_not_cost_as_much_as_all_files() {
+    let remote = files(|id| id);
+    let mut synced = Synced::default();
+    let start = cpu_time();
+    let ops = plan(&Tree::default(), &remote);
+    let for_all = cpu_time() - start;
+    ops.iter().for_each(|op| synced.apply(op));
+
+    let id = FileId(FILES / 2);
+    let new = FileId(FILES + 1);
+    let content = Content([1; 32]);
+    let create = |parent, name: &str, kind| Op::Create {
+        id: new,
+        parent,
+        name: name.into(),
+        kind,
+    };
+    let (ignored, held) = (BTreeSet::new(), Held::default());
+    for change in [
+        Op::Edit { id, content },
+        create(FileId::ROOT, "new", Kind::File(content)),
+        Op::Move {
+            id,
+            parent: FileId::ROOT,
+            name: "moved".into(),
+        },
+        Op::Delete { id },
+    ] {
+        for is_remote in [false, true] {
+            let (mut remote, mut local) = (remote.clone(), files(|id| id));
+            let side = if is_remote { &mut remote } else { &mut local };
+            side.apply(&change).unwrap();
+            let mut synced = synced.clone();
+
+            let start = cpu_time();
+            let before = synced.clone();
+            let merged = merge(&mut synced, &remote, &local, &ignored, &held).unwrap();
+            let on_disk = with_ignored(&synced, &merged, &local, &ignored);
+            let ops = [plan(&local, &on_disk), plan(&remote, &merged)];
+            let changed = synced.changes_since(&before);
+            let elapsed = cpu_time() - start;
+
+            let [ours, others] = [
+                [vec![change.clone()], vec![]],
+                [vec![], vec![change.clone()]],
+            ];
+            assert_eq!(ops, if is_remote { ours } else { others });
+            assert!(changed.len() <= 1, "{changed:?}");
+            assert!(
+                elapsed < for_all / 4,
+                "{change:?} took {elapsed:?}, and all files {for_all:?}"
+            );
+        }
+    }
 }
 
 /// Three nested folders are turned inside out. The outermost one has to make room for the new one

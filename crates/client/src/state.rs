@@ -4,6 +4,7 @@ use std::{
     collections::BTreeMap,
     fs::File,
     io::{self, ErrorKind},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
     time::Duration,
 };
@@ -80,6 +81,14 @@ impl State {
     }
 
     fn load(path: &Path, lock: Option<File>) -> io::Result<(Self, Loaded)> {
+        // It has the names of all files, so it is only for this user. SQLite does the same with the
+        // files beside it.
+        let mut only_ours = File::options();
+        only_ours.write(true).create_new(true).mode(0o600);
+        match only_ours.open(path) {
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
         let open = || {
             let database = Connection::open(path)?;
             // Whoever looks at a large folder needs a while.

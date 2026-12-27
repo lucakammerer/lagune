@@ -2213,3 +2213,16 @@ fn change(computer: &Computer, rng: &mut Rand64) {
         _ => Ok(()),
     };
 }
+
+/// It has the names of all files, also of those that nobody else on this computer may see.
+#[test]
+fn only_its_user_can_read_the_state() {
+    let (process, folder) = start("state-is-private");
+    let mut computer = Computer::new(&process, &folder, "first");
+    computer.write("a", "0");
+    computer.sync();
+    for name in ["state", "state-wal", "state-shm"] {
+        let metadata = fs::metadata(folder.join("first").join(name)).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o077, 0, "{name}");
+    }
+}

@@ -151,7 +151,11 @@ impl World {
             },
             // What `Server::handle` does.
             Next::Hold(batch) => Next::Verify(self.server().hold(&batch), batch),
-            Next::Verify(held, batch) => Next::Answer(held, self.server().verify(&batch, device as i64 + 1, i64::MAX), batch),
+            Next::Verify(held, batch) => Next::Answer(
+                held,
+                self.server().verify(&batch, device as i64 + 1, i64::MAX),
+                batch,
+            ),
             Next::Answer(_held, Err(Error::Refused(Refusal::Missing(missing))), batch) => {
                 Next::Put(missing, batch)
             }

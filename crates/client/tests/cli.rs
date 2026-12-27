@@ -181,6 +181,27 @@ impl Computer {
         assert!(output.status.success(), "{output:?}");
     }
 
+    /// The number of each version, the newest first, and what is said about it.
+    fn versions(&self, path: &str) -> Vec<(String, String)> {
+        let output = self.command().args(["versions", path]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let lines = String::from_utf8(output.stdout).unwrap();
+        let parts = lines.lines().map(|line| line.split_once(": ").unwrap());
+        parts
+            .map(|(number, rest)| (number.trim().into(), rest.into()))
+            .collect()
+    }
+
+    /// Returns why it was refused.
+    fn restore(&self, path: &str, version: &str) -> Result<(), String> {
+        let mut command = self.command();
+        let output = command.args(["restore", path, version]).output().unwrap();
+        match output.status.success() {
+            true => Ok(()),
+            false => Err(String::from_utf8(output.stderr).unwrap()),
+        }
+    }
+
     /// Waits until `status` has a line with all of `parts`.
     fn wait_for_status(&self, parts: &[&str]) {
         let is_it = |line: &str| parts.iter().all(|part| line.contains(part));
@@ -795,4 +816,97 @@ fn plan_takes_nothing_that_sync_does_for_a_change_by_the_user() {
     }
     let said = fs::read_to_string(laptop.folder.join("said")).unwrap();
     assert!(!said.contains("not everything"), "{said}");
+}
+
+/// The user notices too late that a file is gone, or that its last version is worse than the one before.
+#[test]
+fn a_deleted_file_and_every_earlier_version_can_be_restored() {
+    let (folder, _process, address) = start("cli-restore");
+    let url = format!("http://{address}");
+    let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
+    for computer in [&laptop, &desktop] {
+        assert!(computer.login(&url, PASSWORD).status.success());
+    }
+    let both = [&laptop, &desktop];
+    let on_laptop = laptop.sync();
+    let _on_desktop = desktop.sync();
+    let is_there = |path: &str, bytes: &str| {
+        wait_until(&format!("not both have {path}"), || {
+            let has_it =
+                |it: &Computer| fs::read_to_string(it.path(path)).is_ok_and(|it| it == bytes);
+            both.into_iter().all(has_it)
+        });
+    };
+
+    // An earlier version, and then the one that it replaced.
+    laptop.write("a", "1");
+    is_there("a", "1");
+    desktop.write("a", "2");
+    is_there("a", "2");
+    let versions = laptop.versions("a");
+    let [(second, about_second), (first, about_first)] = &versions[..] else {
+        panic!("{versions:?}");
+    };
+    assert!(about_second.contains("as it is now"), "{about_second}");
+    assert!(!about_first.contains("as it is now"), "{about_first}");
+    for about in [about_first, about_second] {
+        assert!(about.contains("s ago, from \"a computer\""), "{about}");
+    }
+    laptop.restore("a", first).unwrap();
+    is_there("a", "1");
+    let versions = desktop.versions("a");
+    assert_eq!(versions.len(), 3, "{versions:?}");
+    let about = &versions[0].1;
+    assert!(
+        about.contains("restored") && about.contains("as it is now"),
+        "{about}"
+    );
+    desktop.restore("a", second).unwrap();
+    is_there("a", "2");
+    // Whoever got no answer tries again.
+    desktop.restore("a", second).unwrap();
+    assert_eq!(laptop.versions("a").len(), 4);
+
+    // A deleted file, whose folder is gone too, and another file has its name by now.
+    fs::create_dir(laptop.path("d")).unwrap();
+    laptop.write("d/b", "old");
+    is_there("d/b", "old");
+    fs::remove_dir_all(desktop.path("d")).unwrap();
+    wait_until("it is not deleted", || !laptop.path("d").exists());
+    let versions = laptop.versions("d/b");
+    assert_eq!(versions.len(), 1, "{versions:?}");
+    assert!(!versions[0].1.contains("as it is now"), "{versions:?}");
+    laptop.restore("d/b", &versions[0].0).unwrap();
+    is_there("d/b", "old");
+    fs::remove_file(laptop.path("d/b")).unwrap();
+    wait_until("it is not deleted", || !desktop.path("d/b").exists());
+    laptop.write("d/b", "new");
+    is_there("d/b", "new");
+    let new = laptop.versions("d/b")[0].0.clone();
+    laptop.restore("d/b", &versions[0].0).unwrap();
+    is_there("d/b", "old");
+    laptop.restore("d/b", &new).unwrap();
+    is_there("d/b", "new");
+
+    // What is not possible says why, and changes nothing.
+    let reason = laptop.restore("a", &new).unwrap_err();
+    assert!(reason.contains("no such version"), "{reason}");
+    let reason = laptop.restore("never", "1").unwrap_err();
+    assert!(reason.contains("no such version"), "{reason}");
+    let output = laptop.command().args(["versions", "never"]).output();
+    assert!(!output.unwrap().status.success());
+    laptop.run("pause");
+    let reason = laptop.restore("a", first).unwrap_err();
+    assert!(reason.contains("paused"), "{reason}");
+    laptop.run("resume");
+    laptop.wait_for_status(&["Everything is synced."]);
+    is_there("a", "2");
+    is_there("d/b", "new");
+
+    // What the user has written meanwhile is on this computer only, so it must not be replaced.
+    drop(on_laptop);
+    laptop.write("a", "not sent yet");
+    laptop.restore("a", first).unwrap();
+    let _on_laptop = laptop.sync();
+    wait_for(both, &[("a", "1"), ("a (conflict)", "not sent yet")]);
 }

@@ -14,7 +14,7 @@ use std::{
 
 use blake3::Hash;
 use engine::{Content, Op};
-use protocol::{Batch, Refusal, Token, decode, encode};
+use protocol::{Batch, Refusal, Token, Version, decode, encode};
 use serde::{Serialize, de::DeserializeOwned};
 use ureq::Agent;
 
@@ -131,6 +131,16 @@ impl Remote {
     /// The chunks of a content, in order. `None` if no file ever had it.
     pub fn chunks(&self, content: Content) -> Result<Option<Vec<Hash>>, Error> {
         self.ask("chunks", &content)
+    }
+
+    /// Every version of what is or was at `path` in the synced folder, the newest first.
+    pub fn versions(&self, path: &str) -> Result<Vec<Version>, Error> {
+        self.ask("versions", &path)
+    }
+
+    /// Brings one of these versions back to `path` on the server. Every device gets it from there.
+    pub fn restore(&self, path: &str, version: i64) -> Result<(), Error> {
+        self.ask("restore", &(path, version))
     }
 
     /// The number and the name of every device of the account.

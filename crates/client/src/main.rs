@@ -1,6 +1,7 @@
 mod status;
 
 use std::{
+    collections::HashMap,
     env,
     fs::{self, DirBuilder, File},
     io::{self, ErrorKind, Write},
@@ -12,6 +13,7 @@ use std::{
 
 use blake3::Hash;
 use client::{Device, Error, Pace, Remote};
+use protocol::{RESTORED, Refusal};
 use status::Status;
 
 const USAGE: &str = "\
@@ -27,6 +29,13 @@ usage: client login <url> <account> <device>
        client plan <folder>
            Says what a sync would do now, on the server and in the folder, but does nothing of it. Asks
            the server what others changed, also during a pause. Reads all files, which can take long.
+       client versions <path>
+           Lists what the server has of a file, the newest version first, also if it was deleted. The
+           path begins in the synced folder, for example photos/cat.jpg.
+       client restore <path> <version>
+           Brings one of these versions back, on all devices. What it replaces can be restored too.
+           This computer gets it with the next sync. What was changed here and is not sent yet stays
+           beside it.
        client pause
            Until `client resume`, nothing is sent and nothing in the folder is changed, also after a
            restart. What is on its way at that moment is still finished, but not the rest of a large
@@ -46,6 +55,8 @@ fn main() -> ExitCode {
         ["login", url, account, device] => login(url, account, device),
         ["sync", _] => sync(args[1].as_ref()),
         ["plan", _] => plan(args[1].as_ref()),
+        ["versions", path] if !path.is_empty() => versions(path),
+        ["restore", path, version] if let Ok(version) = version.parse() => restore(path, version),
         ["status"] => status().map_err(Error::Disk),
         ["pause"] => pause().map_err(Error::Disk),
         ["resume"] => resume().map_err(Error::Disk),
@@ -137,6 +148,59 @@ fn plan(folder: &Path) -> Result<(), Error> {
     let plan = Device::plan_only(&path, folder, login.server(), login.number)?;
     let written = io::stdout().write_all(plan.to_string().as_bytes());
     written.map_err(Error::Disk)
+}
+
+fn versions(path: &str) -> Result<(), Error> {
+    let state = state_folder().map_err(Error::Disk)?;
+    let server = Login::read(&state).map_err(Error::Disk)?.server();
+    let versions = server.versions(path)?;
+    if versions.is_empty() {
+        let message = format!("the server never had a file {path:?}");
+        return Err(Error::Disk(io::Error::new(ErrorKind::NotFound, message)));
+    }
+    let devices: HashMap<_, _> = server.devices()?.into_iter().collect();
+    let mut text = String::new();
+    for version in versions {
+        let age = version.age.map(Duration::from_secs);
+        let age = age.map_or("nobody knows when".into(), |age| {
+            format!("{} ago", status::in_words(age))
+        });
+        let origin = match devices.get(&version.device) {
+            _ if version.device == RESTORED => "restored".into(),
+            Some(name) => format!("from {name:?}"),
+            None => "from a device that was revoked".into(),
+        };
+        let current = if version.is_current {
+            ", as it is now"
+        } else {
+            ""
+        };
+        text += &format!("{}: {age}, {origin}{current}\n", version.number);
+    }
+    let written = io::stdout().write_all(text.as_bytes());
+    written.map_err(Error::Disk)
+}
+
+fn restore(path: &str, version: i64) -> Result<(), Error> {
+    let state = state_folder().map_err(Error::Disk)?;
+    let login = Login::read(&state).map_err(Error::Disk)?;
+    let server = login.server().paused_by(status::pause(&state));
+    server.restore(path, version).map_err(|error| {
+        let reason = match error {
+            Error::Refused(Refusal::Op(engine::Error::NotFound)) => {
+                "there is no such version, see `client versions`"
+            }
+            Error::Refused(Refusal::Op(engine::Error::NameTaken)) => "there is a folder now",
+            Error::Refused(Refusal::Op(engine::Error::ParentNotAFolder)) => {
+                "there is a file now where its folder was"
+            }
+            Error::Refused(Refusal::Missing(_)) => "the server has lost this version",
+            error => return error,
+        };
+        Error::Disk(io::Error::other(format!(
+            "cannot restore {path:?}: {reason}"
+        )))
+    })
 }
 
 fn status() -> io::Result<()> {

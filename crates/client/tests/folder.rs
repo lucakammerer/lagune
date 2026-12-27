@@ -510,12 +510,14 @@ fn a_file_that_becomes_unreadable_during_a_download_stays() {
     assert_eq!(device.contents(), BTreeSet::from(["old".into()]));
 }
 
-/// The user saves at the very moment at which a new version replaces the file.
+/// The user saves at the very moment at which a new version replaces the file. Only once in every second
+/// round, because whoever saves again and again has the last version anyway.
 #[test]
 fn a_new_version_does_not_replace_what_is_saved_at_that_moment() {
     let mut device = Device::new("moment-of-edit");
     let new = device.path.join("../outside/new");
     let path = device.path.join("a");
+    let mut time = Duration::ZERO;
     for number in 0..300 {
         device.write("a", "old");
         device.sync();
@@ -523,21 +525,28 @@ fn a_new_version_does_not_replace_what_is_saved_at_that_moment() {
         let op = Op::Edit { id, content };
         let start = Barrier::new(2);
         let is_over = AtomicBool::new(false);
+        let is_once = number % 2 == 0;
+        // At another step of what took so long in the last round.
+        let wait = time * (number % 50) / 50;
         let last = thread::scope(|scope| {
             let user = scope.spawn(|| {
                 start.wait();
+                let begin = Instant::now();
+                while is_once && begin.elapsed() < wait {}
                 for save in 0.. {
                     let mine = format!("mine {number} {save}");
                     fs::write(&new, &mine).unwrap();
                     fs::rename(&new, &path).unwrap();
-                    if is_over.load(Ordering::Relaxed) {
+                    if is_once || is_over.load(Ordering::Relaxed) {
                         return mine;
                     }
                 }
                 unreachable!()
             });
             start.wait();
+            let begin = Instant::now();
             device.folder.apply(&op, &mut &b"new"[..]).unwrap();
+            time = begin.elapsed();
             is_over.store(true, Ordering::Relaxed);
             user.join().unwrap()
         });

@@ -12,7 +12,7 @@ use protocol::Cursor;
 
 use crate::{
     DETOUR, Engine,
-    disk::{Disk, Entry, Items},
+    disk::{Disk, Entry, Item, Items},
     path,
     real::Real,
     server,
@@ -311,6 +311,12 @@ impl Device {
     pub fn has_synced(&self, id: FileId, place: &Place) -> bool {
         let node = self.synced.get(id);
         node.is_some_and(|node| (node.parent, &node.name) == (place.0, &place.1))
+    }
+
+    /// Whether both sides had exactly this when it was synced last.
+    pub fn is_sent(&self, id: FileId, item: &Item) -> bool {
+        let kind = server::kind(item.bytes.as_deref());
+        self.has_synced(id, &item.place) && self.synced.get(id).is_some_and(|it| it.kind == kind)
     }
 
     /// Whether something may stay ignored in this place without a rule. Many programs save by replacing

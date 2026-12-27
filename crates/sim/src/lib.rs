@@ -25,7 +25,7 @@ use engine::{Aside, FileId, Held, Op, Rules, Scan, Synced, Tree};
 use oorandom::Rand64;
 use real::Real;
 use server::{Data, Fault, Server};
-use users::Users;
+use users::{Known, Users};
 
 type Ids = BTreeSet<FileId>;
 /// What the last synced, remote and local trees should become without what is ignored, or what has to
@@ -273,12 +273,12 @@ struct World {
     /// See [`wide_history`].
     is_wide: bool,
     /// What every computer goes back to.
-    snapshots: Vec<(Device, Disk)>,
-    /// One did since the last pause. So what its user did before that may be gone, whether somebody
-    /// disputes it or not.
+    snapshots: Vec<(Device, Disk, Known)>,
+    /// One did since the last pause.
     has_gone_back: bool,
     backup: Data,
-    /// The server was restored from it since the last pause. So the same goes for that.
+    /// The server was restored from it since the last pause. So what a user did before may be gone,
+    /// whether somebody disputes it or not.
     is_restored: bool,
     /// What the devices still had when they noticed that. No user has replaced or deleted it since.
     had: BTreeSet<Vec<u8>>,
@@ -286,17 +286,19 @@ struct World {
 
 impl World {
     fn new(engine: Engine, devices: usize, rng: Rand64) -> Self {
-        let empty = |id| (Device::new(id, engine), Disk::default());
+        let users = Users::new(devices);
+        let empty = |id| (Device::new(id, engine), Disk::default(), users.known_by(id));
+        let snapshots = (0..devices).map(empty).collect();
         Self {
             rng,
             server: Server::default(),
             devices: (0..devices).map(|id| Device::new(id, engine)).collect(),
             disks: vec![Disk::default(); devices],
-            users: Users::new(devices),
+            users,
             kept: BTreeSet::new(),
             noted: 0,
             is_wide: false,
-            snapshots: (0..devices).map(empty).collect(),
+            snapshots,
             has_gone_back: false,
             backup: Data::default(),
             is_restored: false,
@@ -337,7 +339,8 @@ impl World {
 
     fn take_snapshot(&mut self, device: usize) {
         let (this, disk) = (&self.devices[device], &self.disks[device]);
-        self.snapshots[device] = (this.stored(this.id), disk.clone());
+        let known = self.users.known_by(device);
+        self.snapshots[device] = (this.stored(this.id), disk.clone(), known);
     }
 
     /// The whole computer is as it was at its last snapshot, for example a virtual machine, or before
@@ -346,7 +349,12 @@ impl World {
     fn go_back(&mut self, device: usize) -> Result<(), String> {
         let old = self.devices[device].id;
         self.server.retire(old);
-        let (stored, disk) = &self.snapshots[device];
+        let (stored, disk, known) = &self.snapshots[device];
+        let items = disk.items().into_iter();
+        let unsent = items.filter(|(id, item)| !stored.is_sent(*id, item));
+        let unsent = unsent.map(|(id, _)| id).collect();
+        self.users.go_back(device, known.clone(), unsent);
+        self.has_gone_back = true;
         self.devices[device] = stored.stored(old + self.devices.len());
         self.disks[device] = disk.clone();
         // What was only on this disk is gone.
@@ -354,8 +362,6 @@ impl World {
         let is_left = |bytes: &Vec<u8>| disks.iter().any(|disk| disk.has(bytes));
         let latest = &mut self.users.latest;
         latest.retain(|bytes| kept.contains(bytes) || is_left(bytes));
-        self.users.contradicted = true;
-        self.has_gone_back = true;
         self.devices[device].restart(&mut self.disks[device])?;
         self.change_ids(device)
     }
@@ -579,11 +585,11 @@ impl World {
         // How a conflict ends is up to the engine, but all devices have to agree on it.
         let has_gone_back = std::mem::take(&mut self.has_gone_back);
         let is_restored = std::mem::take(&mut self.is_restored);
-        let is_unknown = has_gone_back || is_restored;
+        let is_disputed = has_gone_back || self.users.may_contradict;
         if !std::mem::take(&mut self.users.contradicted) {
             self.check_wanted(&now)?;
-        } else if self.users.may_contradict && !self.users.have_rules && !is_unknown {
-            self.check_undisputed(&now)?;
+        } else if is_disputed && !self.users.have_rules && !is_restored {
+            self.check_undisputed(&now, has_gone_back)?;
         }
         self.users.disputed.clear();
         self.users.known.extend(now.keys());
@@ -719,7 +725,7 @@ impl World {
     }
 
     /// Users who contradict each other about one file still agree on all others.
-    fn check_undisputed(&self, now: &Items) -> Result<(), String> {
+    fn check_undisputed(&self, now: &Items, has_gone_back: bool) -> Result<(), String> {
         let Users {
             wanted,
             disputed,
@@ -738,6 +744,12 @@ impl World {
                     "nobody disputes {id:?}: disks have {now:?}, users want {wanted:?}"
                 ));
             }
+        }
+        // A computer that went back also brings back what users deleted since then: conflict copies that it
+        // makes again, and what is in a folder that it moves again. Which of that is right depends on more
+        // than what is known here.
+        if has_gone_back {
+            return Ok(());
         }
         // If a deleted folder stays because somebody moved it, so does everything in it. No device can
         // know that a user had deleted some of that before.
@@ -823,6 +835,20 @@ mod tests {
         world.devices[0] = Device::new(0, Engine::default());
         let result = world.settle();
         assert!(result.is_err_and(|violation| violation.contains("lost")));
+    }
+
+    /// Both devices agree on something that no user did, and only one computer went back. That is no reason
+    /// for anything about this file.
+    #[test]
+    fn catches_what_nobody_disputes_after_a_computer_went_back() {
+        let mut world = World::new(Engine::default(), 2, Rand64::new(0));
+        change(&mut world, |disk, rng| disk.write("a".into(), rng));
+        world.settle().unwrap();
+        world.take_snapshot(1);
+        world.go_back(1).unwrap();
+        world.disks[0].relocate("a", "b");
+        let result = world.settle();
+        assert!(result.is_err_and(|violation| violation.contains("nobody disputes")));
     }
 
     /// The first user deletes the folder `a` and creates `b`. Before that arrives, but after the

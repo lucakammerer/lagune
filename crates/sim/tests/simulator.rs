@@ -101,6 +101,15 @@ fn what_is_new_may_stay_ignored_in_rare_histories() {
     assert_eq!(check(10832737709357988170, Engine::default()), Ok(()));
 }
 
+/// A computer goes back to a snapshot and brings back what a user has deleted since. The simulator took
+/// that for a mistake once.
+#[test]
+fn what_a_computer_brings_back_from_a_snapshot_passes() {
+    for seed in [30625, 55637, 80441, 422756, 479696] {
+        assert_eq!(check(seed, Engine::default()), Ok(()));
+    }
+}
+
 /// Something ignored takes the place of a deleted folder, or one where nothing was ever synced. Or
 /// the simulator itself lost track of what is ignored and of what the users want. Too rare for
 /// `SEEDS`.

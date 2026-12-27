@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     iter,
+    ops::Range,
 };
 
 use engine::{FileId, RULE_FILES};
@@ -74,6 +75,16 @@ pub struct Users {
     sent: Vec<usize>,
     /// For every device: up to where in the log it has what each of the others did.
     arrived: Vec<Vec<usize>>,
+    /// For every device: where in the log is what its own user did, but what it does not have any more,
+    /// because its computer went back to a snapshot. That is like what others did.
+    forgotten: Vec<Range<usize>>,
+}
+
+/// What a computer that goes back to a snapshot knows then.
+#[derive(Clone)]
+pub struct Known {
+    sent: usize,
+    arrived: Vec<usize>,
 }
 
 impl Users {
@@ -97,13 +108,36 @@ impl Users {
             log: Vec::new(),
             sent: vec![0; devices],
             arrived: vec![vec![0; devices]; devices],
+            forgotten: vec![0..0; devices],
         }
+    }
+
+    pub fn known_by(&self, device: usize) -> Known {
+        Known {
+            sent: self.sent[device],
+            arrived: self.arrived[device].clone(),
+        }
+    }
+
+    /// The computer went back. What its user did since, or had not sent yet at that time, may be gone or
+    /// not, and `unsent` is what the snapshot has of that.
+    pub fn go_back(&mut self, device: usize, known: Known, unsent: Ids) {
+        let forgotten = known.sent..self.log.len();
+        let touches = self.log[forgotten.clone()].iter();
+        let own = touches.filter(|touch| touch.device == device);
+        let ids = own.flat_map(|touch| &self.changes[touch.change]);
+        self.disputed.extend(ids.chain(&unsent));
+        self.contradicted = true;
+        self.forgotten[device] = forgotten;
+        self.sent[device] = known.sent;
+        self.arrived[device] = known.arrived;
     }
 
     /// `device` has sent everything and has everything the server knows.
     pub fn synced(&mut self, device: usize) {
         self.sent[device] = self.log.len();
         self.arrived[device] = self.sent.clone();
+        self.forgotten[device] = 0..0;
     }
 
     /// `device` sent something that was ignored there until another user changed the rules. Its own user
@@ -166,8 +200,11 @@ impl Users {
         let writes = writes.into_iter().map(touch(true));
         let touches: Vec<_> = writes.chain(reads.into_iter().map(touch(false))).collect();
         let contradicts = |(index, earlier): (usize, &Touch)| {
-            index >= self.arrived[device][earlier.device]
-                && earlier.device != device
+            let is_unknown = match earlier.device == device {
+                true => self.forgotten[device].contains(&index),
+                false => index >= self.arrived[device][earlier.device],
+            };
+            is_unknown
                 && touches
                     .iter()
                     .any(|touch| touch.part == earlier.part && (touch.is_write || earlier.is_write))

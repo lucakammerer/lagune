@@ -18,7 +18,6 @@ use rustix::time::{ClockId, clock_gettime};
 
 use crate::{
     Error, Folder, Plan, Remote,
-    folder::names,
     plan::after,
     state::{Loaded, State},
 };
@@ -596,7 +595,7 @@ impl Device {
             Some(_) => local,
             None => &self.remote,
         };
-        names(tree, id).join("/")
+        tree.names(id).join("/")
     }
 
     /// Copies or renames something in the folder only, as if the user had done it. False if that is not

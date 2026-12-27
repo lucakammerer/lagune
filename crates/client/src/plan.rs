@@ -7,7 +7,7 @@ use std::{
 
 use engine::{FileId, Node, Op, Tree};
 
-use crate::{Error, folder::names};
+use crate::Error;
 
 /// From [`Device::plan_only`](crate::Device::plan_only).
 pub struct Plan {
@@ -66,7 +66,7 @@ pub(crate) fn after<'a>(tree: &Tree, ops: impl IntoIterator<Item = &'a Op>) -> T
 
 /// Everything under the path that it has until then, by path. What moves with its folder is not in it.
 fn changes((from, to): (&Tree, &Tree)) -> Vec<(String, String)> {
-    let path = |tree, id| names(tree, id).join("/");
+    let path = |tree: &Tree, id| tree.names(id).join("/");
     let place = |node: &Node| (node.parent, node.name.clone());
     let ids: BTreeSet<FileId> = from.iter().chain(to.iter()).map(|(id, _)| id).collect();
     let mut changes = Vec::new();

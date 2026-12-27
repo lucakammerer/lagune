@@ -1482,6 +1482,40 @@ fn rules_that_cannot_make_room_count_also_if_others_could() {
     assert_eq!(first.files(), second.files());
 }
 
+/// The same, but the first user has a folder in place of the rules that cannot make room, so nothing would
+/// have replaced them. Later it is gone, and they never had to.
+#[test]
+fn rules_that_did_not_have_to_make_room_after_all_are_not_missed() {
+    let (process, folder) = start("read-only-rules-folder");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    fs::create_dir(first.path("d")).unwrap();
+    first.sync();
+    second.sync();
+    first.write(".gitignore", "x\n");
+    fs::create_dir(first.path("d/.gitignore")).unwrap();
+    first.sync();
+    for name in [".gitignore", "d/.gitignore"] {
+        second.write(name, ".env\n");
+    }
+    second.write("d/.env", "secret");
+    let closed = second.path("d");
+    let allow = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o555);
+    let result = second.device.as_mut().unwrap().sync();
+    allow(0o755);
+    assert!(matches!(result, Err(Error::Disk(_))), "{result:?}");
+
+    first.sync();
+    assert!(!first.path("d/.env").exists(), "a rule matches it");
+    fs::remove_dir(first.path("d/.gitignore")).unwrap();
+    first.sync();
+    second.write("d/.gitignore", "other\n");
+    second.sync();
+    first.sync();
+    assert!(first.path("d/.env").exists(), "no rule matches it any more");
+}
+
 /// The first user turns a folder inside out, and the second one has something in the way of the last step.
 #[test]
 #[ignore = "a detour begins although it cannot end, so the folder is called `.cloud-…` until then"]

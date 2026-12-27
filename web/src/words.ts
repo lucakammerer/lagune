@@ -1,5 +1,5 @@
-// Every text of the app, in both languages. The language is that of the browser until its user chooses
-// one.
+// Every text of the app, in both languages. German, whatever language the browser has, until
+// its user chooses the other one.
 
 import type { Why } from "./api.ts";
 
@@ -36,6 +36,7 @@ const de = {
   password: "Passwort",
   wrongPassword: "Name oder Passwort ist falsch.",
   notSignedIn: "Die Anmeldung hat nicht geklappt.",
+  notKept: "Dein Browser hat die Anmeldung nicht behalten. Erlaube Cookies für diese Seite.",
   signedOut: "Du wurdest abgemeldet. Bitte melde dich neu an.",
   stillSignedIn: "Du bist noch angemeldet.",
 
@@ -49,6 +50,7 @@ const de = {
   newFolder: "Neuer Ordner",
   upload: "Hochladen",
   fileCount: (number: number) => (number === 1 ? "1 Datei" : `${count(number)} Dateien`),
+  actions: "Aktionen",
   more: (text: string) => `Aktionen für ${name(text)}`,
   showMore: "Mehr anzeigen",
   emptyFolder: "Hier ist noch nichts",
@@ -198,6 +200,7 @@ const en: Words = {
   password: "Password",
   wrongPassword: "The name or the password is wrong.",
   notSignedIn: "Signing in did not work.",
+  notKept: "Your browser did not keep the sign-in. Allow cookies for this page.",
   signedOut: "You were signed out. Please sign in again.",
   stillSignedIn: "You are still signed in.",
 
@@ -210,6 +213,7 @@ const en: Words = {
   newFolder: "New folder",
   upload: "Upload",
   fileCount: (number) => (number === 1 ? "1 file" : `${count(number)} files`),
+  actions: "Actions",
   more: (text) => `Actions for ${name(text)}`,
   showMore: "Show more",
   emptyFolder: "Nothing here yet",
@@ -325,7 +329,6 @@ const en: Words = {
   },
 };
 
-export const language =
-  localStorage.getItem("language") ?? (/^de\b/i.test(navigator.language) ? "de" : "en");
+export const language = localStorage.getItem("language") === "en" ? "en" : "de";
 
 export const words = language === "de" ? de : en;

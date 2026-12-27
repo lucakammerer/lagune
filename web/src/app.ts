@@ -144,6 +144,7 @@ function showLogin(message = ""): void {
     localStorage.setItem("account", user.input.value);
     say("");
     await enter();
+    if (!login.hidden) wrong.textContent = words.notKept;
   });
   login.replaceChildren(create("div", { className: "login-in" }, brand(), form));
   login.hidden = false;
@@ -164,9 +165,11 @@ async function signOut(): Promise<void> {
 
 /** Whether that was the reason. Then the sign-in is there, and nothing of what was there before. */
 function isSignedOut(why: api.Why | undefined): boolean {
-  // Who only opens the page does not need to be told.
-  if (why === "signed out") showLogin(app.hidden ? "" : words.signedOut);
-  return why === "signed out";
+  if (why !== "signed out") return false;
+  // Several answers can say so, and the later ones must not empty what somebody types already. Who
+  // only opens the page does not need to be told.
+  if (login.hidden) showLogin(app.hidden ? "" : words.signedOut);
+  return true;
 }
 
 // The frame
@@ -686,7 +689,7 @@ function sortHeads(): HTMLElement[] {
 }
 
 function actionHead(): HTMLElement {
-  const text = create("span", { className: "sr", textContent: words.more("") });
+  const text = create("span", { className: "sr", textContent: words.actions });
   return create("th", { className: "act", scope: "col" }, text);
 }
 

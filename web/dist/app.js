@@ -13,7 +13,7 @@ import { Tabs } from "./tabs.js";
 import { endUploads, isUploading, onArrival, upload } from "./transfer.js";
 import { language, words } from "./words.js";
 /** More rows at once are too slow for the browser. The next ones come when their user gets there. */
-const ROWS = 300;
+const ROWS = 150;
 const NAME = document.documentElement.dataset["name"] ?? "";
 const HOME = writeAddress({ view: "folder", id: api.ROOT });
 const login = element("login", HTMLElement);
@@ -115,6 +115,8 @@ function showLogin(message = "") {
         localStorage.setItem("account", user.input.value);
         say("");
         await enter();
+        if (!login.hidden)
+            wrong.textContent = words.notKept;
     });
     login.replaceChildren(create("div", { className: "login-in" }, brand(), form));
     login.hidden = false;
@@ -134,10 +136,13 @@ async function signOut() {
 }
 /** Whether that was the reason. Then the sign-in is there, and nothing of what was there before. */
 function isSignedOut(why) {
-    // Who only opens the page does not need to be told.
-    if (why === "signed out")
+    if (why !== "signed out")
+        return false;
+    // Several answers can say so, and the later ones must not empty what somebody types already. Who
+    // only opens the page does not need to be told.
+    if (login.hidden)
         showLogin(app.hidden ? "" : words.signedOut);
-    return why === "signed out";
+    return true;
 }
 // The frame
 function brand() {
@@ -653,7 +658,7 @@ function sortHeads() {
     });
 }
 function actionHead() {
-    const text = create("span", { className: "sr", textContent: words.more("") });
+    const text = create("span", { className: "sr", textContent: words.actions });
     return create("th", { className: "act", scope: "col" }, text);
 }
 function tile(entry) {

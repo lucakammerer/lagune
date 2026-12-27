@@ -675,11 +675,7 @@ impl Folder {
                     return Ok(());
                 }
             }
-            // A look that was not complete says nothing, but takes nothing back either. If nobody can look
-            // into a folder, every second one is like that.
-            if is_complete {
-                missed = Some(missing);
-            }
+            missed = is_complete.then_some(missing);
             (self.has_news, self.has_new_rules) = (false, false);
             (self.found, is_complete) = self.walk(synced, remote, new_id)?;
         }
@@ -899,6 +895,11 @@ impl Folder {
                     continue;
                 }
                 Err(reason) => {
+                    // Read in every look, as with everything that is left out. Otherwise the next one is not
+                    // complete, and with two of them that can alternate for ever.
+                    if let Some(node) = now.local.get(parent) {
+                        now.settled.remove(&node.parent);
+                    }
                     now.leave_out(synced, remote, parent, reason)?;
                     continue;
                 }

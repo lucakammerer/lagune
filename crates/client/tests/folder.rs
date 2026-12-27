@@ -1451,27 +1451,112 @@ fn a_file_that_moves_during_a_second_look_never_looks_deleted() {
     }
 }
 
-/// What is in the closed folder may change without an event, so every scan has to read the folder above it
-/// again. A file that was deleted elsewhere must not make it wait for ever.
+/// The first look misses the file. The second one finds it, but is not complete, because a folder moves
+/// away. During the third one the file moves again. Events are dropped each time, so nobody says so.
 #[test]
-fn a_closed_folder_does_not_keep_a_scan_from_ending() {
-    let mut device = Device::with_three_folders("closed-and-deleted");
-    let closed = device.path.join("closed");
-    fs::create_dir(&closed).unwrap();
-    device.set_mode("closed", 0);
-    device.scan();
-    fs::remove_file(device.path.join("d/x")).unwrap();
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
+fn a_file_that_an_incomplete_look_found_never_looks_deleted() {
+    /// In the order in which a look reads them.
+    fn folders(path: &Path) -> [String; 3] {
+        let entries = fs::read_dir(path).unwrap().map(Result::unwrap);
+        let names = entries.map(|entry| entry.file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.filter(|name| !name.starts_with('.')).collect();
+        names.reverse();
+        names.try_into().unwrap()
+    }
+
+    let mut device = Device::with_three_folders("found-in-between");
+    let path = device.path.clone();
+    for folder in FOLDERS {
+        // Because of a hard link, every look reads the folder.
+        device.write(&format!("{folder}/one name"), folder);
+        let [one, other] = ["one name", "other name"].map(|name| path.join(folder).join(name));
+        fs::hard_link(one, other).unwrap();
+    }
+    device.sync();
+    let synced: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
+    let [first, second, third] = folders(&path);
+    for folder in [&first, &third] {
+        device.write(&format!("{folder}/look 1"), "");
+    }
+    let mut file = path.join(&third).join("x");
+    let mut move_to = |folder: &str, name: &str| {
+        let new = path.join(folder).join(name);
+        fs::rename(&file, &new).unwrap();
+        file = new;
+    };
+    let (mut last, mut steps, mut last_id) = (String::new(), 0, 100);
+    let mut new_id = |name: &str| {
+        if name == format!("{first}/look 1") {
+            flood(&path.join(&first));
+            move_to(&first, "moved");
+            steps += 1;
+        } else if name == format!("{third}/look 1") {
+            fs::write(path.join(&second).join("look 2"), "").unwrap();
+            steps += 1;
+        } else if name == format!("{second}/look 2") {
+            // It was read already, and this one not yet.
+            fs::rename(path.join(&third), path.join("moved")).unwrap();
+            let [next, _, unread] = folders(&path);
+            move_to(&unread, "moved again");
+            fs::write(path.join(&next).join("look 3"), "").unwrap();
+            last = next;
+            steps += 1;
+        } else if name == format!("{last}/look 3") {
+            flood(&path.join(&last));
+            move_to(&last, "moved at last");
+            steps += 1;
+        }
+        last_id += 1;
+        FileId(last_id)
+    };
+    let folder = &mut device.folder;
+    folder
+        .scan(&device.synced, &device.remote, &mut new_id)
+        .unwrap();
+    assert_eq!(steps, 4);
+    for id in synced {
+        assert!(device.folder.local().get(id).is_some(), "{id:?} is gone");
+    }
+}
+
+/// What is in a closed folder may change without an event, so every scan has to read the folder above it
+/// again. Neither a file that was deleted elsewhere nor a second closed folder must make it wait for ever.
+#[test]
+fn closed_folders_do_not_keep_a_scan_from_ending() {
+    let delete: fn(&Path) = |path| fs::remove_file(path.join("d/x")).unwrap();
+    let write: fn(&Path) = |path| fs::write(path.join("d/x"), "new").unwrap();
+    for (closed, change) in [
+        (&["closed"][..], delete),
+        (&["d/closed", "e/closed"], write),
+        (&["d/closed", "e/closed"], delete),
+    ] {
+        let mut device = Device::with_three_folders("closed-folders");
+        let path = device.path.clone();
+        for folder in closed {
+            fs::create_dir(path.join(folder)).unwrap();
+            device.set_mode(folder, 0);
+        }
         device.scan();
-        let _ = sender.send(device.paths());
-    });
-    let paths = receiver.recv_timeout(Duration::from_secs(20));
-    // Otherwise nobody can delete it before the next run.
-    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
-    let paths = paths.expect("the scan should end");
-    let expected = ["closed", "d", "e", "e/x", "f", "f/x"];
-    assert_eq!(paths, expected.map(String::from).into());
+        change(&path);
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            device.scan();
+            let _ = sender.send(device.paths());
+        });
+        let found = receiver.recv_timeout(Duration::from_secs(20));
+        // Otherwise nobody can delete them before the next run.
+        for folder in closed {
+            let mode = fs::Permissions::from_mode(0o700);
+            fs::set_permissions(path.join(folder), mode).unwrap();
+        }
+        let found = found.unwrap_or_else(|_| panic!("the scan should end: {closed:?}"));
+        let mut expected = BTreeSet::from(["d", "d/x", "e", "e/x", "f", "f/x"]);
+        expected.extend(closed);
+        if !path.join("d/x").exists() {
+            expected.remove("d/x");
+        }
+        assert!(found.iter().map(String::as_str).eq(expected), "{found:?}");
+    }
 }
 
 /// Such as a database. The system drops events in every look at a large folder then.

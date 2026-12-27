@@ -192,6 +192,59 @@ fn what_a_user_has_deleted_is_not_gone_elsewhere_before_that_is_sent() {
     }
 }
 
+/// Device 0 still has version 1, and the user of device 1 has deleted it. But the server is restored again, so
+/// device 1 only sends that version 0 is deleted. Device 0 has to keep its version nevertheless.
+#[test]
+fn a_deletion_of_an_older_version_does_not_count_for_a_later_one() {
+    for ((), seed) in with_seeds([()]) {
+        let mut world = world(Engine::default(), seed, &["a=0"]);
+        add(&mut world, 0, &["a=1"]);
+        sync(&mut world);
+        world.restore();
+        world.disks[1].remove("a");
+        world.pull(0, None).unwrap();
+        world.step(0, None).unwrap();
+        assert!(on_server(&world).contains("a=1"));
+        world.restore();
+        world.catch_up(1).unwrap();
+        assert_eq!(on_server(&world), Paths::new());
+        // No user does this, so it is like a mistake of the engine.
+        world.disks[0].remove("a");
+        let result = world.settle();
+        assert!(result.is_err_and(|it| it.ends_with("which a device still had")));
+    }
+}
+
+/// Device 1 edits a file that the restored server still has, and sends that before device 0 notices anything.
+/// So the old version is only out of date there. Its disk is full, and the server is restored from a backup
+/// without the file before there is space again. Then nobody has the old version any more, and that is right.
+#[test]
+fn what_is_only_out_of_date_may_be_gone_after_a_restore() {
+    for ((), seed) in with_seeds([()]) {
+        let mut world = world(Engine::default(), seed, &["x=0"]);
+        let first = world.backup.clone();
+        add(&mut world, 1, &["a=old"]);
+        sync(&mut world);
+        backup(&mut world);
+        add(&mut world, 1, &["x=1"]);
+        sync(&mut world);
+        world.restore();
+        add(&mut world, 1, &["a=new"]);
+        world.catch_up(1).unwrap();
+        world.pull(0, None).unwrap();
+        world.step(0, Some(Fault::DiskFull)).unwrap();
+        assert!(on_disk(&world, 0).contains("a=old"));
+        world.backup = first;
+        world.restore();
+        world.catch_up(1).unwrap();
+        while on_disk(&world, 0).contains("a=old") {
+            assert_eq!(world.step(0, None), Ok(true));
+        }
+        assert_eq!(world.settle(), Ok(()));
+        all_have(&world, &paths(&["a=new", "x=1"]));
+    }
+}
+
 /// Both versions are newer than the backup, and nobody can tell any more which one came first.
 #[test]
 fn a_device_with_an_older_version_keeps_it() {

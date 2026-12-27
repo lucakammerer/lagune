@@ -31,7 +31,8 @@ pub struct Device {
     cursors: Vec<Cursor>,
     /// The server has another journal, because it was restored from a backup. This is not stored.
     is_restored: bool,
-    /// Every file that was synced here when the device noticed that, with its bytes.
+    /// Every file that was synced here when the device noticed that, with its bytes. Not if it was only out
+    /// of date, see [`Device::outdated`].
     pub had: Vec<(FileId, Vec<u8>)>,
     /// The number of the last request.
     sent: u64,
@@ -737,6 +738,14 @@ impl Device {
         let here = here.filter(|(id, _)| !self.ignored.contains(id));
         let here = here.filter_map(|(id, _)| Some((id, items.get(&id)?.bytes.clone()?)));
         self.had = here.collect();
+        let entries = journal.iter().chain(later.entries.iter().flatten());
+        let outdated = self.outdated(entries, len);
+        self.had.retain(|(id, bytes)| {
+            let content = server::hash(bytes);
+            let node = self.synced.get(*id);
+            let is_synced = node.is_some_and(|node| node.kind == Kind::File(content));
+            !is_synced || !outdated.contains(&(*id, content.0))
+        });
 
         let ops: Vec<_> = journal.into_iter().map(|(_, op)| op).collect();
         let (synced, local, ignored) = (&mut self.synced, &self.local, &self.ignored);
@@ -745,6 +754,37 @@ impl Device {
         self.cursors.truncate(len);
         self.receive(&later)?;
         self.scan(disk).map(|()| true)
+    }
+
+    /// The versions in the journal of a restored server that this device knew, and that somebody has replaced
+    /// or deleted there since. So whoever did that knew them too, and this device only has to follow. It
+    /// knew the first `seen` entries, and its own ones after them. If it had seen a version come back after
+    /// those, that is what the server has forgotten. The engine has no say in this, because it can be wrong.
+    fn outdated<'a>(
+        &self,
+        entries: impl Iterator<Item = &'a (i64, Op)>,
+        seen: usize,
+    ) -> BTreeSet<(FileId, [u8; 32])> {
+        let mut known = BTreeMap::new();
+        let mut outdated = BTreeSet::new();
+        for (index, (device, op)) in entries.enumerate() {
+            let id = op.id();
+            if matches!(op, Op::Edit { .. } | Op::Delete { .. })
+                && let Some(content) = known.remove(&id)
+            {
+                let last = self.remote.get(id).map(|node| node.kind);
+                if index >= seen || last != Some(Kind::File(content)) {
+                    outdated.insert((id, content.0));
+                }
+            }
+            if let Some(content) = op.content() {
+                outdated.remove(&(id, content.0));
+                if index < seen || *device == self.id as i64 {
+                    known.insert(id, content);
+                }
+            }
+        }
+        outdated
     }
 
     pub fn receive(&mut self, answer: &Answer) -> Result<(), String> {

@@ -287,14 +287,15 @@ struct World {
     unsent: BTreeSet<(usize, FileId, Vec<u8>)>,
 }
 
-/// Whether the file no longer has these bytes after this operation.
-fn replaces(op: &Op, id: FileId, bytes: &[u8]) -> bool {
-    let is_other = match op {
-        Op::Edit { content, .. } => *content != server::hash(bytes),
-        Op::Delete { .. } => true,
-        _ => false,
-    };
-    is_other && op.id() == id
+/// Whether the entry at `index` replaced or deleted the file `id` when it had just these bytes.
+fn replaces(journal: &[(i64, Op)], index: usize, id: FileId, bytes: &[u8]) -> bool {
+    let (_, op) = &journal[index];
+    let mut before = journal[..index].iter().rev();
+    let content = before.find_map(|(_, op)| op.content().filter(|_| op.id() == id));
+    op.id() == id
+        && matches!(op, Op::Edit { .. } | Op::Delete { .. })
+        && content == Some(server::hash(bytes))
+        && op.content() != content
 }
 
 impl World {
@@ -334,18 +335,17 @@ impl World {
 
     /// Without rules, everything is sent because its user just created it.
     fn note_sent(&mut self) {
-        let new = self.server.since(self.noted);
-        self.noted += new.len();
-        for (device, op) in new {
+        let journal = self.server.since(0);
+        for (index, (device, op)) in journal.iter().enumerate().skip(self.noted) {
             let device = *device as usize;
             // From now on it is so for all, also if the server forgets it again.
-            let unsent = std::mem::take(&mut self.unsent).into_iter();
-            let (sent, unsent): (BTreeSet<_>, BTreeSet<_>) =
-                unsent.partition(|(other, id, bytes)| *other == device && replaces(op, *id, bytes));
-            self.unsent = unsent;
-            for (_, _, bytes) in sent {
-                self.had.remove(&bytes);
-            }
+            self.unsent.retain(|(other, id, bytes)| {
+                let is_sent = *other == device && replaces(journal, index, *id, bytes);
+                if is_sent {
+                    self.had.remove(bytes);
+                }
+                !is_sent
+            });
             if let Op::Create {
                 id, parent, name, ..
             } = op
@@ -356,19 +356,7 @@ impl World {
                 self.users.sent_new(device, *id, &item);
             }
         }
-    }
-
-    /// Whether the journal has that this device replaced or deleted the file after it last had these bytes.
-    fn has_sent(&self, device: usize, id: FileId, bytes: &[u8]) -> bool {
-        let content = Some(server::hash(bytes));
-        let journal = self.server.since(0);
-        let last = journal
-            .iter()
-            .rposition(|(_, op)| op.id() == id && op.content() == content);
-        last.is_some_and(|last| {
-            let mut later = journal[last + 1..].iter();
-            later.any(|(other, op)| *other as usize == device && replaces(op, id, bytes))
-        })
+        self.noted = journal.len();
     }
 
     fn take_snapshot(&mut self, device: usize) {
@@ -498,12 +486,7 @@ impl World {
             let others = others.filter(|(other, (this, disk))| {
                 *other != device && this.has_replaced(id, &bytes, disk)
             });
-            let others: Vec<_> = others.map(|(other, _)| other).collect();
-            // The answer to that may have got lost.
-            if others.iter().any(|&other| self.has_sent(other, id, &bytes)) {
-                continue;
-            }
-            let unsent = others.into_iter().map(|other| (other, id, bytes.clone()));
+            let unsent = others.map(|(other, _)| (other, id, bytes.clone()));
             self.unsent.extend(unsent);
             self.had.insert(bytes);
         }

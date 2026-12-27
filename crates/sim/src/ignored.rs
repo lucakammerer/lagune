@@ -1682,7 +1682,10 @@ fn what_takes_the_place_of_a_hidden_folder_that_made_room_may_stay_ignored() {
         assert!(on_server(&world).contains("moved=2"), "seed {seed}");
     }
     // Where the gate saw it.
-    assert_eq!(crate::check(16744285055876859302, Engine::default()), Ok(()));
+    assert_eq!(
+        crate::check(16744285055876859302, Engine::default()),
+        Ok(())
+    );
 }
 
 /// The same if it stays ignored without a rule already and has to make room. Before it does, its user

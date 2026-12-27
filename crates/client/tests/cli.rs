@@ -19,7 +19,7 @@ use std::{
 
 use client::Remote;
 use engine::Content;
-use protocol::Batch;
+use protocol::{Batch, Cursor};
 use server::Accounts;
 
 const PASSWORD: &str = "Ä password";
@@ -358,7 +358,7 @@ fn two_computers_have_the_same_files_while_the_program_runs() {
     let mut requests = 1..;
     let mut journal = || {
         let number = requests.next().unwrap();
-        observer.sync(number, 0, &Batch::new()).unwrap()
+        observer.sync(number, Cursor::START, &Batch::new()).unwrap()
     };
     wait_until("the laptop sends nothing", || {
         journal()
@@ -591,7 +591,7 @@ fn wait_for_upload(url: &str, bytes: &str) {
     let mut requests = 1..;
     wait_until(&format!("nobody sends {bytes:?}"), || {
         let number = requests.next().unwrap();
-        let journal = observer.sync(number, 0, &Batch::new()).unwrap();
+        let journal = observer.sync(number, Cursor::START, &Batch::new()).unwrap();
         journal.iter().any(|(_, op)| op.content() == Some(content))
     });
 }
@@ -734,7 +734,7 @@ fn plan_names_what_would_happen_and_does_none_of_it() {
     let mut journal = || {
         let number = requests.next().unwrap();
         let observer = Remote::new(&url, &token);
-        observer.sync(number, 0, &Batch::new()).unwrap()
+        observer.sync(number, Cursor::START, &Batch::new()).unwrap()
     };
 
     // Before the first sync, when nobody knows yet what it will do.

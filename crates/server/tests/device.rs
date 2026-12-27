@@ -1,6 +1,8 @@
 //! Real devices, each with its own folder, and the real server.
 
 mod common;
+#[path = "common/cursor.rs"]
+mod cursor;
 #[path = "common/lock.rs"]
 mod lock;
 
@@ -29,10 +31,11 @@ use std::{
 use blake3::Hash;
 use client::{Device, Error, Pace, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
+use cursor::cursor_after;
 use engine::{Content, FileId, Kind, Op};
 use lock::wait_for_lock;
 use oorandom::Rand64;
-use protocol::{Batch, Refusal};
+use protocol::{Batch, Cursor, Refusal, encode};
 use rusqlite::Connection;
 
 /// Nothing takes this long, unless it never happens.
@@ -76,6 +79,16 @@ impl Computer {
 
     fn sync(&mut self) {
         self.device.as_mut().unwrap().sync().unwrap();
+    }
+
+    /// The same if the server was started again. On a busy computer, the first request can get lost,
+    /// because the system is late to say that the old connection has ended.
+    fn sync_after_restart(&mut self) -> Result<(), Error> {
+        let device = self.device.as_mut().unwrap();
+        match device.sync() {
+            Err(Error::Failed(_)) => device.sync(),
+            result => result,
+        }
     }
 
     /// Calls `check` while the device runs, with a message for every sync. Then the device is
@@ -154,13 +167,18 @@ impl Observer {
     }
 
     fn journal(&self) -> Vec<Op> {
-        let entries = self.sync(0, &Vec::new()).unwrap();
-        entries.into_iter().map(|(_, op)| op).collect()
+        self.entries().into_iter().map(|(_, op)| op).collect()
     }
 
-    fn sync(&self, seen: usize, batch: &Batch) -> Result<Vec<(i64, Op)>, Error> {
+    fn entries(&self) -> Vec<(i64, Op)> {
+        let ask = || self.sync(Cursor::START, &Vec::new());
+        // See `Computer::sync_after_restart`.
+        ask().or_else(|_| ask()).unwrap()
+    }
+
+    fn sync(&self, cursor: Cursor, batch: &Batch) -> Result<Vec<(i64, Op)>, Error> {
         self.requests.update(|number| number + 1);
-        self.server.sync(self.requests.get(), seen as i64, batch)
+        self.server.sync(self.requests.get(), cursor, batch)
     }
 
     /// Whether any file ever had these bytes.
@@ -182,7 +200,7 @@ impl Observer {
     fn send(&self, ops: Vec<Op>) {
         let batch: Batch = ops.into_iter().map(|op| (op, Vec::new())).collect();
         // Whoever has not seen everything may not change anything.
-        let entries = self.sync(self.journal().len(), &batch).unwrap();
+        let entries = self.sync(cursor_after(Cursor::START, &self.entries()), &batch).unwrap();
         assert_eq!(entries.len(), batch.len());
     }
 
@@ -196,7 +214,7 @@ impl Observer {
             kind: hash.map_or(Kind::Folder, |hash| Kind::File(Content(hash.into()))),
         };
         let batch = vec![(op, hash.into_iter().collect())];
-        let _ = self.sync(self.journal().len(), &batch);
+        let _ = self.sync(cursor_after(Cursor::START, &self.entries()), &batch);
     }
 }
 
@@ -1146,7 +1164,7 @@ fn a_device_whose_requests_are_ignored_says_so() {
     let mut second = Computer::new(&process, &folder, "second");
     first.sync();
     let same_login = Remote::new(&process.url(), &first.token);
-    let answer = same_login.sync(i64::MAX - 1, 0, &Vec::new());
+    let answer = same_login.sync(i64::MAX - 1, Cursor::START, &Vec::new());
     assert_eq!(answer.unwrap(), []);
     for name in ["1", "2", "3"] {
         first.write(&format!("mine {name}"), name);
@@ -1764,12 +1782,22 @@ fn what_was_synced_before_its_name_was_refused_stays_on_the_disks() {
     assert_eq!(journal.execute(rename, ()).unwrap(), 1);
     drop(journal);
     let process = Process::start(&server);
+    let entries = Observer::new(&process).entries();
     for computer in &mut computers {
         computer.device = None;
         let state = Connection::open(computer.folder.join("state")).unwrap();
         let rename = "UPDATE state SET value = unhex(replace(hex(value), hex('xGit'), hex('.Git')))
                       WHERE instr(value, CAST('xGit' AS BLOB)) > 0";
         assert!(state.execute(rename, ()).unwrap() >= 2);
+        // It has a hash of every entry too, see `Cursor`.
+        let mut cursor = Cursor::START;
+        for entry in &entries {
+            cursor = cursor.after(entry);
+            let key = cursor.seen.to_be_bytes();
+            let replace = "UPDATE state SET value = ?1 WHERE part = 4 AND key = ?2";
+            let replaced = state.execute(replace, (encode(&cursor.check), &key[..]));
+            assert_eq!(replaced.unwrap(), 1);
+        }
         drop(state);
         fs::rename(computer.path("xGit"), computer.path(".Git")).unwrap();
         computer.url = process.url();
@@ -2306,6 +2334,363 @@ fn a_line_that_breaks_at_any_moment_does_no_harm() {
         assert_eq!(observer.journal(), journal, "seed {seed}");
     }
     assert!(broken > 50, "only {broken} times");
+}
+
+/// A server that can be restored from a backup. The devices do not notice that it was away.
+struct Restorable {
+    process: Option<Process>,
+    folder: PathBuf,
+}
+
+impl Restorable {
+    fn new(process: Process, folder: &Path) -> Self {
+        let process = Some(process);
+        let folder = folder.into();
+        Self { process, folder }
+    }
+
+    fn process(&self) -> &Process {
+        self.process.as_ref().unwrap()
+    }
+
+    /// Replaces one of the folders by a copy of the other one while the server does not run.
+    fn copy(&mut self, from: &str, to: &str) {
+        let address = self.process().address.clone();
+        self.process = None;
+        let [from, to] = [from, to].map(|name| self.folder.join(name));
+        if to.exists() {
+            fs::remove_dir_all(&to).unwrap();
+        }
+        let copied = Command::new("cp").arg("-a").args([from, to]).status();
+        assert!(copied.unwrap().success());
+        let server = self.folder.join("server");
+        self.process = Some(Process::start_at(&server, &address));
+    }
+
+    fn back_up(&mut self) {
+        self.copy("server", "backup");
+    }
+
+    fn restore(&mut self) {
+        self.copy("backup", "server");
+    }
+}
+
+/// Everything that happened since the backup is as if it had happened now, once and for both devices.
+/// If somebody was faster than them, the journal looks as if it was only longer than before.
+#[test]
+fn what_a_restored_server_has_forgotten_is_sent_again() {
+    for has_grown in [false, true] {
+        let (process, folder) = start(&format!("restored-{has_grown}"));
+        let mut server = Restorable::new(process, &folder);
+        let [mut first, mut second, mut third] =
+            ["first", "second", "third"].map(|name| Computer::new(server.process(), &folder, name));
+        fs::create_dir(first.path("d")).unwrap();
+        for name in [
+            "same",
+            "edited",
+            "moved",
+            "deleted",
+            "d/deleted",
+            "contested",
+        ] {
+            first.write(name, name);
+        }
+        for computer in [&mut first, &mut second, &mut third] {
+            computer.sync();
+        }
+        server.back_up();
+        first.write("edited", "1");
+        first.write("contested", "1");
+        first.write("new", "new");
+        fs::rename(first.path("moved"), first.path("moved here")).unwrap();
+        fs::remove_file(first.path("deleted")).unwrap();
+        fs::remove_dir_all(first.path("d")).unwrap();
+        first.sync_after_restart().unwrap();
+        second.write("edited", "2");
+        second.write("new too", "new too");
+        second.sync_after_restart().unwrap();
+        first.sync_after_restart().unwrap();
+        let mut expected = first.files();
+        assert_eq!(second.files(), expected);
+
+        server.restore();
+        if has_grown {
+            for number in 0..20 {
+                third.write(&format!("{number}"), "by the third");
+            }
+            third.write("contested", "3");
+            third.sync_after_restart().unwrap();
+            for number in 0..20 {
+                expected.insert(format!("{number}"), Some("by the third".into()));
+            }
+            expected.insert("contested".into(), Some("3".into()));
+            expected.insert("contested (conflict)".into(), Some("1".into()));
+        }
+        // What has nothing to do with the backup goes on too.
+        second.write("same", "edited later");
+        expected.insert("same".into(), Some("edited later".into()));
+        let [state, synced] = ["state", "synced"].map(|name| first.folder.join(name));
+        let remote = Remote::new(&first.url, &first.token);
+        let plan = Device::plan_only(&state, &synced, remote, first.number).unwrap();
+        let plan = plan.to_string();
+        assert!(plan.contains("\"edited\": new version"), "{plan}");
+        assert!(!plan.contains("\"same\""), "{plan}");
+
+        // Only one of them knows nothing but what it stored.
+        first.start();
+        for _ in 0..2 {
+            for computer in [&mut first, &mut second, &mut third] {
+                computer.sync_after_restart().unwrap();
+            }
+        }
+        for computer in [&first, &second, &third] {
+            assert_eq!(computer.files(), expected);
+        }
+        let observer = Observer::new(server.process());
+        let journal = observer.journal();
+        first.sync_after_restart().unwrap();
+        second.sync_after_restart().unwrap();
+        assert_eq!(observer.journal(), journal);
+    }
+}
+
+/// What was synced at the time of the backup is no reason to send what is ignored in its place now, or
+/// what became of it. And what was synced later stays so, whatever rule came after it.
+#[test]
+fn a_restored_server_changes_nothing_about_what_is_ignored() {
+    let (process, folder) = start("restored-rules");
+    let mut server = Restorable::new(process, &folder);
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(server.process(), &folder, name));
+    for name in ["deleted.env", "moved.env", "a", "b"] {
+        first.write(name, name);
+    }
+    first.sync();
+    second.sync();
+    server.back_up();
+
+    first.write("later.env", "later");
+    first.sync_after_restart().unwrap();
+    first.write(".gitignore", "*.env\nbuild\n");
+    fs::create_dir(first.path("build")).unwrap();
+    fs::remove_file(first.path("deleted.env")).unwrap();
+    fs::rename(first.path("moved.env"), first.path("moved")).unwrap();
+    for name in ["a", "b"] {
+        fs::rename(first.path(name), first.path(&format!("build/{name}"))).unwrap();
+    }
+    first.sync_after_restart().unwrap();
+    for name in ["deleted.env", "moved.env"] {
+        first.write(name, "secret");
+    }
+    fs::rename(first.path("build/a"), first.path("a.env")).unwrap();
+    first.write("a.env", "secret");
+    first.sync_after_restart().unwrap();
+    second.sync_after_restart().unwrap();
+    let [files, others] = [first.files(), second.files()];
+
+    server.restore();
+    first.sync_after_restart().unwrap();
+    fs::rename(first.path("build/b"), first.path("b.env")).unwrap();
+    first.write("b.env", "secret");
+    for _ in 0..2 {
+        first.sync_after_restart().unwrap();
+        second.sync_after_restart().unwrap();
+    }
+    let observer = Observer::new(server.process());
+    assert!(!observer.has("secret"));
+    assert!(observer.has("later"));
+    assert_eq!(second.files(), others);
+    let mut expected = files;
+    expected.remove("build/b");
+    expected.insert("b.env".into(), Some("secret".into()));
+    assert_eq!(first.files(), expected);
+}
+
+/// The second device knew more than what it had in its folder, both when the backup was made and when
+/// it was restored. What it did not have yet is no change by its user, but what only it still has is
+/// not old either.
+#[test]
+fn a_device_that_was_behind_a_restored_server_undoes_nothing() {
+    let (process, folder) = start("restored-behind");
+    let mut server = Restorable::new(process, &folder);
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(server.process(), &folder, name));
+    for name in ["d", "e"] {
+        fs::create_dir(first.path(name)).unwrap();
+    }
+    for name in ["d/before", "d/after", "d/deleted", "d/moved", "e/both"] {
+        first.write(name, "1");
+    }
+    first.sync();
+    second.sync();
+    let allow = |second: &Computer, name, mode| {
+        fs::set_permissions(second.path(name), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(&second, "d", 0o555);
+    first.write("d/before", "2");
+    first.write("d/new", "new");
+    fs::remove_file(first.path("d/deleted")).unwrap();
+    fs::rename(first.path("d/moved"), first.path("moved")).unwrap();
+    first.sync();
+    second.device.as_mut().unwrap().sync().unwrap_err();
+    server.back_up();
+    first.write("d/after", "2");
+    first.write("e/both", "2");
+    first.sync_after_restart().unwrap();
+    second.sync_after_restart().unwrap_err();
+    allow(&second, "e", 0o555);
+    first.write("e/both", "3");
+    first.sync_after_restart().unwrap();
+    second.sync_after_restart().unwrap_err();
+    let mut expected = first.files();
+    assert_eq!(second.files()["d/before"], Some("1".into()));
+    assert_eq!(second.files()["e/both"], Some("2".into()));
+
+    server.restore();
+    for name in ["d", "e"] {
+        allow(&second, name, 0o755);
+    }
+    for _ in 0..2 {
+        second.sync_after_restart().unwrap();
+        first.sync_after_restart().unwrap();
+    }
+    // Nobody knows any more that the third version came after the second one.
+    expected.insert("e/both".into(), Some("2".into()));
+    expected.insert("e/both (conflict)".into(), Some("3".into()));
+    assert_eq!(first.files(), expected);
+    assert_eq!(second.files(), expected);
+}
+
+/// Somebody took the wrong backup at first. In the better one, the first device finds what it did
+/// itself, although it has gone back behind that because of the older one.
+#[test]
+fn a_newer_backup_after_an_older_one_loses_nothing() {
+    let (process, folder) = start("restored-twice");
+    let mut server = Restorable::new(process, &folder);
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(server.process(), &folder, name));
+    first.write("a", "0");
+    first.write("deleted", "0");
+    first.sync();
+    second.sync();
+    server.copy("server", "older");
+    first.write("a", "1");
+    first.write("new", "1");
+    fs::remove_file(first.path("deleted")).unwrap();
+    first.sync_after_restart().unwrap();
+    server.copy("server", "newer");
+    first.write("a", "2");
+    first.sync_after_restart().unwrap();
+    second.sync_after_restart().unwrap();
+
+    for backup in ["older", "newer"] {
+        server.copy(backup, "server");
+        first.write("later", backup);
+        first.sync_after_restart().unwrap();
+        second.sync_after_restart().unwrap();
+        first.sync_after_restart().unwrap();
+        let files = first.files();
+        assert_eq!(second.files(), files);
+        let has = |bytes: &str| files.values().flatten().any(|other| other == bytes);
+        assert!(["2", backup].into_iter().all(has), "{files:?}");
+        assert_eq!(files["new"].as_deref(), Some("1"));
+        assert!(!files.contains_key("deleted"), "{files:?}");
+    }
+}
+
+/// What is left of the plan relies on a folder that the server has lost in the meantime.
+#[test]
+fn a_server_can_be_restored_in_the_middle_of_a_sync() {
+    let (process, folder) = start("restored-meanwhile");
+    let mut server = Restorable::new(process, &folder);
+    let observer = Observer::new(server.process());
+    let mut first = Computer::new(server.process(), &folder, "first");
+    first.write("old", "old");
+    first.sync();
+    server.back_up();
+    fs::create_dir(first.path("d")).unwrap();
+    for number in 0..5 {
+        first.write(&format!("d/{number}"), &number.to_string());
+    }
+    let mut device = first.device.take().unwrap();
+    let (sender, results) = mpsc::channel();
+    // The server stays in this thread, which ends it.
+    let (goes_on, restored) = mpsc::channel();
+    let pace = Pace {
+        scan: Duration::from_millis(100),
+        verification: HOUR,
+    };
+    thread::spawn(move || {
+        let mut is_restored = false;
+        device.keep_synced(&pace, &mut |device, result| {
+            if let Some(result) = result {
+                // See `Computer::sync_after_restart`.
+                let is_fine = matches!(result, Ok(()) | Err(Error::Failed(_)));
+                let _ = sender.send(Some((is_restored && result.is_ok(), is_fine)));
+            } else if device.changes_left() == 2 && !is_restored {
+                sender.send(None).unwrap();
+                restored.recv().unwrap();
+                is_restored = true;
+            }
+        })
+    });
+    loop {
+        let Some((is_done, is_fine)) = results.recv_timeout(LONG).unwrap() else {
+            server.restore();
+            goes_on.send(()).unwrap();
+            continue;
+        };
+        assert!(is_fine);
+        if is_done {
+            break;
+        }
+    }
+    assert_eq!(observer.journal().len(), 7);
+}
+
+/// Like `devices_have_the_same_files_in_the_end`, but the server forgets what happened since the last
+/// backup now and then. Whatever a device replaces or deletes must be on the server as it is then.
+#[test]
+fn devices_lose_nothing_when_the_server_is_restored() {
+    for seed in 0..8 {
+        let (process, folder) = start(&format!("random-restored-{seed}"));
+        let mut server = Restorable::new(process, &folder);
+        let observer = Observer::new(server.process());
+        let mut rng = Rand64::new(seed);
+        let mut computers =
+            ["one", "two", "three"].map(|name| Computer::new(server.process(), &folder, name));
+        server.back_up();
+        let sync = |computer: &mut Computer| {
+            let before = computer.files();
+            computer.sync_after_restart().unwrap();
+            let after = computer.files();
+            let has = |bytes: &&String| after.values().flatten().any(|other| other == *bytes);
+            for bytes in before.values().flatten().filter(|bytes| !has(bytes)) {
+                assert!(observer.has(bytes), "seed {seed}: {bytes:?} is lost");
+            }
+        };
+        for _ in 0..80 {
+            let computer = &mut computers[rng.rand_range(0..3) as usize];
+            match rng.rand_range(0..32) {
+                0..6 => sync(computer),
+                6..8 => computer.start(),
+                8 => server.back_up(),
+                9 | 10 => server.restore(),
+                _ => change(computer, &mut rng),
+            }
+        }
+        server.restore();
+        for _ in 0..2 {
+            computers.iter_mut().for_each(sync);
+        }
+        let journal = observer.journal();
+        computers.iter_mut().for_each(sync);
+        let [one, two, three] = computers.each_ref().map(Computer::files);
+        assert_eq!(one, two, "seed {seed}");
+        assert_eq!(two, three, "seed {seed}");
+        assert_eq!(observer.journal(), journal, "seed {seed}");
+    }
 }
 
 /// Creates, edits, moves or deletes something, if that is possible.

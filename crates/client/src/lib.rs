@@ -14,7 +14,7 @@ use std::{
 
 use blake3::Hash;
 use engine::{Content, Op};
-use protocol::{Batch, LIMIT, Refusal, Token, Version, decode, encode};
+use protocol::{Batch, Cursor, LIMIT, Refusal, Token, Version, decode, encode};
 use serde::{Serialize, de::DeserializeOwned};
 use ureq::Agent;
 
@@ -107,15 +107,20 @@ impl Remote {
         }
     }
 
-    /// Everything that happened after entry `seen` of the journal, and the number of the device that
-    /// did it. `number` is higher than that of every earlier request.
-    pub fn sync(&self, number: i64, seen: i64, batch: &Batch) -> Result<Vec<(i64, Op)>, Error> {
-        self.ask("sync", &(number, seen, batch))
+    /// Everything that happened after `cursor`, and the number of the device that did it. `number` is
+    /// higher than that of every earlier request.
+    pub fn sync(
+        &self,
+        number: i64,
+        cursor: Cursor,
+        batch: &Batch,
+    ) -> Result<Vec<(i64, Op)>, Error> {
+        self.ask("sync", &(number, cursor, batch))
     }
 
     /// The same, but changes nothing on the server, not even which request was the last one.
-    pub(crate) fn look(&self, seen: i64) -> Result<Vec<(i64, Op)>, Error> {
-        self.sync(0, seen, &Batch::new())
+    pub(crate) fn look(&self, cursor: Cursor) -> Result<Vec<(i64, Op)>, Error> {
+        self.sync(0, cursor, &Batch::new())
     }
 
     pub fn put(&self, bytes: &[u8]) -> Result<Hash, Error> {

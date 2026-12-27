@@ -19,7 +19,7 @@ use std::{
 use blake3::{Hash, Hasher};
 use disk::Disk;
 use engine::{Content, FileId, Kind, Op, Tree};
-use protocol::Refusal;
+use protocol::{Cursor, Refusal};
 use server::{Error, Request, Server};
 
 /// Set in the process that is killed: the folder of the server.
@@ -80,6 +80,12 @@ fn batches() -> Vec<Batch> {
     ]
 }
 
+fn cursor_after(cursor: Cursor, entries: &[(i64, Op)]) -> Cursor {
+    entries
+        .iter()
+        .fold(cursor, |cursor, entry| cursor.after(entry))
+}
+
 /// Sends what the server does not have yet, as a device does that got no answer. It sends only the
 /// chunks that the server asks for, so some can be from a process that was killed. Calls `told` with
 /// the length of the journal and the number of the request after every answer.
@@ -88,19 +94,21 @@ fn sync(
     number: &mut i64,
     mut told: impl FnMut(usize, i64) -> io::Result<()>,
 ) -> Result<(), Error> {
-    let mut send = |server: &mut Server, seen: usize, batch| {
+    let mut cursor = Cursor::START;
+    let mut send = |server: &mut Server, batch| {
         *number += 1;
         let request = Request {
             device: DEVICE,
             number: *number,
-            seen: seen as i64,
+            cursor,
             batch,
         };
         let entries = server.handle(&request)?;
-        told(seen + entries.len(), *number)?;
+        cursor = cursor_after(cursor, &entries);
+        told(cursor.seen as usize, *number)?;
         Ok::<_, Error>(entries.len())
     };
-    let known = send(server, 0, Vec::new())?;
+    let known = send(server, Vec::new())?;
     let mut end = 0;
     for batch in batches() {
         let start = end;
@@ -114,14 +122,14 @@ fn sync(
             .iter()
             .map(|(op, chunks)| (op.clone(), hashes(chunks)));
         let ops: protocol::Batch = ops.collect();
-        let mut result = send(server, start, ops.clone());
+        let mut result = send(server, ops.clone());
         if let Err(Error::Refused(Refusal::Missing(missing))) = &result {
             for chunk in batch.iter().flat_map(|(_, chunks)| chunks) {
                 if missing.contains(&blake3::hash(chunk)) {
                     server.store.put(chunk)?;
                 }
             }
-            result = send(server, start, ops);
+            result = send(server, ops);
         }
         assert_eq!(result?, end - start);
     }
@@ -193,7 +201,7 @@ fn check(folder: &Path) -> bool {
         let late = Request {
             device: DEVICE,
             number,
-            seen: entries.len() as i64,
+            cursor: cursor_after(Cursor::START, &entries),
             batch: vec![(op, Vec::new())],
         };
         assert_eq!(server.handle(&late).unwrap(), []);
@@ -212,7 +220,7 @@ fn pull(server: &mut Server, device: i64) -> Vec<(i64, Op)> {
     let request = Request {
         device,
         number: 1,
-        seen: 0,
+        cursor: Cursor::START,
         batch: Vec::new(),
     };
     server.handle(&request).unwrap()

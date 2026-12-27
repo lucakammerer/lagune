@@ -9,9 +9,10 @@ use std::{
     time::Duration,
 };
 
+use blake3::Hash;
 use engine::{FileId, Kind, Node, Op, Record, Synced, Tree};
-use protocol::{decode, encode};
-use rusqlite::{Connection, types::Value};
+use protocol::{Cursor, decode, encode};
+use rusqlite::{Connection, OptionalExtension, types::Value};
 use rustix::{
     fs::{FlockOperation, fcntl_lock},
     io::Errno,
@@ -30,6 +31,8 @@ enum Part {
     Remote = 2,
     /// Which file has which id, and whether it is only prepared.
     Key = 3,
+    /// [`Cursor::check`] after each entry of the journal, by its number.
+    Check = 4,
 }
 
 /// How many entries of the journal are in the remote tree.
@@ -57,7 +60,7 @@ pub(crate) struct State {
 pub(crate) struct Loaded {
     pub synced: Synced,
     pub remote: Tree,
-    pub seen: i64,
+    pub cursor: Cursor,
     pub sent: i64,
     pub pending: Vec<Op>,
     /// `None` if there was no process before this one.
@@ -139,10 +142,15 @@ impl State {
             let (id_part, key) = key.split_at_checked(16).ok_or_else(damaged)?;
             Ok(((id(id_part)?, key.to_vec()), decode(&value)?))
         });
+        let seen: i64 = state.single(SEEN)?.unwrap_or_default();
+        let check = state.value(Part::Check, &seen.to_be_bytes())?;
         let loaded = Loaded {
             synced: synced.collect::<io::Result<_>>()?,
             remote: tree(nodes)?,
-            seen: state.single(SEEN)?.unwrap_or_default(),
+            cursor: Cursor {
+                seen,
+                check: check.unwrap_or(Cursor::START.check),
+            },
             sent: state.single(SENT)?.unwrap_or_default(),
             pending: state.single(PENDING)?.unwrap_or_default(),
             mark: state.single(MARK)?,
@@ -185,9 +193,23 @@ impl State {
     }
 
     fn single<T: DeserializeOwned>(&self, name: &[u8]) -> io::Result<Option<T>> {
-        let singles = self.read(Part::Single)?;
-        let value = singles.iter().find(|(key, _)| key == name);
-        value.map(|(_, value)| decode(value)).transpose()
+        self.value(Part::Single, name)
+    }
+
+    fn value<T: DeserializeOwned>(&self, part: Part, key: &[u8]) -> io::Result<Option<T>> {
+        let query = "SELECT value FROM state WHERE part = ?1 AND key = ?2";
+        let value: Option<Vec<u8>> = self
+            .database
+            .query_row(query, (part as i64, key), |row| row.get(0))
+            .optional()
+            .map_err(failed)?;
+        value.map(|value| decode(&value)).transpose()
+    }
+
+    /// The check after each entry of the journal that this device has seen.
+    pub fn checks(&self) -> io::Result<Vec<Hash>> {
+        let checks = self.read(Part::Check)?.into_iter();
+        checks.map(|(_, check)| decode(&check)).collect()
     }
 
     fn set(&mut self, part: Part, key: Vec<u8>, value: Option<&impl Serialize>) {
@@ -199,10 +221,22 @@ impl State {
         self.set(Part::Synced, key, synced.record(id).as_ref());
     }
 
-    /// `remote` has `seen` entries of the journal, and the last one was about `id`.
-    pub fn set_remote(&mut self, id: FileId, remote: &Tree, seen: i64) {
+    pub fn set_remote(&mut self, id: FileId, remote: &Tree) {
         self.set(Part::Remote, id.0.to_be_bytes().to_vec(), remote.get(id));
+    }
+
+    /// The entry before it was the last one until now.
+    pub fn set_cursor(&mut self, Cursor { seen, check }: Cursor) {
         self.set(Part::Single, SEEN.into(), Some(&seen));
+        self.set(Part::Check, seen.to_be_bytes().into(), Some(&check));
+    }
+
+    /// Goes back to `new`, which is an earlier one.
+    pub fn rewind(&mut self, old: Cursor, new: Cursor) {
+        for seen in new.seen + 1..=old.seen {
+            self.set(Part::Check, seen.to_be_bytes().into(), None::<&Hash>);
+        }
+        self.set(Part::Single, SEEN.into(), Some(&new.seen));
     }
 
     pub fn set_sent(&mut self, sent: i64) {

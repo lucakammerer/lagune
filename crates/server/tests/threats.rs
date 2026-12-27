@@ -2,6 +2,8 @@
 //! The server may refuse that, or the other devices may leave it out.
 
 mod common;
+#[path = "common/cursor.rs"]
+mod cursor;
 
 use std::{
     fs,
@@ -14,7 +16,9 @@ use std::{
 use blake3::Hash;
 use client::{Device, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
+use cursor::cursor_after;
 use engine::{Content, FileId, Kind, Op, Tree};
+use protocol::Cursor;
 use rusqlite::Connection;
 
 /// A server, the stolen device, and the folder of another one with a repository in it.
@@ -74,10 +78,11 @@ fn read(folder: &Path, path: &str) -> Option<String> {
 fn a_git_folder_from_another_device_does_not_hold_up_the_sync() {
     let (process, stolen, folder) = start("git-folder");
     let note = create(&stolen, 1, FileId::ROOT, "note", Some("note"));
-    stolen.sync(1, 0, &vec![note]).unwrap();
+    let entries = stolen.sync(1, Cursor::START, &vec![note]).unwrap();
+    let cursor = cursor_after(Cursor::START, &entries);
     let git = create(&stolen, 2, FileId::ROOT, ".git", None);
     let config = create(&stolen, 3, FileId(2), "config", Some("stolen"));
-    let _ = stolen.sync(2, 1, &vec![git, config]);
+    let _ = stolen.sync(2, cursor, &vec![git, config]);
 
     let _ = sync(&process, &folder);
     assert_eq!(read(&folder, ".git/config").as_deref(), Some("own"));
@@ -90,7 +95,7 @@ fn a_git_folder_from_another_device_does_not_hold_up_the_sync() {
 fn a_git_file_from_another_device_does_not_replace_the_repository() {
     let (process, stolen, folder) = start("git-file-in-the-way");
     let git = create(&stolen, 1, FileId::ROOT, ".git", Some("gitdir: stolen"));
-    let _ = stolen.sync(1, 0, &vec![git]);
+    let _ = stolen.sync(1, Cursor::START, &vec![git]);
 
     let _ = sync(&process, &folder);
     assert_eq!(read(&folder, ".git/config").as_deref(), Some("own"));
@@ -113,7 +118,7 @@ fn a_repository_that_is_on_the_server_already_gets_to_no_disk() {
             create(&stolen, 5, FileId(1), "old.Git", Some("gitdir: stolen")),
             create(&stolen, 6, FileId::ROOT, "old.cloud-unfinished", None),
         ];
-        stolen.sync(1, 0, &batch).unwrap();
+        stolen.sync(1, Cursor::START, &batch).unwrap();
         drop(process);
         let server = folder.join("server");
         let mut paths = fs::read_dir(&server).unwrap().map(|it| it.unwrap().path());
@@ -134,7 +139,7 @@ fn a_repository_that_is_on_the_server_already_gets_to_no_disk() {
         let (_, token) = client::login(&process.url(), "ada", PASSWORD, "observer").unwrap();
         let observer = Remote::new(&process.url(), &token);
         let mut tree = Tree::default();
-        for (_, op) in observer.sync(1, 0, &Vec::new()).unwrap() {
+        for (_, op) in observer.sync(1, Cursor::START, &Vec::new()).unwrap() {
             tree.apply(&op).unwrap();
         }
         let names: Vec<_> = tree.iter().map(|(_, node)| &*node.name).collect();

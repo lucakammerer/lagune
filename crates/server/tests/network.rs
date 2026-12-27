@@ -1,4 +1,6 @@
 mod common;
+#[path = "common/cursor.rs"]
+mod cursor;
 
 use std::{
     env,
@@ -20,8 +22,9 @@ use std::{
 use blake3::{Hash, Hasher};
 use client::{Error, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
+use cursor::cursor_after;
 use engine::{Content, FileId, Kind, Op};
-use protocol::Refusal;
+use protocol::{Cursor, Refusal};
 use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
 use server::Accounts;
 use tokio::{io::copy_bidirectional, net, runtime::Runtime};
@@ -81,7 +84,7 @@ fn others_get_answers_while_one_sends_a_large_file() {
     };
     let start = Instant::now();
     let sending = thread::spawn(move || {
-        let entries = sender.sync(1, 0, &vec![(op, chunks)]).unwrap();
+        let entries = sender.sync(1, Cursor::START, &vec![(op, chunks)]).unwrap();
         assert_eq!(entries.len(), 1);
         start.elapsed()
     });
@@ -92,7 +95,7 @@ fn others_get_answers_while_one_sends_a_large_file() {
         number += 1;
         for other in &others {
             let start = Instant::now();
-            other.sync(number, 0, &Vec::new()).unwrap();
+            other.sync(number, Cursor::START, &Vec::new()).unwrap();
             longest = longest.max(start.elapsed());
         }
     }
@@ -127,7 +130,7 @@ fn a_large_file_is_accepted_while_another_device_sends_small_ones() {
     let is_done = AtomicBool::new(false);
     let accepted = thread::scope(|scope| {
         scope.spawn(|| {
-            let mut seen = 0;
+            let mut cursor = Cursor::START;
             for number in 1.. {
                 if is_done.load(Ordering::Relaxed) {
                     break;
@@ -138,15 +141,15 @@ fn a_large_file_is_accepted_while_another_device_sends_small_ones() {
                     name: format!("small {number}"),
                     kind: Kind::Folder,
                 };
-                let entries = other.sync(number, seen, &vec![(op, Vec::new())]).unwrap();
-                seen += entries.len() as i64;
+                let entries = other.sync(number, cursor, &vec![(op, Vec::new())]).unwrap();
+                cursor = cursor_after(cursor, &entries);
                 thread::sleep(Duration::from_millis(50));
             }
         });
-        let mut seen = 0;
+        let mut cursor = Cursor::START;
         let accepted = (1..=5).find(|&number| {
-            let entries = sender.sync(number, seen, &batch).unwrap();
-            seen += entries.len() as i64;
+            let entries = sender.sync(number, cursor, &batch).unwrap();
+            cursor = cursor_after(cursor, &entries);
             entries.iter().any(|(by, _)| *by == large)
         });
         is_done.store(true, Ordering::Relaxed);
@@ -178,7 +181,7 @@ fn only_a_device_that_is_logged_in_gets_an_answer() {
         // The server hangs up in the middle of this, so the device learns the reason only when it
         // asks again.
         denied.put(&vec![0; 4 * 1024 * 1024]).unwrap_err();
-        assert!(is_denied(denied.sync(1, 0, &Vec::new())));
+        assert!(is_denied(denied.sync(1, Cursor::START, &Vec::new())));
         assert!(is_denied(denied.put(b"bytes")));
         assert!(is_denied(denied.get(&hash)));
         assert!(is_denied(denied.chunks(Content(hash.into()))));
@@ -247,9 +250,10 @@ fn a_revoked_device_does_not_learn_what_happens_later() {
     // A quarter of the large file shows when the server is in the middle of it.
     let [quarter, large] = [file(1, 8), file(2, 32)];
     let start = Instant::now();
-    laptop.sync(1, 0, &quarter).unwrap();
+    let entries = laptop.sync(1, Cursor::START, &quarter).unwrap();
     let time = start.elapsed();
-    let sending = thread::spawn(move || laptop.sync(2, 1, &large));
+    let cursor = cursor_after(Cursor::START, &entries);
+    let sending = thread::spawn(move || laptop.sync(2, cursor, &large));
     thread::sleep(time);
     phone.revoke(stolen).unwrap();
     let secret = Op::Create {
@@ -258,7 +262,7 @@ fn a_revoked_device_does_not_learn_what_happens_later() {
         name: "secret".into(),
         kind: Kind::Folder,
     };
-    let entries = phone.sync(1, 1, &vec![(secret, Vec::new())]).unwrap();
+    let entries = phone.sync(1, cursor, &vec![(secret, Vec::new())]).unwrap();
     assert_eq!(entries.len(), 1);
     let answer = sending.join().unwrap();
     assert!(is_denied(answer));
@@ -500,7 +504,7 @@ fn the_work_for_a_device_ends_when_it_is_revoked() {
         kind: Kind::File(Content(blake3::hash(b"bytesbytes").into())),
     };
     let (sender, answer) = mpsc::channel();
-    thread::spawn(move || sender.send(laptop.sync(1, 0, &vec![(op, vec![chunk; 2])])));
+    thread::spawn(move || sender.send(laptop.sync(1, Cursor::START, &vec![(op, vec![chunk; 2])])));
 
     // Waits until the server reads the first one.
     let mut writer = fs::File::options().write(true).open(pipe).unwrap();
@@ -510,7 +514,7 @@ fn the_work_for_a_device_ends_when_it_is_revoked() {
     // Nobody writes the second one.
     let answer = answer.recv_timeout(Duration::from_secs(20));
     assert!(answer.is_ok(), "the server still reads");
-    assert_eq!(phone.sync(1, 0, &Vec::new()).unwrap(), []);
+    assert_eq!(phone.sync(1, Cursor::START, &Vec::new()).unwrap(), []);
 }
 
 /// The disk can hang. What is asked then is answered long after that.
@@ -552,7 +556,7 @@ fn a_device_that_keeps_the_server_busy_can_be_revoked() {
         id: FileId(1),
         content: Content(chunk.into()),
     };
-    let question = protocol::encode(&(1i64, 0i64, vec![(op, vec![chunk])]));
+    let question = protocol::encode(&(1i64, Cursor::START, vec![(op, vec![chunk])]));
     let head = format!(
         "POST /sync HTTP/1.1\r\nHost: cloud\r\nAuthorization: Bearer {}\r\n\
          Content-Length: {}\r\n\r\n",
@@ -901,7 +905,7 @@ fn what_a_device_asks_never_changes() {
         let (mut stream, _) = listener.accept().unwrap();
         let limit = Some(Duration::from_secs(5));
         stream.set_read_timeout(limit).unwrap();
-        let expected = [&[2, 4, 1, 3, 200, 1, 1][..], &[9; 32]].concat();
+        let expected = [&[2, 4][..], &[8; 32], &[1, 3, 200, 1, 1], &[9; 32]].concat();
         let mut request = Vec::new();
         while !request.ends_with(&expected) {
             let mut part = [0; 4096];
@@ -914,7 +918,11 @@ fn what_a_device_asks_never_changes() {
         stream.write_all(answer).unwrap();
     });
     let batch = vec![(Op::Delete { id: FileId(200) }, vec![Hash::from([9; 32])])];
-    let entries = Remote::new(&url, &[0; 32]).sync(1, 2, &batch);
+    let cursor = Cursor {
+        seen: 2,
+        check: Hash::from([8; 32]),
+    };
+    let entries = Remote::new(&url, &[0; 32]).sync(1, cursor, &batch);
     server.join().unwrap();
     assert_eq!(entries.unwrap(), []);
 }

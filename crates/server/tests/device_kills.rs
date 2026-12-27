@@ -23,6 +23,7 @@ use client::{Device, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
 use disk::Disk;
 use lock::wait_for_lock;
+use protocol::Cursor;
 use rusqlite::Connection;
 
 /// Set in the process that is killed: the folder of the device, the address of the server, the number
@@ -313,7 +314,12 @@ fn main() {
     // So that the account has its folder and the copies are quick to start.
     for (_, token) in &logins {
         let server = Remote::new(&process.url(), token);
-        assert!(server.sync(1, 0, &Vec::new()).unwrap().is_empty());
+        assert!(
+            server
+                .sync(1, Cursor::START, &Vec::new())
+                .unwrap()
+                .is_empty()
+        );
     }
     drop(process);
 

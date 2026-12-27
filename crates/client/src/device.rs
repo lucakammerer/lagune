@@ -13,7 +13,7 @@ use std::{
 
 use blake3::{Hash, Hasher};
 use engine::{Aside, Content, FileId, Held, Kind, Node, Op, RULE_FILES, Synced, Tree};
-use protocol::{Batch, Refusal};
+use protocol::{Batch, Cursor, Refusal};
 
 use crate::{
     Error, Folder, Plan, Remote,
@@ -47,9 +47,9 @@ pub struct Device {
     path: PathBuf,
     state: State,
     synced: Synced,
-    /// The server, up to the entry `seen` of its journal.
+    /// The server, up to the entry `cursor` of its journal.
     remote: Tree,
-    seen: i64,
+    cursor: Cursor,
     /// The number of the last request.
     sent: i64,
     /// What it asked the server to do if nobody knows whether that happened.
@@ -114,7 +114,7 @@ impl Device {
             state,
             synced: loaded.synced,
             remote: loaded.remote,
-            seen: loaded.seen,
+            cursor: loaded.cursor,
             sent: loaded.sent,
             pending: loaded.pending,
             is_restarted: true,
@@ -160,11 +160,17 @@ impl Device {
         folder.only_look(BTreeMap::new());
         let scanned = folder.scan(&loaded.synced, &loaded.remote, &mut |_| new_id());
         scanned.map_err(Error::Disk)?;
-        let (contents, seen) = (folder.contents(), loaded.seen);
-        let (entries, away) = match server.look(seen) {
-            Ok(entries) => (entries, None),
-            Err(error @ Error::Failed(_)) => (Vec::new(), Some(error)),
-            Err(error) => return Err(error),
+        let (contents, mut cursor) = (folder.contents(), loaded.cursor);
+        let mut is_restored = false;
+        let (entries, away) = loop {
+            match server.look(cursor) {
+                Ok(entries) => break (entries, None),
+                Err(Error::Refused(Refusal::Ahead)) if !is_restored => {
+                    (cursor, is_restored) = (Cursor::START, true);
+                }
+                Err(error @ Error::Failed(_)) => break (Vec::new(), Some(error)),
+                Err(error) => return Err(error),
+            }
         };
 
         // What is in the folder now fits to what is stored as after a kill. It would not if the other
@@ -174,8 +180,14 @@ impl Device {
         let mut device = Self::new(state, loaded, (path, folder), server, number);
         device.scan()?;
         device.recognise_changes()?;
-        let known = usize::try_from(device.seen - seen).unwrap_or_default();
-        device.receive(entries.into_iter().skip(known).collect())?;
+        if is_restored && away.is_none() {
+            device.compare(entries)?;
+        } else {
+            let known = usize::try_from(device.cursor.seen - cursor.seen).unwrap_or_default();
+            let entries: Vec<_> = entries.into_iter().skip(known).collect();
+            device.check_knows_itself(&entries)?;
+            device.receive(entries)?;
+        }
         let local = device.pretend_asides()?;
         let (target, remote_target, unsure) = device.outcome();
         Ok(Plan::new(
@@ -456,7 +468,13 @@ impl Device {
             self.state.set_pending(&self.pending);
         }
         self.commit()?;
-        let entries = self.server.sync(self.sent, self.seen, batch)?;
+        let answer = self.server.sync(self.sent, self.cursor, batch);
+        if matches!(answer, Err(Error::Refused(Refusal::Ahead))) {
+            let journal = self.server.look(Cursor::START)?;
+            return self.compare(journal).map(|()| true);
+        }
+        let entries = answer?;
+        self.check_knows_itself(&entries)?;
         // Either the batch is in the answer or what others did before it, unless the server had a later
         // request already. The next number may still be too low, for years if a clock was wrong.
         let is_ignored = entries.is_empty() && !batch.is_empty();
@@ -472,26 +490,79 @@ impl Device {
         Ok(!is_ignored)
     }
 
-    /// `entries` are those of the journal after `seen`.
-    fn receive(&mut self, entries: Vec<(i64, Op)>) -> Result<(), Error> {
-        let mut own = entries.iter().filter(|(device, _)| *device == self.number);
-        if self.seen == 0 && self.pending.is_empty() && own.next().is_some() {
-            // All that is left in the folder would look new, and be there twice.
-            let message = "the server knows this device, but what the device had stored is gone. It \
-                           has to log in as a new one";
-            return Err(Error::Disk(io::Error::new(ErrorKind::InvalidData, message)));
+    /// `journal` is all that the server has. If this device has seen something else, the server was
+    /// restored from a backup. Then the device goes back to the last entry that both have. What happened
+    /// after that counts as done by its user, so it is sent again.
+    fn compare(&mut self, mut journal: Vec<(i64, Op)>) -> Result<(), Error> {
+        let checks = self.state.checks().map_err(Error::Disk)?;
+        let mut common = Tree::default();
+        let mut cursor = Cursor::START;
+        let mut len = 0;
+        for (entry, check) in journal.iter().zip(checks) {
+            let next = cursor.after(entry);
+            if next.check != check {
+                break;
+            }
+            follow(&mut common, &entry.1)?;
+            (cursor, len) = (next, len + 1);
         }
+        let later = journal.split_off(len);
+        if cursor == self.cursor {
+            return self.receive(later);
+        }
+
+        let before = self.synced.clone();
+        // Of what was deleted since then, something may still be here, but ignored. It is something else.
+        let is_ignored = |id| self.folder.ignored().contains(&id);
+        let is_other = |id| self.folder.local().get(id).is_none() || is_ignored(id);
+        let is_deleted = |id| self.synced.get(id).is_none() && self.remote.get(id).is_none();
+        let ids = common.iter().map(|(id, _)| id);
+        let others = ids.filter(|&id| is_deleted(id) && self.folder.knows(id) && is_other(id));
+        for id in others.collect::<Vec<_>>() {
+            self.give_new_id(id);
+        }
+        let ops = journal.iter().map(|(_, op)| op);
+        let local = self.folder.local();
+        self.synced.rewind(&self.remote, local, &common, ops);
+        self.note_changes(&before);
+
+        let lost = mem::replace(&mut self.remote, common);
+        for (id, _) in lost.iter().chain(self.remote.iter()) {
+            self.state.set_remote(id, &self.remote);
+        }
+        self.state.rewind(self.cursor, cursor);
+        self.cursor = cursor;
+        self.receive(later)?;
+        self.scan()
+    }
+
+    /// Fails if everything that this device had stored is gone. `entries` are those of the journal after
+    /// `cursor`. After [`Device::compare`] that proves nothing: a backup can be from before the first
+    /// one that the device has seen.
+    fn check_knows_itself(&self, entries: &[(i64, Op)]) -> Result<(), Error> {
+        let mut own = entries.iter().filter(|(device, _)| *device == self.number);
+        if self.cursor.seen > 0 || !self.pending.is_empty() || own.next().is_none() {
+            return Ok(());
+        }
+        // All that is left in the folder would look new, and be there twice.
+        let message = "the server knows this device, but what the device had stored is gone. It has to \
+                       log in as a new one";
+        Err(Error::Disk(io::Error::new(ErrorKind::InvalidData, message)))
+    }
+
+    /// `entries` are those of the journal after `cursor`.
+    fn receive(&mut self, entries: Vec<(i64, Op)>) -> Result<(), Error> {
         if !self.pending.is_empty() {
             self.state.set_pending(&Vec::new());
         }
         let mut pending = mem::take(&mut self.pending).into_iter();
-        for (device, op) in entries {
-            self.remote.apply(&op).map_err(|error| {
-                let message = format!("the server did what is not possible: {op:?}, {error:?}");
-                io::Error::new(ErrorKind::InvalidData, message)
-            })?;
-            self.seen += 1;
-            self.state.set_remote(op.id(), &self.remote, self.seen);
+        for entry in entries {
+            let cursor = self.cursor.after(&entry);
+            let (device, op) = entry;
+            follow(&mut self.remote, &op)?;
+            self.cursor = cursor;
+            self.state.set_remote(op.id(), &self.remote);
+            self.state.set_cursor(self.cursor);
             // If it did not ask for that, its state is older, for example because the whole disk was
             // restored from a backup. Then the folder never had it, as if another device had done it.
             if device == self.number && pending.next().as_ref() == Some(&op) {
@@ -941,6 +1012,14 @@ impl Read for Download<'_> {
             }
         }
     }
+}
+
+/// Does in `remote` what the server did.
+fn follow(remote: &mut Tree, op: &Op) -> io::Result<()> {
+    remote.apply(op).map_err(|error| {
+        let message = format!("the server did what is not possible: {op:?}, {error:?}");
+        io::Error::new(ErrorKind::InvalidData, message)
+    })
 }
 
 /// Whether the server can do all of `ops`, one after the other.

@@ -80,13 +80,13 @@ async fn login(State(accounts): Shared, Small(body): Small) -> Answer {
 
 async fn sync(State(accounts): Shared, question: Question) -> Answer {
     let permit = HALF.acquire().await;
-    let work = move |device, server: &Server, (number, seen, batch)| {
+    let work = move |device, server: &Server, (number, cursor, batch)| {
         // As above, not released before this is done.
         let _permit = permit;
         server.handle(&Request {
             device,
             number,
-            seen,
+            cursor,
             batch,
         })
     };

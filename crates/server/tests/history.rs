@@ -7,7 +7,7 @@ use std::{fs, path::Path};
 
 use common::empty_folder;
 use engine::{Content, FileId, Kind, Op, Tree};
-use protocol::{RESTORED, Refusal};
+use protocol::{Cursor, RESTORED, Refusal};
 use rusqlite::Connection;
 use server::{Error, Request, Server};
 
@@ -64,11 +64,12 @@ fn send(server: &Server, ops: &[(Op, &str)]) {
         };
         batch.push((op.clone(), chunks));
     }
-    let seen = journal(server).len() as i64;
+    let entries = journal(server);
+    let cursor = (entries.iter()).fold(Cursor::START, |cursor, entry| cursor.after(entry));
     let request = Request {
         device: DEVICE,
-        number: seen + 1,
-        seen,
+        number: cursor.seen + 1,
+        cursor,
         batch,
     };
     assert_eq!(server.handle(&request).unwrap().len(), ops.len());
@@ -78,7 +79,7 @@ fn journal(server: &Server) -> Vec<(i64, Op)> {
     let look = Request {
         device: 1,
         number: 0,
-        seen: 0,
+        cursor: Cursor::START,
         batch: Vec::new(),
     };
     server.handle(&look).unwrap()

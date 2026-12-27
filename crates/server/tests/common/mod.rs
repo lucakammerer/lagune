@@ -36,13 +36,17 @@ pub struct Process {
 
 impl Process {
     pub fn start(folder: &Path) -> Self {
-        Self::start_with(folder, Stdio::inherit())
+        Self::start_at(folder, "127.0.0.1:0")
+    }
+
+    pub fn start_at(folder: &Path, address: &str) -> Self {
+        Self::start_with(folder, address, Stdio::inherit())
     }
 
     /// `errors` is where the server says what went wrong.
-    pub fn start_with(folder: &Path, errors: Stdio) -> Self {
+    pub fn start_with(folder: &Path, address: &str, errors: Stdio) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
-        command.arg("serve").args([folder, "127.0.0.1:0".as_ref()]);
+        command.arg("serve").args([folder, address.as_ref()]);
         let mut child = command
             .stdout(Stdio::piped())
             .stderr(errors)

@@ -1,6 +1,8 @@
 //! Broken and hostile input, for the server and for the side of the device.
 
 mod common;
+#[path = "common/cursor.rs"]
+mod cursor;
 
 use std::{
     fs::File,
@@ -14,8 +16,9 @@ use std::{
 use blake3::Hash;
 use client::{Error, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
+use cursor::cursor_after;
 use engine::{Content, FileId, Kind, Op};
-use protocol::{Batch, Token, encode};
+use protocol::{Batch, Cursor, Token, encode};
 
 const MIB: usize = 1024 * 1024;
 
@@ -117,7 +120,7 @@ fn a_batch_needs_little_more_memory_than_its_bytes() {
     let (process, ada, _) = start("many-operations");
     let before = peak(&process);
     let batch: Batch = vec![(Op::Delete { id: FileId(1) }, Vec::new()); 4 * MIB / 3];
-    let body = encode(&(1i64, 0i64, batch));
+    let body = encode(&(1i64, Cursor::START, batch));
     let mut stream = send(&process.address, "sync", &ada, &body);
     assert!(stream.read(&mut [0]).unwrap() > 0);
     let growth = peak(&process) - before;
@@ -131,9 +134,9 @@ fn answers_that_nobody_reads_do_not_fill_the_memory() {
     let (process, ada, _) = start("unread");
     let batch = (1..=20_000).map(|id| folder(id, format!("{id:0100}")));
     let remote = Remote::new(&process.url(), &ada);
-    remote.sync(1, 0, &batch.collect()).unwrap();
+    remote.sync(1, Cursor::START, &batch.collect()).unwrap();
     let before = peak(&process);
-    let question = encode(&(2i64, 0i64, Batch::new()));
+    let question = encode(&(2i64, Cursor::START, Batch::new()));
     let ask = |_| send(&process.address, "sync", &ada, &question);
     let unread: Vec<_> = (0..200).map(ask).collect();
     let growth = growth(&process, before, 128 * MIB);
@@ -150,7 +153,7 @@ fn many_requests_of_one_device_do_not_hold_up_others() {
         id: FileId(1),
         content: Content([0; 32]),
     };
-    let question = encode(&(1i64, 0i64, vec![(op, vec![chunk.unwrap(); 8])]));
+    let question = encode(&(1i64, Cursor::START, vec![(op, vec![chunk.unwrap(); 8])]));
     let ask = |_| send(&process.address, "sync", &ada, &question);
     let requests: Vec<_> = (0..700).map(ask).collect();
     let start = Instant::now();
@@ -248,7 +251,7 @@ fn lists_can_be_larger_than_everything_else() {
         .map(|id| folder(id, format!("{id:0100}")))
         .collect();
     assert!(encode(&batch).len() > protocol::LIMIT);
-    let entries = remote.sync(1, 0, &batch).unwrap();
+    let entries = remote.sync(1, Cursor::START, &batch).unwrap();
     assert!(
         entries
             .iter()
@@ -568,7 +571,10 @@ fn damaged_requests_do_no_harm() {
     create_account(&folder, "ada");
     create_account(&folder, "bob");
     let log = folder.join("log");
-    let start = || Process::start_with(&folder, File::create(&log).unwrap().into());
+    let start = || {
+        let errors = File::create(&log).unwrap().into();
+        Process::start_with(&folder, "127.0.0.1:0", errors)
+    };
     let process = start();
     let url = process.url();
     // What is damaged can have a very high number, and then the server ignores the later ones. So
@@ -600,8 +606,9 @@ fn damaged_requests_do_no_harm() {
         (create(3, 0, Kind::File(files[0].0)), files[0].1.clone()),
         (create(4, 2, Kind::File(files[1].0)), files[1].1.clone()),
     ];
-    let mut entries = remote.sync(1, 0, &batch).unwrap();
+    let mut entries = remote.sync(1, Cursor::START, &batch).unwrap();
     assert_eq!(entries.len(), 4);
+    let mut cursor = cursor_after(Cursor::START, &entries);
     let (mut requests, mut understood_ones, mut number) = (0, 0, 1);
     let before = peak(&process);
     while goes_on() {
@@ -628,7 +635,7 @@ fn damaged_requests_do_no_harm() {
         };
         let mut token = first;
         if what == "sync" {
-            let start = encode(&(number, entries.len() as i64));
+            let start = encode(&(number, cursor));
             if random.one_in(2) {
                 token = second;
                 if random.one_in(2) {
@@ -675,7 +682,9 @@ fn damaged_requests_do_no_harm() {
                 assert!(fits, "{status} {what} {}", body.escape_ascii());
                 if token == second && status == 200 {
                     let new = protocol::decode::<Result<Vec<_>, protocol::Refusal>>(&answer);
-                    entries.extend(new.unwrap().unwrap_or_default());
+                    let new = new.unwrap().unwrap_or_default();
+                    cursor = cursor_after(cursor, &new);
+                    entries.extend(new);
                 }
                 understood_ones += usize::from(status == 200);
             }
@@ -697,17 +706,13 @@ fn damaged_requests_do_no_harm() {
     assert!(growth < 128 * MIB, "{growth} bytes");
 
     // A request that nobody waited for may still be under way.
-    entries.extend(
-        remote
-            .sync(number + 1, entries.len() as i64, &Vec::new())
-            .unwrap(),
-    );
+    entries.extend(remote.sync(number + 1, cursor, &Vec::new()).unwrap());
     let said = std::fs::read_to_string(&log).unwrap();
     assert_eq!(said, "");
     drop(process);
     let process = start();
     let remote = Remote::new(&process.url(), &second);
-    assert_eq!(remote.sync(number + 2, 0, &Vec::new()).unwrap(), entries);
+    assert_eq!(remote.sync(number + 2, Cursor::START, &Vec::new()).unwrap(), entries);
     let mut tree = engine::Tree::default();
     for (_, op) in &entries {
         tree.apply(op).unwrap();
@@ -757,7 +762,7 @@ fn damaged_answers_do_no_harm() {
         if let Ok(right) = remote.put(bytes) {
             assert_eq!(right, hash);
         }
-        let _ = remote.sync(1, 0, &Vec::new());
+        let _ = remote.sync(1, Cursor::START, &Vec::new());
     }
     println!("{asked} times each question, {accepted} right chunks");
 }

@@ -344,6 +344,86 @@ impl Synced {
         }
     }
 
+    /// The remote side has lost its last changes. `remote` is how it was with them, `common` without
+    /// them, and `journal` is everything that led to `common`. From now on, those that arrived on the
+    /// local side count as changes by its user, so [`merge`] sends them again.
+    ///
+    /// Whatever has the id of something in `common` that was deleted on both sides, but is ignored or
+    /// out of sight now, needs a new id before, see [`Synced::separate`]. `local` has to be scanned
+    /// again after this.
+    pub fn rewind<'a>(
+        &mut self,
+        remote: &Tree,
+        local: &Tree,
+        common: &Tree,
+        journal: impl IntoIterator<Item = &'a Op>,
+    ) {
+        self.undone.retain(|id, old| {
+            if let (Some(node), Some(old)) = (self.nodes.get_mut(id), &old) {
+                (node.parent, node.name) = old.clone();
+            }
+            old.is_none()
+        });
+        // What may still be from before, if the last changes did not arrive here.
+        let [mut old_places, mut old_contents] = [const { BTreeSet::new() }; 2];
+        for op in journal {
+            let id = op.id();
+            let Some(node) = self.nodes.get(&id) else {
+                continue;
+            };
+            if let Op::Create { parent, name, .. } | Op::Move { parent, name, .. } = op
+                && (*parent, name) == (node.parent, &node.name)
+            {
+                old_places.insert(id);
+            }
+            if op.content().map(Kind::File) == Some(node.kind) {
+                old_contents.insert(id);
+            }
+        }
+
+        let mut ids: BTreeSet<FileId> = self.nodes.keys().copied().collect();
+        ids.extend(common.iter().map(|(id, _)| id));
+        for id in ids {
+            let (known, old) = (remote.get(id), common.get(id));
+            let Some(node) = self.nodes.get(&id) else {
+                if known.is_none()
+                    && let Some(old) = old
+                {
+                    // Deleted since then. What has its place now is no new version of it.
+                    self.nodes.insert(id, old.clone());
+                    self.left.insert(id);
+                }
+                continue;
+            };
+            let place = |node: &Node| (node.parent, node.name.clone());
+            let keeps_place = known.map(place) != Some(place(node)) && old_places.contains(&id);
+            // A file without an old version has none after this either.
+            let keeps_content = known.map(|known| known.kind) != Some(node.kind)
+                && (is_folder(node) || old_contents.contains(&id));
+            let Some(old) = old else {
+                // Unless the deletion did not arrive here, it is new.
+                if !keeps_place || !keeps_content {
+                    self.forget(id);
+                    if let Some(node) = local.get(id) {
+                        let exception = Exception::new(node.parent, &node.name, false);
+                        self.exceptions.insert(id, exception);
+                    }
+                }
+                continue;
+            };
+            let kind = if keeps_content { node.kind } else { old.kind };
+            let from = if keeps_place { node } else { old };
+            let new = Node {
+                kind,
+                ..from.clone()
+            };
+            if place(&new) != place(node) {
+                self.left.insert(id);
+            }
+            self.nodes.insert(id, new);
+        }
+    }
+
     /// `id` is nowhere any more, or new on one side.
     fn forget(&mut self, id: FileId) {
         self.nodes.remove(&id);

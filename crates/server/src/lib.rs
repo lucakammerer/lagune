@@ -5,6 +5,7 @@ mod garbage;
 mod history;
 mod network;
 mod sign_ins;
+mod web;
 
 use std::{
     io::{self, ErrorKind},
@@ -71,6 +72,8 @@ pub struct Server {
     pub store: Store,
     /// See [`network::wait_for_place`].
     places: Arc<Semaphore>,
+    /// See [`web`].
+    uploads: Arc<Semaphore>,
 }
 
 struct Journal {
@@ -132,6 +135,7 @@ impl Server {
             uses: Mutex::default(),
             store,
             places: Arc::new(Semaphore::new(network::PLACES)),
+            uploads: Arc::new(Semaphore::new(web::UPLOADS_OF_ONE)),
         })
     }
 
@@ -226,6 +230,43 @@ impl Server {
         Ok(chunks.map(|chunks| hashes(&chunks).collect()))
     }
 
+    /// How everything is now, and the end of the journal. The copy costs nothing, and nobody waits while
+    /// it is read.
+    fn look(&self) -> Result<(Tree, Cursor), Error> {
+        let mut journal = lock(&self.journal);
+        let (tree, cursor) = journal.now()?;
+        Ok((tree.clone(), cursor))
+    }
+
+    /// Creates something for a device that has not seen the journal. That undoes nothing that it does
+    /// not know: the id is new, and a name that is taken is refused. Unless the same is there already:
+    /// then the answer to a first try was lost, and a browser may even repeat that by itself.
+    fn create(&self, device: i64, op: Op, chunks: Vec<Hash>) -> Result<(), Error> {
+        let batch = vec![(op, chunks)];
+        // As in `handle`. Only a revocation stops it.
+        let _held = self.hold(&batch);
+        self.verify(&batch, device, i64::MAX)?;
+        let mut journal = lock(&self.journal);
+        if is_retired(&journal.database, device)? {
+            return Err(Refusal::Denied.into());
+        }
+        let (tree, cursor) = journal.now()?;
+        if is_there(tree, &batch[0].0) {
+            return Ok(());
+        }
+        // If `answer` refused it, the tree would be made anew from the whole journal every time.
+        tree.check(&batch[0].0).map_err(Refusal::Op)?;
+        refuse_foreign(&batch[0].0)?;
+        let number = next_number(&journal.database, device)?;
+        journal.answer(&Request {
+            device,
+            number,
+            cursor,
+            batch,
+        })?;
+        Ok(())
+    }
+
     /// Reads all chunks of the batch, because what the journal names must be there.
     ///
     /// Stops if a later request was faster or the device was revoked, because then the journal does not
@@ -263,6 +304,16 @@ impl Server {
 }
 
 impl Journal {
+    /// What the whole journal leads to, and its end.
+    fn now(&mut self) -> Result<(&Tree, Cursor), Error> {
+        let current = match self.current.take() {
+            Some(current) => current,
+            None => replay(&self.database, |_, _, _| {})?,
+        };
+        let (tree, cursors) = self.current.insert(current);
+        Ok((tree, cursors.last().copied().unwrap_or(Cursor::START)))
+    }
+
     fn answer(&mut self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
         let Request {
             device,
@@ -287,11 +338,7 @@ impl Journal {
             let mut end = cursor;
             for (op, chunks) in batch {
                 tree.apply(op).map_err(Refusal::Op)?;
-                if let Op::Create { parent, name, .. } | Op::Move { parent, name, .. } = op
-                    && is_never_synced(*parent, name)
-                {
-                    return Err(Refusal::Op(engine::Error::InvalidName).into());
-                }
+                refuse_foreign(op)?;
                 if let Some(Content(content)) = op.content() {
                     let chunks: Vec<u8> = chunks.iter().flat_map(Hash::as_bytes).copied().collect();
                     transaction
@@ -322,6 +369,30 @@ impl Journal {
 fn hashes(chunks: &[u8]) -> impl Iterator<Item = Hash> {
     let (hashes, _) = chunks.as_chunks();
     hashes.iter().copied().map(Hash::from_bytes)
+}
+
+/// Whatever is called like this is not from our program, or its user would never get it.
+fn refuse_foreign(op: &Op) -> Result<(), Refusal> {
+    match op {
+        Op::Create { parent, name, .. } | Op::Move { parent, name, .. }
+            if is_never_synced(*parent, name) =>
+        {
+            Err(Refusal::Op(engine::Error::InvalidName))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Whether somebody has created the same already, in the same place.
+fn is_there(tree: &Tree, op: &Op) -> bool {
+    let Op::Create {
+        parent, name, kind, ..
+    } = op
+    else {
+        return false;
+    };
+    let there = tree.at(*parent, name).and_then(|id| tree.get(id));
+    there.is_some_and(|node| node.kind == *kind)
 }
 
 /// Whether the device has to send the chunk again.
@@ -410,6 +481,16 @@ fn is_latest(database: &Connection, device: i64, number: i64) -> rusqlite::Resul
         )?
         .execute((device, number))?;
     Ok(changed == 1)
+}
+
+/// For a device that does not count its requests itself. There is none if it was revoked.
+fn next_number(database: &Connection, device: i64) -> Result<i64, Error> {
+    let latest: Option<i64> = database
+        .prepare_cached("SELECT latest FROM devices WHERE device = ?1")?
+        .query_row([device], |row| row.get(0))
+        .optional()?;
+    let next = latest.unwrap_or(0).checked_add(1);
+    Ok(next.ok_or(Refusal::Denied)?)
 }
 
 fn is_retired(database: &Connection, device: i64) -> rusqlite::Result<bool> {

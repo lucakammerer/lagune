@@ -116,7 +116,7 @@ PLATFORM_PASSWORD=$good
 compose down > /dev/null 2>&1
 volume=cloud-test_cloud-data
 docker run --rm -v $volume:/data:ro -v "$work":/backup alpine:3.24 tar czf /backup/cloud.tar.gz -C /data .
-docker volume rm $volume > /dev/null
+docker run --rm -v $volume:/data alpine:3.24 sh -c 'rm -rf /data/*'
 docker run --rm -v $volume:/data -v "$work":/backup alpine:3.24 tar xzpf /backup/cloud.tar.gz -C /data
 start
 is_there "the same from a backup"

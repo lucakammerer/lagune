@@ -1618,6 +1618,41 @@ fn what_takes_the_place_of_a_folder_with_something_ignored_is_synced() {
     }
 }
 
+/// `web/.env` stays ignored without a rule. Its user moves `web` away and creates another one with a new
+/// `.env`. If the old one is seen elsewhere, the new one is synced. But nobody looks into an ignored
+/// folder, so from there it counts as deleted and made again. Then `.env` stays ignored until its user
+/// moves it, and the simulator must not call that a mistake.
+#[test]
+fn what_takes_the_place_of_a_hidden_folder_may_stay_ignored() {
+    for (elsewhere, seed) in with_seeds(["old", "out/.git/web"]) {
+        let is_hidden = elsewhere != "old";
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env", "web/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=1", "out/.git/"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        world.disks[1].relocate("web", elsewhere);
+        add(&mut world, 1, &["web/.env=2"]);
+        // The first scan does not know yet that the old one was only moved.
+        for _ in 0..2 {
+            world.catch_up(1).unwrap();
+        }
+        sync(&mut world);
+        let web = world.disks[1].get("web").unwrap().id;
+        let may_stay = world.devices[1].stays(&(web, ".env".into()));
+        assert_eq!(may_stay, is_hidden, "seed {seed}");
+        let is_sent = on_server(&world).contains("web/.env=2");
+        assert_eq!(is_sent, !is_hidden, "seed {seed}");
+        world.users.contradicted = true;
+        assert_eq!(world.settle(), Ok(()), "{elsewhere}, seed {seed}");
+        world.disks[1].relocate("web/.env", "moved");
+        sync(&mut world);
+        assert!(on_server(&world).contains("moved=2"), "seed {seed}");
+    }
+}
+
 /// The same if it stays ignored without a rule already and has to make room. Before it does, its user
 /// saves it, and what it had to make room for is gone again.
 #[test]

@@ -2751,7 +2751,11 @@ fn an_earlier_version_sends_nothing_that_is_ignored() {
     let [mut first, mut second] =
         ["first", "second"].map(|name| Computer::new(&process, &folder, name));
     fs::create_dir(first.path("web")).unwrap();
-    for (path, bytes) in [("web/.gitignore", ".env\n"), ("web/x", "x"), (".env", "old")] {
+    for (path, bytes) in [
+        ("web/.gitignore", ".env\n"),
+        ("web/x", "x"),
+        (".env", "old"),
+    ] {
         first.write(path, bytes);
     }
     first.sync();

@@ -628,7 +628,9 @@ fn many_requests_for_versions_do_not_hold_up_others() {
     );
     let ask = |_| {
         let mut stream = TcpStream::connect(&process.address).unwrap();
-        stream.write_all(&[head.as_bytes(), &question].concat()).unwrap();
+        stream
+            .write_all(&[head.as_bytes(), &question].concat())
+            .unwrap();
         stream
     };
     let requests: Vec<_> = (0..700).map(ask).collect();

@@ -315,8 +315,14 @@ fn what_does_not_fit_is_not_downloaded_again_and_again() {
     let mut command = Command::new("bash");
     // In KiB. The other files of the device are smaller.
     let script = "trap '' XFSZ; ulimit -f 12288; exec \"$@\"";
-    command.args(["-c", script, "bash"]).arg(program.get_program());
-    command.envs(program.get_envs().filter_map(|(key, value)| Some((key, value?))));
+    command
+        .args(["-c", script, "bash"])
+        .arg(program.get_program());
+    command.envs(
+        program
+            .get_envs()
+            .filter_map(|(key, value)| Some((key, value?))),
+    );
     command.arg("sync").arg(computer.path(""));
     let said = fs::File::create(computer.folder.join("said")).unwrap();
     let running = Process(command.stderr(said).spawn().unwrap());

@@ -914,7 +914,10 @@ fn a_scan_that_fails_keeps_what_it_has_read() {
     device.set_mode("d/closed", 0o600);
     device.scan();
     assert_eq!(device.found("a"), Kind::File(content("new")));
-    assert_eq!(device.found("b"), Kind::File(Content(blake3::hash(&old).into())));
+    assert_eq!(
+        device.found("b"),
+        Kind::File(Content(blake3::hash(&old).into()))
+    );
     assert_eq!(device.found("closed"), Kind::File(content("x")));
 }
 

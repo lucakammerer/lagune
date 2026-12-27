@@ -15,7 +15,7 @@ use std::{
 
 use blake3::Hash;
 use client::{Error, Remote};
-use common::{PASSWORD, Process, create_account, empty_folder, spawn};
+use common::{PASSWORD, Process, create_account, empty_folder};
 use engine::{Content, FileId, Kind, Op};
 use protocol::Refusal;
 use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
@@ -183,7 +183,11 @@ fn is_run_with(variable: &str, value: &OsStr, name: &str) -> bool {
     }
     let mut command = Command::new(env::current_exe().unwrap());
     command.args(["--exact", name, "--nocapture"]);
-    let mut process = spawn(command.env(variable, value).env(INNER, "1"));
+    let mut process = command
+        .env(variable, value)
+        .env(INNER, "1")
+        .spawn()
+        .unwrap();
     assert!(process.wait().unwrap().success());
     false
 }
@@ -313,7 +317,11 @@ fn a_device_gives_up_on_a_dead_connection() {
     let gives_up = |when: &str| {
         let mut command = Command::new("python3");
         command.args(["-c", VANISHING, when]);
-        let mut other = spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()));
+        let mut other = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
         let mut port = String::new();
         let mut stdout = BufReader::new(other.stdout.take().unwrap());
         stdout.read_line(&mut port).unwrap();

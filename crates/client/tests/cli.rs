@@ -3,10 +3,16 @@
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::{BufRead, BufReader, Write},
-    os::unix::fs::PermissionsExt,
+    io::{BufRead, BufReader, Read, Write},
+    mem,
+    net::{Shutdown, TcpListener, TcpStream},
+    os::unix::fs::{PermissionsExt, symlink},
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -54,7 +60,65 @@ fn start_server(folder: &Path, address: &str) -> (Process, String) {
     let process = Process(child);
     let mut lines = lines.map(Result::unwrap);
     let address = lines.find_map(|line| Some(line.split_once("listening on ")?.1.to_owned()));
+    // After a minute the test program says that this test is slow, and ends if nobody reads that.
+    thread::spawn(move || lines.for_each(drop));
     (process, address.expect("the server started"))
+}
+
+/// The way to the server.
+struct Line {
+    address: String,
+    /// How many bytes went through it, in both directions.
+    passed: Arc<AtomicUsize>,
+    /// It stops when so many have.
+    limit: Arc<AtomicUsize>,
+}
+
+impl Line {
+    fn new(server: &str) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let line = Self {
+            address: listener.local_addr().unwrap().to_string(),
+            passed: Arc::new(AtomicUsize::new(0)),
+            limit: Arc::new(AtomicUsize::new(usize::MAX)),
+        };
+        let (passed, limit) = (line.passed.clone(), line.limit.clone());
+        let server = server.to_owned();
+        thread::spawn(move || {
+            for device in listener.incoming().map(Result::unwrap) {
+                let server = TcpStream::connect(&server).unwrap();
+                let back = (server.try_clone().unwrap(), device.try_clone().unwrap());
+                for (from, to) in [(device, server), back] {
+                    let (passed, limit) = (passed.clone(), limit.clone());
+                    thread::spawn(move || carry(from, to, &passed, &limit));
+                }
+            }
+        });
+        line
+    }
+
+    fn passed(&self) -> usize {
+        self.passed.load(Relaxed)
+    }
+
+    /// Waits until nothing is on its way any more, and says how much has passed.
+    fn wait_for_silence(&self) -> usize {
+        wait_until_still("the line is never silent", || self.passed())
+    }
+}
+
+fn carry(mut from: TcpStream, mut to: TcpStream, passed: &AtomicUsize, limit: &AtomicUsize) {
+    let mut buffer = [0; 10_000];
+    while let Ok(len @ 1..) = from.read(&mut buffer) {
+        passed.fetch_add(len, Relaxed);
+        while passed.load(Relaxed) > limit.load(Relaxed) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        if to.write_all(&buffer[..len]).is_err() {
+            break;
+        }
+    }
+    let _ = to.shutdown(Shutdown::Both);
 }
 
 struct Computer {
@@ -99,6 +163,32 @@ impl Computer {
         Process(command.stderr(said).spawn().unwrap())
     }
 
+    fn status(&self) -> String {
+        let output = self.command().arg("status").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn run(&self, what: &str) {
+        let output = self.command().arg(what).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
+    /// Waits until `status` has a line with all of `parts`.
+    fn wait_for_status(&self, parts: &[&str]) {
+        let is_it = |line: &str| parts.iter().all(|part| line.contains(part));
+        let start = Instant::now();
+        loop {
+            let status = self.status();
+            if status.lines().any(is_it) {
+                return;
+            }
+            let is_late = start.elapsed() > Duration::from_secs(60);
+            assert!(!is_late, "nothing says {parts:?}: {status}");
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn path(&self, path: &str) -> PathBuf {
         self.folder.join("synced").join(path)
     }
@@ -128,6 +218,17 @@ fn wait_until(problem: &str, mut is_so: impl FnMut() -> bool) {
     }
 }
 
+/// Until it stays the same for a second.
+fn wait_until_still(problem: &str, mut count: impl FnMut() -> usize) -> usize {
+    let mut before = count();
+    wait_until(problem, || {
+        thread::sleep(Duration::from_secs(1));
+        let now = count();
+        now == mem::replace(&mut before, now)
+    });
+    before
+}
+
 fn wait_for(computers: [&Computer; 2], expected: &[(&str, &str)]) {
     let expected = expected
         .iter()
@@ -141,9 +242,9 @@ fn wait_for(computers: [&Computer; 2], expected: &[(&str, &str)]) {
     });
 }
 
-#[test]
-fn two_computers_have_the_same_files_while_the_program_runs() {
-    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cli");
+/// The folder of a test, and a server with an account and its address.
+fn start(test: &str) -> (PathBuf, Process, String) {
+    let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
     let _ = fs::remove_dir_all(&folder);
     let server = folder.join("server");
     fs::create_dir_all(&server).unwrap();
@@ -151,6 +252,12 @@ fn two_computers_have_the_same_files_while_the_program_runs() {
     accounts.create("ada", PASSWORD).unwrap();
     drop(accounts);
     let (process, address) = start_server(&server, "127.0.0.1:0");
+    (folder, process, address)
+}
+
+#[test]
+fn two_computers_have_the_same_files_while_the_program_runs() {
+    let (folder, process, address) = start("cli");
     // As a user copies it from the browser.
     let url = format!("http://{address}/");
     let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
@@ -192,7 +299,7 @@ fn two_computers_have_the_same_files_while_the_program_runs() {
             .unwrap()
             .contains("no valid answer")
     });
-    let _process = start_server(&server, &address);
+    let _process = start_server(&folder.join("server"), &address);
     let c = ("c", "without a server");
     wait_for(both, &[("b", "edited"), c, ("moved", "from the laptop")]);
 
@@ -218,4 +325,207 @@ fn two_computers_have_the_same_files_while_the_program_runs() {
     let conflict = ("b (conflict)", "on the desktop");
     wait_for(both, &[("b", "on the laptop"), conflict, c]);
     drop(synced_by_laptop);
+}
+
+/// Whatever is on one computer only, its user finds out there, with the reason.
+#[test]
+fn status_names_what_is_not_synced_and_why() {
+    let (folder, _process, address) = start("cli-status");
+    let url = format!("http://{address}");
+    let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
+    for computer in [&laptop, &desktop] {
+        assert!(computer.login(&url, PASSWORD).status.success());
+    }
+    laptop.wait_for_status(&["not running"]);
+    for name in ["project", "logs", "locked"] {
+        fs::create_dir(laptop.path(name)).unwrap();
+    }
+    let mut git = Command::new("git");
+    git.args(["init", "--quiet"]).arg(laptop.path("project"));
+    assert!(git.status().unwrap().success());
+    laptop.write("project/.gitignore", ".env\n");
+    laptop.write("project/.env", "secret");
+    laptop.write("logs/.gitignore", "*.log\n");
+    symlink("project", laptop.path("link")).unwrap();
+    laptop.write("private", "private");
+    let allow = |path: PathBuf, mode| {
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(laptop.path("private"), 0);
+    let on_laptop = laptop.sync();
+    laptop.wait_for_status(&["is running"]);
+    laptop.wait_for_status(&["Everything is synced", "except"]);
+    laptop.wait_for_status(&["\"project/.git\"", "commits"]);
+    laptop.wait_for_status(&["\"project/.env\"", "rule"]);
+    laptop.wait_for_status(&["\"link\"", "symbolic link"]);
+    laptop.wait_for_status(&["\"private\"", "permission denied"]);
+    let lines = laptop.status().lines().count();
+    assert_eq!(lines, 6, "{}", laptop.status());
+
+    // On the other one, nothing is left out until its user has something of their own.
+    let on_desktop = desktop.sync();
+    desktop.wait_for_status(&["Everything is synced."]);
+    desktop.write("logs/x.log", "x");
+    desktop.wait_for_status(&["\"logs/x.log\"", "a rule"]);
+    fs::remove_file(laptop.path("logs/.gitignore")).unwrap();
+    desktop.wait_for_status(&["\"logs/x.log\"", "no rule"]);
+    // Also when nothing has happened in that folder for a while.
+    for bytes in ["1", "2"] {
+        desktop.write("logs too", bytes);
+        let is_there = || fs::read_to_string(laptop.path("logs too")).is_ok_and(|it| it == bytes);
+        wait_until("it is not synced", is_there);
+    }
+    desktop.wait_for_status(&["\"logs/x.log\"", "no rule"]);
+    // Does what it says there.
+    fs::rename(desktop.path("logs/x.log"), desktop.path("logs/y.log")).unwrap();
+    wait_until("it is not synced", || laptop.path("logs/y.log").exists());
+    desktop.wait_for_status(&["Everything is synced."]);
+
+    // Everything that is not possible, not only the first.
+    allow(desktop.path("locked"), 0o500);
+    fs::create_dir(laptop.path("locked/new")).unwrap();
+    laptop.write("locked/new/within", "1");
+    laptop.write("locked/other", "2");
+    desktop.wait_for_status(&["Not everything is synced"]);
+    desktop.wait_for_status(&["\"locked/new\"", "Permission denied"]);
+    desktop.wait_for_status(&["\"locked/new/within\"", "waits"]);
+    desktop.wait_for_status(&["\"locked/other\"", "Permission denied"]);
+    allow(desktop.path("locked"), 0o700);
+    desktop.wait_for_status(&["Everything is synced."]);
+
+    // What it says is about one process, and that may have ended.
+    assert!(!desktop.sync().0.wait().unwrap().success());
+    drop(on_desktop);
+    desktop.wait_for_status(&["not running"]);
+    drop(on_laptop);
+    laptop.wait_for_status(&["\"project/.env\"", "a rule"]);
+}
+
+/// The first sync can take hours.
+#[test]
+fn status_never_says_that_all_is_synced_too_early() {
+    let (folder, _process, address) = start("cli-progress");
+    let laptop = Computer::new(&folder, "laptop");
+    let login = laptop.login(&format!("http://{address}"), PASSWORD);
+    assert!(login.status.success());
+    for number in 0..500 {
+        laptop.write(&number.to_string(), &number.to_string());
+    }
+    let running = laptop.sync();
+    laptop.wait_for_status(&["Changes left: "]);
+    drop(running);
+    let status = laptop.status();
+    assert!(!status.contains("Everything"), "{status}");
+    let _running = laptop.sync();
+    laptop.wait_for_status(&["Everything is synced."]);
+}
+
+/// Whoever is on a slow or expensive line, or needs the folder to stay as it is for a while.
+#[test]
+fn a_paused_device_sends_and_changes_nothing_until_it_goes_on() {
+    let (folder, _process, address) = start("cli-pause");
+    let line = Line::new(&address);
+    let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
+    let to_laptop = format!("http://{}", line.address);
+    for (computer, url) in [
+        (&laptop, to_laptop),
+        (&desktop, format!("http://{address}")),
+    ] {
+        assert!(computer.login(&url, PASSWORD).status.success());
+    }
+    let both = [&laptop, &desktop];
+    laptop.write("a", "1");
+    let _on_desktop = desktop.sync();
+    let on_laptop = laptop.sync();
+    wait_for(both, &[("a", "1")]);
+    laptop.wait_for_status(&["Everything is synced."]);
+
+    // Nothing is on its way.
+    laptop.run("pause");
+    laptop.wait_for_status(&["is running", "paused"]);
+    let passed = line.wait_for_silence();
+    desktop.write("b", "from the desktop");
+    fs::remove_file(desktop.path("a")).unwrap();
+    laptop.write("c", "from the laptop");
+    // The desktop asks at least every 10 seconds, so whatever arrives does so by then.
+    thread::sleep(Duration::from_secs(12));
+    assert_eq!(line.passed(), passed);
+    // It still says what it knew.
+    laptop.wait_for_status(&["Everything is synced."]);
+    drop(on_laptop);
+    laptop.wait_for_status(&["not running", "paused"]);
+    let on_laptop = laptop.sync();
+    laptop.wait_for_status(&["is running", "paused"]);
+    assert_eq!(line.wait_for_silence(), passed);
+    let c = ("c", "from the laptop");
+    wait_for([&laptop; 2], &[("a", "1"), c]);
+    wait_for([&desktop; 2], &[("b", "from the desktop")]);
+    laptop.run("resume");
+    wait_for(both, &[("b", "from the desktop"), c]);
+    assert!(!laptop.status().contains("paused"));
+
+    // In the middle of a large file, and in its only chunk if it is small.
+    let mut on_laptop = Some(on_laptop);
+    let ways = [(&laptop, &desktop), (&desktop, &laptop)];
+    let cases = [16_000_000, 200_000].map(|size| ways.map(|way| (size, way)));
+    for (number, (size, (from, to))) in cases.into_iter().flatten().enumerate() {
+        let name = &format!("{number}.bin");
+        let mut bytes = vec![0xff; size];
+        blake3::Hasher::new()
+            .update(name.as_bytes())
+            .finalize_xof()
+            .fill(&mut bytes);
+        let limit = line.passed() + size / 4;
+        line.limit.store(limit, Relaxed);
+        fs::write(from.path(name), &bytes).unwrap();
+        wait_until("it is not on its way", || line.passed() > limit);
+        laptop.run("pause");
+        line.limit.store(usize::MAX, Relaxed);
+        let passed = line.wait_for_silence();
+        // A chunk has 4 MiB at most.
+        assert!(passed < limit + 5_000_000, "the rest was sent too");
+        laptop.wait_for_status(&["Not everything is synced"]);
+        laptop.write("c", name);
+        // Only one can run.
+        drop(on_laptop.take());
+        on_laptop = Some(laptop.sync());
+        assert_eq!(line.wait_for_silence(), passed);
+        assert!(!to.path(name).exists());
+        laptop.run("resume");
+        let is_there = || fs::read(to.path(name)).is_ok_and(|there| there == bytes);
+        wait_until("it is not synced", is_there);
+        wait_until("the small file is not synced", || {
+            fs::read(desktop.path("c")).is_ok_and(|there| there == name.as_bytes())
+        });
+    }
+    laptop.wait_for_status(&["Everything is synced."]);
+}
+
+/// Not all changes need the server.
+#[test]
+fn a_pause_begins_between_two_changes_in_the_folder() {
+    const FOLDERS: usize = 300;
+    let (folder, _process, address) = start("cli-pause-folders");
+    let url = format!("http://{address}");
+    let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
+    for computer in [&laptop, &desktop] {
+        assert!(computer.login(&url, PASSWORD).status.success());
+    }
+    for number in 0..FOLDERS {
+        fs::create_dir(desktop.path(&number.to_string())).unwrap();
+    }
+    let _on_desktop = desktop.sync();
+    desktop.wait_for_status(&["Everything is synced."]);
+
+    let count = || fs::read_dir(laptop.path("")).unwrap().count();
+    let _on_laptop = laptop.sync();
+    wait_until("it gets nothing", || count() > 10);
+    laptop.run("pause");
+    let paused = wait_until_still("it goes on", count);
+    assert!(paused < FOLDERS, "it got everything");
+    laptop.wait_for_status(&["Not everything is synced", "Changes left"]);
+    laptop.run("resume");
+    laptop.wait_for_status(&["Everything is synced."]);
+    // One more for what is not finished.
+    assert_eq!(count(), FOLDERS + 1);
 }

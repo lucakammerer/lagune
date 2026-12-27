@@ -1,7 +1,7 @@
 //! Syncs a folder with the server.
 
 use std::{
-    collections::{BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     fs::{self, File},
     io::{self, ErrorKind, Read, Seek, SeekFrom},
     iter, mem,
@@ -15,11 +15,14 @@ use blake3::{Hash, Hasher};
 use engine::{Aside, Content, FileId, Held, Kind, Node, Op, RULE_FILES, Synced, Tree};
 use protocol::{Batch, Refusal};
 
-use crate::{Error, Folder, Remote, state::State};
+use crate::{Error, Folder, Remote, folder::names, state::State};
 
 /// The least time from one sync to the next. What a program saves within this time is sent once, and one
 /// that saves all the time does not keep the device busy.
 const REST: Duration = Duration::from_millis(500);
+
+/// Called after every sync and when a pause begins, and without a result before each step of a sync.
+pub type Report<'a> = dyn FnMut(&Device, Option<&Result<(), Error>>) + 'a;
 
 /// How often a running device does what no event asks for.
 pub struct Pace {
@@ -67,8 +70,12 @@ pub struct Device {
     /// What the user changed at the wrong moment since this sync began. The second time it has to
     /// wait for the next sync. Otherwise a file that changes all the time would hold up all others.
     interrupted: BTreeSet<FileId>,
-    /// Why something was left out, the first time.
+    /// The first reason why something in the current plan was left out.
     problem: Option<Error>,
+    /// The path of everything that was, and why.
+    problems: BTreeMap<String, String>,
+    /// When the last sync began.
+    began: SystemTime,
 }
 
 impl Device {
@@ -112,6 +119,8 @@ impl Device {
             waiting: Vec::new(),
             interrupted: BTreeSet::new(),
             problem: None,
+            problems: BTreeMap::new(),
+            began: SystemTime::now(),
         })
     }
 
@@ -122,8 +131,12 @@ impl Device {
     /// If something was not possible. Unless the server or the whole folder is out of reach, everything
     /// else is synced nevertheless. The next call tries again.
     pub fn sync(&mut self) -> Result<(), Error> {
+        self.sync_and_report(&mut |_| {})
+    }
+
+    fn sync_and_report(&mut self, report: &mut dyn FnMut(&Self)) -> Result<(), Error> {
+        self.began = SystemTime::now();
         self.interrupted.clear();
-        self.problem = None;
         self.scan()?;
         if self.is_restarted {
             // The last change of the folder may not be in `synced`. The engine notices that both sides
@@ -137,25 +150,58 @@ impl Device {
             self.is_restarted = false;
         }
         self.send(&Vec::new())?;
-        while self.step()? {}
+        loop {
+            if self.changes_left() == 0 {
+                self.forget_plans();
+                self.plan()?;
+            }
+            report(self);
+            if !self.step()? {
+                break;
+            }
+        }
         self.commit()?;
         self.problem.take().map_or(Ok(()), Err)
     }
 
-    /// Syncs after every change in the folder, and as often as `pace` says. Calls `report` after each
-    /// sync. An error is no reason to stop, unless the server denies access: then it returns that.
-    pub fn keep_synced(
-        &mut self,
-        pace: &Pace,
-        report: &mut dyn FnMut(&Result<(), Error>),
-    ) -> Error {
+    /// When the last sync began. Nothing is known about what changed in the folder after that.
+    pub fn began(&self) -> SystemTime {
+        self.began
+    }
+
+    /// How much of the current plan is still to be done, on both sides.
+    pub fn changes_left(&self) -> usize {
+        self.asides.len() + self.downloads.len() + self.uploads.len()
+    }
+
+    /// The path of everything that the last sync had to leave out, and why.
+    pub fn problems(&self) -> &BTreeMap<String, String> {
+        &self.problems
+    }
+
+    pub fn folder(&self) -> &Folder {
+        &self.folder
+    }
+
+    /// Syncs after every change in the folder, and as often as `pace` says. An error is no reason to
+    /// stop, unless the server denies access: then it returns that.
+    pub fn keep_synced(&mut self, pace: &Pace, report: &mut Report) -> Error {
         // The first scan after a start reads everything anyway.
         let mut verified = Instant::now();
         loop {
-            let result = self.sync();
-            report(&result);
-            if let Err(error @ Error::Refused(Refusal::Denied)) = result {
-                return error;
+            let paused = self.server.check_pause();
+            if paused.is_err() {
+                report(self, Some(&paused));
+                while self.server.check_pause().is_err() {
+                    thread::sleep(REST);
+                }
+            }
+            let result = self.sync_and_report(&mut |device| report(device, None));
+            report(self, Some(&result));
+            match result {
+                Err(error @ Error::Refused(Refusal::Denied)) => return error,
+                Err(Error::Paused) => continue,
+                _ => {}
             }
             thread::sleep(REST);
             self.folder.wait(pace.scan);
@@ -181,6 +227,8 @@ impl Device {
         self.held = Held::default();
         self.downloads.clear();
         self.uploads.clear();
+        self.problem = None;
+        self.problems.clear();
     }
 
     fn commit(&mut self) -> Result<(), Error> {
@@ -309,9 +357,8 @@ impl Device {
 
     /// Does the next step, on either side. False if there is none that is possible now.
     fn step(&mut self) -> Result<bool, Error> {
-        if self.asides.is_empty() && self.downloads.is_empty() && self.uploads.is_empty() {
-            self.forget_plans();
-            self.plan()?;
+        if self.changes_left() > 0 {
+            self.server.check_pause()?;
         }
         while let Some(aside) = self.asides.pop_front() {
             if self.set_aside(&aside)? {
@@ -347,6 +394,7 @@ impl Device {
 
     /// Something about `id` is not possible now. Others may still be. Always false.
     fn leave_out(&mut self, id: FileId, mut reason: Error) -> bool {
+        self.problems.insert(self.path(id), reason.to_string());
         if let Error::Disk(error) = &mut reason {
             let node = self.folder.local().get(id).or(self.remote.get(id));
             let name = node.map_or("", |node| &node.name);
@@ -354,6 +402,22 @@ impl Device {
         }
         self.problem.get_or_insert(reason);
         false
+    }
+
+    /// `op` is not possible now, because something else is not.
+    fn let_wait(&mut self, op: &Op) {
+        let reason = "it waits for something else that is not possible now";
+        let path = self.path(op.id());
+        self.problems.entry(path).or_insert(reason.into());
+    }
+
+    fn path(&self, id: FileId) -> String {
+        let local = self.folder.local();
+        let tree = match local.get(id) {
+            Some(_) => local,
+            None => &self.remote,
+        };
+        names(tree, id).join("/")
     }
 
     /// Copies or renames something in the folder only, as if the user had done it. False if that is not
@@ -432,6 +496,7 @@ impl Device {
             is_new(op) && folders.any(|id| self.moved.contains(&id))
         };
         let is_sent = if !is_allowed || self.left_out && !is_possible(&self.remote, &ops) {
+            ops.iter().for_each(|op| self.let_wait(op));
             self.waiting.extend(waiting);
             false
         } else if ops.iter().any(has_moved)
@@ -507,10 +572,11 @@ impl Device {
         // Something further back may make room.
         if !self.held.allows_local(&op) || self.left_out && self.folder.local().check(&op).is_err()
         {
+            self.let_wait(&op);
             return Ok(false);
         }
         if let Some((name, reason)) = self.folder.in_the_way(&op) {
-            let message = format!("{name:?} is not synced here and has its place: {reason:?}");
+            let message = format!("{name:?} is not synced here and has its place: {reason}");
             let error = io::Error::new(ErrorKind::AlreadyExists, message);
             return Ok(self.leave_out(id, Error::Disk(error)));
         }
@@ -524,7 +590,11 @@ impl Device {
                     let message = format!("the server does not have the content of {op:?}");
                     return Ok(self.leave_out(id, io::Error::other(message).into()));
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    // It is still to be done.
+                    self.downloads.push_front(op);
+                    return Err(error);
+                }
             }
         }
         // If it has only one chunk, that is nearly always new.
@@ -544,7 +614,10 @@ impl Device {
         match (chunks.error, result) {
             // The server lost it, or it is damaged there. Others may still be fine.
             (Some(error @ Error::Refused(Refusal::Missing(_))), _) => Ok(self.leave_out(id, error)),
-            (Some(error), _) => Err(error),
+            (Some(error), _) => {
+                self.downloads.push_front(op);
+                Err(error)
+            }
             (None, Err(error)) => Ok(self.leave_out(id, Error::Disk(error))),
             (None, Ok(false)) => self.scan_again(id),
             (None, Ok(true)) => {
@@ -649,17 +722,22 @@ impl Read for Download<'_> {
             if len > 0 || buffer.is_empty() {
                 return Ok(len);
             }
-            let Some(hash) = self.chunks.hashes.next() else {
-                return Ok(0);
+            let bytes = match self.chunks.hashes.next() {
+                Some(hash) if self.chunks.last.replace(hash) == Some(hash) => {
+                    // For example the empty parts in the image of a disk.
+                    self.chunks.current.set_position(0);
+                    continue;
+                }
+                Some(hash) => {
+                    let old = self.chunks.find(&hash);
+                    old.map_or_else(|| self.server.get(&hash), Ok).map(Some)
+                }
+                // The file is about to get its place, and the last chunk may have taken long.
+                None => self.server.check_pause().map(|()| None),
             };
-            if self.chunks.last.replace(hash) == Some(hash) {
-                // For example the empty parts in the image of a disk.
-                self.chunks.current.set_position(0);
-                continue;
-            }
-            let old = self.chunks.find(&hash);
-            match old.map_or_else(|| self.server.get(&hash), Ok) {
-                Ok(bytes) => self.chunks.current = io::Cursor::new(bytes),
+            match bytes {
+                Ok(Some(bytes)) => self.chunks.current = io::Cursor::new(bytes),
+                Ok(None) => return Ok(0),
                 Err(error) => {
                     self.chunks.error = Some(error);
                     return Err(io::Error::other("the download stopped"));

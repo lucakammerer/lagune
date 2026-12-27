@@ -4,6 +4,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
+    fmt::{self, Display, Formatter},
     fs::File,
     io::{self, ErrorKind, Read, Seek},
     iter,
@@ -68,6 +69,22 @@ pub enum Reason {
     Repository,
     /// It is not possible to read it, or the rules in it.
     Unreadable(ErrorKind),
+}
+
+impl Display for Reason {
+    fn fmt(&self, f: &mut Formatter) -> fmt::Result {
+        match self {
+            Self::Name(name) => write!(f, "its name is not Unicode: {name:?}"),
+            Self::Link => write!(f, "it is a symbolic link"),
+            Self::Special => write!(f, "it is neither a file nor a folder"),
+            Self::OtherDisk => write!(f, "it is on another disk"),
+            Self::Repository => write!(
+                f,
+                "it is a Git repository, but it is not possible to read what Git tracks in it"
+            ),
+            Self::Unreadable(error) => write!(f, "it is not possible to read it: {error}"),
+        }
+    }
 }
 
 /// Seconds and nanoseconds, by the clock of the file system.
@@ -190,6 +207,8 @@ struct Found {
     local: Tree,
     ignored: BTreeSet<FileId>,
     left_out: BTreeMap<FileId, Reason>,
+    /// What is ignored although no rule matches it any more.
+    without_rule: BTreeSet<FileId>,
     /// The files that need not be read again as long as they look like this.
     stamps: BTreeMap<FileId, Stamp>,
     /// The folders that need not be read again as long as there is no event.
@@ -392,6 +411,27 @@ impl Folder {
     fn is_mounted(&self, id: FileId) -> bool {
         let key = self.keys.get(&id);
         key.is_some_and(|key| key.starts_with(MOUNTED))
+    }
+
+    /// The path of everything that is not synced, and why.
+    pub fn not_synced(&self) -> impl Iterator<Item = (String, String)> {
+        self.ignored().iter().map(|&id| {
+            let names = names(self.local(), id);
+            let reason = match self.left_out().get(&id) {
+                Some(reason) => reason.to_string(),
+                None if names.last() == Some(&".git") => {
+                    "Git's own data is never synced, so commits that were not pushed are only here"
+                        .into()
+                }
+                None if self.found.without_rule.contains(&id) => {
+                    "it was left out before and still is, although no rule says so any more. To sync \
+                     it, rename it"
+                        .into()
+                }
+                None => "a rule leaves it out".into(),
+            };
+            (names.join("/"), reason)
+        })
     }
 
     /// Records that something has the id `new` now, see [`engine::merge`]. A new scan is needed if
@@ -764,7 +804,7 @@ impl Folder {
                     is_settled &= !is_new;
                     let _ = now.create(id, parent, &node.name, node.kind);
                     if is_ignored || is_new {
-                        now.ignored.insert(id);
+                        now.ignore(&rules, id, &node.name, is_folder);
                     } else if is_folder {
                         folders.push((id, Some(rules.clone())));
                     } else if let Some(stamp) = self.found.stamps.get(&id) {
@@ -852,7 +892,7 @@ impl Folder {
                     look_alikes += 1;
                 }
                 if is_ignored {
-                    now.ignored.insert(id);
+                    now.ignore(&rules, id, &shown, is_folder);
                     continue;
                 }
                 if may_be_twice {
@@ -1391,6 +1431,14 @@ impl Found {
         self.local.apply(&op)
     }
 
+    /// `rules` are those of the folder in which `id` is.
+    fn ignore(&mut self, rules: &Rules, id: FileId, name: &str, is_folder: bool) {
+        self.ignored.insert(id);
+        if !rules.is_ignored(name, is_folder) {
+            self.without_rule.insert(id);
+        }
+    }
+
     /// Makes the next scan read the folder `id` and those above it.
     fn distrust(&mut self, id: FileId) {
         let mut next = Some(id);
@@ -1434,7 +1482,7 @@ impl Found {
 }
 
 /// The names on the way from the root to `id`.
-fn names(tree: &Tree, id: FileId) -> Vec<&str> {
+pub(crate) fn names(tree: &Tree, id: FileId) -> Vec<&str> {
     let nodes = iter::successors(tree.get(id), |node| tree.get(node.parent));
     let mut names: Vec<_> = nodes.map(|node| &*node.name).collect();
     names.reverse();

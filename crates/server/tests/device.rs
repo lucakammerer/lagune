@@ -83,8 +83,10 @@ impl Computer {
         let mut device = self.device.take().unwrap();
         let (sender, syncs) = mpsc::channel();
         let running = thread::spawn(move || {
-            device.keep_synced(&pace, &mut |_| {
-                let _ = sender.send(());
+            device.keep_synced(&pace, &mut |_, result| {
+                if result.is_some() {
+                    let _ = sender.send(());
+                }
             })
         });
         check(self, &syncs);

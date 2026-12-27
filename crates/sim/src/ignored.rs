@@ -1498,6 +1498,93 @@ fn what_stays_ignored_does_so_when_it_is_saved_as_a_new_file() {
     }
 }
 
+/// The same if that happens right after it made room, before the device looks again. The old one can still
+/// be there with another name, as a backup.
+#[test]
+fn what_just_made_room_stays_ignored_when_it_is_saved_as_a_new_file() {
+    for (has_backup, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=old"]);
+        world.catch_up(1).unwrap();
+        add(&mut world, 0, &[".env=shared", ".git/index"]);
+        let (id, bytes) = (FileId(1), Some(index(&[".env"])));
+        world.disks[0].put(".git/index".into(), Entry { id, bytes });
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.sync_one(1).unwrap();
+        assert!(world.disks[1].get(".env (conflict)").is_some());
+        save(&mut world, 1, ".env (conflict)=secret", has_backup);
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
+    }
+}
+
+/// The same if its user puts the folder where nobody looks, saves the file there and brings the folder back.
+/// In the root, the name `.git` also gives the folder a new id, because the others still have it.
+#[test]
+fn what_stays_ignored_does_so_when_its_folder_was_ignored_meanwhile() {
+    let hidden = [".git", "out/web"];
+    let cases: [_; 6] = std::array::from_fn(|case| (hidden[case % 2], case / 2));
+    for ((hidden, saves), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".cloudignore=out", "web/x=0"]);
+        add(&mut world, 0, &["web/.gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=old", "out/"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove("web/.gitignore");
+        sync(&mut world);
+        world.disks[1].relocate("web", hidden);
+        sync(&mut world);
+        let env = format!("{hidden}/.env");
+        match saves {
+            0 => {}
+            1 => drop(world.disks[1].remove(&env)),
+            _ => world.disks[1].relocate(&env, "backup"),
+        }
+        add(&mut world, 1, &[&format!("{env}=secret")]);
+        sync(&mut world);
+        world.disks[1].relocate(hidden, "web");
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        assert!(world.disks[0].has(b"0"));
+        assert!(world.disks[1].has(b"secret"));
+        let is_sent = world.kept.contains(&b"secret"[..]);
+        assert!(!is_sent, "{hidden}, case {saves}, seed {seed}");
+    }
+}
+
+/// `.env` is a folder that stays ignored in one that others have deleted. Its user moves both and gives it
+/// the place of the other one. So what is in it was never in the place of anything ignored, also if it has
+/// the same name.
+#[test]
+fn what_takes_the_place_of_a_folder_with_something_ignored_is_synced() {
+    for (elsewhere, seed) in with_seeds([".git", "old"]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env", "web/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env/.env=1"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        remove(&mut world.disks[0], "web");
+        sync(&mut world);
+        assert!(world.disks[1].has(b"1"));
+        world.disks[1].relocate("web/.env", "new");
+        world.disks[1].relocate("web", elsewhere);
+        world.disks[1].relocate("new", "web");
+        for _ in 0..2 {
+            world.catch_up(1).unwrap();
+        }
+        sync(&mut world);
+        assert!(on_server(&world).contains("web/.env=1"), "seed {seed}");
+    }
+}
+
 /// The same if one of them takes the place of another one, as with old logs. Which one the engine looks
 /// at first depends on the ids, so on the seed.
 #[test]

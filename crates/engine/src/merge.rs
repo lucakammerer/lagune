@@ -300,22 +300,32 @@ impl Synced {
     pub fn change_id(&mut self, old: FileId, new: FileId) {
         let parents = self.nodes.values_mut().map(|node| &mut node.parent);
         let old_parents = self.undone.values_mut().flatten().map(|(parent, _)| parent);
-        let exceptions = self.exceptions.values_mut().chain(self.asides.values_mut());
-        let exceptions = exceptions.flat_map(|exception| {
-            let files = exception.lost.iter_mut().chain(&mut exception.until);
-            let parents = files.map(|file| &mut file.parent);
-            parents.chain([&mut exception.parent])
-        });
-        for parent in parents.chain(old_parents).chain(exceptions) {
+        for parent in parents.chain(old_parents) {
             if *parent == old {
                 *parent = new;
             }
         }
+        self.move_exceptions(old, new);
+    }
+
+    /// What is ignored or synced against the rules in the folder `old` is in `new` now.
+    fn move_exceptions(&mut self, old: FileId, new: FileId) {
+        let exceptions = self.exceptions.values_mut().chain(self.asides.values_mut());
+        let parents = exceptions.flat_map(|exception| {
+            let files = exception.lost.iter_mut().chain(&mut exception.until);
+            let parents = files.map(|file| &mut file.parent);
+            parents.chain([&mut exception.parent])
+        });
+        for parent in parents.filter(|parent| **parent == old) {
+            *parent = new;
+        }
     }
 
     /// Records that something on the local side has the id `new` now, because `old` is something else
-    /// on the server, see [`merge`]. If it is ignored without a rule, it stays so.
+    /// on the server, see [`merge`]. If it is ignored without a rule, it stays so, and so does what is
+    /// in it.
     pub fn separate(&mut self, old: FileId, new: FileId) {
+        self.move_exceptions(old, new);
         for exceptions in [&mut self.exceptions, &mut self.asides] {
             // The others are about what comes back or is about to be created.
             if exceptions.get(&old).is_some_and(|it| it.is_ignored)
@@ -434,11 +444,17 @@ impl Synced {
     /// If the user moved something, the rules decide about it, also if it comes back later. What is
     /// not on the disk any more may be in an ignored folder. If it was synced, that means it was
     /// moved there. What got out of the way has its new place from now on. If something ignored was
-    /// saved as a new file, that one stays ignored instead.
+    /// saved as a new file, that one stays ignored instead. Nobody looks into an ignored folder, so what
+    /// was ignored in there keeps its place until the folder is somewhere else.
     fn update_exceptions(&mut self, local: &Local) {
         let node = |id| local.on_detour.get(&id).or_else(|| local.tree.get(id));
         let is_in = |node: &Node, exception: &Exception| {
             (node.parent, &node.name) == (exception.parent, &exception.name)
+        };
+        let is_hidden = |exception: &Exception| {
+            let folder = exception.parent;
+            let is_seen = local.tree.get(folder).is_some() && !local.ignored.contains(&folder);
+            exception.is_ignored && folder != FileId::ROOT && !is_seen
         };
         // Also if the server has deleted the folder. But if that is ignored by now, its user has moved
         // it, and what has its place is another one.
@@ -467,10 +483,15 @@ impl Synced {
             }
         }
         let mut done = core::mem::take(&mut self.asides);
-        done.retain(|&id, exception| node(id).is_some_and(|node| is_in(node, exception)));
+        done.retain(|id, exception| match node(*id) {
+            Some(node) => is_in(node, exception),
+            // Which of its names it has there is not known. An older exception has the one that is sure.
+            None => is_hidden(exception) && !self.exceptions.contains_key(id),
+        });
         self.exceptions.append(&mut done);
-        self.exceptions.retain(|&id, exception| {
-            node(id).map_or(exception.is_ignored, |node| is_in(node, exception))
+        self.exceptions.retain(|&id, exception| match node(id) {
+            Some(node) => is_in(node, exception) || is_hidden(exception),
+            None => exception.is_ignored,
         });
         // All of them first, because one can have taken the place of another, as with old logs.
         for (old, ..) in &replaced {

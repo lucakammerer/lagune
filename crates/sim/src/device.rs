@@ -385,6 +385,13 @@ impl Device {
             if let Some(stay) = self.stays.remove(&id) {
                 self.stays.insert(new, stay);
             }
+            // What is in a folder is still in the same one.
+            let stays = self.stays.values_mut();
+            let places = stays.flat_map(|stay| stay.rules.iter_mut().chain([&mut stay.place]));
+            let places = places.chain(self.exempt.values_mut().flatten());
+            for (parent, _) in places.filter(|(parent, _)| *parent == id) {
+                *parent = new;
+            }
         }
         // What gets `id` now is not what the last scan saw.
         self.scanned.change_id(id, new);
@@ -467,8 +474,13 @@ impl Device {
         }
         self.update_shared()?;
         let taken: BTreeSet<_> = self.local.iter().map(|(_, node)| place(node)).collect();
+        // Nobody looks into an ignored folder, so what is in this place there may be a new version.
+        let is_hidden = |id| {
+            let is_seen = self.local.get(id).is_some() && !self.ignored.contains(&id);
+            id != FileId::ROOT && !is_seen
+        };
         self.stays.retain(|&id, stay| match self.local.get(id) {
-            Some(node) => place(node) == stay.place,
+            Some(node) => place(node) == stay.place || is_hidden(stay.place.0),
             // Something else is there now.
             None => !taken.contains(&stay.place),
         });

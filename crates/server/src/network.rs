@@ -1,40 +1,87 @@
 //! The server over HTTP. See the crate `protocol` for what is said.
 
-use std::{io, sync::Arc};
+use std::{io, pin::pin, sync::Arc, thread, time::Duration};
 
 use axum::{
     Router,
-    body::Bytes,
-    extract::{DefaultBodyLimit, FromRequestParts, State},
-    http::{StatusCode, header::AUTHORIZATION, request::Parts},
+    body::{Bytes, HttpBody},
+    extract::{self, DefaultBodyLimit, FromRequest, State},
+    http::{
+        StatusCode,
+        header::{AUTHORIZATION, CONNECTION, ORIGIN},
+    },
+    middleware::{Next, from_fn},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get as when_get, post},
 };
 use blake3::Hash;
-use protocol::{Refusal, Token, decode, encode};
+use protocol::{LIMIT, Refusal, Token, decode, encode};
 use serde::{Serialize, de::DeserializeOwned};
-use tokio::{net::TcpListener, runtime::Runtime, sync::Semaphore, task::spawn_blocking};
+use tokio::{
+    net::TcpListener, runtime::Runtime, sync::Semaphore, task::spawn_blocking, time::timeout,
+};
 
-use crate::{Accounts, Error, Request, is_missing, web};
+use crate::{Accounts, Error, Request, Server, is_missing, web};
+
+/// What the server reads from anybody.
+pub const SMALL: usize = 64 * 1024;
+
+/// How long that may take. Otherwise strangers could keep connections open for ever, until the system
+/// allows no more.
+pub const PATIENCE: Duration = Duration::from_secs(30);
+
+/// For what verifies files, which can take hours. There are 512 threads, and the others are for what is
+/// quick, such as revoking the device that asked for this.
+pub static HALF: Semaphore = Semaphore::const_new(256);
+
+/// For what only looks through the whole journal. Those of one account wait for each other, and each keeps
+/// a thread meanwhile. Not a part of [`HALF`], so that this holds up no sync.
+pub static LISTS: Semaphore = Semaphore::const_new(64);
+
+/// How many questions about the files of one account are answered at once. Each keeps a thread while it
+/// waits for the disk or for the journal of the account, however quick it is itself.
+pub const PLACES: usize = 32;
 
 pub type Shared = State<Arc<Accounts>>;
+/// Whatever needs longer to look into a small file is not working.
+const ENOUGH: Duration = Duration::from_secs(5);
+
 type Answer = Result<Response, Error>;
 
-/// Answers devices for ever. Prints the address when it is ready, because with port 0 the system
-/// chooses one.
-pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
+/// Between two collections of garbage. Each looks at the names of all chunks, and nothing is urgent.
+const PAUSE: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Answers devices for ever, and collects garbage meanwhile. Prints the address when it is ready,
+/// because with port 0 the system chooses one. For `days` see
+/// [`Server::collect`](crate::Server::collect).
+pub fn serve(accounts: Accounts, address: &str, days: Option<u32>) -> Result<(), Error> {
+    let accounts = Arc::new(accounts);
+    let collected = accounts.clone();
+    thread::spawn(move || {
+        loop {
+            thread::sleep(PAUSE);
+            collected.collect(days);
+        }
+    });
+    let limited = || DefaultBodyLimit::max(LIMIT);
     let router = Router::new()
         .route("/sync", post(sync))
-        .route("/put", post(put))
-        .route("/get", post(get))
-        .route("/chunks", post(chunks))
-        .route("/devices", post(devices))
-        .route("/revoke", post(revoke))
+        .route("/put", post(put).layer(limited()))
+        .route("/get", post(get).layer(limited()))
+        .route("/chunks", post(chunks).layer(limited()))
+        .route("/versions", post(versions).layer(limited()))
+        .route("/deleted", post(deleted).layer(limited()))
+        .route("/restore", post(restore).layer(limited()))
+        .route("/devices", post(devices).layer(limited()))
+        .route("/revoke", post(revoke).layer(limited()))
         // A batch can be large, and only devices that are logged in get this far.
         .layer(DefaultBodyLimit::disable())
-        .route("/login", post(login))
+        // Anybody can send this, on many connections at once.
+        .route("/login", post(login).layer(DefaultBodyLimit::max(SMALL)))
+        .layer(from_fn(not_for_pages))
+        .route("/health", when_get(health))
         .merge(web::routes())
-        .with_state(Arc::new(accounts));
+        .with_state(accounts);
     Runtime::new()?.block_on(async {
         let listener = TcpListener::bind(address).await?;
         println!("listening on {}", listener.local_addr()?);
@@ -42,11 +89,32 @@ pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
     })
 }
 
+/// For whoever watches over the server. Anybody can ask, so it says nothing else.
+async fn health(State(accounts): Shared) -> Response {
+    let check = timeout(ENOUGH, aside(move || accounts.check())).await;
+    match check {
+        Ok(Ok(())) => "ok".into_response(),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "not ready").into_response(),
+    }
+}
+
+/// A page of somebody else can send anything to a server on the computer of its visitor, also to one that
+/// only listens there. Under a name of its own that leads to this computer, it could even read the
+/// answers. So nothing here is for browsers. They always say from which page such a request comes, and
+/// our program never does.
+async fn not_for_pages(request: extract::Request, next: Next) -> Response {
+    if request.headers().contains_key(ORIGIN) {
+        StatusCode::FORBIDDEN.into_response()
+    } else {
+        next.run(request).await
+    }
+}
+
 /// Hashing a password needs a lot of memory, so that guessing is slow. Many at once would need all of
 /// it, and all the threads that devices with a token are waiting for.
 pub static ONE_AT_A_TIME: Semaphore = Semaphore::const_new(1);
 
-async fn login(State(accounts): Shared, body: Bytes) -> Answer {
+async fn login(State(accounts): Shared, Small(body): Small) -> Answer {
     let permit = ONE_AT_A_TIME.acquire().await;
     answer(
         body,
@@ -60,30 +128,48 @@ async fn login(State(accounts): Shared, body: Bytes) -> Answer {
     .await
 }
 
-async fn sync(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
-    answer(body, move |(number, seen, batch)| {
-        let (device, server) = accounts.enter(&token)?;
+/// A place among those of the account, and then one of `shared`. In this order, so that nobody keeps a
+/// place that others need while they wait for their own account.
+///
+/// The result has to live until the work is done, even if whoever asked hangs up.
+async fn wait_for_place(
+    accounts: Arc<Accounts>,
+    token: Token,
+    shared: Option<&'static Semaphore>,
+) -> Result<impl Send + 'static, Error> {
+    let (_, server) = aside(move || accounts.enter(&token)).await?;
+    let own = server.places.clone().acquire_owned().await;
+    let shared = match shared {
+        Some(places) => Some(places.acquire().await),
+        None => None,
+    };
+    Ok((own, shared))
+}
+
+async fn sync(State(accounts): Shared, question: Question) -> Answer {
+    let same = accounts.clone();
+    let work = move |device, server: &Server, (number, cursor, batch)| {
+        // Nobody needs this, so it must not keep a device from its files.
+        if let Err(error) = same.hear(device, cursor) {
+            eprintln!("{error:?}");
+        }
         server.handle(&Request {
             device,
             number,
-            seen,
+            cursor,
             batch,
         })
-    })
-    .await
+    };
+    answer_device(accounts, question, Some(&HALF), work).await
 }
 
-async fn put(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
-    answer(body, move |bytes: Vec<u8>| {
-        let (_, server) = accounts.enter(&token)?;
-        Ok(server.store.put(&bytes)?)
-    })
-    .await
+async fn put(State(accounts): Shared, question: Question) -> Answer {
+    let work = |_, server: &Server, bytes: Vec<u8>| server.store.put(&bytes).map_err(Error::from);
+    answer_device(accounts, question, None, work).await
 }
 
-async fn get(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
-    answer(body, move |hash| {
-        let (_, server) = accounts.enter(&token)?;
+async fn get(State(accounts): Shared, question: Question) -> Answer {
+    let work = |_, server: &Server, hash| {
         server.store.get(&hash).map_err(|error| {
             if is_missing(&error) {
                 Refusal::Missing(vec![hash]).into()
@@ -91,24 +177,81 @@ async fn get(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) ->
                 Error::from(error)
             }
         })
-    })
-    .await
+    };
+    answer_device(accounts, question, None, work).await
 }
 
-async fn chunks(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
-    answer(body, move |content| {
-        let (_, server) = accounts.enter(&token)?;
-        server.chunks(content)
-    })
-    .await
+async fn chunks(State(accounts): Shared, question: Question) -> Answer {
+    let work = |_, server: &Server, content| server.chunks(content);
+    answer_device(accounts, question, None, work).await
 }
 
-async fn devices(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
+async fn versions(State(accounts): Shared, question: Question) -> Answer {
+    let work = |_, server: &Server, path: String| server.versions(&path);
+    answer_device(accounts, question, Some(&LISTS), work).await
+}
+
+async fn deleted(State(accounts): Shared, question: Question) -> Answer {
+    let work = |_, server: &Server, ()| server.deleted();
+    answer_device(accounts, question, Some(&LISTS), work).await
+}
+
+async fn restore(State(accounts): Shared, question: Question) -> Answer {
+    let work = |device, server: &Server, (path, version): (String, i64)| {
+        server.restore(device, &path, version)
+    };
+    // It verifies a file too.
+    answer_device(accounts, question, Some(&HALF), work).await
+}
+
+async fn devices(State(accounts): Shared, Question(token, body): Question) -> Answer {
     answer(body, move |()| accounts.devices(&token)).await
 }
 
-async fn revoke(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
+async fn revoke(State(accounts): Shared, Question(token, body): Question) -> Answer {
     answer(body, move |device| accounts.revoke(&token, device)).await
+}
+
+/// What a device asks about the files of its account. For `places` and `work` see [`with_files`].
+async fn answer_device<Q, A>(
+    accounts: Arc<Accounts>,
+    Question(token, body): Question,
+    places: Option<&'static Semaphore>,
+    work: impl FnOnce(i64, &Server, Q) -> Result<A, Error> + Send + 'static,
+) -> Answer
+where
+    Q: DeserializeOwned,
+    A: Serialize,
+{
+    let work = move |device, server: &Server| match decode(&body) {
+        Ok(question) => {
+            let answer = work(device, server, question)?;
+            Ok(encode(&Ok::<_, Refusal>(answer)).into_response())
+        }
+        Err(_) => Ok(StatusCode::BAD_REQUEST.into_response()),
+    };
+    with_files(accounts, token, places, work).await
+}
+
+/// Works with the files of an account, with one of `places` if they are not `None`. `work` gets the
+/// number of the device too.
+pub async fn with_files<T: Send + 'static>(
+    accounts: Arc<Accounts>,
+    token: Token,
+    places: Option<&'static Semaphore>,
+    work: impl FnOnce(i64, &Server) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    let place = wait_for_place(accounts.clone(), token, places).await?;
+    aside(move || {
+        let _place = place;
+        let (device, server) = accounts.enter(&token)?;
+        let result = work(device, &server);
+        // It may have been revoked meanwhile, because a disk can hang and verifying files can take
+        // hours. Then nothing of this is its business any more.
+        accounts.find(&token)?;
+        result
+    })
+    .await
 }
 
 async fn answer<Q, A>(
@@ -145,27 +288,74 @@ impl IntoResponse for Error {
     }
 }
 
-/// The token of a device that is logged in. It is checked before the body is read.
-struct LoggedIn(Token);
+/// The token of a device that is logged in, and what it asks. The token is checked before the body is
+/// read.
+struct Question(Token, Bytes);
 
-impl FromRequestParts<Arc<Accounts>> for LoggedIn {
-    type Rejection = Error;
+impl FromRequest<Arc<Accounts>> for Question {
+    type Rejection = Response;
 
-    async fn from_request_parts(
-        parts: &mut Parts,
+    async fn from_request(
+        request: extract::Request,
         accounts: &Arc<Accounts>,
-    ) -> Result<Self, Error> {
-        let token = parts
-            .headers
+    ) -> Result<Self, Response> {
+        let token = request
+            .headers()
             .get(AUTHORIZATION)
             .and_then(|value| value.as_bytes().strip_prefix(b"Bearer "))
-            .and_then(|token| Hash::from_hex(token).ok())
-            .ok_or(Refusal::Denied)?;
-        let accounts = accounts.clone();
-        aside(move || {
-            accounts.find(token.as_bytes())?;
-            Ok(Self(token.into()))
-        })
-        .await
+            .and_then(|token| Hash::from_hex(token).ok());
+        let check = |token: Hash| {
+            let accounts = accounts.clone();
+            aside(move || accounts.find(token.as_bytes()).map(|_| token))
+        };
+        // So that the device asks the next one on another connection.
+        let hang_up = |error: Error| ([(CONNECTION, "close")], error).into_response();
+        let known = match token {
+            Some(token) => check(token).await,
+            None => Err(Refusal::Denied.into()),
+        };
+        let small = request
+            .body()
+            .size_hint()
+            .upper()
+            .is_some_and(|len| len <= SMALL as u64);
+        match known {
+            Ok(token) => {
+                let mut body = pin!(Bytes::from_request(request, accounts));
+                loop {
+                    if let Ok(body) = timeout(PATIENCE, &mut body).await {
+                        let body = body.map_err(IntoResponse::into_response)?;
+                        return Ok(Self(token.into(), body));
+                    }
+                    // The line may be slow, but whoever was revoked meanwhile is a stranger.
+                    check(token).await.map_err(hang_up)?;
+                }
+            }
+            Err(error) => {
+                // Otherwise the server would hang up while the end is on the way, and the next
+                // question on this connection would fail.
+                if small && Small::from_request(request, accounts).await.is_ok() {
+                    return Err(error.into_response());
+                }
+                Err(hang_up(error))
+            }
+        }
+    }
+}
+
+/// What anybody may ask.
+struct Small(Bytes);
+
+impl FromRequest<Arc<Accounts>> for Small {
+    type Rejection = Response;
+
+    async fn from_request(
+        request: extract::Request,
+        accounts: &Arc<Accounts>,
+    ) -> Result<Self, Response> {
+        match timeout(PATIENCE, Bytes::from_request(request, accounts)).await {
+            Ok(body) => body.map(Self).map_err(IntoResponse::into_response),
+            Err(_) => Err(StatusCode::REQUEST_TIMEOUT.into_response()),
+        }
     }
 }

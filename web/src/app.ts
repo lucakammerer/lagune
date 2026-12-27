@@ -29,7 +29,7 @@ import { endUploads, isUploading, onArrival, upload } from "./transfer.ts";
 import { language, words } from "./words.ts";
 
 /** More rows at once are too slow for the browser. The next ones come when their user gets there. */
-const ROWS = 300;
+const ROWS = 150;
 
 const NAME = document.documentElement.dataset["name"] ?? "";
 const HOME = writeAddress({ view: "folder", id: api.ROOT });
@@ -144,6 +144,7 @@ function showLogin(message = ""): void {
     localStorage.setItem("account", user.input.value);
     say("");
     await enter();
+    if (!login.hidden) wrong.textContent = words.notKept;
   });
   login.replaceChildren(create("div", { className: "login-in" }, brand(), form));
   login.hidden = false;
@@ -164,9 +165,11 @@ async function signOut(): Promise<void> {
 
 /** Whether that was the reason. Then the sign-in is there, and nothing of what was there before. */
 function isSignedOut(why: api.Why | undefined): boolean {
-  // Who only opens the page does not need to be told.
-  if (why === "signed out") showLogin(app.hidden ? "" : words.signedOut);
-  return why === "signed out";
+  if (why !== "signed out") return false;
+  // Several answers can say so, and the later ones must not empty what somebody types already. Who
+  // only opens the page does not need to be told.
+  if (login.hidden) showLogin(app.hidden ? "" : words.signedOut);
+  return true;
 }
 
 // The frame
@@ -423,13 +426,15 @@ async function showDevices(): Promise<void> {
   if (why) devices = [];
   showSide();
   const line = document.getElementById("sync");
-  if (!line) return;
+  if (line) line.textContent = syncText();
+}
+
+function syncText(): string {
   const late = devices.find(({ current }) => current !== true);
-  if (devices.length === 0) line.textContent = "";
-  else if (!late) line.textContent = words.allSynced;
-  else line.textContent = late.current === false && late.seen !== null
-    ? words.deviceSeen(shown(late.name), ago(late.seen, language))
-    : "";
+  if (devices.length === 0) return "";
+  if (!late) return words.allSynced;
+  if (late.current === null || late.seen === null) return "";
+  return words.deviceSeen(shown(late.name), ago(late.seen, language));
 }
 
 // The views
@@ -446,7 +451,8 @@ function page(place: string, { title, way, acts }: Head, ...content: HTMLElement
   const isSame = view.dataset["place"] === place;
   const { scrollTop } = view;
   const heading = create("h1", { id: "heading", tabIndex: -1, textContent: title });
-  const text = create("div", {}, heading, create("p", { id: "sync" }));
+  // What is known already, so that nothing jumps when the answer comes.
+  const text = create("div", {}, heading, create("p", { id: "sync", textContent: syncText() }));
   if (way) text.prepend(way);
   const head = create("div", { className: "head" }, text);
   if (acts) head.append(create("div", { className: "acts" }, ...acts));
@@ -458,11 +464,9 @@ function page(place: string, { title, way, acts }: Head, ...content: HTMLElement
   const wasLink = activeElement?.matches("a");
   const isInside = view.contains(activeElement);
   const pressed = isInside && activeElement?.closest(".acts, .empty") ? activeElement.textContent : "";
-  const old = document.getElementById("sync")?.textContent ?? "";
   view.replaceChildren(note);
   view.dataset["place"] = place;
   view.scrollTop = isSame ? scrollTop : 0;
-  if (isSame) element("sync", HTMLElement).textContent = old;
   if (row) {
     queueMicrotask(() => {
       const again = view.querySelector(`.in [data-id="${row.dataset["id"]}"]`);
@@ -686,7 +690,7 @@ function sortHeads(): HTMLElement[] {
 }
 
 function actionHead(): HTMLElement {
-  const text = create("span", { className: "sr", textContent: words.more("") });
+  const text = create("span", { className: "sr", textContent: words.actions });
   return create("th", { className: "act", scope: "col" }, text);
 }
 

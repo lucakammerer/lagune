@@ -61,7 +61,8 @@ async function showVersions(place, file, handlers, signal) {
         const time = changed === null ? words.unknownDate : date(changed, language, true);
         const details = [
             version.current ? words.currentVersion : undefined,
-            version.device && shown(version.device),
+            // As api.ts names those that sign in here. Which one it was, nobody knows by the time in it.
+            /^Web browser, /.test(version.device ?? "") ? words.browser : version.device && shown(version.device),
             version.size !== null && size(version.size, language),
         ].filter((text) => text);
         const restore = () => handlers.restore(path, version.version);

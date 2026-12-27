@@ -1,0 +1,631 @@
+//! The server of the simulator is restored from an old backup.
+
+use oorandom::Rand64;
+
+use crate::{
+    DETOUR, Engine, World,
+    disk::Disk,
+    ignored::{ENV_RULES, Paths, add, on_disk, on_server, paths, remove, with_seeds},
+    server::Fault,
+};
+
+/// Two devices and the server have the same, and there is a backup of it.
+fn world(engine: Engine, seed: u128, entries: &[&str]) -> World {
+    let mut world = World::new(engine, 2, Rand64::new(seed));
+    add(&mut world, 0, entries);
+    world.users.contradicted = true;
+    world.settle().unwrap();
+    backup(&mut world);
+    world
+}
+
+fn backup(world: &mut World) {
+    world.backup = world.server.back_up();
+}
+
+/// Both devices send and get everything, which only one of them may need to do twice.
+fn sync(world: &mut World) {
+    world.users.contradicted = true;
+    world.settle().unwrap();
+}
+
+/// The journal of the server gets longer than any that a device has seen.
+fn grow(world: &mut World, device: usize) {
+    let files: Vec<_> = (0..20).map(|file| format!("more/{file}={file}")).collect();
+    let files: Vec<_> = files.iter().map(|file| &**file).collect();
+    add(world, device, &files);
+    world.catch_up(device).unwrap();
+}
+
+/// Without what [`grow`] adds.
+fn all_have(world: &World, expected: &Paths) {
+    let old = |mut paths: Paths| {
+        paths.retain(|path| !path.starts_with("more/"));
+        paths
+    };
+    assert_eq!(old(on_server(world)), *expected);
+    for device in 0..world.disks.len() {
+        assert_eq!(old(on_disk(world, device)), *expected);
+    }
+}
+
+/// The device does its next step with this fault. If it is killed, it starts again at once.
+fn stop(world: &mut World, device: usize, fault: Option<Fault>) {
+    let World {
+        rng,
+        server,
+        devices,
+        disks,
+        kept,
+        ..
+    } = world;
+    let (device, disk) = (&mut devices[device], &mut disks[device]);
+    device.sync_one(disk, server, kept, rng, fault).unwrap();
+    if fault == Some(Fault::Killed) {
+        device.restart(disk).unwrap();
+    }
+}
+
+fn change_everything(world: &mut World, device: usize) {
+    let disk = &mut world.disks[device];
+    disk.relocate("moved", "there");
+    disk.remove("deleted");
+    disk.relocate("folder", "renamed");
+    add(world, device, &["edited=1", "new=1", "renamed/new=1"]);
+}
+
+const BEFORE: [&str; 4] = ["edited=0", "moved=0", "deleted=0", "folder/x=0"];
+const AFTER: [&str; 6] = [
+    "edited=1",
+    "there=0",
+    "new=1",
+    "renamed/",
+    "renamed/x=0",
+    "renamed/new=1",
+];
+
+/// Whoever comes first, and also if the journal has grown past what the other one has seen, or if
+/// the device is killed after it noticed the restore, or never gets the answer.
+#[test]
+fn what_the_server_has_forgotten_is_done_again() {
+    let faults = [
+        None,
+        Some(Fault::Killed),
+        Some(Fault::RequestLost),
+        Some(Fault::AnswerLate),
+    ];
+    let cases: [_; 16] =
+        std::array::from_fn(|case| (faults[case % 4], case / 4 % 2, case / 8 == 1));
+    for ((fault, first, grows), seed) in with_seeds(cases) {
+        let mut world = world(Engine::default(), seed, &BEFORE);
+        change_everything(&mut world, 0);
+        sync(&mut world);
+        world.restore();
+        for device in [first, 1 - first] {
+            if fault.is_some() {
+                world.pull(device, None).unwrap();
+                stop(&mut world, device, fault);
+            }
+            world.catch_up(device).unwrap();
+            if grows {
+                grow(&mut world, device);
+            }
+        }
+        sync(&mut world);
+        all_have(&world, &paths(&AFTER));
+    }
+}
+
+/// The device was offline since before the backup, so it has seen nothing that the server has
+/// forgotten. Its user changed something too.
+#[test]
+fn a_device_that_was_offline_goes_on_as_if_nothing_had_happened() {
+    for (is_first, seed) in with_seeds([false, true]) {
+        let mut world = world(Engine::default(), seed, &BEFORE);
+        change_everything(&mut world, 0);
+        world.catch_up(0).unwrap();
+        world.restore();
+        add(&mut world, 1, &["mine=1"]);
+        if is_first {
+            world.catch_up(1).unwrap();
+        }
+        grow(&mut world, 0);
+        assert!(world.devices[1].had.is_empty());
+        sync(&mut world);
+        let mut expected = paths(&AFTER);
+        expected.extend(paths(&["mine=1"]));
+        all_have(&world, &expected);
+    }
+}
+
+/// Device 0 notices the restore and sends its file again. Device 1 has seen just that before, so it goes on
+/// as if nothing had happened, and sends that the file is deleted. Then the server is restored once more, and
+/// nobody has the file any more. That is right if its user had deleted it before device 0 noticed anything.
+/// The simulator has to call everything else a loss.
+#[test]
+fn only_what_a_user_has_deleted_may_be_gone_after_a_restore() {
+    for (is_deleted, seed) in with_seeds([false, true]) {
+        let mut world = world(Engine::default(), seed, &["x=0"]);
+        add(&mut world, 0, &["a=1"]);
+        sync(&mut world);
+        world.restore();
+        if is_deleted {
+            world.disks[1].remove("a");
+        }
+        world.pull(0, None).unwrap();
+        world.step(0, None).unwrap();
+        assert!(on_server(&world).contains("a=1"));
+        // No user does this, so it is like a mistake of the engine.
+        world.disks[1].remove("a");
+        world.catch_up(1).unwrap();
+        world.pull(0, None).unwrap();
+        world.restore();
+        world.step(0, None).unwrap();
+        assert!(!on_disk(&world, 0).contains("a=1"));
+        let result = world.settle();
+        if is_deleted {
+            assert_eq!(result, Ok(()));
+        } else {
+            assert!(result.is_err_and(|it| it.ends_with("which a device still had")));
+        }
+    }
+}
+
+/// The user of device 1 has deleted the file, but nobody has sent that. So nothing else than a mistake can
+/// take it from device 0.
+#[test]
+fn what_a_user_has_deleted_is_not_gone_elsewhere_before_that_is_sent() {
+    for ((), seed) in with_seeds([()]) {
+        let mut world = world(Engine::default(), seed, &["x=0"]);
+        add(&mut world, 0, &["a=1"]);
+        sync(&mut world);
+        world.restore();
+        world.disks[1].remove("a");
+        world.pull(0, None).unwrap();
+        world.step(0, None).unwrap();
+        assert!(on_server(&world).contains("a=1"));
+        world.restore();
+        // No user does this, so it is like a mistake of the engine.
+        world.disks[0].remove("a");
+        let result = world.settle();
+        assert!(result.is_err_and(|it| it.ends_with("which a device still had")));
+    }
+}
+
+/// Device 0 still has version 1, and the user of device 1 has deleted it. But the server is restored again, so
+/// device 1 only sends that version 0 is deleted. Device 0 has to keep its version nevertheless.
+#[test]
+fn a_deletion_of_an_older_version_does_not_count_for_a_later_one() {
+    for ((), seed) in with_seeds([()]) {
+        let mut world = world(Engine::default(), seed, &["a=0"]);
+        add(&mut world, 0, &["a=1"]);
+        sync(&mut world);
+        world.restore();
+        world.disks[1].remove("a");
+        world.pull(0, None).unwrap();
+        world.step(0, None).unwrap();
+        assert!(on_server(&world).contains("a=1"));
+        world.restore();
+        world.catch_up(1).unwrap();
+        assert_eq!(on_server(&world), Paths::new());
+        // No user does this, so it is like a mistake of the engine.
+        world.disks[0].remove("a");
+        let result = world.settle();
+        assert!(result.is_err_and(|it| it.ends_with("which a device still had")));
+    }
+}
+
+/// Device 1 edits a file that the restored server still has, and sends that before device 0 notices anything.
+/// So the old version is only out of date there. Its disk is full, and the server is restored from a backup
+/// without the file before there is space again. Then nobody has the old version any more, and that is right.
+#[test]
+fn what_is_only_out_of_date_may_be_gone_after_a_restore() {
+    for ((), seed) in with_seeds([()]) {
+        let mut world = world(Engine::default(), seed, &["x=0"]);
+        let first = world.backup.clone();
+        add(&mut world, 1, &["a=old"]);
+        sync(&mut world);
+        backup(&mut world);
+        add(&mut world, 1, &["x=1"]);
+        sync(&mut world);
+        world.restore();
+        add(&mut world, 1, &["a=new"]);
+        world.catch_up(1).unwrap();
+        world.pull(0, None).unwrap();
+        world.step(0, Some(Fault::DiskFull)).unwrap();
+        assert!(on_disk(&world, 0).contains("a=old"));
+        world.backup = first;
+        world.restore();
+        world.catch_up(1).unwrap();
+        while on_disk(&world, 0).contains("a=old") {
+            assert_eq!(world.step(0, None), Ok(true));
+        }
+        assert_eq!(world.settle(), Ok(()));
+        all_have(&world, &paths(&["a=new", "x=1"]));
+    }
+}
+
+/// Both versions are newer than the backup, and nobody can tell any more which one came first.
+#[test]
+fn a_device_with_an_older_version_keeps_it() {
+    for (first, seed) in with_seeds([0, 1]) {
+        let mut world = world(Engine::default(), seed, &["a=0"]);
+        add(&mut world, 0, &["a=1", "b=1"]);
+        sync(&mut world);
+        add(&mut world, 0, &["a=2", "b=2"]);
+        world.catch_up(0).unwrap();
+        world.restore();
+        grow(&mut world, first);
+        sync(&mut world);
+        let (now, conflict) = if first == 0 { (2, 1) } else { (1, 2) };
+        let expected = ["a", "b"].map(|name| {
+            let versions = [
+                format!("{name}={now}"),
+                format!("{name} (conflict)={conflict}"),
+            ];
+            Paths::from(versions)
+        });
+        all_have(&world, &expected.into_iter().flatten().collect());
+    }
+}
+
+/// However many devices have the same old version, there is one copy of it.
+#[test]
+fn several_devices_with_an_older_version_make_one_copy() {
+    for (first, seed) in with_seeds([0, 1, 3]) {
+        let mut world = World::new(Engine::default(), 4, Rand64::new(seed));
+        add(&mut world, 0, &["a=0"]);
+        sync(&mut world);
+        backup(&mut world);
+        add(&mut world, 0, &["a=1"]);
+        sync(&mut world);
+        add(&mut world, 0, &["a=2"]);
+        world.catch_up(0).unwrap();
+        world.restore();
+        grow(&mut world, first);
+        sync(&mut world);
+        let versions = match first {
+            0 => ["a=2", "a (conflict)=1"],
+            _ => ["a=1", "a (conflict)=2"],
+        };
+        all_have(&world, &paths(&versions));
+    }
+}
+
+/// The other device knows what the first one did, but has not done all of it when the server is
+/// restored. What is missing there must not look like a deletion by its user, nor an old version like
+/// an edit. The backup can have the changes too.
+#[test]
+fn what_was_still_on_its_way_does_not_undo_anything() {
+    let cases: [_; 32] = std::array::from_fn(|case| (case % 8, case / 8 % 2, case / 16 == 1));
+    for ((steps, first, is_known), seed) in with_seeds(cases) {
+        let mut world = world(Engine::default(), seed, &BEFORE);
+        change_everything(&mut world, 0);
+        world.catch_up(0).unwrap();
+        if is_known {
+            backup(&mut world);
+        }
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        for _ in 0..steps {
+            world.step(1, None).unwrap();
+        }
+        // Something that is not in the backup, so that this device notices too.
+        add(&mut world, 0, &["last=1"]);
+        world.catch_up(0).unwrap();
+        world.pull(1, None).unwrap();
+        world.restore();
+        grow(&mut world, first);
+        sync(&mut world);
+        let mut expected = paths(&AFTER);
+        expected.extend(paths(&["last=1"]));
+        all_have(&world, &expected);
+    }
+}
+
+/// Another file has the place, or the same one is ignored now, since the version in the backup. Neither
+/// may be taken for a new version of what was synced.
+#[test]
+fn what_became_ignored_after_the_backup_is_not_sent() {
+    type Change = fn(&mut Disk);
+    let cases: [(&[&str], [Change; 2], &[&str]); 5] = [
+        (
+            &[".env=0"],
+            [|disk| disk.relocate(".env", "kept"), |_| {}],
+            &["kept=0"],
+        ),
+        (&[".env=0"], [|disk| drop(disk.remove(".env")), |_| {}], &[]),
+        // The file itself, first where nobody looks.
+        (
+            &["a=0"],
+            [
+                |disk| disk.relocate("a", "out/a"),
+                |disk| disk.relocate("out/a", ".env"),
+            ],
+            &[],
+        ),
+        (
+            &["a=0"],
+            [|disk| disk.relocate("a", "out/.env"), |_| {}],
+            &[],
+        ),
+        // Only the rules are new.
+        (&["a=0"], [|_| {}, |_| {}], &["a=0"]),
+    ];
+    let cases: [_; 15] = std::array::from_fn(|case| (cases[case % 5], case / 5));
+    for (((before, changes, after), noticed), seed) in with_seeds(cases) {
+        let mut world = world(Engine::default(), seed, before);
+        if after != ["a=0"] {
+            add(&mut world, 0, &[ENV_RULES]);
+            sync(&mut world);
+            backup(&mut world);
+        }
+        add(&mut world, 0, &[ENV_RULES, "out/"]);
+        for change in changes {
+            change(&mut world.disks[0]);
+            sync(&mut world);
+        }
+        add(&mut world, 0, &[".env=secret", "out/.env=secret"]);
+        if noticed > 0 {
+            sync(&mut world);
+        }
+        world.restore();
+        if noticed == 2 {
+            grow(&mut world, 1);
+        }
+        sync(&mut world);
+        assert!(!world.kept.contains(&b"secret"[..]));
+        let mut expected = paths(after);
+        expected.insert(ENV_RULES.into());
+        let mut now = on_server(&world);
+        now.retain(|path| !path.starts_with("more/"));
+        assert_eq!(now, expected);
+        for path in [".env", "out/.env"] {
+            assert!(world.disks[0].get(path).is_some(), "{path}");
+        }
+    }
+}
+
+/// Its user had taken a file out of the sync and puts it where the rules of another user forbid it, which
+/// this device does not have yet. The backup still has the file, but that does not make it a new version.
+#[test]
+fn what_was_deleted_after_the_backup_follows_the_rules_of_others() {
+    for (is_folder, seed) in with_seeds([false, true]) {
+        let (old, secret) = match is_folder {
+            true => ("a/", "web/.env/x"),
+            false => ("a=0", "web/.env"),
+        };
+        let mut world = world(Engine::default(), seed, &[".gitignore=out", "web/x=0", old]);
+        add(&mut world, 0, &["out/"]);
+        world.disks[0].relocate("a", "out/a");
+        sync(&mut world);
+        world.restore();
+        add(&mut world, 1, &["web/.gitignore=.env"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].relocate("out/a", "web/.env");
+        add(&mut world, 0, &[&format!("{secret}=secret")]);
+        world.catch_up(0).unwrap();
+        sync(&mut world);
+        assert!(world.disks[0].has(b"secret"));
+        assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
+    }
+}
+
+/// `.env` stays ignored without a rule, and its folder is ignored by now. Its user puts it in the place of
+/// something synced and saves it anew, before the device notices the restore. So the old one is a new version
+/// of what was there, which says nothing about its place in the ignored folder.
+#[test]
+fn what_stays_ignored_in_an_ignored_folder_does_so_after_a_restore() {
+    for (hidden, seed) in with_seeds([".git", "out/web"]) {
+        let entries = [
+            ".cloudignore=out",
+            "web/x=0",
+            "web/.gitignore=.env",
+            "backup=0",
+        ];
+        let mut world = world(Engine::default(), seed, &entries);
+        add(&mut world, 1, &["web/.env=old", "out/"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove("web/.gitignore");
+        sync(&mut world);
+        backup(&mut world);
+        world.disks[1].relocate("web", hidden);
+        sync(&mut world);
+        world.restore();
+        world.disks[1].remove("backup");
+        world.disks[1].relocate(&format!("{hidden}/.env"), "backup");
+        add(&mut world, 1, &[&format!("{hidden}/.env=secret")]);
+        world.catch_up(1).unwrap();
+        world.disks[1].relocate(hidden, "back");
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        assert!(
+            !world.kept.contains(&b"secret"[..]),
+            "{hidden}, seed {seed}"
+        );
+    }
+}
+
+/// The same in a folder that everybody sees. Then what is saved in the old place stays ignored.
+#[test]
+fn what_stays_ignored_does_so_when_the_old_one_replaced_something_before_a_restore() {
+    for (first, seed) in with_seeds([0, 1]) {
+        let entries = ["web/x=0", "web/.gitignore=.env", "backup=0"];
+        let mut world = world(Engine::default(), seed, &entries);
+        add(&mut world, 1, &["web/.env=old"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove("web/.gitignore");
+        sync(&mut world);
+        backup(&mut world);
+        add(&mut world, 0, &["later=0"]);
+        sync(&mut world);
+        world.restore();
+        world.disks[1].remove("backup");
+        world.disks[1].relocate("web/.env", "backup");
+        add(&mut world, 1, &["web/.env=secret"]);
+        for device in [first, 1 - first] {
+            world.catch_up(device).unwrap();
+        }
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        let is_kept = world.kept.contains(&b"secret"[..]);
+        assert!(!is_kept, "device {first} first, seed {seed}");
+    }
+}
+
+/// The user deletes a folder and gives its place to another one, which the server has forgotten. Only the
+/// old one had an `.env` that was synced before there was a rule, so the new one is ignored.
+#[test]
+fn what_is_new_in_a_folder_in_the_place_of_another_follows_the_rules_after_a_restore() {
+    for (first, seed) in with_seeds([0, 1]) {
+        let mut world = world(Engine::default(), seed, &["old/.env=0"]);
+        add(&mut world, 0, &[ENV_RULES]);
+        sync(&mut world);
+        backup(&mut world);
+        add(&mut world, 0, &["new/x=0"]);
+        sync(&mut world);
+        remove(&mut world.disks[1], "old");
+        world.disks[1].relocate("new", "old");
+        add(&mut world, 1, &["old/.env=secret"]);
+        world.restore();
+        for device in [first, 1 - first] {
+            world.catch_up(device).unwrap();
+        }
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        let is_kept = world.kept.contains(&b"secret"[..]);
+        assert!(!is_kept, "device {first} first, seed {seed}");
+    }
+}
+
+/// `.env` was sent before there was a rule, and the server has forgotten both.
+#[test]
+fn what_was_synced_against_a_rule_stays_synced() {
+    for (is_saved_anew, seed) in with_seeds([false, true]) {
+        let mut world = world(Engine::default(), seed, &["a=0"]);
+        add(&mut world, 0, &[".env=1"]);
+        sync(&mut world);
+        add(&mut world, 0, &[ENV_RULES]);
+        sync(&mut world);
+        if is_saved_anew {
+            world.disks[1].remove(".env");
+        }
+        add(&mut world, 1, &[".env=2"]);
+        world.restore();
+        sync(&mut world);
+        // If the first device sends both in the same order as before, the history is the same again.
+        // Otherwise the backup has no version from before both.
+        let versions: &[_] = match on_server(&world).contains(".env=2") {
+            true => &["a=0", ENV_RULES, ".env=2"],
+            false => &["a=0", ENV_RULES, ".env=1", ".env (conflict)=2"],
+        };
+        all_have(&world, &paths(versions));
+    }
+}
+
+/// Its user has also deleted the folder and made it again, as every build does. Then only its name says
+/// that this is the same one.
+#[test]
+fn what_was_synced_against_a_rule_stays_synced_in_a_folder_that_was_made_again() {
+    for (first, seed) in with_seeds([0, 1]) {
+        let mut world = world(Engine::default(), seed, &["web/x=0"]);
+        add(&mut world, 0, &["web/.env=1"]);
+        sync(&mut world);
+        add(&mut world, 0, &[ENV_RULES]);
+        sync(&mut world);
+        remove(&mut world.disks[1], "web");
+        add(&mut world, 1, &["web/x=0", "web/.env=2"]);
+        world.restore();
+        for device in [first, 1 - first] {
+            world.catch_up(device).unwrap();
+        }
+        sync(&mut world);
+        for disk in &world.disks {
+            assert!(disk.has(b"2"), "device {first} first, seed {seed}");
+        }
+    }
+}
+
+/// The names were being swapped when the server was restored. The rule does not apply to what was synced
+/// before it, so neither to the temporary name of such a file.
+#[test]
+fn what_was_synced_against_a_rule_stays_synced_on_a_detour() {
+    let cases: [_; 4] = std::array::from_fn(|case| (case % 2 + 1, case / 2));
+    for ((steps, first), seed) in with_seeds(cases) {
+        let mut world = world(Engine::default(), seed, &["a=0"]);
+        add(&mut world, 0, &["web/b=1", "web/c=2"]);
+        sync(&mut world);
+        add(&mut world, 0, &[".gitignore=web"]);
+        sync(&mut world);
+        world.disks[0].swap("web/b", "web/c");
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        for _ in 0..steps {
+            world.step(1, None).unwrap();
+        }
+        let is_on_detour = |path: &String| path.contains(DETOUR);
+        assert!(on_disk(&world, 1).iter().any(is_on_detour));
+        world.restore();
+        world.catch_up(first).unwrap();
+        sync(&mut world);
+        let now = on_server(&world);
+        assert!(!now.iter().any(is_on_detour), "{now:?}");
+        all_have(&world, &now);
+        for bytes in [b"1", b"2"] {
+            assert!(world.disks[0].has(bytes), "{now:?}");
+        }
+    }
+}
+
+/// The names were being swapped, so one file has a temporary one that nobody chose.
+#[test]
+fn a_file_on_a_detour_has_its_name_back() {
+    let cases: [_; 8] = std::array::from_fn(|case| (case % 4, case / 4));
+    for ((steps, first), seed) in with_seeds(cases) {
+        let mut world = world(Engine::default(), seed, &["a=0", "b=1"]);
+        world.disks[0].swap("a", "b");
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        for _ in 0..steps {
+            world.step(1, None).unwrap();
+        }
+        let mut names = on_disk(&world, 1).into_iter();
+        let is_on_detour = names.any(|name| name.starts_with(DETOUR));
+        assert_eq!(is_on_detour, [1, 2].contains(&steps));
+        world.restore();
+        world.catch_up(first).unwrap();
+        sync(&mut world);
+        let mut expected = paths(&["a=1", "b=0"]);
+        if steps == 2 && first == 1 {
+            // It had done only one of the two moves, whose new name is still taken on the server.
+            let halves =
+                [["a (conflict)=1", "b=0"], ["a=1", "b (conflict)=0"]].map(|it| paths(&it));
+            expected = halves
+                .into_iter()
+                .find(|it| *it == on_server(&world))
+                .unwrap();
+        }
+        all_have(&world, &expected);
+    }
+}
+
+/// The user had deleted the rules after the backup and writes new ones. The device sends both at once, so
+/// it must not wait until it has the old ones again. No other device is there to delete those.
+#[test]
+fn new_rules_do_not_wait_for_deleted_ones_that_are_back() {
+    for ((), seed) in with_seeds([()]) {
+        let mut world = world(Engine::default(), seed, &["a=0", ENV_RULES]);
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        world.restore();
+        add(&mut world, 0, &[".gitignore=other", "new=1"]);
+        world.catch_up(0).unwrap();
+        let expected = paths(&["a=0", ".gitignore=other", "new=1"]);
+        assert_eq!(on_server(&world), expected);
+        sync(&mut world);
+        all_have(&world, &expected);
+    }
+}

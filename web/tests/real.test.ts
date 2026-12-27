@@ -3,8 +3,10 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { choose, file, heading, pick, row, said, SHOTS, signIn, visit } from "./chrome.ts";
+import { ascii, ROOT } from "../src/api.ts";
+import { choose, file, heading, pick, row, said, SHOTS, signIn, tabTo, visit } from "./chrome.ts";
 import { PDF, PNG } from "./samples.ts";
+import { browse, newId, PASSWORD } from "./server.ts";
 
 const url = process.env["CLOUD_SERVER"];
 
@@ -32,6 +34,8 @@ test("the app works with the real server", { skip: !url }, async (t) => {
     { name: "Blatt.pdf", mimeType: "application/pdf", buffer: Buffer.from(PDF) },
     { name: "groß.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(20_000_000, 7) },
   );
+  // Without optimizations, the server takes seconds for the large one.
+  await file(page, "groß.bin").waitFor({ timeout: 40_000 });
   await said(page, "4 Dateien hochgeladen.");
   await row(page, "groß.bin").getByText("20 MB").waitFor();
 
@@ -90,4 +94,115 @@ test("the app works with the real server", { skip: !url }, async (t) => {
   await page.getByRole("button", { name: "Einstellungen" }).click();
   await page.getByRole("button", { name: "Abmelden" }).click();
   await page.getByRole("heading", { name: "Anmelden" }).waitFor();
+});
+
+test("the keyboard alone is enough, in all sizes and colours", { skip: !url }, async (t) => {
+  // The folder of the model.
+  const ask = await browse(url ?? "", "ada", "MacBook Pro");
+  const add = async (parent: string, name: string, bytes?: Uint8Array<ArrayBuffer>) => {
+    const id = newId();
+    const target = { id, parent, name };
+    const answer = bytes
+      ? await ask("/web/upload", { method: "POST", headers: { "cloud-file": ascii(target) }, body: bytes })
+      : await ask("/web/create", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify(target),
+        });
+    assert.equal(answer.status, 200);
+    return id;
+  };
+  const studium = await add(ROOT, "Studium");
+  for (const name of ["Lineare Algebra", "Rechnerarchitektur", "Übungsblätter"]) {
+    const parent = await add(studium, name);
+    for (let sheet = 1; sheet < 4; sheet += 1) await add(parent, `Blatt ${sheet}.pdf`, Buffer.from(PDF));
+  }
+  for (const name of ["Zusammenfassung.pdf", "Klausur 2025.pdf"]) await add(studium, name, Buffer.from(PDF));
+  await add(studium, "Mitschrift Woche 9.md", Buffer.from("# Woche 9\n\nEin **Eigenvektor** behält seine Richtung.\n"));
+  await add(studium, "Tafelbild.png", Buffer.from(PNG));
+
+  const { page } = await visit(t);
+  const { keyboard } = page;
+  await page.goto(`${url}/app`);
+  await tabTo(page, "textbox", "Name");
+  await keyboard.type("ada");
+  await tabTo(page, "textbox", "Passwort");
+  await keyboard.type(PASSWORD);
+  await keyboard.press("Enter");
+  await heading(page, "Dateien").waitFor();
+  await tabTo(page, "link", /^Studium/);
+  await keyboard.press("Enter");
+  await heading(page, "Studium").waitFor();
+
+  await tabTo(page, "button", "Neuer Ordner");
+  await keyboard.press("Enter");
+  await keyboard.type("Klausuren");
+  await keyboard.press("Enter");
+  await said(page, "Klausuren erstellt.");
+  await tabTo(page, "button", /^Aktionen für .Klausur 2025/);
+  await keyboard.press("Enter");
+  // Open, download, older versions, rename, move.
+  for (let presses = 0; presses < 4; presses += 1) await keyboard.press("ArrowDown");
+  await keyboard.press("Enter");
+  await page.getByRole("dialog").getByText("Hier liegt es schon.").waitFor();
+  await tabTo(page, "button", "Klausuren");
+  await keyboard.press("Enter");
+  await page.getByRole("dialog").getByText("Hier sind keine weiteren Ordner.").waitFor();
+  await tabTo(page, "button", "Hierher verschieben");
+  await keyboard.press("Enter");
+  await said(page, "Klausur 2025.pdf nach Klausuren verschoben.");
+  await tabTo(page, "button", /^Aktionen für .Klausuren/);
+  await keyboard.press("Enter");
+  await keyboard.press("End");
+  await keyboard.press("Enter");
+  await tabTo(page, "button", "Löschen");
+  await keyboard.press("Enter");
+  await said(page, "Klausuren ist im Papierkorb.");
+
+  await keyboard.press("Control+k");
+  await keyboard.type("mitschrift");
+  await page.getByRole("option", { name: /Mitschrift/ }).waitFor();
+  await keyboard.press("Enter");
+  await page.getByRole("complementary", { name: "Mitschrift Woche 9.md" }).getByText("Eigenvektor").waitFor();
+
+  const views: [string, () => Promise<unknown>][] = [
+    ["file", async () => {}],
+    ["look", () => page.getByRole("button", { name: "Ansehen" }).press("Enter")],
+    ["folder", async () => {
+      await keyboard.press("Escape");
+      await page.getByRole("button", { name: "Schließen", exact: true }).press("Enter");
+      await file(page, "Tafelbild.png").waitFor();
+    }],
+    ["menu", () => row(page, "Tafelbild.png").getByRole("button").press("Enter")],
+    ["search", async () => {
+      await keyboard.press("Escape");
+      await keyboard.press("Control+k");
+      await keyboard.type("blatt");
+      await page.getByRole("option").first().waitFor();
+    }],
+    ["trash", async () => {
+      await keyboard.press("Escape");
+      await page.goto(`${url}/app#deleted`);
+      await heading(page, "Papierkorb").waitFor();
+    }],
+    ["recent", async () => {
+      await page.goto(`${url}/app#recent`);
+      await heading(page, "Zuletzt").waitFor();
+    }],
+  ];
+  const place = page.url();
+  for (const width of [1440, 900, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    await page.goto(place);
+    await page.getByText("Eigenvektor").first().waitFor();
+    for (const [what, go] of views) {
+      await go();
+      for (const colorScheme of ["light", "dark"] as const) {
+        await page.emulateMedia({ colorScheme });
+        await page.waitForTimeout(150);
+        await page.screenshot({ path: `${SHOTS}real-${what}-${width}-${colorScheme}.png` });
+      }
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), width, `${what}, ${width}`);
+    }
+  }
 });

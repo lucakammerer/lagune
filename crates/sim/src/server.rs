@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use engine::{Content, FileId, Kind, Op, Tree};
 use oorandom::Rand64;
+use protocol::Cursor;
 
 /// What can go wrong in one step of a device.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -13,26 +14,29 @@ pub enum Fault {
     AnswerLost,
     AnswerLate,
     DiskFull,
+    /// Nothing on the disk gets a new name, as in a folder that its user may not write to.
+    NamesFail,
     /// The process is killed after its change of the disk or its request, before it records that.
     Killed,
 }
 
-/// Asks what happened since the device knew `seen` entries of the journal.
+/// Asks what happened after what the device has seen of the journal.
 pub struct Request {
     pub device: usize,
     /// Higher than that of every earlier request of this device.
     pub number: u64,
-    pub seen: usize,
+    pub seen: Cursor,
     /// What the server should do before, all at once, each with the bytes that belong to its
     /// content.
     pub batch: Vec<(Op, Option<Vec<u8>>)>,
 }
 
-/// Everything that happened after entry `seen` of the journal, and which device did it.
+/// Everything that happened after `seen`, and which device did it. `None` if that is not in the
+/// journal, because the server was restored from a backup.
 pub struct Answer {
     pub device: usize,
-    pub seen: usize,
-    pub entries: Vec<(usize, Op)>,
+    pub seen: Cursor,
+    pub entries: Option<Vec<(i64, Op)>>,
 }
 
 enum Message {
@@ -43,13 +47,23 @@ enum Message {
 /// The server, in memory, and the network. It keeps every version of every file.
 #[derive(Default)]
 pub struct Server {
+    data: Data,
+    late: Vec<Message>,
+    /// The ends of the journal that were lost when it was restored.
+    lost: Vec<(i64, Op)>,
+}
+
+/// Everything that a real server stores, and that is in its backup.
+#[derive(Clone, Default)]
+pub struct Data {
     tree: Tree,
     /// Everything that ever happened, in order, and which device did it.
-    journal: Vec<(usize, Op)>,
+    journal: Vec<(i64, Op)>,
+    /// One after every entry.
+    cursors: Vec<Cursor>,
     chunks: BTreeMap<[u8; 32], Vec<u8>>,
     /// The highest number of a request from each device.
     latest: BTreeMap<usize, u64>,
-    late: Vec<Message>,
 }
 
 impl Server {
@@ -79,6 +93,21 @@ impl Server {
             _ => {}
         }
         Ok(Some(answer))
+    }
+
+    pub fn back_up(&self) -> Data {
+        self.data.clone()
+    }
+
+    /// What is on its way stays so.
+    pub fn restore(&mut self, backup: Data) {
+        let old = std::mem::replace(&mut self.data, backup);
+        self.lost.extend(old.journal);
+    }
+
+    /// Whether it does not know any more what a device has seen, or may have planned to get.
+    pub fn was_restored(&self) -> bool {
+        !self.lost.is_empty()
     }
 
     pub fn has_late(&self) -> bool {
@@ -111,59 +140,92 @@ impl Server {
             seen,
             mut batch,
         } = request;
-        let latest = self.latest.entry(device).or_default();
+        let data = &mut self.data;
+        let latest = data.latest.entry(device).or_default();
         let is_overtaken = number <= *latest;
         *latest = number.max(*latest);
-        if is_overtaken || seen != self.journal.len() {
+        let mut end = data.cursors.last().copied().unwrap_or(Cursor::START);
+        let len = seen.seen as usize;
+        let known = match len.checked_sub(1) {
+            Some(last) => data.cursors.get(last).copied(),
+            None => Some(Cursor::START),
+        };
+        if known != Some(seen) {
+            let entries = None;
+            return Ok(Answer {
+                device,
+                seen,
+                entries,
+            });
+        }
+        if is_overtaken || seen != end {
             batch.clear();
         }
         for (op, bytes) in batch {
             if op.content() != bytes.as_deref().map(hash) {
                 return Err(format!("server refused {op:?}: wrong bytes"));
             }
-            self.tree
+            data.tree
                 .apply(&op)
                 .map_err(|error| format!("server refused {op:?}: {error:?}"))?;
             if let (Some(Content(hash)), Some(bytes)) = (op.content(), bytes) {
                 kept.insert(bytes.clone());
-                self.chunks.insert(hash, bytes);
+                data.chunks.insert(hash, bytes);
             }
-            self.journal.push((device, op));
+            let entry = (device as i64, op);
+            end = end.after(&entry);
+            data.cursors.push(end);
+            data.journal.push(entry);
         }
         Ok(Answer {
             device,
             seen,
-            entries: self.journal[seen..].to_vec(),
+            entries: Some(data.journal[len..].to_vec()),
         })
     }
 
+    /// From now on no request of this device has an effect, not even one that is under way.
+    pub fn retire(&mut self, device: usize) {
+        self.data.latest.insert(device, u64::MAX);
+    }
+
     pub fn has(&self, id: FileId) -> bool {
-        self.tree.get(id).is_some()
+        self.data.tree.get(id).is_some()
+    }
+
+    /// Everything that ever happened, also what a restored server does not know any more.
+    fn ops(&self) -> impl Iterator<Item = &Op> {
+        let entries = self.lost.iter().chain(&self.data.journal);
+        entries.map(|(_, op)| op)
+    }
+
+    /// What happened after the first `seen` entries of the journal, and which device did it.
+    pub fn since(&self, seen: usize) -> &[(i64, Op)] {
+        &self.data.journal[seen..]
     }
 
     pub fn had(&self, id: FileId) -> bool {
-        let mut ops = self.journal.iter().map(|(_, op)| op);
-        ops.any(|op| op.id() == id)
+        self.ops().any(|op| op.id() == id)
     }
 
     /// Whether `id` is here, but was deleted before.
     pub fn has_returned(&self, id: FileId) -> bool {
-        let mut ops = self.journal.iter().map(|(_, op)| op);
-        self.has(id) && ops.any(|op| *op == Op::Delete { id })
+        self.has(id) && self.ops().any(|op| *op == Op::Delete { id })
     }
 
     pub fn read(&self, content: Content) -> Option<&[u8]> {
-        self.chunks.get(&content.0).map(Vec::as_slice)
+        self.data.chunks.get(&content.0).map(Vec::as_slice)
     }
 
     /// Everything by path. A folder has no bytes.
     pub fn paths(&self) -> BTreeMap<String, Option<&[u8]>> {
-        let entries = self.tree.iter().map(|(id, node)| {
+        let tree = &self.data.tree;
+        let entries = tree.iter().map(|(id, node)| {
             let bytes = match node.kind {
                 Kind::File(content) => self.read(content),
                 Kind::Folder => None,
             };
-            (crate::path(&self.tree, id), bytes)
+            (crate::path(tree, id), bytes)
         });
         entries.collect()
     }

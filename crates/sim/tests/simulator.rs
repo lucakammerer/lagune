@@ -49,6 +49,27 @@ fn the_engine_passes() {
     }
 }
 
+/// More devices, long times without a connection, names like those of conflict copies and so on. These
+/// seeds are large because the smaller ones keep the histories they always had.
+#[test]
+fn wide_histories_pass() {
+    let first = 1u64 << 32;
+    for seed in (first..first + 2000).filter(|seed| seed / 2 % 4 == 2) {
+        assert_eq!(check(seed, Engine::default()), Ok(()));
+    }
+}
+
+/// These seeds were found before new files waited for rules, and only without that they still have the
+/// rare histories that they are here for. The real engine has to pass with them too.
+fn check_also_hasty(seed: u64) -> Result<(), String> {
+    let hasty = Engine {
+        waits_for_rules: |_, _, _, _, _| false,
+        ..Engine::default()
+    };
+    check(seed, hasty)?;
+    check(seed, Engine::default())
+}
+
 /// Two files with rules went away one after the other, and only one came back, or something new in the
 /// place of only one. Too rare for `SEEDS`.
 #[test]
@@ -56,7 +77,7 @@ fn rules_that_go_away_one_by_one_are_all_missed() {
     for seed in [
         200031194, 200033659, 200072151, 200086603, 200133302, 5009346,
     ] {
-        assert_eq!(check(seed, Engine::default()), Ok(()));
+        assert_eq!(check_also_hasty(seed), Ok(()));
     }
 }
 
@@ -64,8 +85,60 @@ fn rules_that_go_away_one_by_one_are_all_missed() {
 #[test]
 fn rules_that_went_away_from_two_places_are_both_missed() {
     for seed in [700074322, 700380803] {
+        assert_eq!(check_also_hasty(seed), Ok(()));
+    }
+}
+
+/// Something that had to stay ignored was sent. The gate found this one by chance.
+#[test]
+fn what_stays_ignored_is_not_sent_in_rare_histories() {
+    assert_eq!(check(13376203788795816594, Engine::default()), Ok(()));
+}
+
+/// Something new stays ignored. The gate found this one by chance, and it was a mistake of the simulator.
+#[test]
+fn what_is_new_may_stay_ignored_in_rare_histories() {
+    assert_eq!(check(10832737709357988170, Engine::default()), Ok(()));
+}
+
+/// A computer goes back to a snapshot and brings back what a user has deleted since. Or it goes back twice,
+/// and what got a new id in between was never sent. The simulator took both for a mistake once.
+#[test]
+fn what_a_computer_brings_back_from_a_snapshot_passes() {
+    for seed in [30625, 55637, 80441, 422756, 479696, 1245, 4624, 6445, 26984] {
         assert_eq!(check(seed, Engine::default()), Ok(()));
     }
+}
+
+/// Two users edit the same file, which got its id from a device. The simulator took the conflict copy for one
+/// of another file, because the ids that a device gives followed each other.
+#[test]
+fn a_copy_belongs_to_the_file_that_was_edited() {
+    assert_eq!(check(324477, Engine::default()), Ok(()));
+}
+
+/// This engine deletes what got a new id after a computer went back, as soon as the server has it. The same
+/// bytes are often still in another file, so only its user would notice. The simulator does before anything is
+/// sent. For what gets lost without a deletion, see `catches_the_loss_of_what_got_a_new_id` in `lib.rs`.
+#[test]
+fn catches_an_engine_that_loses_what_got_a_new_id_after_a_computer_went_back() {
+    let engine = Engine {
+        merge: |synced, remote, local, ignored, held| {
+            let mut merged = engine::merge(synced, remote, local, ignored, held)?;
+            // A device counts them, and all others are random.
+            let is_new = |id: &FileId| id.0 < 1 << 80 && remote.get(*id).is_some();
+            let ids: Vec<_> = local.iter().map(|(id, _)| id).filter(is_new).collect();
+            for id in ids {
+                let _ = merged.apply(&Op::Delete { id });
+            }
+            Ok(merged)
+        },
+        ..Engine::default()
+    };
+    let seeds = (0..100_000u64).filter(|seed| seed / 4 % 13 == 12 && seed / 2 % 2 == 0);
+    let mut failures = seeds.filter_map(|seed| check(seed, engine).err());
+    let is_noticed = |failure: String| failure.contains("but the user still has");
+    assert!(failures.any(is_noticed));
 }
 
 /// Something ignored takes the place of a deleted folder, or one where nothing was ever synced. Or
@@ -74,11 +147,103 @@ fn rules_that_went_away_from_two_places_are_both_missed() {
 #[test]
 fn rare_histories_with_ignored_files_pass() {
     for seed in [
-        200134126, 300008526, 300251346, 300266463, 300282731, 300376839, 300464362, 300574358,
-        300702959, 300839487, 300883694, 300946703, 300949935, 301686442, 700059910, 700104582,
-        20006342, 60054691,
+        200134126,
+        300008526,
+        300251346,
+        300266463,
+        300282731,
+        300376839,
+        300464362,
+        300574358,
+        300702959,
+        300839487,
+        300883694,
+        300946703,
+        300949935,
+        301686442,
+        700059910,
+        700104582,
+        20006342,
+        60054691,
+        17901146643082470811,
+        5569343,
+        5712871,
     ] {
+        assert_eq!(check_also_hasty(seed), Ok(()));
+    }
+}
+
+/// Those in which the server is restored from backups.
+fn seeds_with_restores(count: u64) -> impl Iterator<Item = u64> {
+    (0..count).map(|number| number / 4 * 44 + 40 + number % 4)
+}
+
+/// `SEEDS` has only a few of these. The others were found by a wide run of a simulator that restored its
+/// server in another way.
+#[test]
+fn histories_with_restores_pass() {
+    let rare = [
+        300782, 490555, 556906, 583878, 5569343, 5712871, 7043531, 7048039,
+    ];
+    for seed in seeds_with_restores(1000).chain(rare) {
         assert_eq!(check(seed, Engine::default()), Ok(()));
+    }
+}
+
+/// What the server has forgotten looks deleted there, or like an old version that is new.
+#[test]
+fn catches_an_engine_that_does_not_notice_a_restore() {
+    let engine = Engine {
+        rewind: |_, _, _, _, _, _| {},
+        ..Engine::default()
+    };
+    let mut failures = seeds_with_restores(4000).filter_map(|seed| check(seed, engine).err());
+    assert!(failures.any(|failure| failure.contains("lost")));
+}
+
+/// It takes what is only on its way for a deletion by the user, and sends what is ignored.
+#[test]
+fn catches_an_engine_that_takes_a_backup_for_what_it_had() {
+    let engine = Engine {
+        rewind: |synced, _, _, _, _, journal| {
+            *synced = Default::default();
+            journal.iter().for_each(|op| synced.apply(op));
+        },
+        ..Engine::default()
+    };
+    let mut failures = seeds_with_restores(4000).filter_map(|seed| check(seed, engine).err());
+    assert!(failures.any(|failure| failure.contains("which is ignored")));
+}
+
+/// A user has an empty folder that is ignored, and gets a new one with the same name, so both become one.
+/// But another user has deleted the new one since. The simulator wanted it back because of the ignored one.
+#[test]
+fn what_became_one_with_a_deleted_folder_goes_with_it() {
+    assert_eq!(check(7043531, Engine::default()), Ok(()));
+}
+
+/// A user deletes a file after a restore, and only then another device notices that and sends the file again.
+/// The deletion arrives there, but the server is restored once more. The simulator called that a loss.
+#[test]
+fn what_a_user_deleted_before_others_noticed_a_restore_may_be_gone() {
+    assert_eq!(check(905651, Engine::default()), Ok(()));
+}
+
+/// Two users have moved the same file to where it is ignored, so one of the two got a new id during a pause.
+/// The device made its next plan without a scan after that, and the simulator forgot that the file may stay
+/// ignored.
+#[test]
+fn what_is_ignored_may_stay_so_with_a_new_id() {
+    assert_eq!(check(1247486, Engine::default()), Ok(()));
+}
+
+/// Something is synced only since the rules changed on another device. The next one gets it and is
+/// killed before it records that. If its user moves it to where it is ignored, it comes back. If they
+/// move it elsewhere, that is a conflict.
+#[test]
+fn a_killed_device_does_not_know_that_its_user_has_seen_something() {
+    for seed in [440235126895330387, 16135423924639511347] {
+        assert_eq!(check_also_hasty(seed), Ok(()));
     }
 }
 
@@ -264,6 +429,34 @@ fn catches_an_engine_that_deletes_what_another_user_edited() {
     assert!(failure.contains("nobody replaced"), "{failure}");
 }
 
+/// When the conflict copy of another device arrives, it takes back what its own user moved. All devices
+/// agree on that and every version is there, so only what nobody disputes shows it.
+#[test]
+fn catches_an_engine_that_forgets_other_changes_after_a_conflict() {
+    let failure = caught_merge(|synced, remote, local, ignored, held| {
+        let old: Vec<_> = remote
+            .iter()
+            .map(|(id, _)| (id, synced.get(id).cloned()))
+            .collect();
+        let is_new = |(id, node): (FileId, &Node)| {
+            synced.get(id).is_none() && node.name.contains("(conflict")
+        };
+        let has_new_copy = remote.iter().any(is_new);
+        let mut merged = engine::merge(synced, remote, local, ignored, held)?;
+        if has_new_copy {
+            for (id, node) in old {
+                let Some(node) = node.filter(|node| Some(node) == remote.get(id)) else {
+                    continue;
+                };
+                let (parent, name) = (node.parent, node.name);
+                let _ = merged.apply(&Op::Move { id, parent, name });
+            }
+        }
+        Ok(merged)
+    });
+    assert!(failure.contains("nobody disputes"), "{failure}");
+}
+
 /// Each device prefers its own changes, so both versions change places forever or never agree.
 #[test]
 fn catches_an_engine_that_prefers_its_own_side() {
@@ -284,6 +477,16 @@ fn catches_an_engine_that_sends_ignored_files() {
         ..Engine::default()
     });
     assert!(failure.contains("which is ignored"), "{failure}");
+}
+
+/// A new file may wait for rules, but not for ever.
+#[test]
+fn catches_an_engine_that_never_stops_waiting_for_rules() {
+    let failure = caught_engine(Engine {
+        waits_for_rules: |_, op, _, _, _| matches!(op, Op::Create { .. }),
+        ..Engine::default()
+    });
+    assert!(failure.contains("does not sync"), "{failure}");
 }
 
 /// The server never had them, so they look deleted there.
@@ -307,7 +510,8 @@ fn catches_an_engine_whose_new_rules_delete_synced_files() {
 }
 
 /// A user moved a synced file to where it is ignored, so the others deleted it, but one of them brings
-/// it back. This engine takes the ignored one for it because of the id. Too rare for `SEEDS`.
+/// it back. This engine takes the ignored one for it because of the id, and does not give it another one
+/// when that arrives, which would be enough. Rare, so these seeds are known to have it.
 #[test]
 fn catches_an_engine_that_knows_ignored_files_only_by_their_id() {
     let engine = Engine {
@@ -315,9 +519,10 @@ fn catches_an_engine_that_knows_ignored_files_only_by_their_id() {
             let is_known = name != ".git" && remote.get(id).is_some();
             !is_known && scan.is_ignored(rules, id, parent, name, is_folder)
         },
+        is_another: |_, _, _, _, _| false,
         ..Engine::default()
     };
-    for seed in [35362, 52195, 75102] {
+    for seed in [52195, 100371, 126215] {
         let failure = check(seed, engine).expect_err("the simulator catches this engine");
         assert!(failure.contains("copies"), "{failure}");
         assert_eq!(check(seed, Engine::default()), Ok(()));
@@ -379,7 +584,8 @@ fn command_line() {
 #[test]
 fn the_engine_passes_on_real_folders() {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    for seed in 0..100 {
+    // In the last one, a user puts a new folder in the place of another one, and a file from that into it.
+    for seed in (0..100).chain([7445419526923727074]) {
         assert_eq!(check_on_disk(seed, folder), Ok(()));
     }
 }

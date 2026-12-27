@@ -215,7 +215,7 @@ test("new folder, rename, move, delete and restore", async (t) => {
   const here = dialog.getByRole("button", { name: "Hierher verschieben" });
   await dialog.getByText("Hier liegt es schon.").waitFor();
   assert.equal(await here.isDisabled(), true);
-  await dialog.getByRole("button", { name: "Dateien", exact: true }).click();
+  await dialog.getByRole("button", { name: /^Zurück zu .?Dateien/ }).click();
   await dialog.getByRole("button", { name: "Leer" }).click();
   await dialog.getByText("Hier sind keine weiteren Ordner.").waitFor();
   await dialog.getByRole("button", { name: "Dateien", exact: true }).click();

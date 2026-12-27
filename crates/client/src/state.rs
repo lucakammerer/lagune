@@ -2,16 +2,26 @@
 
 use std::{
     collections::BTreeMap,
+    fs::File,
     io::{self, ErrorKind},
+    os::unix::fs::OpenOptionsExt,
     path::Path,
+    thread,
+    time::Duration,
 };
 
-use engine::{FileId, Kind, Node, Op, Record, Synced, Tree};
-use protocol::{decode, encode};
-use rusqlite::Connection;
+use blake3::Hash;
+use engine::{FileId, Kind, Node, Op, Synced, Tree};
+use protocol::{Cursor, decode, encode};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, types::Value};
+use rustix::{
+    fs::{FlockOperation, fcntl_lock},
+    io::Errno,
+    process::{Flock, FlockType, fcntl_getlk},
+};
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::folder::{Changes, Key};
+use crate::keys::{Changes, Key, Keys};
 
 /// What an entry is about. The numbers are stored.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -22,6 +32,8 @@ enum Part {
     Remote = 2,
     /// Which file has which id, and whether it is only prepared.
     Key = 3,
+    /// [`Cursor::check`] after each entry of the journal, by its number.
+    Check = 4,
 }
 
 /// How many entries of the journal are in the remote tree.
@@ -33,33 +45,59 @@ const PENDING: &[u8] = b"pending";
 /// How to recognise the synced folder.
 const MARK: &[u8] = b"mark";
 
+/// The file beside the state that the process that syncs has locked.
+const LOCK: &str = "running";
+
 /// Collects changes until [`State::commit`] stores them all at once. If that fails, they are part of
 /// the next one.
 pub(crate) struct State {
     database: Connection,
     changes: BTreeMap<(Part, Vec<u8>), Option<Vec<u8>>>,
+    /// It ends with the process.
+    _lock: Option<File>,
 }
 
 /// What the last process knew.
 pub(crate) struct Loaded {
     pub synced: Synced,
     pub remote: Tree,
-    pub seen: i64,
+    pub cursor: Cursor,
     pub sent: i64,
     pub pending: Vec<Op>,
     /// `None` if there was no process before this one.
     pub mark: Option<Key>,
-    pub keys: Vec<((FileId, Key), bool)>,
+    pub keys: Keys,
 }
 
 impl State {
-    /// Opens the file `path`, or creates it. Its folder has to exist. Fails if another process has it.
+    /// Opens the file `path`, or creates it. Its folder has to exist. Fails if another process has
+    /// opened a state in that folder like this.
     pub fn open(path: &Path) -> io::Result<(Self, Loaded)> {
+        let lock = lock(path.parent().unwrap_or(path))?;
+        Self::load(path, Some(lock))
+    }
+
+    /// The same, but only to look at it, also while another process has it. That one cannot commit
+    /// anything before this is dropped, so it does nothing meanwhile, except for what it has begun.
+    /// This one never can.
+    pub fn look(path: &Path) -> io::Result<(Self, Loaded)> {
+        Self::load(path, None)
+    }
+
+    fn load(path: &Path, lock: Option<File>) -> io::Result<(Self, Loaded)> {
+        // It has the names of all files, so it is only for this user. SQLite does the same with the
+        // files beside it.
+        let mut only_ours = File::options();
+        only_ours.write(true).create_new(true).mode(0o600);
+        match only_ours.open(path) {
+            Err(error) if error.kind() != ErrorKind::AlreadyExists => return Err(error),
+            _ => {}
+        }
         let open = || {
             let database = Connection::open(path)?;
-            // The lock is from the system, so it ends with the process.
-            database.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
-            database.pragma_update(None, "journal_mode", "WAL")?;
+            // Whoever looks at a large folder needs a while.
+            database.busy_timeout(Duration::from_secs(24 * 60 * 60))?;
+            use_wal(&database)?;
             // The number of a request must survive a power failure before the request is sent.
             database.pragma_update(None, "synchronous", "FULL")?;
             database.execute_batch(
@@ -72,52 +110,129 @@ impl State {
                 ) STRICT, WITHOUT ROWID;
                 COMMIT",
             )?;
+            if lock.is_none() {
+                database.execute_batch("BEGIN IMMEDIATE")?;
+            }
             Ok(database)
         };
+        let only_looks = lock.is_none();
         let state = Self {
             database: open().map_err(failed)?,
             changes: BTreeMap::new(),
+            _lock: lock,
         };
-        let mut nodes = BTreeMap::<_, Vec<_>>::new();
-        for (key, value) in state.read(Part::Remote)? {
-            let node: Node = decode(&value)?;
-            nodes
-                .entry(node.parent)
-                .or_default()
-                .push((id(&key)?, node));
+        if !only_looks {
+            state.check_wal()?;
+            // SQLite does this too, but goes on if it fails. Then a power failure could take the
+            // whole WAL.
+            let folder = path.canonicalize()?;
+            storage::sync_folder(folder.parent().expect("it is a file"))?;
         }
-        let synced = state.read(Part::Synced)?.into_iter();
-        let synced = synced.map(|(key, record)| Ok((id(&key)?, decode::<Record>(&record)?)));
-        let keys = state.read(Part::Key)?.into_iter().map(|(key, value)| {
+        state.check()?;
+        // Of each part, only one entry at a time is in memory as it is stored.
+        let mut nodes = BTreeMap::<_, Vec<_>>::new();
+        state.read(Part::Remote, |key, value| {
+            let node: Node = decode(value)?;
+            let siblings = nodes.entry(node.parent).or_default();
+            siblings.push((id(key)?, node));
+            Ok(())
+        })?;
+        let remote = tree(nodes)?;
+        let mut synced = Synced::default();
+        state.read(Part::Synced, |key, value| {
+            synced.load(id(key)?, decode(value)?);
+            Ok(())
+        })?;
+        synced.share(&remote);
+        let mut keys = Keys::default();
+        state.read(Part::Key, |key, value| {
             let (id_part, key) = key.split_at_checked(16).ok_or_else(damaged)?;
-            Ok(((id(id_part)?, key.to_vec()), decode(&value)?))
-        });
+            keys.load(id(id_part)?, key.into(), decode(value)?);
+            Ok(())
+        })?;
+        let seen: i64 = state.single(SEEN)?.unwrap_or_default();
+        let check = state.value(Part::Check, &seen.to_be_bytes())?;
         let loaded = Loaded {
-            synced: synced.collect::<io::Result<_>>()?,
-            remote: tree(nodes)?,
-            seen: state.single(SEEN)?.unwrap_or_default(),
+            synced,
+            remote,
+            cursor: Cursor {
+                seen,
+                check: check.unwrap_or(Cursor::START.check),
+            },
             sent: state.single(SENT)?.unwrap_or_default(),
             pending: state.single(PENDING)?.unwrap_or_default(),
             mark: state.single(MARK)?,
-            keys: keys.collect::<io::Result<_>>()?,
+            keys,
         };
         Ok((state, loaded))
     }
 
-    fn read(&self, part: Part) -> io::Result<Vec<(Vec<u8>, Vec<u8>)>> {
-        let read = || {
-            let query = "SELECT key, value FROM state WHERE part = ?1 ORDER BY key";
-            let mut entries = self.database.prepare(query)?;
-            let entries = entries.query_map([part as i64], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            entries.collect::<Result<_, _>>()
-        };
-        read().map_err(failed)
+    /// Fails if SQLite did not switch to the WAL, which it does not say.
+    fn check_wal(&self) -> io::Result<()> {
+        let frames: Value = self.ask("PRAGMA wal_checkpoint", 1)?;
+        if frames == Value::Integer(-1) {
+            return Err(io::Error::other("the state of the device has no WAL"));
+        }
+        Ok(())
+    }
+
+    /// Fails if entries are missing. One without which a file is not on the server would delete that file
+    /// here.
+    fn check(&self) -> io::Result<()> {
+        match self.ask("PRAGMA quick_check(1)", 0)? {
+            Value::Text(answer) if answer == "ok" => Ok(()),
+            _ => Err(damaged()),
+        }
+    }
+
+    fn ask(&self, pragma: &str, column: usize) -> io::Result<Value> {
+        let answer = self.database.query_row(pragma, (), |row| row.get(column));
+        answer.map_err(failed)
+    }
+
+    /// Calls `each` with every key and value of `part`, sorted by the key.
+    fn read(
+        &self,
+        part: Part,
+        mut each: impl FnMut(&[u8], &[u8]) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let query = "SELECT key, value FROM state WHERE part = ?1 ORDER BY key";
+        let mut entries = self.database.prepare(query).map_err(failed)?;
+        let mut entries = entries.query([part as i64]).map_err(failed)?;
+        while let Some(entry) = entries.next().map_err(failed)? {
+            let bytes = |index| {
+                entry
+                    .get_ref(index)?
+                    .as_blob()
+                    .map_err(rusqlite::Error::from)
+            };
+            each(bytes(0).map_err(failed)?, bytes(1).map_err(failed)?)?;
+        }
+        Ok(())
     }
 
     fn single<T: DeserializeOwned>(&self, name: &[u8]) -> io::Result<Option<T>> {
-        let singles = self.read(Part::Single)?;
-        let value = singles.iter().find(|(key, _)| key == name);
-        value.map(|(_, value)| decode(value)).transpose()
+        self.value(Part::Single, name)
+    }
+
+    fn value<T: DeserializeOwned>(&self, part: Part, key: &[u8]) -> io::Result<Option<T>> {
+        let query = "SELECT value FROM state WHERE part = ?1 AND key = ?2";
+        let value: Option<Vec<u8>> = self
+            .database
+            .query_row(query, (part as i64, key), |row| row.get(0))
+            .optional()
+            .map_err(failed)?;
+        value.map(|value| decode(&value)).transpose()
+    }
+
+    /// The check after each entry of the journal that this device has seen.
+    pub fn checks(&self) -> io::Result<Vec<Hash>> {
+        let mut checks = Vec::new();
+        self.read(Part::Check, |_, check| {
+            checks.push(decode(check)?);
+            Ok(())
+        })?;
+        Ok(checks)
     }
 
     fn set(&mut self, part: Part, key: Vec<u8>, value: Option<&impl Serialize>) {
@@ -129,10 +244,22 @@ impl State {
         self.set(Part::Synced, key, synced.record(id).as_ref());
     }
 
-    /// `remote` has `seen` entries of the journal, and the last one was about `id`.
-    pub fn set_remote(&mut self, id: FileId, remote: &Tree, seen: i64) {
+    pub fn set_remote(&mut self, id: FileId, remote: &Tree) {
         self.set(Part::Remote, id.0.to_be_bytes().to_vec(), remote.get(id));
+    }
+
+    /// The entry before it was the last one until now.
+    pub fn set_cursor(&mut self, Cursor { seen, check }: Cursor) {
         self.set(Part::Single, SEEN.into(), Some(&seen));
+        self.set(Part::Check, seen.to_be_bytes().into(), Some(&check));
+    }
+
+    /// Goes back to `new`, which is an earlier one.
+    pub fn rewind(&mut self, old: Cursor, new: Cursor) {
+        for seen in new.seen + 1..=old.seen {
+            self.set(Part::Check, seen.to_be_bytes().into(), None::<&Hash>);
+        }
+        self.set(Part::Single, SEEN.into(), Some(&new.seen));
     }
 
     pub fn set_sent(&mut self, sent: i64) {
@@ -180,6 +307,30 @@ impl State {
     }
 }
 
+fn lock(folder: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    let file = options.create(true).truncate(false).write(true);
+    let file = file.open(folder.join(LOCK))?;
+    match fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(file),
+        Err(Errno::ACCESS | Errno::AGAIN) => {
+            let message = "`client sync` is running already";
+            Err(io::Error::new(ErrorKind::WouldBlock, message))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether a process syncs with a state in `folder`. Only looks, so it is never in the way of one that
+/// wants the lock.
+pub fn is_running(folder: &Path) -> io::Result<bool> {
+    match File::open(folder.join(LOCK)) {
+        Ok(file) => Ok(fcntl_getlk(&file, &Flock::from(FlockType::WriteLock))?.is_some()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
 /// The tree of these nodes by parent.
 fn tree(mut nodes: BTreeMap<FileId, Vec<(FileId, Node)>>) -> io::Result<Tree> {
     let mut tree = Tree::default();
@@ -214,6 +365,46 @@ fn damaged() -> io::Error {
     io::Error::new(ErrorKind::InvalidData, "what the device knows is damaged")
 }
 
+/// If two processes do this with a new file at once, SQLite refuses one of them without waiting.
+fn use_wal(database: &Connection) -> rusqlite::Result<()> {
+    loop {
+        match database.pragma_update(None, "journal_mode", "WAL") {
+            Err(error) if error.sqlite_error_code() == Some(ErrorCode::DatabaseBusy) => {
+                thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
+}
+
 fn failed(error: rusqlite::Error) -> io::Error {
     io::Error::other(format!("cannot store what the device knows: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, fs, process, sync::Barrier};
+
+    use super::*;
+
+    /// As if the user asked for a plan just when the first sync begins.
+    #[test]
+    fn two_programs_can_begin_with_a_new_state_at_once() {
+        let folder = env::temp_dir().join(format!("cloud-new-state-{}", process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir(&folder).unwrap();
+        for round in 0..50 {
+            let path = folder.join(round.to_string());
+            let start = Barrier::new(2);
+            let look = || {
+                start.wait();
+                State::look(&path).map(drop)
+            };
+            let results = thread::scope(|scope| {
+                [scope.spawn(look), scope.spawn(look)].map(|thread| thread.join().unwrap())
+            });
+            assert!(results.iter().all(Result::is_ok), "{round}: {results:?}");
+        }
+        fs::remove_dir_all(folder).unwrap();
+    }
 }

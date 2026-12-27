@@ -63,7 +63,8 @@ export function fill(server: Server): Record<string, string> {
 export async function visit(t: TestContext, options: BrowserContextOptions = {}): Promise<{ page: Page; errors: string[] }> {
   const viewport = { width: 1440, height: 900 };
   const context = await browser.newContext({
-    locale: "de-DE",
+    // The app speaks German all the same.
+    locale: "en-US",
     timezoneId: "Europe/Berlin",
     viewport,
     ...options,

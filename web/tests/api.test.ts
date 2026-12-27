@@ -49,10 +49,9 @@ test("reads folders as the server writes them", () => {
   const folders = root.entries.filter((entry) => entry.folder);
   assert.deepEqual(folders.map((entry) => entry.id).sort(), [id(1), id(2), id(10)]);
   assert.deepEqual(folder(id(1)), {
-    // The server does not say more than that yet.
-    path: [{ id: id(1), name: "Documents", folder: true, size: null, changed: null }],
-    entries: [{ id: id(3), name: "hello.txt", folder: false, size: null, changed: null }],
-    seen: "",
+    path: [{ id: id(1), name: "Documents", folder: true, size: null, changed: 1_766_880_000 }],
+    entries: [{ id: id(3), name: "hello.txt", folder: false, size: 15, changed: 1_766_880_000 }],
+    seen: `0-${"7".repeat(64)}`,
   });
 });
 
@@ -108,6 +107,7 @@ test("refuses what is not a list of versions", () => {
 test("every refusal has a word", () => {
   for (const [status, body, why] of [
     [400, "", "name"],
+    [400, '{"error": "itself"}', "changed"],
     [401, "", "signed out"],
     [404, "", "gone"],
     [409, `{"error":"taken"}`, "taken"],

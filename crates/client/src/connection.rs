@@ -97,6 +97,10 @@ impl Transport for Socket {
 
     /// There is a limit only while both agree on a key.
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+        // Every read would get another second otherwise, and a server could go on like that for hours.
+        if timeout.after.is_zero() {
+            return Err(Error::Timeout(timeout.reason));
+        }
         self.stream
             .set_read_timeout(timeout.not_zero().map(|time| *time))?;
         let len = self.stream.read(self.buffers.input_append_buf());

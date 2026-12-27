@@ -5,17 +5,7 @@ use std::{
     io::{BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::Mutex,
 };
-
-/// Held while a process starts. Until it runs its own program, it has a copy of every file that is
-/// open in this one, and with that the lock of every store. So nobody may open one again meanwhile.
-pub static STARTING: Mutex<()> = Mutex::new(());
-
-pub fn spawn(command: &mut Command) -> Child {
-    let _starting = STARTING.lock();
-    command.spawn().unwrap()
-}
 
 pub fn empty_folder(test: &str) -> PathBuf {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
@@ -31,7 +21,7 @@ pub const PASSWORD: &str = "Ä password";
 pub fn create_account(folder: &Path, name: &str) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
     command.arg("create").args([folder, name.as_ref()]);
-    let mut process = spawn(command.stdin(Stdio::piped()));
+    let mut process = command.stdin(Stdio::piped()).spawn().unwrap();
     let mut stdin = process.stdin.take().unwrap();
     writeln!(stdin, "{PASSWORD}").unwrap();
     drop(stdin);
@@ -39,16 +29,37 @@ pub fn create_account(folder: &Path, name: &str) {
 }
 
 pub struct Process {
-    child: Child,
+    pub child: Child,
     /// For example `127.0.0.1:12345`.
     pub address: String,
 }
 
 impl Process {
+    #[allow(dead_code, reason = "some tests start it in another way")]
     pub fn start(folder: &Path) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
-        command.arg("serve").args([folder, "127.0.0.1:0".as_ref()]);
-        let mut child = spawn(command.stdout(Stdio::piped()));
+        Self::start_at(folder, "127.0.0.1:0")
+    }
+
+    #[allow(dead_code, reason = "some tests start it in another way")]
+    pub fn start_at(folder: &Path, address: &str) -> Self {
+        Self::start_with(Command::new("env"), folder, address, &[])
+    }
+
+    /// With a program that starts the server in its own place.
+    pub fn start_with(
+        mut command: Command,
+        folder: &Path,
+        address: &str,
+        options: &[&str],
+    ) -> Self {
+        command.args([env!("CARGO_BIN_EXE_server"), "serve"]);
+        command.args([folder, address.as_ref()]).args(options);
+        Self::spawn(command)
+    }
+
+    /// `command` starts the server.
+    pub fn spawn(mut command: Command) -> Self {
+        let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         let stdout = child.stdout.take().unwrap();
         BufReader::new(stdout).read_line(&mut line).unwrap();

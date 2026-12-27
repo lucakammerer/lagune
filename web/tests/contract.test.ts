@@ -137,13 +137,13 @@ test("names that no device can have, and places that do not exist, are refused",
   const { seen } = await look(ROOT);
   for (const name of ["", ".", "..", "a/b", "ä".repeat(128), ".git", ".GIT"]) {
     const place = { id: newId(), parent: folder, name };
-    assert.equal(await post(here, "create", place), "400", name);
-    assert.equal(await upload(here, place, "x"), "400", name);
-    assert.equal(await post(here, "move", { ...place, id: inside, seen }), "400", name);
+    assert.equal(await post(here, "create", place), "400 name", name);
+    assert.equal(await upload(here, place, "x"), "400 name", name);
+    assert.equal(await post(here, "move", { ...place, id: inside, seen }), "400 name", name);
   }
   const reserved = { id: newId(), parent: ROOT, name: ".cloud-unfinished" };
-  assert.equal(await post(here, "create", reserved), "400");
-  assert.equal(await post(here, "move", { id: folder, parent: inside, name: "a", seen }), "400");
+  assert.equal(await post(here, "create", reserved), "400 name");
+  assert.equal(await post(here, "move", { id: folder, parent: inside, name: "a", seen }), "400 itself");
   const nowhere = { id: newId(), parent: newId(), name: "a" };
   assert.equal(await post(here, "create", nowhere), "404");
   assert.equal(await upload(here, nowhere, "x"), "404");

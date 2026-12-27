@@ -35,7 +35,8 @@ pub struct Synced {
     /// The new name of every deleted folder that has to stay but was in the way. That is no move by
     /// the user, which would bring it back.
     new_names: BTreeMap<FileId, String>,
-    /// What the rules do not decide about.
+    /// What the rules do not decide about. Also has places that no file here is known to be in, see
+    /// [`Synced::keep_hidden_places`].
     exceptions: BTreeMap<FileId, Exception>,
     /// The same for what [`merge`] wants to get out of the way, and for copies. As long as it is not
     /// there, the old place still counts.
@@ -47,6 +48,10 @@ pub struct Synced {
 
 /// How many bytes a name may have on Linux. Other systems count characters, which are never more.
 const MAX_NAME: usize = 255;
+
+/// The last half of an id that is no file, but a place in an ignored folder, see
+/// [`Synced::keep_hidden_places`]. All others are random, so none of them ends like that.
+const PLACE: u64 = 0x5f70_6c61_6365_5f5f;
 
 type OldPlace = Option<(FileId, String)>;
 
@@ -478,6 +483,7 @@ impl Synced {
             let is_seen = local.tree.get(folder).is_some() && !local.ignored.contains(&folder);
             exception.is_ignored && folder != FileId::ROOT && !is_seen
         };
+        self.keep_hidden_places(|id, exception| is_hidden(exception) && node(id).is_some());
         // Also if the server has deleted the folder. But if that is ignored by now, its user has moved
         // it, and what has its place is another one.
         let last_place = |id| match local.tree.get(id) {
@@ -515,8 +521,8 @@ impl Synced {
         self.asides = done.extract_if(.., is_unsure).collect();
         self.exceptions.append(&mut done);
         self.exceptions.retain(|&id, exception| match node(id) {
-            Some(node) => is_in(node, exception) || is_hidden(exception),
-            None => exception.is_ignored,
+            Some(node) => is_in(node, exception),
+            None => exception.is_ignored && (!is_place(id) || is_hidden(exception)),
         });
         // All of them first, because one can have taken the place of another, as with old logs.
         for (old, ..) in &replaced {
@@ -526,6 +532,23 @@ impl Synced {
             if local.ignored.contains(&new) {
                 self.exceptions.entry(new).or_insert(exception);
             }
+        }
+    }
+
+    /// Something was ignored in a folder where nobody looks any more, and now it is somewhere else. What
+    /// took its place in there stays ignored, whatever is noted about the old one from now on. So the place
+    /// gets an id of its own, until its folder is seen again.
+    fn keep_hidden_places(&mut self, has_left: impl Fn(FileId, &Exception) -> bool) {
+        let mut places = Vec::new();
+        for exceptions in [&mut self.exceptions, &mut self.asides] {
+            places.extend(exceptions.extract_if(.., |id, exception| has_left(*id, exception)));
+        }
+        for (FileId(old), exception) in places {
+            let mut id = FileId(((old >> 64) << 64) | u128::from(PLACE));
+            while self.exceptions.contains_key(&id) {
+                id = FileId(id.0.wrapping_add(1 << 64));
+            }
+            self.exceptions.insert(id, exception);
         }
     }
 
@@ -957,6 +980,10 @@ fn keep_ignored_within(synced: &mut Synced, local: &Local, asides: &[Aside]) {
             synced.exceptions.insert(id, exception);
         }
     }
+}
+
+fn is_place(id: FileId) -> bool {
+    id.0 & u128::from(u64::MAX) == u128::from(PLACE)
 }
 
 fn is_folder(node: &Node) -> bool {

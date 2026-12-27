@@ -1688,6 +1688,47 @@ fn what_just_made_room_stays_ignored_when_its_folder_is_ignored_meanwhile() {
     }
 }
 
+/// The same if something new is noted about the old one, which is seen elsewhere by then: it makes room
+/// there, or a conflict keeps it. Nobody has looked into the ignored folder since, so its place in there
+/// still counts.
+#[test]
+fn what_stays_ignored_in_an_ignored_folder_does_so_whatever_happens_to_the_old_one() {
+    let hidden = [".git", "out/web"];
+    let cases: [_; 4] = std::array::from_fn(|case| (hidden[case % 2], case / 2 == 1));
+    for ((hidden, makes_room), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".cloudignore=out", "web/x=0"]);
+        add(&mut world, 0, &["web/.gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=old", "out/"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove("web/.gitignore");
+        sync(&mut world);
+        world.disks[1].relocate("web", hidden);
+        world.disks[1].relocate(&format!("{hidden}/.env"), "backup");
+        add(&mut world, 1, &[&format!("{hidden}/.env=secret")]);
+        if makes_room {
+            add(&mut world, 0, &["backup=other"]);
+            world.catch_up(0).unwrap();
+            sync(&mut world);
+            assert!(world.disks[1].get("backup (conflict)").is_some());
+        } else {
+            sync(&mut world);
+            world.disks[0].remove("backup");
+            world.catch_up(0).unwrap();
+            add(&mut world, 1, &["backup=edited"]);
+            sync(&mut world);
+            assert!(world.disks[0].has(b"edited"));
+        }
+        world.disks[1].relocate(hidden, "back");
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        let is_sent = world.kept.contains(&b"secret"[..]);
+        assert!(!is_sent, "{hidden}, {makes_room}, seed {seed}");
+    }
+}
+
 /// The same if one of them takes the place of another one, as with old logs. Which one the engine looks
 /// at first depends on the ids, so on the seed.
 #[test]

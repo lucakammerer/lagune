@@ -365,6 +365,7 @@ function closeTab(tab: Tab): void {
  * that list.
  */
 function go(address: string, how: "next" | "over" | "instead" = "next"): void {
+  if (hasToWait(() => go(address, how))) return;
   tabs.on.address = address;
   const state = { tab: tabs.on.key, over: how === "over" };
   if (how === "instead") history.replaceState({ ...state, over: isOver() }, "", address);
@@ -374,6 +375,16 @@ function go(address: string, how: "next" | "over" | "instead" = "next"): void {
 
 const isOver = () => Object(history.state).over === true;
 
+/**
+ * Whether the browser is still on its way back from what was just closed, which takes it a moment.
+ * It would take back whatever is done to the history before that, so `act` is called afterwards.
+ */
+function hasToWait(act: () => void): boolean {
+  if (!Object(history.state).passing) return false;
+  addEventListener("popstate", act, { once: true });
+  return true;
+}
+
 /** Beside its list. Going back closes it, however many files were open there one after the other. */
 function openFile(address: string): void {
   const { file } = { file: undefined, ...parseAddress(tabs.on.address) };
@@ -381,12 +392,14 @@ function openFile(address: string): void {
 }
 
 function closeFile(): void {
+  if (hasToWait(closeFile)) return;
   const address = parseAddress(tabs.on.address);
   if (address.view === "deleted" || !address.file) return;
   const list = writeAddress(address.view === "recent" ? { view: "recent" } : { view: "folder", id: address.id });
   if (!isOver()) return go(list, "instead");
   // Otherwise going back would open it again.
   tabs.on.address = list;
+  history.replaceState({ ...Object(history.state), passing: true }, "");
   history.back();
   void show();
 }
@@ -394,10 +407,10 @@ function closeFile(): void {
 /** For going back and forward, for links, and for what somebody types into the address. */
 function arrive(): void {
   if (app.hidden) return;
-  const { tab: key, look: isPreview } = Object(history.state);
+  const { tab: key, passing: isPassing } = Object(history.state);
   const address = location.hash || HOME;
-  // Forward to a preview that is closed.
-  if (isPreview) return history.back();
+  // Forward to what was closed.
+  if (isPassing) return history.back();
   // Only the preview is gone, or `closeFile` has done the rest already.
   if (key === tabs.on.key && address === tabs.on.address) {
     document.querySelector<HTMLDialogElement>("dialog.view")?.close();

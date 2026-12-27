@@ -143,11 +143,12 @@ export function look(
   dialog.setAttribute("aria-labelledby", title.id);
   dialog.addEventListener("close", () => {
     closing.abort();
-    if (Object(history.state).look) history.back();
+    if (Object(history.state).passing) history.back();
   });
   closeOutside(dialog);
   openDialog(dialog);
-  history.pushState({ ...Object(history.state), over: false, look: true }, "");
+  // Nobody comes back to a `passing` entry, see `arrive` in app.ts.
+  history.pushState({ ...Object(history.state), over: false, passing: true }, "");
   const wanted = { ...file, size: old ? old.version.size : file.size };
   void show(box, version === undefined ? wanted : { ...wanted, version }, closing.signal, false);
 }

@@ -162,7 +162,7 @@ test("going back closes what is open, one thing at a time", async (t) => {
   await dialog.getByText("Analysis").waitFor();
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached" });
-  await page.waitForFunction(() => !history.state.look);
+  await page.waitForFunction(() => !history.state.passing);
   assert.equal(await column.count(), 1);
   // Several files, one after the other, are one step.
   await file(page, "Tafelbild.png").click();
@@ -177,6 +177,23 @@ test("going back closes what is open, one thing at a time", async (t) => {
   await column.getByRole("button", { name: "Schließen", exact: true }).dblclick();
   await column.waitFor({ state: "detached" });
   await page.waitForFunction((id) => location.hash === `#${id}`, ids["Studium"]);
+  await page.goBack();
+  await heading(page, "Dateien").waitFor();
+
+  // Whoever is faster than the browser gets where they want all the same.
+  await file(page, "Studium 13 Dateien").click();
+  await file(page, "Noten.csv").click();
+  await column.waitFor();
+  await page.evaluate(() => {
+    const links = [...document.querySelectorAll<HTMLElement>("tr a")];
+    document.querySelector<HTMLElement>(".shut-file")?.click();
+    links.find(({ textContent }) => textContent === "Tafelbild.png")?.click();
+  });
+  await page.getByRole("complementary", { name: "Tafelbild.png" }).waitFor();
+  await page.waitForTimeout(300);
+  assert.equal(await page.getByRole("complementary", { name: "Tafelbild.png" }).count(), 1);
+  await page.goBack();
+  await page.locator(".insp").waitFor({ state: "detached" });
   await page.goBack();
   await heading(page, "Dateien").waitFor();
 

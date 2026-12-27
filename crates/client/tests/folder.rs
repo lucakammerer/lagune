@@ -1102,6 +1102,25 @@ fn what_moved_into_a_closed_folder_does_not_look_deleted() {
     assert!(result.is_err(), "the scan says nothing");
 }
 
+/// The same, but one scan has seen where it went. Since then the folder got another name too, so nothing is
+/// left in any place where the file was.
+#[test]
+fn what_is_in_a_folder_that_was_renamed_and_closed_does_not_look_deleted() {
+    let mut device = Device::new("renamed-and-closed");
+    device.write("a", "a");
+    device.sync();
+    fs::create_dir(device.path.join("d")).unwrap();
+    fs::rename(device.path.join("a"), device.path.join("d/a")).unwrap();
+    device.scan();
+    fs::rename(device.path.join("d"), device.path.join("e")).unwrap();
+    device.set_mode("e", 0);
+    let result = device.try_scan();
+    device.set_mode("e", 0o700);
+    assert!(result.is_err(), "the scan says nothing");
+    device.scan();
+    assert_eq!(device.paths(), ["e", "e/a"].map(String::from).into());
+}
+
 /// A scan does not read again what looks unchanged. A file that nobody can read would then count as
 /// synced from the second scan on, with a content that it never had.
 #[test]

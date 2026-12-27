@@ -490,6 +490,7 @@ impl Synced {
             Some(_) => None,
             None => self.last_place(id),
         };
+        let is_synced = |id| self.is_shared(id);
         let mut replaced = Vec::new();
         for (&id, exception) in self.exceptions.iter().chain(&self.asides) {
             // What is still about to get out of the way has not had its new place yet.
@@ -502,7 +503,7 @@ impl Synced {
             let is_left = node(id).is_none_or(|node| !is_in(node, exception) && !is_waiting(node));
             if is_left
                 && exception.is_ignored
-                && let Some(parent) = local.folder_now(exception.parent, last_place)
+                && let Some(parent) = local.folder_now(exception.parent, last_place, is_synced)
                 && let Some(new) = local.tree.at(parent, &exception.name)
             {
                 let mut exception = exception.clone();
@@ -644,11 +645,13 @@ impl<'a> Local<'a> {
     }
 
     /// The folder that is now where `id` was: itself, or a new one with the same name if its user
-    /// deleted it and made it again. `place` says where a folder was.
+    /// deleted it and made it again. `place` says where a folder was. One that is synced was only moved
+    /// there, so it is another one, as for [`crate::Scan`].
     fn folder_now<'b>(
         &self,
         id: FileId,
         place: impl Fn(FileId) -> Option<(FileId, &'b str, bool)>,
+        is_synced: impl Fn(FileId) -> bool,
     ) -> Option<FileId> {
         let mut names = Vec::new();
         let mut gone = BTreeSet::new();
@@ -663,7 +666,9 @@ impl<'a> Local<'a> {
             above = parent;
         }
         let mut names = names.into_iter().rev();
-        names.try_fold(above, |folder, name| self.tree.at(folder, name))
+        names.try_fold(above, |folder, name| {
+            self.tree.at(folder, name).filter(|&id| !is_synced(id))
+        })
     }
 }
 
@@ -760,7 +765,8 @@ pub fn merge(
     for id in ids {
         if local.get(id).is_none()
             && let Some((parent, name, was_folder)) = synced.place(id, remote)
-            && let Some(parent) = local.folder_now(parent, |id| synced.place(id, remote))
+            && let place = |id| synced.place(id, remote)
+            && let Some(parent) = local.folder_now(parent, place, |id| synced.is_shared(id))
             && let Some(new) = local.tree.at(parent, name)
             && !ignored.contains(&new)
             && local.tree.get(new).map(is_folder) == Some(was_folder)

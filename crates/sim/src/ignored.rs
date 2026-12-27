@@ -1729,6 +1729,26 @@ fn what_stays_ignored_in_an_ignored_folder_does_so_whatever_happens_to_the_old_o
     }
 }
 
+/// The user deletes a folder, gives another synced one its place and puts a new `.env` in there. Only the
+/// old one had one that was synced, so a rule that comes later still counts.
+#[test]
+fn what_is_new_in_a_synced_folder_follows_the_rules_also_in_the_place_of_another() {
+    for (path, seed) in with_seeds([".env", "in/.env"]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[&format!("old/{path}=0"), "new/in/x=0"]);
+        sync(&mut world);
+        remove(&mut world.disks[1], "old");
+        world.disks[1].relocate("new", "old");
+        add(&mut world, 1, &[&format!("old/{path}=secret")]);
+        // It plans, but its user is faster.
+        world.devices[1].restart(&mut world.disks[1]).unwrap();
+        add(&mut world, 1, &[".gitignore=.env"]);
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        assert!(!world.kept.contains(&b"secret"[..]), "{path}, seed {seed}");
+    }
+}
+
 /// The same if one of them takes the place of another one, as with old logs. Which one the engine looks
 /// at first depends on the ids, so on the seed.
 #[test]

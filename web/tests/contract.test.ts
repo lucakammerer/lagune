@@ -59,6 +59,7 @@ test("a folder says what is in it, how large it is and since when", async () => 
   const { path, entries, seen } = await look(folder);
   assert.deepEqual(path.map(({ id }) => id), [folder]);
   assert.notEqual(seen, "");
+  assert.equal((await look(folder)).seen, seen, "the same as long as nothing changes");
   const [first, second] = entries.toSorted((a, b) => Number(b.folder) - Number(a.folder));
   assert.partialDeepStrictEqual(first, { id: inside, name: "inside", folder: true, size: null });
   assert.partialDeepStrictEqual(second, { id: file, name: `neu "ä" 😀.txt`, folder: false, size: 6 });

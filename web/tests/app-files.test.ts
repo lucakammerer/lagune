@@ -2,7 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { choose, EVIL, file, heading, names, open, openIn, pick, row, said, SHOTS, signIn, text } from "./chrome.ts";
+import { choose, EVIL, file, focused, heading, names, open, openIn, pick, row, said, SHOTS, signIn, text } from "./chrome.ts";
 import { PNG } from "./samples.ts";
 import { NAME, newId } from "./server.ts";
 
@@ -122,8 +122,11 @@ test("a name that is taken asks, once for each or once for all", async (t) => {
   await pick(page, ["Noten.csv", "neu"], ["Mitschrift Woche 9.md", "neu"], ["Tafelbild.png", "neu"], ["d", "neu"]);
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("heading", { name: /Noten\.csv.? gibt es hier schon/ }).waitFor();
-  await page.waitForTimeout(300);
+  await page.getByText("3 Dateien warten auf deine Antwort.").waitFor();
   await page.screenshot({ path: `${SHOTS}taken.png` });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.screenshot({ path: `${SHOTS}phone-taken.png` });
+  await page.setViewportSize({ width: 1440, height: 900 });
   // Later is an answer too, and the question can be asked again.
   await page.keyboard.press("Escape");
   await dialog.getByRole("heading", { name: /Mitschrift Woche 9\.md.? gibt es hier schon/ }).waitFor();
@@ -162,6 +165,7 @@ test("an upload can be stopped, and leaving asks first", async (t) => {
   await dialog.dismiss();
   await page.getByRole("button", { name: "Alle stoppen" }).click();
   await page.getByText("2 Dateien wurden nicht hochgeladen.").waitFor();
+  assert.ok(await page.evaluate(() => document.activeElement?.matches("#uploads button:not([hidden])")), "the focus is not lost");
   server.hold = undefined;
   release();
   await page.getByRole("button", { name: /Nochmal versuchen: .?zwei\.txt/ }).click();
@@ -192,6 +196,10 @@ test("new folder, rename, move, delete and restore", async (t) => {
   const dialog = page.getByRole("dialog");
   await dialog.getByRole("button", { name: "Erstellen" }).click();
   await dialog.getByRole("alert").getByText("Gib einen Namen ein.").waitFor();
+  await dialog.getByLabel("Name").fill("   ");
+  await dialog.getByRole("alert").getByText("Gib einen Namen ein.").waitFor({ state: "detached" });
+  await page.keyboard.press("Enter");
+  await dialog.getByRole("alert").getByText("Gib einen Namen ein.").waitFor();
   await dialog.getByLabel("Name").fill("Fotos");
   await page.screenshot({ path: `${SHOTS}new-folder.png` });
   await page.keyboard.press("Enter");
@@ -215,9 +223,11 @@ test("new folder, rename, move, delete and restore", async (t) => {
   const here = dialog.getByRole("button", { name: "Hierher verschieben" });
   await dialog.getByText("Hier liegt es schon.").waitFor();
   assert.equal(await here.isDisabled(), true);
+  const before = await here.boundingBox();
   await dialog.getByRole("button", { name: /^Zurück zu .?Dateien/ }).click();
   await dialog.getByRole("button", { name: "Leer" }).click();
   await dialog.getByText("Hier sind keine weiteren Ordner.").waitFor();
+  assert.deepEqual(await here.boundingBox(), before, "the button stays where it is");
   await dialog.getByRole("button", { name: "Dateien", exact: true }).click();
   await dialog.getByRole("button", { name: "Fotos" }).waitFor();
   await page.screenshot({ path: `${SHOTS}move.png` });
@@ -232,7 +242,7 @@ test("new folder, rename, move, delete and restore", async (t) => {
   await page.screenshot({ path: `${SHOTS}delete.png` });
   await dialog.getByRole("button", { name: "Löschen" }).click();
   await said(page, "Tafelbild.png ist im Papierkorb.");
-  assert.equal(await page.evaluate(() => document.activeElement?.id), "heading", "the focus is not lost");
+  assert.match((await focused(page)) ?? "", /^Aktionen für .Zusammenfassung\.pdf/, "the next row has the focus");
 
   await page.getByRole("link", { name: "Papierkorb" }).click();
   await heading(page, "Papierkorb").waitFor();
@@ -243,7 +253,41 @@ test("new folder, rename, move, delete and restore", async (t) => {
   await page.getByRole("button", { name: /Tafelbild\.png.? wiederherstellen/ }).click();
   await said(page, "Tafelbild.png wiederhergestellt.");
   assert.equal(await row(page, "Tafelbild.png").count(), 0);
+  await page.waitForFunction(() => document.activeElement?.ariaLabel?.includes("Alt.txt"));
   assert.ok(names(server, ids["Studium"]).includes("Tafelbild.png"));
+});
+
+test("a file that is dropped on a folder goes into it", async (t) => {
+  const { page, server, ids } = await openIn(t, "Studium");
+  const drag = (what: string, folder: string) => row(page, what).dragTo(row(page, folder));
+  await drag("Noten.csv", "Übungsblätter");
+  await said(page, "Noten.csv nach Übungsblätter verschoben.");
+  await file(page, "Noten.csv").waitFor({ state: "detached" });
+  assert.ok(names(server, ids["Studium/Übungsblätter"]).includes("Noten.csv"));
+  // Nothing is replaced.
+  server.ada.put("Server", { id: newId(), parent: ids["Studium/Übungsblätter"] ?? "", name: "Tafelbild.png", bytes: text("x") });
+  await drag("Tafelbild.png", "Übungsblätter");
+  await said(page, "In Übungsblätter gibt es schon etwas mit diesem Namen.");
+  assert.ok(names(server, ids["Studium"]).includes("Tafelbild.png"));
+  await drag("Lineare Algebra", "Rechnerarchitektur");
+  await said(page, "Lineare Algebra nach Rechnerarchitektur verschoben.");
+  assert.equal(await page.locator(".drop").count(), 0);
+  // The message is about what was there before.
+  await page.getByRole("link", { name: "Zuletzt" }).click();
+  await heading(page, "Zuletzt").waitFor();
+  assert.equal(await page.locator("#toast").isVisible(), false);
+});
+
+test("the right button opens the menu where it is pressed", async (t) => {
+  const { page } = await openIn(t, "Studium");
+  const box = await row(page, "Noten.csv").boundingBox();
+  assert.ok(box);
+  const [x, y] = [box.x + 200, box.y + 20];
+  await page.mouse.click(x, y, { button: "right" });
+  const menu = await page.locator("dialog.menu").boundingBox();
+  assert.ok(menu && Math.abs(menu.x - x) < 10 && Math.abs(menu.y - y) < 10, JSON.stringify({ menu, x, y }));
+  await page.keyboard.press("Escape");
+  assert.match((await focused(page)) ?? "", /^Aktionen für .Noten\.csv/);
 });
 
 test("what another device has changed is shown before anything happens to it", async (t) => {

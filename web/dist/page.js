@@ -84,12 +84,39 @@ export function say(text) {
     hiding = setTimeout(() => (toast.hidden = true), 5000);
 }
 /**
- * Gives the focus back afterwards. The list may have been made anew meanwhile, so if what had the
- * focus is gone, that is the row with the same file, or else the heading.
+ * For a list that will be made anew. The result gives the focus back to where `from` was: the same
+ * button beside the list, or the same row, or the one that has taken its place. It is false if
+ * nothing of that is there.
  */
+export function keepFocus(from) {
+    const id = from?.closest("[data-id]")?.dataset["id"];
+    if (!from || !id)
+        return () => false;
+    const find = (place, id) => document.querySelector(`#view ${place}[data-id="${id}"]`);
+    const row = find(".in ", id);
+    const rows = [row, row?.nextElementSibling, row?.previousElementSibling].map((one) => one instanceof HTMLElement ? one.dataset["id"] : undefined);
+    const isBeside = from.closest(".insp") !== null;
+    const nameOf = (one) => one.ariaLabel ?? one.textContent;
+    return () => {
+        const column = isBeside ? find(".insp", id) : null;
+        const same = [...(column?.querySelectorAll("a, button") ?? [])];
+        const targets = [
+            same.find((one) => nameOf(one) === nameOf(from)),
+            column?.querySelector("h3"),
+            ...rows.map((id) => id && find(".in ", id)?.querySelector(from.matches("a") ? "a" : ".more, .again")),
+        ];
+        return targets.some((target) => {
+            if (!(target instanceof HTMLElement))
+                return false;
+            target.focus({ preventScroll: true });
+            return document.activeElement === target;
+        });
+    };
+}
+/** Gives the focus back afterwards, also if the list has been made anew meanwhile. */
 export function openDialog(dialog) {
     const before = document.activeElement;
-    const row = before?.closest("[data-id]")?.dataset["id"];
+    const again = keepFocus(before);
     dialog.addEventListener("close", () => {
         dialog.remove();
         if (document.querySelector("dialog[open]"))
@@ -97,10 +124,10 @@ export function openDialog(dialog) {
         const isThere = before instanceof HTMLElement && before.isConnected && before !== document.body;
         if (isThere)
             before.focus();
-        if (document.activeElement !== before || !isThere) {
-            const again = row && document.querySelector(`#view [data-id="${row}"] .more`);
-            (again || document.getElementById("heading"))?.focus();
-        }
+        if (isThere && document.activeElement === before)
+            return;
+        if (!again())
+            document.getElementById("heading")?.focus();
     });
     document.body.append(dialog);
     dialog.showModal();
@@ -162,8 +189,8 @@ export function ask(question) {
     openDialog(dialog);
     return { dialog, submit, wrong };
 }
-/** Below `anchor`, or above it if there is no room. A line separates groups. */
-export function openMenu(anchor, label, ...groups) {
+/** Below `place`, or above it if there is no room. A line separates groups. */
+export function openMenu(place, label, ...groups) {
     const list = create("div", { role: "menu", ariaLabel: label });
     const dialog = create("dialog", { className: "menu", ariaLabel: label }, list);
     for (const group of groups.filter((group) => group.length > 0)) {
@@ -202,7 +229,7 @@ export function openMenu(anchor, label, ...groups) {
     closeOutside(dialog);
     openDialog(dialog);
     items[0]?.focus();
-    const { left, right, top, bottom } = anchor.getBoundingClientRect();
+    const { left, right, top, bottom } = place instanceof Element ? place.getBoundingClientRect() : new DOMRect(place.clientX, place.clientY);
     const { width, height } = dialog.getBoundingClientRect();
     const room = 8;
     const x = left + width + room > innerWidth ? right - width : left;

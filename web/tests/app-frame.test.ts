@@ -12,6 +12,7 @@ test("signing in, looking, going back and signing out", async (t) => {
   await page.keyboard.press("Enter");
   await page.getByRole("alert").getByText("Name oder Passwort ist falsch.").waitFor();
   assert.equal(await page.getByLabel("Name").inputValue(), "ada", "what was typed stays");
+  await page.waitForFunction(() => document.activeElement?.getAttribute("type") === "password");
   await signIn(page);
   await heading(page, "Dateien").waitFor();
   await page.getByText("Alles synchronisiert").waitFor();
@@ -74,7 +75,11 @@ test("tabs open, close, move and stay after a reload", async (t) => {
   await tabs.getByRole("button", { name: /^Tab .?Fotos.? schließen/ }).click();
   await heading(page, "Studium").waitFor();
   assert.deepEqual(await all(), ["Studium"]);
-  await page.keyboard.press("Tab");
+  // The last one can only go back to the start, and there is nothing to close there.
+  const shut = tabs.getByRole("button", { name: /schließen$/ });
+  await shut.click();
+  await heading(page, "Dateien").waitFor();
+  assert.equal(await shut.count(), 0);
 });
 
 test("recent, pinned, search and settings", async (t) => {
@@ -95,6 +100,8 @@ test("recent, pinned, search and settings", async (t) => {
   await find.getByRole("combobox").fill("blatt");
   await find.getByRole("option").first().waitFor();
   await page.screenshot({ path: `${SHOTS}search.png` });
+  const hits = await find.getByRole("option").locator("span").allTextContents();
+  assert.deepEqual(hits.slice(0, 6), ["Blatt 1", "Blatt 1", "Blatt 1", "Blatt 2", "Blatt 2", "Blatt 2"].map((name) => `${name}.pdf`));
   await find.getByRole("combobox").fill("ubung");
   await find.getByRole("option", { name: "Nichts gefunden" }).waitFor();
   await find.getByRole("combobox").fill("ÜBUNG");
@@ -118,18 +125,130 @@ test("the line about the devices says only what the server knows", async (t) => 
   const now = Math.floor(Date.now() / 1000);
   const line = page.locator("#sync");
   await line.getByText("Alles synchronisiert").waitFor();
+  const device = page.locator(".still");
+  await device.getByText("aktuell").waitFor();
+  assert.equal(await device.evaluate((row) => getComputedStyle(row).cursor), "default", "it is no link");
   const old = { name: "MacBook Pro", seen: now - 3 * 86_400 - 60, current: false };
-  for (const [devices, text] of [
-    [[old], "MacBook Pro zuletzt vor 3 Tagen"],
-    [[{ ...old, current: null }], ""],
-    [[], ""],
+  for (const [devices, text, beside] of [
+    [[old], "MacBook Pro zuletzt vor 3 Tagen", "zuletzt vor 3 Tagen"],
+    [[{ ...old, current: null }], "", "zuletzt vor 3 Tagen"],
+    [[{ ...old, seen: now }], "", "gerade verbunden"],
+    [[{ ...old, seen: null, current: null }], "", "Stand unbekannt"],
+    [[], "", undefined],
   ] as const) {
     server.devices = [...devices];
     await page.reload();
     await heading(page, "Dateien").waitFor();
     await page.waitForTimeout(200);
     assert.equal((await line.textContent())?.replace(/[\u2068\u2069]/g, ""), text);
+    assert.deepEqual(await device.locator("small").allTextContents(), beside ? [beside] : []);
   }
+});
+
+test("going back closes what is open, one thing at a time", async (t) => {
+  const { page, ids } = await openIn(t);
+  await file(page, "Studium 13 Dateien").click();
+  await file(page, "Noten.csv").click();
+  const column = page.getByRole("complementary", { name: "Noten.csv" });
+  const dialog = page.getByRole("dialog");
+  await page.getByRole("button", { name: "Ansehen" }).click();
+  await dialog.getByText("Analysis").waitFor();
+  await page.goBack();
+  await dialog.waitFor({ state: "detached" });
+  assert.equal(await column.count(), 1);
+  assert.equal(await focused(page), "Ansehen");
+  // Closed in another way, it leaves nothing behind in the history.
+  await page.getByRole("button", { name: "Ansehen" }).click();
+  await dialog.getByText("Analysis").waitFor();
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "detached" });
+  await page.waitForFunction(() => !history.state.passing);
+  assert.equal(await column.count(), 1);
+  // Several files, one after the other, are one step.
+  await file(page, "Tafelbild.png").click();
+  await page.getByRole("complementary", { name: "Tafelbild.png" }).waitFor();
+  await page.goBack();
+  await page.locator(".insp").waitFor({ state: "detached" });
+  await heading(page, "Studium").waitFor();
+  assert.equal(await focused(page), "Tafelbild.png", "back in its row");
+
+  // The button does the same, also if it is pressed twice.
+  await file(page, "Noten.csv").click();
+  await column.getByRole("button", { name: "Schließen", exact: true }).dblclick();
+  await column.waitFor({ state: "detached" });
+  await page.waitForFunction((id) => location.hash === `#${id}`, ids["Studium"]);
+  await page.goBack();
+  await heading(page, "Dateien").waitFor();
+
+  // Whoever is faster than the browser gets where they want all the same.
+  await file(page, "Studium 13 Dateien").click();
+  await file(page, "Noten.csv").click();
+  await column.waitFor();
+  await page.evaluate(() => {
+    const links = [...document.querySelectorAll<HTMLElement>("tr a")];
+    document.querySelector<HTMLElement>(".shut-file")?.click();
+    links.find(({ textContent }) => textContent === "Tafelbild.png")?.click();
+  });
+  await page.getByRole("complementary", { name: "Tafelbild.png" }).waitFor();
+  await page.waitForTimeout(300);
+  assert.equal(await page.getByRole("complementary", { name: "Tafelbild.png" }).count(), 1);
+  await page.goBack();
+  await page.locator(".insp").waitFor({ state: "detached" });
+  await page.goBack();
+  await heading(page, "Dateien").waitFor();
+
+  // The first thing in the history, for example from a bookmark, is closed too and not left.
+  await page.goto(`${page.url().split("#")[0]}#${ids["Studium"]}/${ids["Studium/Noten.csv"]}`);
+  await column.getByRole("button", { name: "Schließen", exact: true }).click();
+  await column.waitFor({ state: "detached" });
+  await heading(page, "Studium").waitFor();
+});
+
+test("a file far down in the list opens beside its row", async (t) => {
+  const { page, server, ids } = await openIn(t);
+  const parent = ids["Leer"] ?? "";
+  for (let index = 1; index <= 200; index += 1) {
+    server.ada.put("Server", { id: newId(), parent, name: `file ${index}.txt`, bytes: text("x") });
+  }
+  await page.reload();
+  await row(page, "Leer").getByRole("link").click();
+  await heading(page, "Leer").waitFor();
+  await page.locator("#view").evaluate((view) => (view.scrollTop = view.scrollHeight));
+  await file(page, "file 180.txt").click();
+  const name = page.getByRole("complementary").getByRole("heading", { name: "file 180.txt" });
+  await name.waitFor();
+  const isSeen = (one: Element) => {
+    const { top, bottom } = one.getBoundingClientRect();
+    return top >= 0 && bottom <= innerHeight;
+  };
+  assert.ok(await name.evaluate(isSeen));
+  assert.ok(await file(page, "file 180.txt").evaluate(isSeen));
+  await page.keyboard.press("Escape");
+  await name.waitFor({ state: "detached" });
+  assert.equal(await focused(page), "file 180.txt");
+  assert.ok(await file(page, "file 180.txt").evaluate(isSeen));
+});
+
+test("what has changed elsewhere is there when the window comes to the front", async (t) => {
+  const { page, server, ids } = await openIn(t, "Studium");
+  const front = () => page.evaluate(() => void dispatchEvent(new Event("focus")));
+  server.ada.put("Server", { id: newId(), parent: ids["Studium"] ?? "", name: "neu.txt", bytes: text("x") });
+  await file(page, "Noten.csv").focus();
+  await front();
+  await file(page, "neu.txt").waitFor();
+  assert.equal(await focused(page), "Noten.csv", "the focus stays");
+  // Nothing new, so nothing is made anew.
+  await file(page, "neu.txt").evaluate((link) => (link.id = "mark"));
+  const answer = page.waitForResponse("**/web/devices");
+  await front();
+  await answer;
+  await page.waitForTimeout(100);
+  assert.equal(await page.locator("#mark").count(), 1);
+  await page.getByRole("link", { name: "Papierkorb" }).click();
+  await heading(page, "Papierkorb").waitFor();
+  server.ada.delete("Server", ids["Studium/Noten.csv"] ?? "");
+  await front();
+  await row(page, "Noten.csv").waitFor();
 });
 
 test("every task works with the keyboard alone", async (t) => {
@@ -147,14 +266,19 @@ test("every task works with the keyboard alone", async (t) => {
   await keyboard.press("Enter");
   const column = page.getByRole("complementary", { name: "Noten.csv" });
   await column.getByText("Analysis").waitFor();
-  await tabTo(page, "button", "Ansehen");
+  assert.equal(await focused(page), "Noten.csv");
+  assert.ok(await column.evaluate((column) => column.contains(document.activeElement)), "it is in the file");
+  // Its menu, the button that closes it, and then this one.
+  for (let presses = 0; presses < 3; presses += 1) await keyboard.press("Tab");
+  assert.equal(await focused(page), "Ansehen");
   await keyboard.press("Enter");
   await page.getByRole("dialog").getByText("Analysis").waitFor();
   await keyboard.press("Escape");
   assert.equal(await focused(page), "Ansehen");
-  await tabTo(page, "button", "Schließen");
-  await keyboard.press("Enter");
+  await keyboard.press("Escape");
   await column.waitFor({ state: "detached" });
+  await page.waitForFunction(() => document.activeElement?.matches("tr a"));
+  assert.equal(await focused(page), "Noten.csv", "back in its row");
 
   await page.locator("#heading").focus();
   await tabTo(page, "button", /^Aktionen für .Noten\.csv/);

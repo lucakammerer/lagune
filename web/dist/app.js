@@ -8,7 +8,7 @@ import { downloadLink, fileColumn, fileIcon, look } from "./file.js";
 import { crumbs, Current, failure, parseAddress, writeAddress } from "./folder.js";
 import { applyTheme, search, settings } from "./find.js";
 import { ago, date, size, sorted } from "./names.js";
-import { button, closeOutside, create, element, icon, iconButton, newName, openDialog, openMenu, say, shown, } from "./page.js";
+import { button, closeOutside, create, element, icon, iconButton, keepFocus, newName, openDialog, openMenu, say, shown, } from "./page.js";
 import { Tabs } from "./tabs.js";
 import { endUploads, isUploading, onArrival, upload } from "./transfer.js";
 import { language, words } from "./words.js";
@@ -30,6 +30,8 @@ let sorting = { by: "name", direction: "up" };
 let showing = new AbortController();
 /** The preview and the versions of the open file. */
 let reading = new AbortController();
+/** The list on the screen, if it is not a folder, to see whether another answer says something new. */
+let listed = "";
 // What stays in this browser. The names of files go when somebody signs out, because the next one may
 // be somebody else. Pinned folders stay for the same account, but only as ids.
 const pinsOf = () => `pinned ${localStorage.getItem("account") ?? ""}`;
@@ -110,6 +112,10 @@ function showLogin(message = "") {
                 password.input.ariaInvalid = "true";
             const reason = why === "too often" ? words.why[why] : `${words.notSignedIn} ${words.why[why]}`;
             wrong.textContent = isWrong ? words.wrongPassword : reason;
+            if (isWrong) {
+                password.input.focus();
+                password.input.select();
+            }
             return;
         }
         localStorage.setItem("account", user.input.value);
@@ -172,12 +178,15 @@ function showSide() {
         return navLink("folder", shown(name), writeAddress({ view: "folder", id }), isOn);
     });
     const known = devices.map(({ name, seen, current }) => {
-        const said = current ? words.current : seen !== null && ago(seen, language);
-        const row = create("li", { className: "nav still" }, icon("device"));
-        row.append(create("span", { className: "cut", textContent: shown(name) }));
-        if (said)
-            row.append(create("small", { textContent: said }));
-        return row;
+        const text = create("span", { className: "cut", textContent: shown(name) });
+        if (current) {
+            const said = create("small", { textContent: words.current });
+            return create("li", { className: "nav still" }, icon("device"), text, said);
+        }
+        const said = seen === null ? words.neverSeen : isNow(seen) ? words.seenNow : words.seen(ago(seen, language));
+        // There is no room for this beside the name.
+        const both = create("div", {}, text, create("small", { textContent: said }));
+        return create("li", { className: "nav still" }, icon("device"), both);
     });
     const nav = create("nav", { ariaLabel: words.menu, className: "side-nav" }, ...main);
     if (pinned.length > 0)
@@ -194,6 +203,8 @@ function showSide() {
     if (at >= 0)
         all()[at]?.focus();
 }
+/** `ago` has no good words for that. */
+const isNow = (seconds) => Date.now() / 1000 - seconds < 60;
 /** On a phone, the sidebar comes from the left, and goes with whatever is chosen in it. */
 function openSide() {
     const dialog = create("dialog", { className: "sheet", ariaLabel: words.menu }, side);
@@ -233,11 +244,12 @@ function showTabs(focus) {
         if (isOn)
             select.ariaCurrent = "page";
         select.setAttribute("aria-keyshortcuts", "Control+Shift+ArrowLeft Control+Shift+ArrowRight Delete");
-        const shut = iconButton("shut", words.closeTab(name), "close", () => closeTab(tab));
-        const row = create("li", { className: isOn ? "tab on" : "tab", draggable: true }, select, shut);
+        const row = create("li", { className: isOn ? "tab on" : "tab", draggable: true }, select);
+        if (canClose(tab))
+            row.append(iconButton("shut", words.closeTab(name), "close", () => closeTab(tab)));
         row.addEventListener("contextmenu", (event) => {
             event.preventDefault();
-            tabMenu(tab, select);
+            tabMenu(tab, event);
         });
         row.addEventListener("keydown", (event) => {
             const by = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
@@ -282,7 +294,9 @@ function showTabs(focus) {
         go(tabs.on.address);
     }));
 }
-function tabMenu(tab, anchor) {
+/** The last one that shows the start has nothing to give way to. */
+const canClose = (tab) => tabs.all.length > 1 || tab.address !== HOME;
+function tabMenu(tab, place) {
     const at = tabs.all.indexOf(tab);
     const moves = [];
     if (at > 0)
@@ -291,7 +305,8 @@ function tabMenu(tab, anchor) {
         moves.push({ text: words.moveRight, icon: "right", act: () => moveTab(tab, 1) });
     }
     const close = { text: words.close, icon: "close", act: () => closeTab(tab) };
-    openMenu(anchor, tab.name || words.files, moves, [close]);
+    if (canClose(tab))
+        openMenu(place, tab.name || words.files, moves, [close]);
 }
 function moveTab(tab, by) {
     tabs.move(tab, by);
@@ -305,6 +320,8 @@ function selectTab(tab) {
     go(tab.address);
 }
 function closeTab(tab) {
+    if (!canClose(tab))
+        return;
     const wasOn = tab === tabs.on;
     tabs.close(tab);
     if (wasOn)
@@ -315,24 +332,95 @@ function closeTab(tab) {
     }
 }
 // Going somewhere
-/** In the tab that is shown. */
-function go(address) {
+/**
+ * In the tab that is shown. In the history of the browser, it is the next entry, or it takes the place
+ * of the one that is there. `over` is for a file that is opened from its list: the entry before is
+ * that list.
+ */
+function go(address, how = "next") {
+    if (hasToWait(() => go(address, how)))
+        return;
     tabs.on.address = address;
-    history.pushState({ tab: tabs.on.key }, "", address);
+    const state = { tab: tabs.on.key, over: how === "over" };
+    if (how === "instead")
+        history.replaceState({ ...state, over: isOver() }, "", address);
+    else
+        history.pushState(state, "", address);
+    void show();
+}
+const isOver = () => Object(history.state).over === true;
+/**
+ * Whether the browser is still on its way back from what was just closed, which takes it a moment.
+ * It would take back whatever is done to the history before that, so `act` is called afterwards.
+ */
+function hasToWait(act) {
+    if (!Object(history.state).passing)
+        return false;
+    addEventListener("popstate", act, { once: true });
+    return true;
+}
+/** Beside its list. Going back closes it, however many files were open there one after the other. */
+function openFile(address) {
+    const { file } = { file: undefined, ...parseAddress(tabs.on.address) };
+    go(address, file ? "instead" : "over");
+}
+function closeFile() {
+    if (hasToWait(closeFile))
+        return;
+    const address = parseAddress(tabs.on.address);
+    if (address.view === "deleted" || !address.file)
+        return;
+    const list = writeAddress(address.view === "recent" ? { view: "recent" } : { view: "folder", id: address.id });
+    if (!isOver())
+        return go(list, "instead");
+    // Otherwise going back would open it again.
+    tabs.on.address = list;
+    history.replaceState({ ...Object(history.state), passing: true }, "");
+    history.back();
     void show();
 }
 /** For going back and forward, for links, and for what somebody types into the address. */
 function arrive() {
     if (app.hidden)
         return;
-    const key = Object(history.state).tab;
+    const { tab: key, passing: isPassing } = Object(history.state);
+    const address = location.hash || HOME;
+    // Forward to what was closed.
+    if (isPassing)
+        return history.back();
+    // Only the preview is gone, or `closeFile` has done the rest already.
+    if (key === tabs.on.key && address === tabs.on.address) {
+        document.querySelector("dialog.view")?.close();
+        return;
+    }
+    // They are about what was there before.
+    for (const dialog of document.querySelectorAll("dialog"))
+        dialog.close();
     tabs.on = tabs.all.find((tab) => tab.key === key) ?? tabs.on;
-    tabs.on.address = location.hash || HOME;
-    history.replaceState({ tab: tabs.on.key }, "");
+    tabs.on.address = address;
+    history.replaceState({ tab: tabs.on.key, over: isOver() }, "");
     void show();
 }
-/** Loads what the address of the tab names. `isSame` is for what its user already looks at. */
-async function show(isSame = false) {
+/** Another window or another device may have changed something while this window was behind others. */
+function lookAgain() {
+    const address = parseAddress(tabs.on.address);
+    const place = address.view === "folder" ? address.id : address.view;
+    if (app.hidden || document.hidden || view.dataset["place"] !== place)
+        return;
+    if (!document.querySelector("dialog[open]"))
+        void show(true, true);
+}
+/**
+ * Loads what the address of the tab names. `isSame` is for what its user already looks at. `isQuiet`
+ * if they have not asked for it: then nothing happens unless there is something new.
+ */
+async function show(isSame = false, isQuiet = false) {
+    // What it says is about the last view.
+    if (!isSame)
+        say("");
+    const placeBefore = view.dataset["place"];
+    const openBefore = view.querySelector(".insp")?.dataset["id"];
+    const before = parseAddress(tabs.on.address).view === "folder" ? current.folder?.seen : listed;
     showing.abort();
     showing = new AbortController();
     const { signal } = showing;
@@ -349,25 +437,30 @@ async function show(isSame = false) {
             if (!isStill)
                 return;
         }
-        render = () => showFolder(file);
+        render = () => showFolder(file, file ?? openBefore);
     }
     else if (address.view === "recent") {
         let files = [];
         why = await failure(async () => (files = await api.recent(signal))).catch(ended(signal));
+        listed = JSON.stringify(files);
         render = () => showRecent(files, address.file);
     }
     else {
         let files = [];
         why = await failure(async () => (files = await api.deleted(signal))).catch(ended(signal));
+        listed = JSON.stringify(files);
         render = () => showTrash(files);
     }
     if (signal.aborted || isSignedOut(why))
         return;
+    const now = address.view === "folder" ? current.folder?.seen : listed;
+    if (isQuiet && why !== "gone" && (why || now === before))
+        return void showDevices();
     const isFirst = app.hidden;
     login.hidden = true;
     login.replaceChildren();
     app.hidden = false;
-    if (why && isSame)
+    if (why && isSame && !isQuiet)
         return say(words.why[why]);
     if (why)
         showNothing(why);
@@ -375,9 +468,19 @@ async function show(isSame = false) {
         render();
     tabs.on.name = why ? tabs.on.name : (view.querySelector("h1")?.textContent ?? "");
     showFrame();
-    // A screen reader says where its user is now. What was open beside the list has its own place.
-    if (!isSame || isFirst)
-        document.getElementById("heading")?.focus({ preventScroll: true });
+    if (!isSame || isFirst) {
+        // A screen reader says where its user is now: in the open file, in its row if it was closed, or
+        // at the beginning.
+        const isHere = view.dataset["place"] === placeBefore;
+        const row = isHere && view.querySelector(`.in [data-id="${openBefore}"] a`);
+        const column = view.querySelector(".insp h3");
+        if (column)
+            column.focus({ preventScroll: true });
+        else if (row)
+            row.focus();
+        else
+            document.getElementById("heading")?.focus({ preventScroll: true });
+    }
     void showDevices();
 }
 function showFrame() {
@@ -418,7 +521,8 @@ function syncText() {
         return "";
     if (!late)
         return words.allSynced;
-    if (late.current === null || late.seen === null)
+    // One that is there now is about to hear of the rest.
+    if (late.current === null || late.seen === null || isNow(late.seen))
         return "";
     return words.deviceSeen(shown(late.name), ago(late.seen, language));
 }
@@ -437,26 +541,23 @@ function page(place, { title, way, acts }, ...content) {
         head.append(create("div", { className: "acts" }, ...acts));
     const inside = create("div", { className: "in" }, head, ...content);
     const note = create("div", { className: "note" }, inside);
-    // Whoever is in a row stays in it.
     const { activeElement } = document;
-    const row = view.contains(activeElement) && activeElement?.closest("[data-id]");
-    const wasLink = activeElement?.matches("a");
     const isInside = view.contains(activeElement);
+    const again = keepFocus(isInside ? activeElement : null);
     const pressed = isInside && activeElement?.closest(".acts, .empty") ? activeElement.textContent : "";
     view.replaceChildren(note);
     view.dataset["place"] = place;
     view.scrollTop = isSame ? scrollTop : 0;
-    if (row) {
+    // Whoever was in it stays where they were, as soon as all of it is there. Who goes somewhere else
+    // gets another place from `show`.
+    if (isInside) {
         queueMicrotask(() => {
-            const again = view.querySelector(`.in [data-id="${row.dataset["id"]}"]`);
-            const target = again?.querySelector(wasLink ? "a" : ".more");
-            (target ?? element("heading", HTMLElement)).focus({ preventScroll: true });
+            if (view.contains(document.activeElement) || again())
+                return;
+            const buttons = [...view.querySelectorAll(".acts button, .empty button")];
+            const same = buttons.find(({ textContent }) => pressed && textContent === pressed);
+            (same ?? heading).focus({ preventScroll: true });
         });
-    }
-    else if (isInside) {
-        const buttons = [...view.querySelectorAll(".acts button, .empty button")];
-        const same = buttons.find(({ textContent }) => pressed && textContent === pressed);
-        (same ?? heading).focus({ preventScroll: true });
     }
     return note;
 }
@@ -464,7 +565,8 @@ function empty(title, text, act) {
     const box = create("div", { className: "empty" }, create("h2", { textContent: title }));
     if (text)
         box.append(create("p", { textContent: text }));
-    box.append(act);
+    if (act)
+        box.append(act);
     return box;
 }
 const toFiles = () => button("btn", words.toFiles, () => go(HOME), "folder");
@@ -529,6 +631,49 @@ function inParts(place, items, make, atLeast = 0) {
     seen.observe(more);
     return [more];
 }
+/** The right button of the mouse, or a finger that stays. */
+function menuOf(row, more, open) {
+    row.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        // It gets the focus back when the menu is closed.
+        more.focus({ preventScroll: true });
+        open(event);
+    });
+}
+const DRAGGED = "text/x-entry";
+/** Only with a mouse. A finger that stays opens the menu. */
+function letDrag(row, entry) {
+    row.draggable = !matchMedia("(pointer: coarse)").matches;
+    row.addEventListener("dragstart", (event) => {
+        if (!event.dataTransfer)
+            return;
+        event.dataTransfer.setData(DRAGGED, entry.id);
+        event.dataTransfer.effectAllowed = "move";
+        row.classList.add("drag");
+    });
+    row.addEventListener("dragend", () => row.classList.remove("drag"));
+}
+function letDrop(row, folder) {
+    row.addEventListener("dragover", (event) => {
+        if (!event.dataTransfer?.types.includes(DRAGGED) || row.classList.contains("drag"))
+            return;
+        event.preventDefault();
+        row.classList.add("drop");
+    });
+    row.addEventListener("dragleave", (event) => {
+        if (!(event.relatedTarget instanceof Node && row.contains(event.relatedTarget)))
+            row.classList.remove("drop");
+    });
+    row.addEventListener("drop", (event) => {
+        row.classList.remove("drop");
+        const id = event.dataTransfer?.getData(DRAGGED);
+        const entry = current.folder?.entries.find((one) => one.id === id);
+        if (!entry || entry.id === folder.id)
+            return;
+        event.preventDefault();
+        void actions.moveInto(current, entry, folder, refresh);
+    });
+}
 /** The whole row can be pressed, not only the name. */
 function openByRow(row) {
     row.addEventListener("click", (event) => {
@@ -552,6 +697,13 @@ function fileLink(entry, address, isOpen) {
     link.append(create("span", { textContent: shown(entry.name) }));
     if (isOpen)
         link.ariaCurrent = "true";
+    link.addEventListener("click", (event) => {
+        // The browser opens it in a window of its own.
+        if (event.metaKey || event.ctrlKey || event.shiftKey)
+            return;
+        event.preventDefault();
+        openFile(address);
+    });
     return link;
 }
 function moreButton(entry, act) {
@@ -559,7 +711,8 @@ function moreButton(entry, act) {
     more.ariaHasPopup = "menu";
     return more;
 }
-function showFolder(open) {
+/** The rows go at least to the file `near`. */
+function showFolder(open, near = open) {
     const { id, folder } = current;
     if (!folder)
         return;
@@ -579,19 +732,17 @@ function showFolder(open) {
     }
     if (files.length > 0) {
         const body = create("tbody");
-        const rows = inParts(body, files, (entry) => fileRow(entry, entry === chosen), chosen ? files.indexOf(chosen) : 0);
+        const rows = inParts(body, files, (entry) => fileRow(entry, entry === chosen), files.findIndex((file) => file.id === near));
         content.push(table([...sortHeads(), actionHead()], body), ...rows);
     }
     const way = wayTo(folder.path);
-    const isEmpty = folder.entries.length === 0;
-    // An empty folder has one main button, and that is in the middle.
-    if (isEmpty)
-        content.push(empty(words.emptyFolder, words.emptyFolderText, send));
-    const head = { title, acts: isEmpty ? [add] : [add, send], ...(way ? { way } : {}) };
+    if (folder.entries.length === 0)
+        content.push(empty(words.emptyFolder, words.emptyFolderText));
+    const head = { title, acts: [add, send], ...(way ? { way } : {}) };
     const note = page(id, head, ...content);
     if (chosen) {
         openColumn(note, chosen, {
-            close: () => go(writeAddress({ view: "folder", id })),
+            close: closeFile,
             openMenu: (anchor) => fileMenu(chosen, anchor),
             restore: async (path, version) => {
                 const why = await current.restore(path, version);
@@ -606,6 +757,9 @@ function openColumn(note, file, handlers) {
     reading = new AbortController();
     note.classList.add("open");
     note.append(fileColumn(file, handlers, reading.signal));
+    // On a phone, the file is there instead of the list, and begins at its beginning.
+    if (!note.querySelector(".in")?.checkVisibility())
+        view.scrollTop = 0;
 }
 /** Shows what `current` has now, after a change of its own. */
 function refresh(why) {
@@ -669,12 +823,12 @@ function tile(entry) {
     if (entry.files !== undefined) {
         link.append(create("span", { className: "m", textContent: words.fileCount(entry.files) }));
     }
-    const row = create("li", { className: "with" }, link, moreButton(entry, (at) => folderMenu(entry, at)));
+    const more = moreButton(entry, (at) => folderMenu(entry, at));
+    const row = create("li", { className: "with" }, link, more);
     row.dataset["id"] = entry.id;
-    row.addEventListener("contextmenu", (event) => {
-        event.preventDefault();
-        folderMenu(entry, row);
-    });
+    menuOf(row, more, (place) => folderMenu(entry, place));
+    letDrag(row, entry);
+    letDrop(row, entry);
     return row;
 }
 function fileRow(entry, isOpen) {
@@ -683,10 +837,8 @@ function fileRow(entry, isOpen) {
     const row = create("tr", { className: isOpen ? "go sel" : "go" }, create("td", {}, fileLink(entry, address, isOpen)), cell(changedOf(entry), "changed"), cell(sizeOf(entry), "size"), create("td", { className: "act" }, more));
     row.dataset["id"] = entry.id;
     openByRow(row);
-    row.addEventListener("contextmenu", (event) => {
-        event.preventDefault();
-        fileMenu(entry, more);
-    });
+    menuOf(row, more, (place) => fileMenu(entry, place));
+    letDrag(row, entry);
     return row;
 }
 function changes(entry) {
@@ -705,16 +857,16 @@ function changes(entry) {
         ],
     ];
 }
-function fileMenu(entry, anchor) {
+function fileMenu(entry, place) {
     const open = writeAddress({ view: "folder", id: current.id, file: entry.id });
     const [first = [], last = []] = changes(entry);
-    openMenu(anchor, words.more(shown(entry.name)), [
+    openMenu(place, words.more(shown(entry.name)), [
         { text: words.open, icon: "look", act: () => look(entry) },
         { text: words.download, icon: "down", act: () => downloadLink(entry.id, entry.name).click() },
-        { text: words.older, icon: "clock", act: () => go(open) },
+        { text: words.versions, icon: "clock", act: () => openFile(open) },
     ], first, last);
 }
-function folderMenu(entry, anchor) {
+function folderMenu(entry, place) {
     const address = writeAddress({ view: "folder", id: entry.id });
     const isPinned = pins.some(({ id }) => id === entry.id);
     const pin = () => {
@@ -729,7 +881,7 @@ function folderMenu(entry, anchor) {
         go(address);
     };
     const [first = [], last = []] = changes(entry);
-    openMenu(anchor, words.more(shown(entry.name)), [
+    openMenu(place, words.more(shown(entry.name)), [
         { text: words.open, icon: "folder", act: () => go(address) },
         { text: words.openInTab, icon: "plus", act: openTab },
         { text: isPinned ? words.unpin : words.pin, icon: "pin", act: pin },
@@ -755,6 +907,7 @@ function showRecent(files, open) {
         const row = create("tr", { className: file === chosen ? "go sel" : "go" }, create("td", {}, fileLink(file, address, file === chosen), create("div", { className: "m fine place", textContent: placeOf(file.path) })), cell(changedOf(file), "changed"), cell(sizeOf(file), "size"), create("td", { className: "act" }, more));
         row.dataset["id"] = file.id;
         openByRow(row);
+        menuOf(row, more, (place) => foundMenu(file, place));
         body.append(row);
     }
     const heads = plainHeads(["name", words.name], ["changed", words.changed], ["size", words.size]);
@@ -762,13 +915,13 @@ function showRecent(files, open) {
     if (!chosen)
         return;
     openColumn(note, chosen, {
-        close: () => go("#recent"),
+        close: closeFile,
         openMenu: (anchor) => foundMenu(chosen, anchor),
         restore: (path, version) => restore(path, version, chosen.name),
     });
 }
-function foundMenu(file, anchor) {
-    openMenu(anchor, words.more(shown(file.name)), [
+function foundMenu(file, place) {
+    openMenu(place, words.more(shown(file.name)), [
         { text: words.open, icon: "look", act: () => look(file) },
         { text: words.download, icon: "down", act: () => downloadLink(file.id, file.name).click() },
         {
@@ -795,12 +948,13 @@ function showTrash(files) {
     const rows = inParts(body, files, (file) => {
         const name = file.path.split("/").at(-1) ?? "";
         const again = async () => {
+            const next = keepFocus(back);
             back.disabled = true;
             await restore(file.path, file.version, name);
-            // The row is gone, and with it the focus.
-            document.getElementById("heading")?.focus();
+            if (!next())
+                document.getElementById("heading")?.focus();
         };
-        const back = button("btn alt", words.restore, () => void again());
+        const back = button("btn alt again", words.restore, () => void again());
         back.ariaLabel = words.restoreThis(shown(name));
         // The version alone says which file it is, because a deleted one has no id any more.
         const { version, size, changed, device } = file;
@@ -811,7 +965,12 @@ function showTrash(files) {
         const text = button("name", "", open);
         text.append(fileIcon(name), create("span", { textContent: shown(name) }));
         const place = create("div", { className: "m fine place", textContent: placeOf(file.path) });
-        return create("tr", {}, create("td", {}, text, place), cell(changedOf(file), "changed"), cell(sizeOf(file), "size"), create("td", { className: "act wide" }, back));
+        // On a phone, there is no room for a column.
+        if (file.changed !== null)
+            place.append(create("span", { className: "when", textContent: ` · ${changedOf(file)}` }));
+        const row = create("tr", {}, create("td", {}, text, place), cell(changedOf(file), "changed"), cell(sizeOf(file), "size"), create("td", { className: "act wide" }, back));
+        row.dataset["id"] = String(version);
+        return row;
     });
     const heads = plainHeads(["name", words.name], ["changed", words.deleted], ["size", words.size]);
     const act = create("th", { className: "act wide", scope: "col" });
@@ -869,12 +1028,20 @@ function setUp() {
             upload([...event.dataTransfer.files], current.id, current.folder);
     });
     document.addEventListener("keydown", (event) => {
+        // One at a time: what lies above the file goes first.
+        if (event.key === "Escape" && !event.repeat && !event.defaultPrevented) {
+            if (!document.querySelector("dialog[open]"))
+                closeFile();
+            return;
+        }
         if (event.key.toLowerCase() !== "k" || !(event.metaKey || event.ctrlKey) || event.altKey)
             return;
         event.preventDefault();
         openSearch();
     });
     addEventListener("popstate", arrive);
+    addEventListener("focus", lookAgain);
+    document.addEventListener("visibilitychange", lookAgain);
     addEventListener("beforeunload", (event) => {
         if (isUploading())
             event.preventDefault();
@@ -895,7 +1062,9 @@ async function enter() {
     else if (wanted && wanted !== tabs.on.address) {
         tabs.on = tabs.all.find(({ address }) => address === wanted) ?? tabs.open(wanted);
     }
-    history.replaceState({ tab: tabs.on.key }, "", tabs.on.address);
+    // The tabs have new numbers now. If this one has kept its own, so has the entry before.
+    const over = isOver() && Object(history.state).tab === tabs.on.key;
+    history.replaceState({ tab: tabs.on.key, over }, "", tabs.on.address);
     await show();
 }
 setUp();

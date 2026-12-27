@@ -67,6 +67,7 @@ test("the app works on a phone", async (t) => {
   const fits = async (what: string) => {
     const width = await page.evaluate(() => document.documentElement.scrollWidth);
     assert.equal(width, 390, what);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollHeight), 844, what);
     await page.screenshot({ path: `${SHOTS}phone-${what}.png` });
   };
   await page.getByText("Alles synchronisiert").waitFor();
@@ -81,21 +82,25 @@ test("the app works on a phone", async (t) => {
   await page.goBack();
   await heading(page, "Studium").waitFor();
   await row(page, "Mitschrift").getByRole("button").tap();
-  await page.getByRole("menuitem", { name: "Ältere Versionen" }).tap();
+  await page.getByRole("menuitem", { name: "Versionen" }).tap();
   await page.getByText(/^Aktuell,/).waitFor();
   await page.getByText("Eigenvektor").waitFor();
   await fits("file");
+  const close = page.getByRole("button", { name: "Schließen", exact: true });
+  const [name, shut] = [await page.locator(".insp h3").first().boundingBox(), await close.boundingBox()];
+  assert.ok(name && shut && shut.y < name.y + name.height, "the button is beside the name");
   await page.getByRole("button", { name: "Ansehen" }).tap();
   await page.getByRole("dialog").getByText("Eigenvektor").waitFor();
   await fits("preview");
   await page.getByRole("dialog").getByRole("button", { name: "Schließen" }).tap();
-  await page.getByRole("button", { name: "Schließen", exact: true }).tap();
+  await close.tap();
   await file(page, "Noten.csv").waitFor();
   await page.getByRole("button", { name: "Neuer Tab" }).tap();
   await heading(page, "Dateien").waitFor();
   await page.getByRole("button", { name: "Menü öffnen" }).tap();
   await page.getByRole("link", { name: "Papierkorb" }).tap();
   await heading(page, "Papierkorb").waitFor();
+  await row(page, "Alt.txt").locator(".when").getByText("Heute, ").waitFor();
   await fits("trash");
   await page.getByRole("button", { name: "Menü öffnen" }).tap();
   await page.getByRole("button", { name: "Einstellungen" }).tap();
@@ -142,7 +147,7 @@ test("names of any length fit, in English too", async (t) => {
     }
     await page.keyboard.press("Escape");
     await page.goto(`${server.url}/app#${parent}/${fileId}`);
-    await page.getByRole("complementary").filter({ hasText: "Older versions" }).waitFor();
+    await page.getByRole("complementary").filter({ hasText: "Versions" }).waitFor();
   }
 });
 
@@ -273,8 +278,8 @@ test("pictures to look at", async (t) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await page.getByRole("button", { name: "Schließen", exact: true }).click();
     await page.screenshot({ path: `${SHOTS}files-390-${colorScheme}.png` });
-    await page.goBack();
     await page.setViewportSize({ width: 1440, height: 900 });
+    await file(page, "Mitschrift Woche 9.md").click();
     await page.getByText("Eigenvektor").waitFor();
   }
   await page.getByRole("button", { name: "Einstellungen" }).click();

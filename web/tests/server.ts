@@ -311,7 +311,7 @@ export async function start(): Promise<Server> {
       return { files: all.toSorted((a, b) => b.changed - a.changed).slice(0, 50).map(found) };
     }
     if (what === "search") {
-      const plain = (text: string) => text.normalize().toLowerCase();
+      const plain = (text: string) => text.normalize().toLowerCase().replaceAll("ß", "ss");
       const all = [...files.tree.values()].filter(({ name }) => plain(name).includes(plain(text)));
       return { found: all.slice(0, 50).map(found) };
     }

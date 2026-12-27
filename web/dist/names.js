@@ -104,7 +104,8 @@ export function size(bytes, language) {
         unitDisplay: unit === 0 ? "long" : "short",
         maximumFractionDigits: 1,
     });
-    return format.format(value).replace("kB", "KB");
+    // On one line with its number.
+    return format.format(value).replace("kB", "KB").replaceAll(" ", "\u00a0");
 }
 /** `Today, 18:20`, `Yesterday` and `Dec 23`. With `always`, every one has a time. */
 export function date(seconds, language, always = false, now = new Date()) {

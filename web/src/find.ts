@@ -3,8 +3,19 @@
 import * as api from "./api.ts";
 import { fileIcon } from "./file.ts";
 import { writeAddress } from "./folder.ts";
+import { key, sorted } from "./names.ts";
 import { button, closeOutside, create, icon, newName, openDialog, shown } from "./page.ts";
 import { language, words } from "./words.ts";
+
+/** Those that begin with `text` first, and then as in a folder. */
+function inOrder(found: api.Found[], text: string): api.Found[] {
+  // As the server compares them.
+  const plain = (text: string) => key(text).toLowerCase().replaceAll("ß", "ss");
+  const begins = ({ name }: api.Found) => plain(name).startsWith(plain(text));
+  // Those with the same name stay in the order of their folders.
+  const all = sorted(found.toSorted((a, b) => (a.path < b.path ? -1 : 1)), "name", "up", language);
+  return [...all.filter(begins), ...all.filter((one) => !begins(one))];
+}
 
 export function search(go: (address: string) => void): void {
   let asking = new AbortController();
@@ -43,7 +54,7 @@ export function search(go: (address: string) => void): void {
       await new Promise((resolve) => setTimeout(resolve, 150));
       if (signal.aborted) return;
       try {
-        found = await api.search(text.trim(), signal);
+        found = inOrder(await api.search(text.trim(), signal), text.trim());
       } catch (error) {
         if (signal.aborted) return;
         problem = words.why[error instanceof api.Failed ? error.why : "server"];

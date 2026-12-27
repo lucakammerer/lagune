@@ -8,7 +8,9 @@ button, a { -webkit-user-drag: none; }
 h1:focus, .panel:focus { outline: none; }
 .skip { position: fixed; z-index: 40; top: 8px; left: 8px; }
 .skip:not(:focus) { clip-path: inset(50%); }
-.toast { margin: 0; max-width: calc(100vw - 32px); }
+/* Not below the app, where it would make the page a little higher than the window. */
+#said { top: 0; }
+.toast { left: 16px; right: 16px; width: fit-content; margin: 0 auto; translate: none; }
 .wrong { margin-top: 12px; }
 .wrong:empty { margin: 0; }
 
@@ -26,10 +28,15 @@ h1:focus, .panel:focus { outline: none; }
 /* The shared grey is a little too weak on this ground in the dark, 4.47 instead of 4.5. */
 .search { color: color-mix(in srgb, var(--mute) 92%, var(--ink)); }
 .lab { font-family: var(--sans); font-weight: 400; letter-spacing: 0; line-height: 1.5; }
+.still { cursor: default; }
 .still:hover { background: none; }
+.still > div { display: grid; min-width: 0; }
+.still > div small { margin: 0; }
 .sheet-close { position: absolute; top: 10px; right: 10px; width: 44px; height: 44px; display: grid; place-items: center; border-radius: 9px; }
 .tab-list { display: contents; list-style: none; }
 .tab { cursor: default; }
+/* So that the button does not lie on the name. */
+.tab:has(.shut) > :first-child { padding-right: 32px; }
 
 /* The list */
 
@@ -47,6 +54,8 @@ h1:focus, .panel:focus { outline: none; }
 .g3.plain { margin-bottom: 22px; }
 .g3 + .btn { margin-bottom: 22px; }
 .tile { height: 100%; }
+.with.drop > .tile { background: var(--tint); border-color: var(--accent); }
+.drag { opacity: 0.5; }
 /* Spaces at the beginning or several in a row are part of a name. */
 .tile b, .name span, .head h1, .insp h3, .cut { white-space: pre-wrap; overflow-wrap: anywhere; }
 .cut { white-space: pre; }
@@ -66,6 +75,7 @@ h1:focus, .panel:focus { outline: none; }
 .sort:hover { color: var(--ink); }
 .sort span { margin-left: 5px; }
 .table + .btn { margin-top: 14px; }
+.when { display: none; }
 .empty h2 { font-size: 24px; }
 
 /* A file that is held over the list */
@@ -73,13 +83,15 @@ h1:focus, .panel:focus { outline: none; }
 
 /* The column with one file */
 
-.insp-head { display: flex; align-items: flex-start; }
+/* Stays beside the row that was pressed, however far down that is. The height is that of the panel. */
+.note.open > .insp { position: sticky; top: 0; align-self: start; height: calc(100dvh - 54px); overflow: auto; }
+.insp-head { display: flex; align-items: flex-start; margin-bottom: 8px; }
 .insp h3 { overflow-wrap: anywhere; min-width: 0; }
-.insp-head h3 { flex: 1; padding-right: 34px; }
-.insp-head .more { top: 12px; right: -4px; }
+.insp-head h3 { flex: 1; margin: 4px 0; }
+.insp-head .more { position: static; translate: none; flex: none; margin-right: -4px; }
+.shut-file .icon { stroke-width: 1.6; }
 .insp .btn { margin-bottom: 8px; padding: 9px 16px; }
 .insp .btn + h3 { margin-top: 20px; }
-.insp .shut-file { margin: 22px 0 0; }
 .thumb { cursor: pointer; height: 150px; display: grid; place-items: center; overflow: hidden; padding: 0; }
 .thumb:hover { background: var(--line); }
 .thumb img { width: 100%; height: 150px; object-fit: contain; }
@@ -88,7 +100,8 @@ h1:focus, .panel:focus { outline: none; }
 .versions .row { gap: 8px; }
 .version { text-align: left; padding: 0; border-radius: 6px; }
 .version span { display: block; overflow-wrap: anywhere; }
-.version:hover > :first-child { text-decoration: underline; text-underline-offset: 3px; }
+.version > :first-child { text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; }
+.version:hover > :first-child { text-decoration-color: currentColor; }
 
 /* The large preview */
 
@@ -107,7 +120,11 @@ h1:focus, .panel:focus { outline: none; }
 
 /* Dialogs */
 
+/* In the dark, they are nearly as dark as what is behind them. */
+.dialog, .find { border: 1px solid light-dark(transparent, color-mix(in srgb, var(--ink) 22%, var(--panel))); }
 .dialog > form > .bad { color: var(--bad); }
+/* Empty or not, so that the buttons below it stay where they are. */
+.reason { min-height: 20px; }
 .menu .bad { color: var(--bad); }
 .folders { height: 240px; margin: 8px 0; padding: 4px; overflow: auto; border: 1px solid var(--line); border-radius: 12px; }
 .folders .hit:hover { background: var(--soft); }
@@ -149,7 +166,7 @@ h1:focus, .panel:focus { outline: none; }
   .note.open { grid-template-columns: minmax(0, 1fr); }
   /* One thing at a time: the file, or the list. */
   .note.open > .in { display: none; }
-  .insp { border: 0; }
+  .note.open > .insp { position: static; height: auto; border: 0; }
   .thumb, .thumb img, .thumb pre { height: 220px; }
   .files .size:not(button), .files td.size { display: none; }
   /* Together, just enough for a name of normal length and a date, each on one line. */
@@ -159,14 +176,23 @@ h1:focus, .panel:focus { outline: none; }
   .files .act { width: 44px; padding: 0; }
   .files .act.wide { width: 148px; }
   .deleted .changed { display: none; }
+  .when { display: inline; }
+  .stack { flex-direction: column; align-items: stretch; }
   .view { width: 100vw; max-width: none; height: 100dvh; max-height: none; border-radius: 0; padding: 14px; }
   .panel.dropping::after { left: 8px; }
   .uploads { right: 16px; bottom: 16px; }
+}
+@media (min-width: 821px) and (pointer: coarse) {
+  .note.open > .insp { height: calc(100dvh - 60px); }
 }
 @media (max-width: 820px), (pointer: coarse) {
   .sort, .crumb, .version, .link { min-height: 44px; }
   .crumbs { align-items: center; }
   .insp .btn, .uploads .btn, .files button.name { min-height: 44px; }
+  .insp-head h3 { margin: 12px 0; }
+  .insp-head .more { margin-right: -8px; }
+  .tab:has(.shut) > :first-child { padding-right: 12px; }
+  .tab.on:not(:has(.shut)) { padding-right: 0; }
   /* Nobody sees it there, so a finger must not find it. The tab that is shown has one. */
   .tab:not(.on) .shut { display: none; }
   .search kbd { display: none; }

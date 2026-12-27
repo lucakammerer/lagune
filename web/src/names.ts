@@ -75,12 +75,12 @@ function cut(text: string, bytes: number): string {
 export type By = "name" | "size" | "changed";
 
 /** Folders first, as in most programs. What nobody knows comes last, whichever way it is sorted. */
-export function sorted(
-  entries: readonly Entry[],
+export function sorted<T extends Entry>(
+  entries: readonly T[],
   by: By,
   direction: "up" | "down",
   language: string,
-): Entry[] {
+): T[] {
   const { compare } = new Intl.Collator(language, { numeric: true });
   const sign = direction === "up" ? 1 : -1;
   const order = (a: Entry, b: Entry) => {
@@ -116,7 +116,8 @@ export function size(bytes: number, language: string): string {
     unitDisplay: unit === 0 ? "long" : "short",
     maximumFractionDigits: 1,
   });
-  return format.format(value).replace("kB", "KB");
+  // On one line with its number.
+  return format.format(value).replace("kB", "KB").replaceAll(" ", "\u00a0");
 }
 
 /** `Today, 18:20`, `Yesterday` and `Dec 23`. With `always`, every one has a time. */

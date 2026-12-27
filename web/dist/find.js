@@ -2,8 +2,18 @@
 import * as api from "./api.js";
 import { fileIcon } from "./file.js";
 import { writeAddress } from "./folder.js";
+import { key, sorted } from "./names.js";
 import { button, closeOutside, create, icon, newName, openDialog, shown } from "./page.js";
 import { language, words } from "./words.js";
+/** Those that begin with `text` first, and then as in a folder. */
+function inOrder(found, text) {
+    // As the server compares them.
+    const plain = (text) => key(text).toLowerCase().replaceAll("ß", "ss");
+    const begins = ({ name }) => plain(name).startsWith(plain(text));
+    // Those with the same name stay in the order of their folders.
+    const all = sorted(found.toSorted((a, b) => (a.path < b.path ? -1 : 1)), "name", "up", language);
+    return [...all.filter(begins), ...all.filter((one) => !begins(one))];
+}
 export function search(go) {
     let asking = new AbortController();
     let hits = [];
@@ -42,7 +52,7 @@ export function search(go) {
             if (signal.aborted)
                 return;
             try {
-                found = await api.search(text.trim(), signal);
+                found = inOrder(await api.search(text.trim(), signal), text.trim());
             }
             catch (error) {
                 if (signal.aborted)

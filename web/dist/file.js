@@ -38,9 +38,11 @@ export function fileColumn(file, handlers, signal) {
     download.append(icon("down"), words.download);
     const more = iconButton("more show", words.more(name), "more", () => handlers.openMenu(more));
     more.ariaHasPopup = "menu";
+    const shut = iconButton("more show shut-file", words.close, "close", handlers.close);
+    const title = create("h3", { textContent: name, ariaLevel: "2", tabIndex: -1 });
     const older = create("div", { className: "versions" });
     void showVersions(older, file, handlers, signal);
-    const column = create("aside", { className: "insp", ariaLabel: name }, create("div", { className: "insp-head with" }, create("h3", { textContent: name, ariaLevel: "2" }), more), box, open, download, create("h3", { textContent: words.older, ariaLevel: "2" }), older, button("btn alt wide shut-file", words.close, handlers.close, "close"));
+    const column = create("aside", { className: "insp", ariaLabel: name }, create("div", { className: "insp-head" }, title, more, shut), box, open, download, create("h3", { textContent: words.versions, ariaLevel: "2" }), older);
     // The row of the menu knows by this where the focus comes from.
     column.dataset["id"] = file.id;
     return column;
@@ -81,7 +83,10 @@ async function showVersions(place, file, handlers, signal) {
     });
     place.replaceChildren(create("ul", { className: "plain", role: "list" }, ...rows));
 }
-/** As large as the window allows, for a file as it is now or as it was. */
+/**
+ * As large as the window allows, for a file as it is now or as it was. It has an entry of its own in
+ * the history of the browser, so that going back closes it, as people expect of what fills a phone.
+ */
 export function look(file, old) {
     const closing = new AbortController();
     const title = create("h2", { id: newName(), textContent: shown(file.name) });
@@ -105,9 +110,15 @@ export function look(file, old) {
         head.append(create("p", { className: "m", textContent: old.time }));
     dialog.append(create("div", { className: "view-head" }, head, acts), box);
     dialog.setAttribute("aria-labelledby", title.id);
-    dialog.addEventListener("close", () => closing.abort());
+    dialog.addEventListener("close", () => {
+        closing.abort();
+        if (Object(history.state).passing)
+            history.back();
+    });
     closeOutside(dialog);
     openDialog(dialog);
+    // Nobody comes back to a `passing` entry, see `arrive` in app.ts.
+    history.pushState({ ...Object(history.state), over: false, passing: true }, "");
     const wanted = { ...file, size: old ? old.version.size : file.size };
     void show(box, version === undefined ? wanted : { ...wanted, version }, closing.signal, false);
 }

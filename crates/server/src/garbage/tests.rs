@@ -190,7 +190,9 @@ impl World {
             Next::Hold(batch) => Next::Verify(self.server().hold(&batch), batch),
             Next::Verify(held, batch) => Next::Answer(
                 held,
-                self.server().verify(&batch, device as i64 + 1, i64::MAX),
+                self.server()
+                    .verify(&batch, device as i64 + 1, i64::MAX)
+                    .map(|_| ()),
                 batch,
             ),
             Next::Answer(_held, Err(Error::Refused(Refusal::Missing(missing))), batch) => {
@@ -205,7 +207,7 @@ impl World {
                     cursor: self.cursor(),
                     batch,
                 };
-                let answer = lock(&self.server().journal).answer(&request);
+                let answer = lock(&self.server().journal).answer(&request, &[]);
                 match answer {
                     Ok(_) => self.accepted += 1,
                     // Another device was faster.
@@ -288,7 +290,7 @@ impl World {
             cursor: Cursor::START,
             batch: Batch::new(),
         };
-        let entries = lock(&self.server().journal).answer(&look).unwrap();
+        let entries = lock(&self.server().journal).answer(&look, &[]).unwrap();
         let is_needed = |entry: usize, id| {
             // Nothing is ever moved here.
             let mut later = entries.iter().zip(&self.times).skip(entry + 1);

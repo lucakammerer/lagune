@@ -8,7 +8,7 @@ use std::{
 
 use engine::{Content, FileId, Kind, Op, Tree};
 use protocol::{Cursor, Deleted, Refusal, Version};
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, Row};
 
 use crate::{Error, check_number, random, read, replay};
 
@@ -183,8 +183,54 @@ pub fn deleted(database: &Connection) -> Result<Vec<Deleted>, Error> {
     Ok(deleted)
 }
 
+/// What users want to know about an entry of the journal. Nothing decides by it.
+#[derive(Default)]
+pub struct Detail {
+    /// Of the file, in bytes. `None` for a folder, and for what is older than these numbers.
+    pub size: Option<i64>,
+    /// In seconds since 1970. `None` if it is older than the dates in the journal.
+    pub time: Option<i64>,
+}
+
+/// About the last content that `id` had when the journal had `seen` entries. A folder has none, so
+/// there it is the last entry of its own.
+pub fn last_change(database: &Connection, id: FileId, seen: i64) -> rusqlite::Result<Detail> {
+    let entry = database
+        .prepare_cached(
+            "SELECT size, time FROM journal LEFT JOIN contents USING (content)
+             WHERE id = ?1 AND entry <= ?2 ORDER BY journal.content IS NULL, entry DESC LIMIT 1",
+        )?
+        .query_row((id.0.to_be_bytes(), seen), detail)
+        .optional()?;
+    Ok(entry.unwrap_or_default())
+}
+
+pub fn of_entry(database: &Connection, entry: i64) -> rusqlite::Result<Detail> {
+    database
+        .prepare_cached(
+            "SELECT size, time FROM journal LEFT JOIN contents USING (content) WHERE entry = ?1",
+        )?
+        .query_row([entry], detail)
+}
+
+fn detail(row: &Row) -> rusqlite::Result<Detail> {
+    Ok(Detail {
+        size: row.get(0)?,
+        time: row.get(1)?,
+    })
+}
+
+/// What a file had after this entry, if that gave it a content.
+pub fn content(database: &Connection, entry: i64) -> rusqlite::Result<Option<Content>> {
+    let content = database
+        .prepare_cached("SELECT content FROM journal WHERE entry = ?1")?
+        .query_row([entry], |row| row.get::<_, Option<_>>(0))
+        .optional()?;
+    Ok(content.flatten().map(Content))
+}
+
 /// The file at `path`, whose names are separated by `/`.
-fn find(tree: &Tree, path: &str) -> Option<FileId> {
+pub fn find(tree: &Tree, path: &str) -> Option<FileId> {
     let mut names = path.split('/');
     let id = names.try_fold(FileId::ROOT, |parent, name| tree.at(parent, name))?;
     (tree.get(id)?.kind != Kind::Folder).then_some(id)

@@ -15,7 +15,7 @@ use argon2::{
     password_hash::{self, PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use protocol::{Refusal, Token};
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::{Error, Server, history::seconds, lock, open_database, random};
 
@@ -75,6 +75,14 @@ impl Accounts {
             database: database.into(),
             servers: Mutex::default(),
         })
+    }
+
+    /// Fails if nobody could sign in, because the disk has lost the list of accounts. With a new
+    /// connection, or it would only show what the old one remembers.
+    pub(crate) fn check(&self) -> Result<(), Error> {
+        let path = self.folder.join("accounts.sqlite");
+        let database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Ok(database.query_row("SELECT count(*) FROM accounts", (), |_| Ok(()))?)
     }
 
     /// Fails if there is an account with this name.

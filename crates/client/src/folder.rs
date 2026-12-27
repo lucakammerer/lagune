@@ -702,13 +702,13 @@ impl Folder {
             if self.local().get(id).is_some() {
                 continue;
             }
-            self.check_place(id, old, before, &mut asked)?;
             // It may have moved to a new folder that is not synced yet, and that one is hidden now.
-            let last = iter::successors(before.get(id), |node| before.get(node.parent));
-            for node in [old, there].into_iter().chain(last) {
-                let Some(other) = self.local().at(node.parent, &node.name) else {
-                    continue;
-                };
+            let ways = [
+                self.now_on_the_way(id, |id| synced.get(id)),
+                self.now_on_the_way(id, |id| before.get(id)),
+            ];
+            let there = self.local().at(there.parent, &there.name);
+            for other in there.into_iter().chain(ways.into_iter().flatten()) {
                 // What a rule ignores is not in `left_out`, but can be mounted too.
                 let reason = match self.is_mounted(other) {
                     true => Some(Reason::OtherDisk),
@@ -718,8 +718,39 @@ impl Folder {
                     return Err(self.found.not_possible(other, &reason));
                 }
             }
+            self.check_place(id, old, before, &mut asked)?;
         }
         Ok(())
+    }
+
+    /// What is now on the way to where `id` was, and there, by the names that `get` knows. Starts with the
+    /// folder that is still the same. Its user or a build may have made the others again, so that they
+    /// have other ids.
+    fn now_on_the_way<'a>(
+        &self,
+        id: FileId,
+        get: impl Fn(FileId) -> Option<&'a Node>,
+    ) -> Vec<FileId> {
+        let mut names = Vec::new();
+        let mut gone = BTreeSet::new();
+        let mut above = id;
+        while above != FileId::ROOT && self.local().get(above).is_none() {
+            // The places in `Synced` can form a circle.
+            let Some(node) = get(above).filter(|_| gone.insert(above)) else {
+                return Vec::new();
+            };
+            names.push(&node.name);
+            above = node.parent;
+        }
+        let mut way = vec![above];
+        for name in names.into_iter().rev() {
+            let Some(next) = self.local().at(above, name) else {
+                break;
+            };
+            way.push(next);
+            above = next;
+        }
+        way
     }
 
     /// Fails if `id`, which was synced as `old`, is still where it was before, or if nobody can say. If a

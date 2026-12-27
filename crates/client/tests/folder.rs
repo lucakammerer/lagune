@@ -915,6 +915,30 @@ fn a_new_version_that_cannot_be_read_is_not_a_deletion() {
     assert!(error.to_string().contains("\"a\""), "{error}");
 }
 
+/// A build in a container deletes its folder and makes it again, with files that only itself can read.
+#[test]
+fn a_new_version_in_a_folder_that_was_made_again_is_not_a_deletion() {
+    let mut device = Device::new("made-again");
+    let folder = device.path.join("d");
+    fs::create_dir_all(folder.join("e")).unwrap();
+    device.write("d/e/x", "old");
+    device.sync();
+    // The second one also after a scan that failed.
+    for _ in 0..2 {
+        fs::remove_dir_all(&folder).unwrap();
+        fs::create_dir_all(folder.join("e")).unwrap();
+        device.write("d/e/x", "new");
+        device.set_mode("d/e/x", 0);
+        let result = device.try_scan();
+        device.set_mode("d/e/x", 0o600);
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("\"d/e/x\""), "{error}");
+    }
+    // Without it, the user has deleted the old one.
+    fs::remove_file(folder.join("e/x")).unwrap();
+    device.scan();
+}
+
 /// The same if that is not where the server has the old one now, or where it was synced last. For its
 /// device, a folder that is mounted over another one looks just like the closed one here.
 #[test]
@@ -942,10 +966,17 @@ fn what_is_hidden_does_not_look_deleted_wherever_it_was() {
         fs::create_dir(device.path.join("d")).unwrap();
         device.set_mode("d", 0);
     };
+    let new_folder_is_closed: Change = |device| {
+        fs::create_dir(device.path.join("d")).unwrap();
+        fs::rename(device.path.join("a"), device.path.join("d/a")).unwrap();
+        device.scan();
+        device.set_mode("d", 0);
+    };
     for (change, name) in [
         (moved_there, "a"),
         (moved_here, "c"),
         (moved_into_a_new_folder, "d"),
+        (new_folder_is_closed, "d"),
     ] {
         let mut device = Device::new("hidden");
         device.write("a", "old");

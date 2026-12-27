@@ -229,6 +229,14 @@ fn what_a_user_deleted_before_others_noticed_a_restore_may_be_gone() {
     assert_eq!(check(905651, Engine::default()), Ok(()));
 }
 
+/// Two users have moved the same file to where it is ignored, so one of the two got a new id during a pause.
+/// The device made its next plan without a scan after that, and the simulator forgot that the file may stay
+/// ignored.
+#[test]
+fn what_is_ignored_may_stay_so_with_a_new_id() {
+    assert_eq!(check(1247486, Engine::default()), Ok(()));
+}
+
 /// Something is synced only since the rules changed on another device. The next one gets it and is
 /// killed before it records that. If its user moves it to where it is ignored, it comes back. If they
 /// move it elsewhere, that is a conflict.

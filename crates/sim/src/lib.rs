@@ -558,6 +558,10 @@ impl World {
                     device.give_new_id(id, disk);
                 }
             }
+            if !device.new_ids.is_empty() {
+                // Otherwise the next plan sees the old id, as if something else had that place by now.
+                device.scan(disk)?;
+            }
         }
         (0..self.devices.len()).try_for_each(|device| self.change_ids(device))
     }

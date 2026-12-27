@@ -641,14 +641,13 @@ impl Device {
             Err(Error::Refused(Refusal::Missing(missing))) => missing.into_iter().collect(),
             result => return result.map(|()| true),
         };
-        for (_, file) in &mut files {
-            file.rewind().map_err(Error::Disk)?;
-            for chunk in storage::chunks(file) {
-                let chunk = chunk.map_err(Error::Disk)?;
-                // A file can have the same one many times.
-                if missing.remove(&blake3::hash(&chunk)) {
-                    self.server.put(&chunk)?;
-                }
+        for (id, file) in &mut files {
+            let result = file.rewind().map_err(Error::Disk);
+            // A file can have the same one many times.
+            let result = result.and_then(|()| put(&self.server, file, |hash| missing.remove(hash)));
+            match result {
+                Err(error @ Error::Disk(_)) => return Ok(self.leave_out(*id, error)),
+                result => result?,
             }
         }
         // That can take hours, and only what comes now makes it visible for the others.
@@ -785,6 +784,21 @@ fn apply(
         state.set_keys(changes);
         state.commit()
     })
+}
+
+/// Sends the chunks of a file that the server needs.
+fn put(
+    server: &Remote,
+    file: &mut File,
+    mut is_needed: impl FnMut(&Hash) -> bool,
+) -> Result<(), Error> {
+    for chunk in storage::chunks(file) {
+        let chunk = chunk.map_err(Error::Disk)?;
+        if is_needed(&blake3::hash(&chunk)) {
+            server.put(&chunk)?;
+        }
+    }
+    Ok(())
 }
 
 /// The chunks of a file, unless it has another content by now.

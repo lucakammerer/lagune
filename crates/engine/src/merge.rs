@@ -440,6 +440,12 @@ impl Synced {
         let is_in = |node: &Node, exception: &Exception| {
             (node.parent, &node.name) == (exception.parent, &exception.name)
         };
+        // Also if the server has deleted the folder. But if that is ignored by now, its user has moved
+        // it, and what has its place is another one.
+        let last_place = |id| match local.tree.get(id) {
+            Some(_) => None,
+            None => self.last_place(id),
+        };
         let mut replaced = Vec::new();
         for (&id, exception) in self.exceptions.iter().chain(&self.asides) {
             // What is still about to get out of the way has not had its new place yet.
@@ -452,8 +458,7 @@ impl Synced {
             let is_left = node(id).is_none_or(|node| !is_in(node, exception) && !is_waiting(node));
             if is_left
                 && exception.is_ignored
-                // Also if the server has deleted the folder.
-                && let Some(parent) = local.folder_now(exception.parent, |id| self.last_place(id))
+                && let Some(parent) = local.folder_now(exception.parent, last_place)
                 && let Some(new) = local.tree.at(parent, &exception.name)
             {
                 let mut exception = exception.clone();

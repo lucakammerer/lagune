@@ -127,7 +127,7 @@ function fill(row: HTMLElement, item: Item): void {
             : words.sending;
   const act =
     state === "asking"
-      ? button("btn", words.decide, () => decide(item))
+      ? button("btn alt", words.decide, () => decide(item))
       : isMoving(item)
         ? button("link m", words.stop, () => queue.stop(item))
         : why === "signed out" || why === "name"
@@ -182,7 +182,7 @@ function decide(item: Item): void {
   if (!there.folder) acts.append(button("btn", words.newVersion, () => choose("new version")));
   const dialog = create(
     "dialog",
-    { className: "dialog" },
+    { className: "dialog big" },
     heading,
     create("p", { textContent: isChanged ? words.changedText : words.takenText }),
     create(

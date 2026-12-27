@@ -6,7 +6,7 @@ import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import axe from "axe-core";
 import { choose, file, heading, openIn, row, SHOTS, signIn } from "./chrome.ts";
-import { NAME } from "./server.ts";
+import { NAME, newId } from "./server.ts";
 
 test("a screen reader finds a role and a name for everything", async (t) => {
   const { page } = await openIn(t, "Studium");
@@ -109,6 +109,40 @@ test("the app works on a phone", async (t) => {
       .map(([name, { width, height }]) => `${name}: ${width} x ${height}`),
   );
   assert.deepEqual(small, []);
+});
+
+test("names of any length fit, in English too", async (t) => {
+  const { page, server, ids } = await openIn(t, "Studium", { locale: "en-US" });
+  const parent = ids["Studium"] ?? "";
+  const long = "Donaudampfschifffahrtsgesellschaft".repeat(7);
+  const folder = { id: newId(), parent, name: long, bytes: undefined };
+  const fileId = newId();
+  server.ada.put("Server", folder);
+  server.ada.put("Server", { id: fileId, parent, name: `${long}.txt`, bytes: Buffer.from("x") });
+  server.ada.put("Server", { id: newId(), parent: folder.id, name: "many words ".repeat(20), bytes: Buffer.from("x") });
+  await page.reload();
+  await heading(page, "Studium").waitFor();
+  await row(page, `${long}.txt`).getByRole("link").click();
+  await page.getByRole("complementary", { name: `${long}.txt` }).getByText("Current").waitFor();
+  for (const width of [1440, 900, 390]) {
+    await page.setViewportSize({ width, height: 844 });
+    for (const what of ["file", "folder", "menu", "delete"]) {
+      if (what === "folder") await page.goto(`${server.url}/app#${folder.id}`);
+      if (what === "folder") await heading(page, long).waitFor();
+      if (what === "menu") await row(page, "many words").getByRole("button").click();
+      if (what === "delete") await page.getByRole("menuitem", { name: "Delete" }).click();
+      const wide = await page.evaluate(() =>
+        [document.documentElement, ...document.querySelectorAll("#view, dialog")]
+          .filter((one) => one.scrollWidth > one.clientWidth)
+          .map((one) => `${one.tagName} ${one.scrollWidth} > ${one.clientWidth}`),
+      );
+      await page.screenshot({ path: `${SHOTS}long-${what}-${width}.png` });
+      assert.deepEqual(wide, [], `${what}, ${width}`);
+    }
+    await page.keyboard.press("Escape");
+    await page.goto(`${server.url}/app#${parent}/${fileId}`);
+    await page.getByRole("complementary").filter({ hasText: "Older versions" }).waitFor();
+  }
 });
 
 test("who was signed out by another device is told so", async (t) => {

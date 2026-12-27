@@ -118,7 +118,6 @@ const de = {
   uploadOpen: (number: number) =>
     number === 1 ? "1 Datei wurde nicht hochgeladen." : `${count(number)} Dateien wurden nicht hochgeladen.`,
   stop: "Stoppen",
-  stopThis: (text: string) => `${name(text)} stoppen`,
   stopAll: "Alle stoppen",
   decide: "Entscheiden",
   waiting: "Wartet",
@@ -274,7 +273,6 @@ const en: Words = {
   uploadOpen: (number) =>
     number === 1 ? "1 file was not uploaded." : `${count(number)} files were not uploaded.`,
   stop: "Stop",
-  stopThis: (text) => `Stop ${name(text)}`,
   stopAll: "Stop all",
   decide: "Decide",
   waiting: "Waiting",

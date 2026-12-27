@@ -1653,6 +1653,38 @@ fn what_takes_the_place_of_a_hidden_folder_may_stay_ignored() {
     }
 }
 
+/// The same with a folder that others have deleted and that is only left because of its `.env`. Another one
+/// has its name since, so it is `web (conflict)` now. Nothing but that place says where it was last.
+#[test]
+fn what_takes_the_place_of_a_hidden_folder_that_made_room_may_stay_ignored() {
+    for (elsewhere, seed) in with_seeds(["old", "out/.git/web"]) {
+        let is_hidden = elsewhere != "old";
+        let mut world = world(seed);
+        add(&mut world, 0, &["web/.gitignore=.env", "other/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=1", "out/.git/"]);
+        world.catch_up(1).unwrap();
+        remove(&mut world.disks[0], "web");
+        world.disks[0].relocate("other", "web");
+        sync(&mut world);
+        world.disks[1].relocate("web (conflict)", elsewhere);
+        add(&mut world, 1, &["web (conflict)/.env=2"]);
+        for _ in 0..2 {
+            world.catch_up(1).unwrap();
+        }
+        sync(&mut world);
+        let is_sent = on_server(&world).contains("web (conflict)/.env=2");
+        assert_eq!(is_sent, !is_hidden, "seed {seed}");
+        world.users.contradicted = true;
+        assert_eq!(world.settle(), Ok(()), "{elsewhere}, seed {seed}");
+        world.disks[1].relocate("web (conflict)/.env", "moved");
+        sync(&mut world);
+        assert!(on_server(&world).contains("moved=2"), "seed {seed}");
+    }
+    // Where the gate saw it.
+    assert_eq!(crate::check(16744285055876859302, Engine::default()), Ok(()));
+}
+
 /// The same if it stays ignored without a rule already and has to make room. Before it does, its user
 /// saves it, and what it had to make room for is gone again.
 #[test]

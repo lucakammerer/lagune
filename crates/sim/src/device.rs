@@ -223,9 +223,16 @@ impl Device {
         let last_place = |mut id: FileId, is_there: &dyn Fn(FileId) -> bool| {
             let mut names = Vec::new();
             while id != FileId::ROOT && !is_there(id) {
-                let (parent, name) = self.shared.get(&id)?.as_ref()?;
+                // A deleted folder that is only left because of what is ignored in it can have made room.
+                let is_deleted = self.remote.get(id).is_none();
+                let new_places = self.exempt.get(&id).filter(|_| is_deleted);
+                let last = match new_places.and_then(|places| places.last()) {
+                    Some(place) => place,
+                    None => self.shared.get(&id)?.as_ref()?,
+                };
+                let (parent, name) = last;
                 names.push(name.clone());
-                if names.len() > self.shared.len() {
+                if names.len() > self.shared.len() + self.exempt.len() {
                     return None; // They form a circle.
                 }
                 id = *parent;

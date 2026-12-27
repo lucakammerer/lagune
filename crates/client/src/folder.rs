@@ -1249,7 +1249,7 @@ impl Folder {
             match name_to_handle_at(folder, name.as_ref(), 0) {
                 Ok((key, mount)) if mount == self.mount => {
                     return Ok(Some((key.handle.into(), stat)));
-                },
+                }
                 Ok(_) => {} // From elsewhere on this disk, so it is only here while it is mounted.
                 Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
                 Err(error) => return Err(error),

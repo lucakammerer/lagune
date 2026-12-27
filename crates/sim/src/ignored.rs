@@ -1798,6 +1798,28 @@ fn what_stays_ignored_does_so_when_its_folder_is_made_again() {
     }
 }
 
+/// Here the folder is synced after it was made again, and only then the file is saved in it. Until then
+/// nothing is in its place, as if its user had deleted it and later created another one.
+#[test]
+#[ignore = "whether the place in the old folder still counts then is not decided"]
+fn what_stays_ignored_does_so_when_its_folder_was_synced_again_before_it() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env", "web/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=old"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        remove(&mut world.disks[1], "web");
+        add(&mut world, 1, &["web/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=secret"]);
+        sync(&mut world);
+        assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
+    }
+}
+
 /// The same if the others have deleted the folder, so that it is only there because of what is ignored
 /// in it.
 #[test]

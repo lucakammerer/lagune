@@ -305,7 +305,9 @@ fn start(test: &str) -> (Process, PathBuf) {
 fn start_again(folder: &Path, address: &str) -> Process {
     let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
     let folder = folder.join("server");
-    command.arg("serve").args([folder.as_path(), Path::new(address)]);
+    command
+        .arg("serve")
+        .args([folder.as_path(), Path::new(address)]);
     Process::spawn(command)
 }
 

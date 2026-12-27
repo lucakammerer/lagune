@@ -1618,6 +1618,35 @@ fn what_takes_the_place_of_a_folder_with_something_ignored_is_synced() {
     }
 }
 
+/// The same if it stays ignored without a rule already and has to make room. Before it does, its user
+/// saves it, and what it had to make room for is gone again.
+#[test]
+fn what_is_about_to_make_room_stays_ignored_when_it_is_saved_as_a_new_file() {
+    for (has_backup, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=old"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        add(&mut world, 0, &[".env=shared"]);
+        world.catch_up(0).unwrap();
+        world.pull(1, None).unwrap();
+        // It plans, but its user is faster.
+        for _ in 0..2 {
+            world.devices[1].restart(&mut world.disks[1]).unwrap();
+        }
+        save(&mut world, 1, ".env=secret", has_backup);
+        world.disks[0].remove(".env");
+        world.catch_up(0).unwrap();
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        let is_sent = world.kept.contains(&b"secret"[..]);
+        assert!(!is_sent, "backup {has_backup}, seed {seed}");
+    }
+}
+
 /// The same if one of them takes the place of another one, as with old logs. Which one the engine looks
 /// at first depends on the ids, so on the seed.
 #[test]

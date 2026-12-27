@@ -490,7 +490,7 @@ impl Synced {
             let is_waiting = |node: &Node| {
                 self.asides.get(&id).is_some_and(|aside| {
                     let may_come = aside.parent == node.parent && makes_room_as(node, &aside.name);
-                    aside != exception || may_come
+                    (aside != exception && is_in(node, aside)) || may_come
                 })
             };
             let is_left = node(id).is_none_or(|node| !is_in(node, exception) && !is_waiting(node));

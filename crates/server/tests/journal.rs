@@ -300,8 +300,10 @@ fn a_batch_is_applied_as_a_whole_or_not_at_all(open: Open) {
 fn what_is_never_synced_is_refused(open: Open) {
     let mut server = open("never-synced");
     let first = [folder(1, "a"), folder(2, "b")];
-    let entries = server.handle(&request(1, 1, Cursor::START, &first));
-    let cursor = cursor_after(&entries.unwrap());
+    server
+        .handle(&request(1, 1, Cursor::START, &first))
+        .unwrap();
+    let cursor = cursor_after(&server.entries());
     let move_to = |parent, name: &str| Op::Move {
         id: FileId(2),
         parent,

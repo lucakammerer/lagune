@@ -52,7 +52,7 @@ fn the_first_start_makes_an_account_with_a_history() {
     let list = list.unwrap();
     let of = |name| devices.iter().find(|(_, it)| it == name).unwrap().0;
     let from: Vec<_> = list.iter().map(|version| version.device).collect();
-    let expected = ["Arbeitsrechner", "Handy", "MacBook"].map(|name| of(name));
+    let expected = ["Arbeitsrechner", "Handy", "MacBook"].map(of);
     assert_eq!(from, expected);
     assert!(list[0].is_current);
     let deleted = server.deleted().unwrap();

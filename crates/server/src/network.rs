@@ -20,14 +20,14 @@ use tokio::{
     net::TcpListener, runtime::Runtime, sync::Semaphore, task::spawn_blocking, time::timeout,
 };
 
-use crate::{Accounts, Error, Request, Server, is_missing};
+use crate::{Accounts, Error, Request, Server, is_missing, web};
 
 /// What the server reads from anybody.
-const SMALL: usize = 64 * 1024;
+pub const SMALL: usize = 64 * 1024;
 
 /// How long that may take. Otherwise strangers could keep connections open for ever, until the system
 /// allows no more.
-const PATIENCE: Duration = Duration::from_secs(30);
+pub const PATIENCE: Duration = Duration::from_secs(30);
 
 /// For what verifies files, which can take hours. There are 512 threads, and the others are for what is
 /// quick, such as revoking the device that asked for this.
@@ -41,7 +41,7 @@ static LISTS: Semaphore = Semaphore::const_new(64);
 /// waits for the disk or for the journal of the account, however quick it is itself.
 pub const PLACES: usize = 32;
 
-type Shared = State<Arc<Accounts>>;
+pub type Shared = State<Arc<Accounts>>;
 type Answer = Result<Response, Error>;
 
 /// Between two collections of garbage. Each looks at the names of all chunks, and nothing is urgent.
@@ -72,6 +72,7 @@ pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
         .layer(DefaultBodyLimit::disable())
         // Anybody can send this, on many connections at once.
         .route("/login", post(login).layer(DefaultBodyLimit::max(SMALL)))
+        .merge(web::routes())
         .with_state(accounts);
     Runtime::new()?.block_on(async {
         let listener = TcpListener::bind(address).await?;
@@ -80,10 +81,11 @@ pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
     })
 }
 
+/// Hashing a password needs a lot of memory, so that guessing is slow. Many at once would need all of
+/// it, and all the threads that devices with a token are waiting for.
+pub static ONE_AT_A_TIME: Semaphore = Semaphore::const_new(1);
+
 async fn login(State(accounts): Shared, Small(body): Small) -> Answer {
-    // Hashing a password needs a lot of memory, so that guessing is slow. Many at once would need
-    // all of it, and all the threads that devices with a token are waiting for.
-    static ONE_AT_A_TIME: Semaphore = Semaphore::const_new(1);
     let permit = ONE_AT_A_TIME.acquire().await;
     answer(
         body,
@@ -171,8 +173,7 @@ async fn revoke(State(accounts): Shared, Question(token, body): Question) -> Ans
     answer(body, move |device| accounts.revoke(&token, device)).await
 }
 
-/// What a device asks about the files of its account, with one of `places` if they are not `None`. `work`
-/// gets the number of the device too.
+/// What a device asks about the files of its account. For `places` and `work` see [`with_files`].
 async fn answer_device<Q, A>(
     accounts: Arc<Accounts>,
     Question(token, body): Question,
@@ -183,11 +184,29 @@ where
     Q: DeserializeOwned,
     A: Serialize,
 {
+    let work = move |device, server: &Server| match decode(&body) {
+        Ok(question) => {
+            let answer = work(device, server, question)?;
+            Ok(encode(&Ok::<_, Refusal>(answer)).into_response())
+        }
+        Err(_) => Ok(StatusCode::BAD_REQUEST.into_response()),
+    };
+    with_files(accounts, token, places, work).await
+}
+
+/// Works with the files of an account, with one of `places` if they are not `None`. `work` gets the
+/// number of the device too.
+pub async fn with_files<T: Send + 'static>(
+    accounts: Arc<Accounts>,
+    token: Token,
+    places: Option<&'static Semaphore>,
+    work: impl FnOnce(i64, &Server) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
     let place = wait_for_place(accounts.clone(), token, places).await?;
-    answer(body, move |question| {
+    aside(move || {
         let _place = place;
         let (device, server) = accounts.enter(&token)?;
-        let result = work(device, &server, question);
+        let result = work(device, &server);
         // It may have been revoked meanwhile, because a disk can hang and verifying files can take
         // hours. Then nothing of this is its business any more.
         accounts.find(&token)?;
@@ -212,7 +231,7 @@ where
 }
 
 /// Works on a thread that may wait for the disk, so that others get answers meanwhile.
-async fn aside<T: Send + 'static>(
+pub async fn aside<T: Send + 'static>(
     work: impl FnOnce() -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
     spawn_blocking(work).await.map_err(io::Error::from)?

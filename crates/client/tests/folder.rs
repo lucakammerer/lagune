@@ -136,6 +136,14 @@ impl Device {
         found.unwrap_or_else(|| panic!("no {name:?}")).1.kind
     }
 
+    /// Whether the first file `name` is ignored, in any folder.
+    fn ignores(&self, name: &str) -> bool {
+        let mut nodes = self.folder.local().iter();
+        let found = nodes.find(|(_, node)| node.name == name);
+        let (id, _) = found.unwrap_or_else(|| panic!("no {name:?}"));
+        self.folder.ignored().contains(&id)
+    }
+
     /// Where the last scan saw everything.
     fn paths(&self) -> BTreeSet<String> {
         let nodes = self.folder.local().iter();
@@ -710,6 +718,8 @@ fn what_a_killed_process_left_behind_is_not_lost() {
     let expected = ["mine 0", "mine 1"].map(String::from);
     assert_eq!(device.contents(), BTreeSet::from(expected));
     assert_eq!(device.read("recovered/a"), "mine 0");
+    // The scan that gave it back has seen it already.
+    assert!(device.paths().contains("recovered 2/a"));
 }
 
 /// The user put a folder or a link in the place of the file at the moment at which the process took it
@@ -805,6 +815,23 @@ fn an_unreadable_file_stays_left_out() {
     device.scan();
     assert_eq!(device.left_out(), []);
     assert_eq!(device.found("private"), Kind::File(content("secret")));
+}
+
+/// The disk could not read the file once. That it can by now causes no event.
+#[test]
+fn a_file_that_could_not_be_read_once_is_read_again() {
+    const NAME: &str = "a_file_that_could_not_be_read_once_is_read_again";
+    // Only the scan calls it by its name alone.
+    if runs_with_fault(NAME, "read-later", "openat:error=EIO:when=1") {
+        return;
+    }
+    let mut device = Device::new("read-again");
+    device.write("read-later", "x");
+    device.scan();
+    assert_eq!(device.left_out().len(), 1);
+    device.scan();
+    assert_eq!(device.left_out(), []);
+    assert_eq!(device.found("read-later"), Kind::File(content("x")));
 }
 
 /// Such as an `sshfs` whose server is gone, or one of another user.
@@ -2162,6 +2189,38 @@ fn a_rule_applies_in_a_folder_where_nothing_changed() {
     device.scan();
     let mut kinds = device.folder.local().iter().map(|(_, node)| node.kind);
     assert!(kinds.any(|kind| kind == Kind::File(content("edited"))));
+}
+
+/// The rule comes after the scan that found the file, but before anything was sent. Nothing happened in
+/// the folder of the file since.
+#[test]
+fn a_new_rule_applies_to_what_was_not_sent_yet() {
+    let mut device = Device::new("rule-before-sending");
+    fs::create_dir(device.path.join("d")).unwrap();
+    device.write("d/x.log", "private");
+    device.scan();
+    assert!(!device.ignores("x.log"));
+    device.write(".gitignore", "*.log\n");
+    device.scan();
+    assert!(device.ignores("x.log"));
+}
+
+/// It was sent before there was a rule, but the answer came only after the scan that ignored it.
+#[test]
+fn what_turns_out_to_be_synced_is_not_ignored_any_more() {
+    let mut device = Device::new("synced-after-all");
+    fs::create_dir(device.path.join("d")).unwrap();
+    device.write("d/x.log", "x");
+    device.write(".gitignore", "*.log\n");
+    device.scan();
+    assert!(device.ignores("x.log"));
+    for op in engine::plan(&Tree::default(), device.folder.local()) {
+        device.remote.apply(&op).unwrap();
+        device.synced.apply(&op);
+    }
+    device.scan();
+    assert!(!device.ignores("x.log"));
+    assert_eq!(device.found("x.log"), Kind::File(content("x")));
 }
 
 /// The system says only which name somebody used to change it.

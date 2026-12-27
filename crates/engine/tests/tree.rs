@@ -1077,6 +1077,39 @@ fn what_replaces_a_file_on_a_detour_is_not_ignored() {
     assert!(!is_ignored(&synced, new_id, name));
 }
 
+/// The device was killed when a file was back from its detour, but before it had noted that. Both sides have
+/// it as they had it at the last sync, so it has its old place again. Otherwise a new version that a program
+/// saves instead of it would count as something new, and a rule could leave it out.
+#[test]
+fn a_file_that_is_back_from_its_detour_has_its_place_again() {
+    let old = FileId(1);
+    let file = Op::Create {
+        id: old,
+        parent: FileId::ROOT,
+        name: "a".into(),
+        kind: Kind::File(Content([1; 32])),
+    };
+    let tree = changed(&Tree::default(), &[file]);
+    let mut synced = synced_with(&tree);
+    synced.apply(&Op::Move {
+        id: old,
+        parent: FileId::ROOT,
+        name: format!(".cloud-{:032x}", old.0),
+    });
+    let rules = Rules::new(IgnoreFiles {
+        gitignore: b"*",
+        ..IgnoreFiles::default()
+    });
+    let is_new_version_ignored = |synced: &Synced| {
+        let scan = Scan::new(synced, &tree);
+        scan.is_ignored(&rules, FileId(2), FileId::ROOT, "a", false)
+    };
+    assert!(is_new_version_ignored(&synced));
+    let merged = merge(&mut synced, &tree, &tree, &NONE, &Held::default());
+    assert_eq!(merged, Ok(tree.clone()));
+    assert!(!is_new_version_ignored(&synced));
+}
+
 /// The user changes the copy of a conflict, so there is a second one, and then deletes the first.
 /// The version is still in the second copy, so it does not need a third.
 #[test]

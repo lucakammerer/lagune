@@ -1370,25 +1370,34 @@ fn a_hard_link_that_only_looks_like_a_synced_one_is_another_file() {
 /// that one was renamed, and the synced one could not be synced any more.
 #[test]
 fn a_renamed_hard_link_is_not_the_one_whose_name_is_no_text() {
-    let mut device = Device::new("renamed-link");
-    device.write("a", "1");
-    let no_text = device.path.join(OsStr::from_bytes(b"\xff"));
-    fs::hard_link(device.path.join("a"), no_text).unwrap();
-    device.sync();
-    let id = device.id("a");
-    fs::rename(device.path.join("a"), device.path.join("b")).unwrap();
-    device.scan();
-    assert_eq!(device.id("b"), id);
-    assert_eq!(device.folder.ignored().len(), 1);
+    // A rule leaves the second one out.
+    for name in [&b"\xff"[..], b"\xff.secret"] {
+        let mut device = Device::new("renamed-link");
+        device.write(".gitignore", "*.secret\n");
+        device.write("a", "1");
+        let no_text = device.path.join(OsStr::from_bytes(name));
+        fs::hard_link(device.path.join("a"), no_text).unwrap();
+        device.sync();
+        let id = device.id("a");
+        fs::rename(device.path.join("a"), device.path.join("b")).unwrap();
+        device.scan();
+        assert_eq!(device.id("b"), id);
+        assert_eq!(device.folder.ignored().len(), 1);
+    }
 }
 
 /// Backups and package managers do that. If each name looked at all others in every scan, the second
 /// one would take longer than the first, which has to give each of them an id.
 #[test]
 fn a_file_with_many_names_does_not_hold_up_a_scan() {
-    // The second end is no text.
-    for (test, end) in [("many-names", &b""[..]), ("many-names-no-text", b"\xff")] {
+    // The last two ends are no text, and a rule leaves the very last out.
+    for (test, end) in [
+        ("many-names", &b""[..]),
+        ("many-names-no-text", b"\xff"),
+        ("many-names-ignored", b"\xff.secret"),
+    ] {
         let mut device = Device::new(test);
+        device.write(".gitignore", "*.secret\n");
         let path = |number: usize| {
             let name = [number.to_string().as_bytes(), end].concat();
             device.path.join(OsStr::from_bytes(&name))

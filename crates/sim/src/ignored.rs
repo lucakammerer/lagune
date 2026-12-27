@@ -1011,6 +1011,39 @@ fn an_ignored_file_is_not_sent_when_its_id_comes_back() {
     }
 }
 
+/// The same if no rule here forbids where it is now, but new ones of another user do. They come together
+/// with its id. The user can also move it on after the device has looked.
+#[test]
+fn what_was_out_of_the_sync_follows_the_rules_of_others_when_its_id_comes_back() {
+    for (is_late, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=out", "web/x=0", "a=0"]);
+        sync(&mut world);
+        add(&mut world, 0, &["out/"]);
+        world.disks[0].relocate("a", "out/a");
+        catch_up(&mut world, 0);
+        add(&mut world, 1, &["a=edited", "web/.gitignore=.env"]);
+        catch_up(&mut world, 1);
+        if is_late {
+            world.devices[0].scan(&world.disks[0]).unwrap();
+        }
+        world.disks[0].relocate("out/a", "web/.env");
+        add(&mut world, 0, &["web/.env=secret"]);
+        if is_late {
+            world.pull(0, None).unwrap();
+        }
+        sync(&mut world);
+        let rules = [".gitignore=out", "web/.gitignore=.env"];
+        let mut expected = paths(&["web/", "web/x=0", "a=edited"]);
+        expected.extend(paths(&rules));
+        assert_eq!(on_server(&world), expected, "seed {seed}");
+        assert_eq!(on_disk(&world, 1), expected, "seed {seed}");
+        expected.extend(paths(&["out/", "web/.env=secret"]));
+        assert_eq!(on_disk(&world, 0), expected, "seed {seed}");
+        assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
+    }
+}
+
 /// Two devices make the same conflict copy. Before the second one sends it, its user moves it to
 /// `.env`, and then the other one is sent.
 #[test]
@@ -1495,6 +1528,224 @@ fn what_stays_ignored_does_so_when_it_is_saved_as_a_new_file() {
         add(&mut world, 1, &[&format!("{path}=secret")]);
         sync(&mut world);
         assert!(!world.kept.contains(&b"secret"[..]), "{path:?} was sent");
+    }
+}
+
+/// The same if that happens right after it made room, before the device looks again. The old one can still
+/// be there with another name, as a backup.
+#[test]
+fn what_just_made_room_stays_ignored_when_it_is_saved_as_a_new_file() {
+    for (has_backup, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=old"]);
+        world.catch_up(1).unwrap();
+        add(&mut world, 0, &[".env=shared", ".git/index"]);
+        let (id, bytes) = (FileId(1), Some(index(&[".env"])));
+        world.disks[0].put(".git/index".into(), Entry { id, bytes });
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.sync_one(1).unwrap();
+        assert!(world.disks[1].get(".env (conflict)").is_some());
+        save(&mut world, 1, ".env (conflict)=secret", has_backup);
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
+    }
+}
+
+/// The same if its user puts the folder where nobody looks, saves the file there and brings the folder back.
+/// In the root, the name `.git` also gives the folder a new id, because the others still have it.
+#[test]
+fn what_stays_ignored_does_so_when_its_folder_was_ignored_meanwhile() {
+    let hidden = [".git", "out/web"];
+    let cases: [_; 6] = std::array::from_fn(|case| (hidden[case % 2], case / 2));
+    for ((hidden, saves), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".cloudignore=out", "web/x=0"]);
+        add(&mut world, 0, &["web/.gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=old", "out/"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove("web/.gitignore");
+        sync(&mut world);
+        world.disks[1].relocate("web", hidden);
+        sync(&mut world);
+        let env = format!("{hidden}/.env");
+        match saves {
+            0 => {}
+            1 => drop(world.disks[1].remove(&env)),
+            _ => world.disks[1].relocate(&env, "backup"),
+        }
+        add(&mut world, 1, &[&format!("{env}=secret")]);
+        sync(&mut world);
+        world.disks[1].relocate(hidden, "web");
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        assert!(world.disks[0].has(b"0"));
+        assert!(world.disks[1].has(b"secret"));
+        let is_sent = world.kept.contains(&b"secret"[..]);
+        assert!(!is_sent, "{hidden}, case {saves}, seed {seed}");
+    }
+}
+
+/// `.env` is a folder that stays ignored in one that others have deleted. Its user moves both and gives it
+/// the place of the other one. So what is in it was never in the place of anything ignored, also if it has
+/// the same name.
+#[test]
+fn what_takes_the_place_of_a_folder_with_something_ignored_is_synced() {
+    for (elsewhere, seed) in with_seeds([".git", "old"]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env", "web/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env/.env=1"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        remove(&mut world.disks[0], "web");
+        sync(&mut world);
+        assert!(world.disks[1].has(b"1"));
+        world.disks[1].relocate("web/.env", "new");
+        world.disks[1].relocate("web", elsewhere);
+        world.disks[1].relocate("new", "web");
+        for _ in 0..2 {
+            world.catch_up(1).unwrap();
+        }
+        sync(&mut world);
+        assert!(on_server(&world).contains("web/.env=1"), "seed {seed}");
+    }
+}
+
+/// The same if it stays ignored without a rule already and has to make room. Before it does, its user
+/// saves it, and what it had to make room for is gone again.
+#[test]
+fn what_is_about_to_make_room_stays_ignored_when_it_is_saved_as_a_new_file() {
+    for (has_backup, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=old"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        add(&mut world, 0, &[".env=shared"]);
+        world.catch_up(0).unwrap();
+        world.pull(1, None).unwrap();
+        // It plans, but its user is faster.
+        for _ in 0..2 {
+            world.devices[1].restart(&mut world.disks[1]).unwrap();
+        }
+        save(&mut world, 1, ".env=secret", has_backup);
+        world.disks[0].remove(".env");
+        world.catch_up(0).unwrap();
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        let is_sent = world.kept.contains(&b"secret"[..]);
+        assert!(!is_sent, "backup {has_backup}, seed {seed}");
+    }
+}
+
+/// The same if it has just made room when its user puts the folder where nobody looks. In there, a program
+/// can also save it as a new file, before the device looks again or after that.
+#[test]
+fn what_just_made_room_stays_ignored_when_its_folder_is_ignored_meanwhile() {
+    let hidden = [".git", "out/web"];
+    let cases: [_; 6] = std::array::from_fn(|case| (hidden[case % 2], case / 2));
+    for ((hidden, saves), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".cloudignore=out", "web/x=0"]);
+        add(&mut world, 0, &["web/.gitignore=.env"]);
+        sync(&mut world);
+        let first = if saves == 0 { "secret" } else { "old" };
+        add(&mut world, 1, &[&format!("web/.env={first}"), "out/"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove("web/.gitignore");
+        sync(&mut world);
+        add(&mut world, 0, &["web/.env=shared"]);
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.sync_one(1).unwrap();
+        assert!(world.disks[1].get("web/.env (conflict)").is_some());
+        world.disks[1].relocate("web", hidden);
+        if saves != 1 {
+            sync(&mut world);
+        }
+        if saves > 0 {
+            let path = format!("{hidden}/.env (conflict)");
+            world.disks[1].relocate(&path, "backup");
+            add(&mut world, 1, &[&format!("{path}=secret")]);
+            sync(&mut world);
+        }
+        world.disks[1].relocate(hidden, "back");
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        let is_sent = world.kept.contains(&b"secret"[..]);
+        assert!(!is_sent, "{hidden}, case {saves}, seed {seed}");
+    }
+}
+
+/// The same if something new is noted about the old one, which is seen elsewhere by then: it makes room
+/// there, or a conflict keeps it. Nobody has looked into the ignored folder since, so its place in there
+/// still counts.
+#[test]
+fn what_stays_ignored_in_an_ignored_folder_does_so_whatever_happens_to_the_old_one() {
+    let hidden = [".git", "out/web"];
+    let cases: [_; 4] = std::array::from_fn(|case| (hidden[case % 2], case / 2 == 1));
+    for ((hidden, makes_room), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".cloudignore=out", "web/x=0"]);
+        add(&mut world, 0, &["web/.gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=old", "out/"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove("web/.gitignore");
+        sync(&mut world);
+        world.disks[1].relocate("web", hidden);
+        world.disks[1].relocate(&format!("{hidden}/.env"), "backup");
+        add(&mut world, 1, &[&format!("{hidden}/.env=secret")]);
+        if makes_room {
+            add(&mut world, 0, &["backup=other"]);
+            world.catch_up(0).unwrap();
+            sync(&mut world);
+            assert!(world.disks[1].get("backup (conflict)").is_some());
+        } else {
+            sync(&mut world);
+            world.disks[0].remove("backup");
+            world.catch_up(0).unwrap();
+            add(&mut world, 1, &["backup=edited"]);
+            sync(&mut world);
+            assert!(world.disks[0].has(b"edited"));
+        }
+        world.disks[1].relocate(hidden, "back");
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        let is_sent = world.kept.contains(&b"secret"[..]);
+        assert!(!is_sent, "{hidden}, {makes_room}, seed {seed}");
+    }
+}
+
+/// The user deletes a folder, gives another synced one its place and puts a new `.env` in there. Only the
+/// old one had one that was synced, so a rule that comes later still counts.
+#[test]
+fn what_is_new_in_a_synced_folder_follows_the_rules_also_in_the_place_of_another() {
+    for (path, seed) in with_seeds([".env", "in/.env"]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[&format!("old/{path}=0"), "new/in/x=0"]);
+        sync(&mut world);
+        remove(&mut world.disks[1], "old");
+        world.disks[1].relocate("new", "old");
+        add(&mut world, 1, &[&format!("old/{path}=secret")]);
+        // It plans, but its user is faster.
+        world.devices[1].restart(&mut world.disks[1]).unwrap();
+        add(&mut world, 1, &[".gitignore=.env"]);
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        assert!(!world.kept.contains(&b"secret"[..]), "{path}, seed {seed}");
     }
 }
 

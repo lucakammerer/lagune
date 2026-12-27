@@ -89,6 +89,12 @@ fn rules_that_went_away_from_two_places_are_both_missed() {
     }
 }
 
+/// Something that had to stay ignored was sent. The gate found this one by chance.
+#[test]
+fn what_stays_ignored_is_not_sent_in_rare_histories() {
+    assert_eq!(check(13376203788795816594, Engine::default()), Ok(()));
+}
+
 /// Something ignored takes the place of a deleted folder, or one where nothing was ever synced. Or
 /// the simulator itself lost track of what is ignored and of what the users want. Too rare for
 /// `SEEDS`.
@@ -392,8 +398,8 @@ fn catches_an_engine_whose_new_rules_delete_synced_files() {
 }
 
 /// A user moved a synced file to where it is ignored, so the others deleted it, but one of them brings
-/// it back. This engine takes the ignored one for it because of the id. Rare, so these seeds are known
-/// to have it.
+/// it back. This engine takes the ignored one for it because of the id, and does not give it another one
+/// when that arrives, which would be enough. Rare, so these seeds are known to have it.
 #[test]
 fn catches_an_engine_that_knows_ignored_files_only_by_their_id() {
     let engine = Engine {
@@ -401,6 +407,7 @@ fn catches_an_engine_that_knows_ignored_files_only_by_their_id() {
             let is_known = name != ".git" && remote.get(id).is_some();
             !is_known && scan.is_ignored(rules, id, parent, name, is_folder)
         },
+        is_another: |_, _, _, _, _| false,
         ..Engine::default()
     };
     for seed in [52195, 100371, 126215] {

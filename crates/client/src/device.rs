@@ -596,6 +596,7 @@ impl Device {
             self.state.set_pending(&Vec::new());
         }
         let mut pending = mem::take(&mut self.pending).into_iter();
+        let mut created = Vec::new();
         for entry in entries {
             let cursor = self.cursor.after(&entry);
             let (device, op) = entry;
@@ -618,8 +619,21 @@ impl Device {
                     self.uploads.pop_front();
                     continue;
                 }
+            } else if matches!(op, Op::Create { .. }) {
+                created.push(op.id());
             }
             self.forget_plans();
+        }
+        let (local, ignored) = (self.folder.local(), self.folder.ignored());
+        created.retain(|&id| {
+            // Together with the entry, because after a kill nothing else knows that it came back.
+            self.folder.knows(id) && self.synced.is_another(id, &self.remote, local, ignored)
+        });
+        if !created.is_empty() {
+            let before = self.synced.clone();
+            created.into_iter().for_each(|id| self.give_new_id(id));
+            self.note_changes(&before);
+            self.is_outdated = true;
         }
         Ok(())
     }

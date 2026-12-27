@@ -35,7 +35,8 @@ pub struct Synced {
     /// The new name of every deleted folder that has to stay but was in the way. That is no move by
     /// the user, which would bring it back.
     new_names: BTreeMap<FileId, String>,
-    /// What the rules do not decide about.
+    /// What the rules do not decide about. Also has places that no file here is known to be in, see
+    /// [`Synced::keep_hidden_places`].
     exceptions: BTreeMap<FileId, Exception>,
     /// The same for what [`merge`] wants to get out of the way, and for copies. As long as it is not
     /// there, the old place still counts.
@@ -47,6 +48,10 @@ pub struct Synced {
 
 /// How many bytes a name may have on Linux. Other systems count characters, which are never more.
 const MAX_NAME: usize = 255;
+
+/// The last half of an id that is no file, but a place in an ignored folder, see
+/// [`Synced::keep_hidden_places`]. All others are random, so none of them ends like that.
+const PLACE: u64 = 0x5f70_6c61_6365_5f5f;
 
 type OldPlace = Option<(FileId, String)>;
 
@@ -315,22 +320,32 @@ impl Synced {
             }
         }
         let old_parents = self.undone.values_mut().flatten().map(|(parent, _)| parent);
-        let exceptions = self.exceptions.values_mut().chain(self.asides.values_mut());
-        let exceptions = exceptions.flat_map(|exception| {
-            let files = exception.lost.iter_mut().chain(&mut exception.until);
-            let parents = files.map(|file| &mut file.parent);
-            parents.chain([&mut exception.parent])
-        });
-        for parent in old_parents.chain(exceptions) {
+        for parent in old_parents {
             if *parent == old {
                 *parent = new;
             }
         }
+        self.move_exceptions(old, new);
+    }
+
+    /// What is ignored or synced against the rules in the folder `old` is in `new` now.
+    fn move_exceptions(&mut self, old: FileId, new: FileId) {
+        let exceptions = self.exceptions.values_mut().chain(self.asides.values_mut());
+        let parents = exceptions.flat_map(|exception| {
+            let files = exception.lost.iter_mut().chain(&mut exception.until);
+            let parents = files.map(|file| &mut file.parent);
+            parents.chain([&mut exception.parent])
+        });
+        for parent in parents.filter(|parent| **parent == old) {
+            *parent = new;
+        }
     }
 
     /// Records that something on the local side has the id `new` now, because `old` is something else
-    /// on the server, see [`merge`]. If it is ignored without a rule, it stays so.
+    /// on the server, see [`merge`]. If it is ignored without a rule, it stays so, and so does what is
+    /// in it.
     pub fn separate(&mut self, old: FileId, new: FileId) {
+        self.move_exceptions(old, new);
         for exceptions in [&mut self.exceptions, &mut self.asides] {
             // The others are about what comes back or is about to be created.
             if exceptions.get(&old).is_some_and(|it| it.is_ignored)
@@ -339,6 +354,28 @@ impl Synced {
                 exceptions.insert(new, exception);
             }
         }
+    }
+
+    /// Another device has just created `id` in `remote`. Whether something else on this disk has that id,
+    /// and needs a new one, see [`Synced::separate`]. When its user took it out of the sync, that deleted
+    /// it for the others, and since then it is another file. It may be where only new rules in `remote`
+    /// forbid it, so [`merge`] must not take it for a new version. `local` and `ignored` are from the last
+    /// scan.
+    ///
+    /// Not if both are alike, or if a conflict keeps it here: two devices can have made the same copy.
+    pub fn is_another(
+        &self,
+        id: FileId,
+        remote: &Tree,
+        local: &Tree,
+        ignored: &BTreeSet<FileId>,
+    ) -> bool {
+        let node = local.get(id).filter(|_| !ignored.contains(&id));
+        let is_same = node.is_some_and(|node| {
+            let is_kept = self.exception(id, node.parent, &node.name) == Some(false);
+            is_kept || remote.get(id) == Some(node)
+        });
+        !self.is_shared(id) && !is_same
     }
 
     /// The device was killed, and `local` is what the first scan after that found. If another device
@@ -540,21 +577,39 @@ impl Synced {
     /// If the user moved something, the rules decide about it, also if it comes back later. What is
     /// not on the disk any more may be in an ignored folder. If it was synced, that means it was
     /// moved there. What got out of the way has its new place from now on. If something ignored was
-    /// saved as a new file, that one stays ignored instead.
+    /// saved as a new file, that one stays ignored instead. Nobody looks into an ignored folder, so what
+    /// was ignored in there keeps its place until the folder is somewhere else.
     fn update_exceptions(&mut self, local: &Local) {
         let node = |id| local.on_detour.get(&id).or_else(|| local.tree.get(id));
         let is_in = |node: &Node, exception: &Exception| {
             (node.parent, &node.name) == (exception.parent, &exception.name)
         };
+        let is_hidden = |exception: &Exception| {
+            let folder = exception.parent;
+            let is_seen = local.tree.get(folder).is_some() && !local.ignored.contains(&folder);
+            exception.is_ignored && folder != FileId::ROOT && !is_seen
+        };
+        self.keep_hidden_places(|id, exception| is_hidden(exception) && node(id).is_some());
+        // Also if the server has deleted the folder. But if that is ignored by now, its user has moved
+        // it, and what has its place is another one.
+        let last_place = |id| match local.tree.get(id) {
+            Some(_) => None,
+            None => self.last_place(id),
+        };
+        let is_synced = |id| self.is_shared(id);
         let mut replaced = Vec::new();
         for (&id, exception) in self.exceptions.iter().chain(&self.asides) {
             // What is still about to get out of the way has not had its new place yet.
-            let is_left = node(id)
-                .is_none_or(|node| !self.asides.contains_key(&id) && !is_in(node, exception));
+            let is_waiting = |node: &Node| {
+                self.asides.get(&id).is_some_and(|aside| {
+                    let may_come = aside.parent == node.parent && makes_room_as(node, &aside.name);
+                    (aside != exception && is_in(node, aside)) || may_come
+                })
+            };
+            let is_left = node(id).is_none_or(|node| !is_in(node, exception) && !is_waiting(node));
             if is_left
                 && exception.is_ignored
-                // Also if the server has deleted the folder.
-                && let Some(parent) = local.folder_now(exception.parent, |id| self.last_place(id))
+                && let Some(parent) = local.folder_now(exception.parent, last_place, is_synced)
                 && let Some(new) = local.tree.at(parent, &exception.name)
             {
                 let mut exception = exception.clone();
@@ -563,10 +618,18 @@ impl Synced {
             }
         }
         let mut done = core::mem::take(&mut self.asides);
-        done.retain(|&id, exception| node(id).is_some_and(|node| is_in(node, exception)));
+        let is_there = |id, exception: &Exception| node(id).is_some_and(|it| is_in(it, exception));
+        done.retain(|&id, exception| is_there(id, exception) || is_hidden(exception));
+        // Nobody can see which of its names something hidden had last, so both count until its folder is
+        // seen.
+        let is_unsure = |id: &FileId, exception: &mut Exception| {
+            !is_there(*id, exception) && self.exceptions.contains_key(id)
+        };
+        self.asides = done.extract_if(.., is_unsure).collect();
         self.exceptions.append(&mut done);
-        self.exceptions.retain(|&id, exception| {
-            node(id).map_or(exception.is_ignored, |node| is_in(node, exception))
+        self.exceptions.retain(|&id, exception| match node(id) {
+            Some(node) => is_in(node, exception),
+            None => exception.is_ignored && (!is_place(id) || is_hidden(exception)),
         });
         // All of them first, because one can have taken the place of another, as with old logs.
         for (old, ..) in &replaced {
@@ -576,6 +639,23 @@ impl Synced {
             if local.ignored.contains(&new) {
                 self.exceptions.entry(new).or_insert(exception);
             }
+        }
+    }
+
+    /// Something was ignored in a folder where nobody looks any more, and now it is somewhere else. What
+    /// took its place in there stays ignored, whatever is noted about the old one from now on. So the place
+    /// gets an id of its own, until its folder is seen again.
+    fn keep_hidden_places(&mut self, has_left: impl Fn(FileId, &Exception) -> bool) {
+        let mut places = Vec::new();
+        for exceptions in [&mut self.exceptions, &mut self.asides] {
+            places.extend(exceptions.extract_if(.., |id, exception| has_left(*id, exception)));
+        }
+        for (FileId(old), exception) in places {
+            let mut id = FileId(((old >> 64) << 64) | u128::from(PLACE));
+            while self.exceptions.contains_key(&id) {
+                id = FileId(id.0.wrapping_add(1 << 64));
+            }
+            self.exceptions.insert(id, exception);
         }
     }
 
@@ -680,11 +760,13 @@ impl<'a> Local<'a> {
     }
 
     /// The folder that is now where `id` was: itself, or a new one with the same name if its user
-    /// deleted it and made it again. `place` says where a folder was.
+    /// deleted it and made it again. `place` says where a folder was. One that is synced was only moved
+    /// there, so it is another one, as for [`crate::Scan`].
     fn folder_now<'b>(
         &self,
         id: FileId,
         place: impl Fn(FileId) -> Option<(FileId, &'b str, bool)>,
+        is_synced: impl Fn(FileId) -> bool,
     ) -> Option<FileId> {
         let mut names = Vec::new();
         let mut gone = BTreeSet::new();
@@ -699,7 +781,9 @@ impl<'a> Local<'a> {
             above = parent;
         }
         let mut names = names.into_iter().rev();
-        names.try_fold(above, |folder, name| self.tree.at(folder, name))
+        names.try_fold(above, |folder, name| {
+            self.tree.at(folder, name).filter(|&id| !is_synced(id))
+        })
     }
 }
 
@@ -800,7 +884,11 @@ pub fn merge(
         nodes.remove(&id);
         if local.get(id).is_none()
             && let Some((parent, name, was_folder)) = synced.place(id, remote)
-            && let Some(parent) = local.folder_now(parent, |id| synced.place(id, remote))
+            && let Some(parent) = local.folder_now(
+                parent,
+                |id| synced.place(id, remote),
+                |id| synced.is_shared(id),
+            )
             && let Some(new) = local.tree.at(parent, name)
             && !ignored.contains(&new)
             && local.tree.get(new).map(is_folder) == Some(was_folder)
@@ -1023,6 +1111,10 @@ fn keep_ignored_within(synced: &mut Synced, local: &Local, asides: &[Aside]) {
             synced.exceptions.insert(id, exception);
         }
     }
+}
+
+fn is_place(id: FileId) -> bool {
+    id.0 & u128::from(u64::MAX) == u128::from(PLACE)
 }
 
 fn is_folder(node: &Node) -> bool {
@@ -1309,21 +1401,29 @@ fn build(
 /// The name of `node` with a remark that nothing else is called. The extension of a file stays, so
 /// that it still opens with the same program. What is too long for a file system is cut.
 fn conflict_name(node: &Node, is_taken: impl Fn(&str) -> bool) -> String {
+    let mut name = with_remark(node, " (conflict)");
+    let mut number = 1;
+    while is_taken(&name) {
+        number += 1;
+        name = with_remark(node, &format!(" (conflict {number})"));
+    }
+    name
+}
+
+/// Whether `name` is one that [`conflict_name`] can give to `node`.
+fn makes_room_as(node: &Node, name: &str) -> bool {
+    let start = name.rfind(" (conflict");
+    let remark = start.and_then(|start| name[start..].split_inclusive(')').next());
+    remark.is_some_and(|remark| with_remark(node, remark) == name)
+}
+
+fn with_remark(node: &Node, remark: &str) -> String {
     let (stem, extension) = match node.name.rfind('.') {
         Some(dot) if dot > 0 && node.kind != Kind::Folder => node.name.split_at(dot),
         _ => (&*node.name, ""),
     };
-    let with = |remark: &str| {
-        let space = MAX_NAME.saturating_sub(remark.len());
-        let extension = &extension[..extension.floor_char_boundary(space)];
-        let stem = &stem[..stem.floor_char_boundary(space - extension.len())];
-        format!("{stem}{remark}{extension}")
-    };
-    let mut name = with(" (conflict)");
-    let mut number = 1;
-    while is_taken(&name) {
-        number += 1;
-        name = with(&format!(" (conflict {number})"));
-    }
-    name
+    let space = MAX_NAME.saturating_sub(remark.len());
+    let extension = &extension[..extension.floor_char_boundary(space)];
+    let stem = &stem[..stem.floor_char_boundary(space - extension.len())];
+    format!("{stem}{remark}{extension}")
 }

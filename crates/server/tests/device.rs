@@ -2119,6 +2119,40 @@ fn a_move_to_a_closed_place_holds_up_only_itself() {
     assert_eq!(second.files()["data"].as_deref(), Some("1"));
 }
 
+/// The first user takes a file out of the sync, and the second one had edited it, so it comes back with its
+/// id. By then the first one has it where new rules of the second one forbid it.
+#[test]
+fn what_was_out_of_the_sync_is_not_sent_when_others_bring_it_back() {
+    let (process, folder) = start("brought-back");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    for name in ["out", "web"] {
+        fs::create_dir(first.path(name)).unwrap();
+    }
+    for (path, bytes) in [(".gitignore", "out\n"), ("web/x", "x"), ("a", "old")] {
+        first.write(path, bytes);
+    }
+    first.sync();
+    second.sync();
+    fs::rename(first.path("a"), first.path("out/a")).unwrap();
+    first.sync();
+    second.write("a", "edited");
+    second.write("web/.gitignore", ".env\n");
+    second.sync();
+    fs::rename(first.path("out/a"), first.path("web/.env")).unwrap();
+    first.write("web/.env", "secret");
+    first.sync();
+    second.sync();
+    let files = second.files();
+    let is_sent = files.values().flatten().any(|bytes| bytes == "secret");
+    assert!(!is_sent, "{files:?}");
+    let mut expected = files;
+    expected.insert("out".into(), None);
+    expected.insert("web/.env".into(), Some("secret".into()));
+    assert_eq!(first.files(), expected);
+    assert_eq!(expected["a"].as_deref(), Some("edited"));
+}
+
 /// It makes room like an ignored one, because nothing has to be read for that.
 #[test]
 fn a_file_that_nobody_can_read_makes_room_for_a_synced_one() {

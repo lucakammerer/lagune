@@ -1,0 +1,275 @@
+// Finding the way: tabs, sidebar, search, keyboard, long lists, broken connections. In Chrome.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { choose, file, focused, heading, names, open, openIn, pick, row, said, SHOTS, signIn, tabTo, text } from "./chrome.ts";
+import { NAME, newId, PASSWORD } from "./server.ts";
+
+test("signing in, looking, going back and signing out", async (t) => {
+  const { page, server } = await open(t);
+  await page.getByLabel("Name").fill("ada");
+  await page.getByLabel("Passwort").fill("wrong");
+  await page.keyboard.press("Enter");
+  await page.getByRole("alert").getByText("Name oder Passwort ist falsch.").waitFor();
+  assert.equal(await page.getByLabel("Name").inputValue(), "ada", "what was typed stays");
+  await signIn(page);
+  await heading(page, "Dateien").waitFor();
+  await page.getByText("Alles synchronisiert").waitFor();
+  await file(page, "Studium 13 Dateien").click();
+  await heading(page, "Studium").waitFor();
+  assert.equal(await page.title(), `Studium · ${NAME}`);
+  await file(page, "Übungsblätter 3 Dateien").click();
+  await heading(page, "Übungsblätter").waitFor();
+  await page.getByRole("navigation", { name: "Pfad" }).getByRole("link", { name: "Studium" }).click();
+  await heading(page, "Studium").waitFor();
+  await page.goBack();
+  await heading(page, "Übungsblätter").waitFor();
+  await page.goBack();
+  await page.goBack();
+  await heading(page, "Dateien").waitFor();
+  await page.goForward();
+  await heading(page, "Studium").waitFor();
+  await page.reload();
+  await heading(page, "Studium").waitFor();
+
+  await page.getByRole("button", { name: "Einstellungen" }).click();
+  await page.getByRole("button", { name: "Abmelden" }).click();
+  await page.getByRole("heading", { name: "Anmelden" }).waitFor();
+  assert.ok(server.log.includes("POST /web/logout 200"));
+  assert.doesNotMatch(await page.locator("body").innerHTML(), /Studium|MacBook/);
+  const kept = await page.evaluate(() => JSON.stringify(localStorage));
+  assert.doesNotMatch(kept, /Studium|token/);
+  await page.goBack();
+  assert.doesNotMatch(await page.locator("body").innerHTML(), /Studium|MacBook/);
+});
+
+test("tabs open, close, move and stay after a reload", async (t) => {
+  const { page } = await openIn(t, "Studium");
+  const tabs = page.getByRole("navigation", { name: "Tabs" });
+  const all = () => tabs.getByRole("listitem").allTextContents();
+  await page.getByRole("button", { name: "Neuer Tab" }).click();
+  await heading(page, "Dateien").waitFor();
+  await file(page, "Fotos 0 Dateien").click();
+  await heading(page, "Fotos").waitFor();
+  assert.deepEqual(await all(), ["Studium", "Fotos"]);
+  await page.reload();
+  await heading(page, "Fotos").waitFor();
+  assert.deepEqual(await all(), ["Studium", "Fotos"]);
+
+  await tabs.getByRole("button", { name: "Fotos", exact: true }).focus();
+  await page.keyboard.press("Control+Shift+ArrowLeft");
+  assert.deepEqual(await all(), ["Fotos", "Studium"]);
+  assert.equal(await focused(page), "Fotos");
+  await tabs.getByRole("listitem").first().dragTo(tabs.getByRole("listitem").nth(1));
+  assert.deepEqual(await all(), ["Studium", "Fotos"]);
+  await tabs.getByRole("button", { name: "Studium", exact: true }).click({ button: "right" });
+  await page.getByRole("menuitem", { name: "Nach rechts" }).click();
+  assert.deepEqual(await all(), ["Fotos", "Studium"]);
+
+  await tabs.getByRole("button", { name: "Studium", exact: true }).click();
+  await heading(page, "Studium").waitFor();
+  // Back is the tab from before, as it was.
+  await page.goBack();
+  await heading(page, "Fotos").waitFor();
+  await tabs.getByRole("button", { name: /^Tab .?Fotos.? schließen/ }).click();
+  await heading(page, "Studium").waitFor();
+  assert.deepEqual(await all(), ["Studium"]);
+  await page.keyboard.press("Tab");
+});
+
+test("recent, pinned, search and settings", async (t) => {
+  const { page, ids } = await openIn(t);
+  await choose(page, "Studium", "Anheften");
+  const side = page.getByRole("complementary", { name: "Menü" });
+  await side.getByRole("link", { name: "Studium" }).click();
+  await heading(page, "Studium").waitFor();
+  await side.getByRole("link", { name: "Zuletzt" }).click();
+  await heading(page, "Zuletzt").waitFor();
+  await page.screenshot({ path: `${SHOTS}recent.png` });
+  await choose(page, "Noten.csv", "Ordner öffnen");
+  await page.getByRole("complementary", { name: "Noten.csv" }).waitFor();
+  await heading(page, "Studium").waitFor();
+
+  await page.keyboard.press("ControlOrMeta+k");
+  const find = page.getByRole("dialog", { name: "Suchen" });
+  await find.getByRole("combobox").fill("blatt");
+  await find.getByRole("option").first().waitFor();
+  await page.screenshot({ path: `${SHOTS}search.png` });
+  await find.getByRole("combobox").fill("ubung");
+  await find.getByRole("option", { name: "Nichts gefunden" }).waitFor();
+  await find.getByRole("combobox").fill("ÜBUNG");
+  await find.getByRole("option", { name: /Übungsblätter/ }).waitFor();
+  await page.keyboard.press("Enter");
+  await heading(page, "Übungsblätter").waitFor();
+  assert.match(page.url(), new RegExp(`${ids["Studium/Übungsblätter"]}$`));
+
+  await page.getByRole("button", { name: "Einstellungen" }).click();
+  await page.getByRole("button", { name: "Dunkel" }).click();
+  assert.equal(await page.evaluate(() => document.documentElement.dataset["theme"]), "dark");
+  await page.screenshot({ path: `${SHOTS}settings.png` });
+  await page.getByRole("button", { name: "English" }).click();
+  await page.getByRole("link", { name: "Recent" }).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.lang), "en");
+  assert.equal(await page.evaluate(() => document.documentElement.dataset["theme"]), "dark");
+});
+
+test("the line about the devices says only what the server knows", async (t) => {
+  const { page, server } = await openIn(t);
+  const now = Math.floor(Date.now() / 1000);
+  const line = page.locator("#sync");
+  await line.getByText("Alles synchronisiert").waitFor();
+  const old = { name: "MacBook Pro", seen: now - 3 * 86_400 - 60, current: false };
+  for (const [devices, text] of [
+    [[old], "MacBook Pro zuletzt vor 3 Tagen"],
+    [[{ ...old, current: null }], ""],
+    [[], ""],
+  ] as const) {
+    server.devices = [...devices];
+    await page.reload();
+    await heading(page, "Dateien").waitFor();
+    await page.waitForTimeout(200);
+    assert.equal((await line.textContent())?.replace(/[\u2068\u2069]/g, ""), text);
+  }
+});
+
+test("every task works with the keyboard alone", async (t) => {
+  const { page, server, ids } = await open(t, {}, "Studium");
+  const { keyboard } = page;
+  await tabTo(page, "textbox", "Name");
+  await keyboard.type("ada");
+  await tabTo(page, "textbox", "Passwort");
+  await keyboard.type(PASSWORD);
+  await keyboard.press("Enter");
+  await heading(page, "Studium").waitFor();
+  assert.equal(await focused(page), "Studium");
+
+  await tabTo(page, "link", "Noten.csv");
+  await keyboard.press("Enter");
+  const column = page.getByRole("complementary", { name: "Noten.csv" });
+  await column.getByText("Analysis").waitFor();
+  await tabTo(page, "button", "Ansehen");
+  await keyboard.press("Enter");
+  await page.getByRole("dialog").getByText("Analysis").waitFor();
+  await keyboard.press("Escape");
+  assert.equal(await focused(page), "Ansehen");
+  await tabTo(page, "button", "Schließen");
+  await keyboard.press("Enter");
+  await column.waitFor({ state: "detached" });
+
+  await page.locator("#heading").focus();
+  await tabTo(page, "button", /^Aktionen für .Noten\.csv/);
+  await keyboard.press("Enter");
+  await page.getByRole("menu").waitFor();
+  await page.screenshot({ path: `${SHOTS}menu.png` });
+  await keyboard.press("End");
+  assert.equal(await focused(page), "Löschen");
+  await keyboard.press("Enter");
+  const dialog = page.getByRole("dialog");
+  await dialog.waitFor();
+  // Nothing outside of a dialog gets the focus.
+  for (let presses = 0; presses < 4; presses += 1) {
+    await keyboard.press("Tab");
+    const isInside = await page.evaluate(
+      () => document.activeElement === document.body || !!document.activeElement?.closest("dialog"),
+    );
+    assert.ok(isInside);
+  }
+  await keyboard.press("Escape");
+  assert.match((await focused(page)) ?? "", /^Aktionen für .Noten\.csv/);
+
+  await page.locator("#heading").focus();
+  await tabTo(page, "button", "Hochladen");
+  const [chooser] = await Promise.all([page.waitForEvent("filechooser"), keyboard.press("Enter")]);
+  await chooser.setFiles({ name: "neu.txt", mimeType: "text/plain", buffer: text("neu") });
+  await file(page, "neu.txt").waitFor();
+  assert.equal(await focused(page), "Hochladen", "the focus stays although the list is new");
+  assert.ok(names(server, ids["Studium"]).includes("neu.txt"));
+});
+
+test("10,000 files in a folder do not freeze the app", async (t) => {
+  const { page, server, ids } = await openIn(t);
+  const parent = ids["Leer"] ?? "";
+  for (let index = 1; index <= 10_000; index += 1) {
+    const id = index.toString(16).padStart(32, "0");
+    const node = { id, parent, name: `file ${index}.txt`, bytes: text("x"), changed: index };
+    server.ada.tree.set(id, node);
+  }
+  await page.evaluate(() => {
+    const tasks: number[] = [];
+    Object.assign(window, { tasks });
+    new PerformanceObserver((list) => {
+      for (const { duration } of list.getEntries()) tasks.push(duration);
+    }).observe({ type: "longtask" });
+  });
+  await file(page, "Leer 10.000 Dateien").or(row(page, "Leer").getByRole("link")).first().click();
+  await heading(page, "Leer").waitFor();
+  const longest: Record<string, number> = {};
+  const measure = async (what: string) => (longest[what] = await page.evaluate(() => {
+    const { tasks } = window as unknown as { tasks: number[] };
+    return Math.max(0, ...tasks.splice(0));
+  }));
+  await measure("open");
+  assert.equal(await page.locator("tbody tr").first().locator(".name").textContent(), "file 1.txt");
+  await page.locator("#view").evaluate(async (view) => {
+    for (let steps = 0; steps < 20; steps += 1) {
+      view.scrollTop = view.scrollHeight;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  });
+  const rows = await page.locator("tbody tr").count();
+  assert.ok(rows > 1000, `${rows} rows`);
+  await measure("scroll");
+  await page.getByRole("button", { name: "Geändert" }).click();
+  await file(page, "file 10000.txt").waitFor();
+  await measure("sort");
+  const all = JSON.stringify(longest);
+  t.diagnostic(`longest tasks in ms: ${all}`);
+  assert.ok(Math.max(...Object.values(longest)) < 1000, all);
+});
+
+test("an answer that comes late changes nothing", async (t) => {
+  const { page, ids } = await openIn(t);
+  let release = () => {};
+  const until = new Promise<void>((resolve) => (release = resolve));
+  await page.route(`**/web/folder/${ids["Studium"]}`, async (route) => {
+    const answer = await route.fetch();
+    await until;
+    await route.fulfill({ response: answer }).catch(() => {});
+  });
+  await row(page, "Studium").getByRole("link").click();
+  await pick(page, ["hier.txt", "x"]);
+  await said(page, "1 Datei hochgeladen.");
+  await page.getByRole("link", { name: "Zuletzt" }).click();
+  await heading(page, "Zuletzt").waitFor();
+  release();
+  await page.waitForTimeout(300);
+  await heading(page, "Zuletzt").waitFor();
+});
+
+test("without a connection the app says so, and works again later", async (t) => {
+  const { page } = await openIn(t);
+  await page.context().setOffline(true);
+  await row(page, "Studium").getByRole("link").click();
+  await page.getByRole("heading", { name: "Keine Verbindung zum Server." }).waitFor();
+  await page.context().setOffline(false);
+  await page.getByRole("button", { name: "Nochmal versuchen" }).click();
+  await heading(page, "Studium").waitFor();
+  await page.goto(`${page.url().split("#")[0]}#${newId()}`);
+  await page.getByRole("heading", { name: "Das gibt es nicht mehr." }).waitFor();
+  await page.getByRole("button", { name: "Zu den Dateien" }).click();
+  await heading(page, "Dateien").waitFor();
+});
+
+/** Every login adds a device. */
+test("pressing Enter twice is one login", async (t) => {
+  const { page, server } = await open(t);
+  await page.getByLabel("Name").fill("ada");
+  await page.getByLabel("Passwort").fill(PASSWORD);
+  await page.evaluate(() => {
+    const form = document.querySelector("form");
+    form?.requestSubmit();
+    form?.requestSubmit();
+  });
+  await heading(page, "Dateien").waitFor();
+  assert.equal(server.log.filter((line) => line.startsWith("POST /web/login")).length, 1);
+});

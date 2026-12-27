@@ -1268,3 +1268,46 @@ fn what_is_held_is_never_deleted() {
         );
     }
 }
+
+/// Two files with rules ignored `.env`. One of them made room, but what takes its place is not there yet.
+/// The other one cannot make room, so nothing will take its place. The rules decide as soon as the first
+/// new one is there, and not before.
+#[test]
+fn what_is_ignored_waits_only_for_rules_that_can_come() {
+    let d = FileId(1);
+    let file = |id: u128, parent, name: &str| Op::Create {
+        id: FileId(id),
+        parent,
+        name: name.into(),
+        kind: Kind::File(Content([id as u8; 32])),
+    };
+    let old = changed(&Tree::default(), &[folder(1, 0, "d")]);
+    let new_rules = file(2, FileId::ROOT, ".gitignore");
+    let remote = changed(&old, &[new_rules.clone(), file(3, d, ".gitignore")]);
+    let own_rules = [
+        file(4, FileId::ROOT, ".gitignore"),
+        file(5, d, ".gitignore"),
+    ];
+    let mut local = changed(&old, &own_rules);
+    let env = file(6, d, ".env");
+    assert_eq!(local.apply(&env), Ok(()));
+    let ignored = BTreeSet::from([env.id()]);
+    let mut synced = synced_with(&old);
+    let mut held = Held::default();
+    let asides = merge(&mut synced, &remote, &local, &ignored, &held).unwrap_err();
+    let [first, second] = &asides[..] else {
+        panic!("{asides:?}")
+    };
+    assert_eq!([first.id, second.id], [4, 5].map(FileId));
+    assert_eq!(local.apply(&first.op), Ok(()));
+    held.insert(second);
+    merge(&mut synced, &remote, &local, &ignored, &held).unwrap();
+    // The one that made room was the only one that matched it.
+    let is_ignored = |synced: &Synced| {
+        let rules = Rules::new(IgnoreFiles::default());
+        Scan::new(synced, &remote).is_ignored(&rules, env.id(), d, ".env", false)
+    };
+    assert!(is_ignored(&synced), "it would be sent");
+    synced.apply(&new_rules);
+    assert!(!is_ignored(&synced), "it would never be sent");
+}

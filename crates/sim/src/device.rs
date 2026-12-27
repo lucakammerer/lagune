@@ -834,13 +834,14 @@ impl Device {
             })
     }
 
-    /// Whether the disk still has `id` where and as it was at the last scan.
+    /// Whether the disk still has `id` where and as it was at the last scan. It has not if one of the
+    /// folders on the way there is another one now, even with the same name.
     fn is_current(&self, id: FileId, disk: &Disk) -> bool {
         let entry = disk.get(&path(&self.local, id));
         id == FileId::ROOT
-            || entry.is_some_and(|entry| {
+            || entry.zip(self.local.get(id)).is_some_and(|(entry, node)| {
                 let kind = server::kind(entry.bytes.as_deref());
-                entry.id == id && self.local.get(id).map(|node| node.kind) == Some(kind)
+                entry.id == id && node.kind == kind && self.is_current(node.parent, disk)
             })
     }
 }

@@ -404,8 +404,9 @@ impl Device {
         self.synced.separate(id, new);
     }
 
-    /// Asks the server what changed, after it did everything in `batch`.
-    fn send(&mut self, batch: &Batch) -> Result<(), Error> {
+    /// Asks the server what changed, after it did everything in `batch`. False if the server ignored
+    /// that. Then the rest of the plan for it is given up too.
+    fn send(&mut self, batch: &Batch) -> Result<bool, Error> {
         // After a restore from a backup, `sent` is lower than what the server has already had. It
         // ignores everything up to that.
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -430,6 +431,9 @@ impl Device {
                            has to log in as a new one";
             return Err(Error::Disk(io::Error::new(ErrorKind::InvalidData, message)));
         }
+        // Either the batch is in the answer or what others did before it, unless the server had a later
+        // request already. The next number may still be too low, for years if a clock was wrong.
+        let is_ignored = entries.is_empty() && !batch.is_empty();
         if !self.pending.is_empty() {
             self.state.set_pending(&Vec::new());
         }
@@ -459,7 +463,15 @@ impl Device {
             }
             self.forget_plans();
         }
-        Ok(())
+        if is_ignored {
+            let message = "the server ignores what this device sends, because it had a later request \
+                           from it. Maybe the clock was wrong, or a copy of this computer syncs too. \
+                           If this goes on, the device has to log in as a new one";
+            let error = Error::Disk(io::Error::other(message));
+            self.problem.get_or_insert(error);
+            self.uploads.clear();
+        }
+        Ok(!is_ignored)
     }
 
     /// Does the next step, on either side. False if there is none that is possible now.
@@ -608,7 +620,7 @@ impl Device {
             self.send_ops(ops)?
         };
         if !is_sent {
-            self.uploads.drain(..len);
+            self.uploads.drain(..len.min(self.uploads.len()));
         }
         Ok(is_sent)
     }
@@ -639,7 +651,7 @@ impl Device {
         }
         let mut missing: HashSet<_> = match self.send(&batch) {
             Err(Error::Refused(Refusal::Missing(missing))) => missing.into_iter().collect(),
-            result => return result.map(|()| true),
+            result => return result,
         };
         for (id, file) in &mut files {
             let result = file.rewind().map_err(Error::Disk);
@@ -658,7 +670,7 @@ impl Device {
         match (self.send(&batch), files.first()) {
             // Changed after it was cut.
             (Err(Error::Refused(Refusal::Missing(_))), Some((id, _))) => self.scan_again(*id),
-            (result, _) => result.map(|()| true),
+            (result, _) => result,
         }
     }
 

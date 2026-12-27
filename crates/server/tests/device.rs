@@ -1136,6 +1136,45 @@ fn a_device_that_forgot_its_last_number_is_heard_at_once() {
     assert!(one < many / 10, "{one:?} of {many:?}");
 }
 
+/// The clock of its computer was years ahead once, and then the computer went back to a snapshot. The
+/// server ignores what has a lower number than the last request. Nobody else can say so, because the
+/// answer looks as if nothing had happened.
+#[test]
+fn a_device_whose_requests_are_ignored_says_so() {
+    let (process, folder) = start("low-number");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    first.sync();
+    let same_login = Remote::new(&process.url(), &first.token);
+    let answer = same_login.sync(i64::MAX - 1, 0, &Vec::new());
+    assert_eq!(answer.unwrap(), []);
+    for name in ["1", "2", "3"] {
+        first.write(&format!("mine {name}"), name);
+        second.write(&format!("theirs {name}"), name);
+    }
+    second.sync();
+
+    let mut device = first.device.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let syncing = thread::spawn(move || sender.send(device.sync()));
+    let result = receiver.recv_timeout(Duration::from_secs(30));
+    let result = result.expect("the sync comes to an end");
+    assert!(matches!(result, Err(Error::Disk(_))), "{result:?}");
+    syncing.join().unwrap().unwrap();
+    // It still gets what others did.
+    assert_eq!(first.files().len(), 6);
+    assert_eq!(Observer::new(&process).journal().len(), 3);
+
+    // As a new device, but with what it knew before.
+    let login = client::login(&process.url(), "ada", PASSWORD, "again");
+    (first.number, first.token) = login.unwrap();
+    first.start();
+    first.sync();
+    second.sync();
+    assert_eq!(second.files().len(), 6);
+    assert_eq!(second.files(), first.files());
+}
+
 /// Of two versions, the one of this device is only in a copy until that is sent. The other one is
 /// large, and while it arrives, the user deletes the copy.
 #[test]

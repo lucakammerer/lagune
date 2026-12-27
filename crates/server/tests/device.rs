@@ -78,6 +78,16 @@ impl Computer {
         self.device.as_mut().unwrap().sync().unwrap();
     }
 
+    /// The same if the server was started again. On a busy computer, the first request can get lost,
+    /// because the system is late to say that the old connection has ended.
+    fn sync_after_restart(&mut self) -> Result<(), Error> {
+        let device = self.device.as_mut().unwrap();
+        match device.sync() {
+            Err(Error::Failed(_)) => device.sync(),
+            result => result,
+        }
+    }
+
     /// Calls `check` while the device runs, with a message for every sync. Then the device is
     /// revoked, which has to stop it.
     fn while_running(&mut self, pace: Pace, check: impl FnOnce(&Self, &Receiver<()>)) {
@@ -289,6 +299,14 @@ fn start(test: &str) -> (Process, PathBuf) {
     fs::create_dir(&server).unwrap();
     create_account(&server, "ada");
     (Process::start(&server), folder)
+}
+
+/// The server of [`start`] again, where the devices know it.
+fn start_again(folder: &Path, address: &str) -> Process {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
+    let folder = folder.join("server");
+    command.arg("serve").args([folder.as_path(), Path::new(address)]);
+    Process::spawn(command)
 }
 
 /// Such as the image of a disk that is mostly empty.
@@ -1204,6 +1222,47 @@ fn a_download_does_not_replace_what_lost_its_copy_meanwhile() {
     let files = second.files();
     let has_mine = files.values().flatten().any(|bytes| bytes == "mine");
     assert!(has_mine, "{:?}", files.keys());
+}
+
+/// The same, but there is also a file that a rule leaves out since the last scan. It had the same bytes
+/// then, but nobody reads it any more, so nobody knows that its user has changed it too.
+#[test]
+fn what_is_ignored_does_not_count_as_a_copy() {
+    let (process, folder) = start("ignored-copy");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    first.write("a", "old");
+    first.sync();
+    second.sync();
+    first.write("a", &"large".repeat(2 << 20));
+    first.sync();
+    second.write("a", "mine");
+    fs::create_dir(second.path("d")).unwrap();
+    second.write("d/ignored", "mine");
+    second.start();
+    // It finds both, but cannot send them.
+    let address = process.address.clone();
+    drop(process);
+    assert!(second.device.as_mut().unwrap().sync().is_err());
+    let process = start_again(&folder, &address);
+    second.write(".gitignore", "ignored");
+    let [copy, ignored, partial] =
+        ["a (conflict)", "d/ignored", ".cloud-unfinished/partial"].map(|it| second.path(it));
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let is_arriving = || fs::metadata(&partial).is_ok_and(|file| file.len() > 1 << 20);
+            while !is_arriving() {
+                thread::yield_now();
+            }
+            fs::write(ignored, "other").unwrap();
+            fs::remove_file(copy).unwrap();
+        });
+        second.sync_after_restart().unwrap();
+    });
+    let files = second.files();
+    let has_mine = files.values().flatten().any(|bytes| bytes == "mine");
+    let was_sent = Observer::new(&process).has("mine");
+    assert!(has_mine || was_sent, "{:?}", files.keys());
 }
 
 /// The user sees what the first sync of a large folder sends and writes a rule against it. What was

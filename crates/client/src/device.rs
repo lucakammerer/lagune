@@ -18,7 +18,6 @@ use protocol::{Batch, Refusal};
 use crate::{
     Error, Folder, Plan, Remote,
     folder::names,
-    plan::after,
     state::{Loaded, State},
 };
 
@@ -178,13 +177,52 @@ impl Device {
         let known = usize::try_from(device.seen - seen).unwrap_or_default();
         device.receive(entries.into_iter().skip(known).collect())?;
         let local = device.pretend_asides()?;
-        let target = after(device.folder.local(), &device.downloads);
-        let remote_target = after(&device.remote, &device.uploads);
+        let (target, remote_target, unsure) = device.outcome();
         Ok(Plan::new(
             away,
             (&device.remote, &remote_target),
             (&local, &target),
+            &unsure,
         ))
+    }
+
+    /// The folder and the server after everything in the plans that is possible, as far as anybody can say
+    /// before. Rules that arrive with it may still forbid to send the last ones.
+    fn outcome(&mut self) -> (Tree, Tree, BTreeSet<FileId>) {
+        let new = self.uploads.iter().filter(|op| self.waits_for_rules(op));
+        let unsure = new.map(Op::id).collect();
+        let mut local = self.folder.local().clone();
+        for op in &self.downloads {
+            // What relies on something that was left out fails too.
+            if self.held.allows_local(op)
+                && self.folder.in_the_way(op).is_none()
+                && local.apply(op).is_ok()
+            {
+                self.synced.apply(op);
+            }
+        }
+        let mut remote = self.remote.clone();
+        let mut left_out = false;
+        let uploads = self.uploads.make_contiguous();
+        let mut rest = &*uploads;
+        while !rest.is_empty() {
+            let (ops, others) = rest.split_at(engine::batch_len(&remote, rest));
+            rest = others;
+            let waits = |op: &Op| {
+                let synced = &self.synced;
+                synced.waits_for_rules(op, &self.remote, &local, &self.held)
+            };
+            if ops.iter().any(|op| !self.held.allows_remote(op) || waits(op))
+                || left_out && !is_possible(&remote, ops)
+            {
+                left_out = true;
+                continue;
+            }
+            for op in ops {
+                remote.apply(op).expect("a plan is possible");
+            }
+        }
+        (local, remote, unsure)
     }
 
     /// Plans as if everything had got out of the way that has to. Returns the folder as it is.

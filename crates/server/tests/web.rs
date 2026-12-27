@@ -1488,8 +1488,17 @@ fn a_page_under_another_name_gets_nothing() {
     assert_eq!(answer.status, 200);
 
     // No page can put ours into a frame, to make its visitor click on what they do not see.
-    for (what, headers) in [("GET /", &[][..]), ("GET /web/deleted", &[APP][..])] {
-        let answer = ask(&process, what, headers, b"");
+    // The website is not in every checkout, but then its address has a policy too.
+    for (what, status) in [
+        ("/app", Some(200)),
+        ("/", None),
+        ("/web/deleted", Some(401)),
+    ] {
+        let answer = ask(&process, &format!("GET {what}"), &[APP], b"");
+        assert!(
+            status.is_none_or(|status| answer.status == status),
+            "{what}"
+        );
         let policy = &answer.headers["content-security-policy"];
         assert!(policy.contains("frame-ancestors 'none'"), "{what}");
     }

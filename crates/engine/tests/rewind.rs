@@ -14,8 +14,8 @@ fn create(id: u128, name: &str) -> Op {
 }
 
 /// Another device replaced the rules, and this one was interrupted after it had deleted the old ones.
-/// Then the new ones were deleted too. The backup is from before that, so it still has them, but they
-/// were never on this disk.
+/// Then the new ones were deleted too, and a scan failed, so it noticed the restore before it had planned
+/// anything after that. The backup still has the new ones, but they were never on this disk.
 #[test]
 fn rules_that_never_arrived_are_not_back_after_a_restore() {
     let [old, new, env] = [1, 2, 3].map(FileId);
@@ -43,7 +43,6 @@ fn rules_that_never_arrived_are_not_back_after_a_restore() {
     synced.apply(&journal[1]);
 
     remote.apply(&Op::Delete { id: new }).unwrap();
-    sync(&mut synced, &remote, &local);
     let no_rules = Rules::new(IgnoreFiles::default());
     let is_ignored = |synced: &Synced, remote: &Tree| {
         Scan::new(synced, remote).is_ignored(&no_rules, env, FileId::ROOT, ".env", false)

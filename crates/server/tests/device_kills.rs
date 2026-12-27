@@ -2,10 +2,10 @@
 //! user and others did before must end as if nothing had happened.
 
 mod common;
-#[path = "common/lock.rs"]
-mod lock;
 #[path = "common/disk.rs"]
 mod disk;
+#[path = "common/lock.rs"]
+mod lock;
 #[path = "common/strace.rs"]
 mod strace;
 
@@ -150,7 +150,12 @@ fn save_as_new_file(folder: &Path, path: &str, bytes: &str) {
 }
 
 fn copy(from: &Path, to: &Path) {
-    let copied = Command::new("cp").arg("-r").args([from, to]).spawn().unwrap().wait();
+    let copied = Command::new("cp")
+        .arg("-r")
+        .args([from, to])
+        .spawn()
+        .unwrap()
+        .wait();
     assert!(copied.unwrap().success());
 }
 
@@ -229,7 +234,11 @@ fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
     let calls = format!("{},?sendto", strace::WRITES);
     let mut command = strace::command(&trace, &calls, args, DEVICE, device.as_ref());
     // What it says when it is killed is no news.
-    let mut process = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let mut process = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
     let is_done = process.wait().unwrap().success();
 
     let mut device = open(first, &url, &logins[0]);

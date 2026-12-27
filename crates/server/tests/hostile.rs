@@ -712,7 +712,10 @@ fn damaged_requests_do_no_harm() {
     drop(process);
     let process = start();
     let remote = Remote::new(&process.url(), &second);
-    assert_eq!(remote.sync(number + 2, Cursor::START, &Vec::new()).unwrap(), entries);
+    assert_eq!(
+        remote.sync(number + 2, Cursor::START, &Vec::new()).unwrap(),
+        entries
+    );
     let mut tree = engine::Tree::default();
     for (_, op) in &entries {
         tree.apply(op).unwrap();

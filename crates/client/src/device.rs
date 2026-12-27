@@ -230,7 +230,9 @@ impl Device {
                 let synced = &self.synced;
                 synced.waits_for_rules(op, &self.remote, &local, &self.held)
             };
-            if ops.iter().any(|op| !self.held.allows_remote(op) || waits(op))
+            if ops
+                .iter()
+                .any(|op| !self.held.allows_remote(op) || waits(op))
                 || left_out && !is_possible(&remote, ops)
             {
                 left_out = true;

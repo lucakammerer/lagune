@@ -2,9 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use engine::{
-    Content, FileId, Held, IgnoreFiles, Kind, Op, Rules, Scan, Synced, Tree, merge,
-};
+use engine::{Content, FileId, Held, IgnoreFiles, Kind, Op, Rules, Scan, Synced, Tree, merge};
 
 /// The names of two files were being swapped when the server lost them. A rule matches everything, but
 /// does not apply to what was synced before it, so neither to the temporary name of such a file.

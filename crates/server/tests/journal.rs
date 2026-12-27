@@ -479,7 +479,9 @@ fn after_damage(
     for (number, ops) in (0..).zip(ops.chunks(100)) {
         let entries = server.handle(&request(1, number, cursor, ops)).unwrap();
         assert_eq!(entries.len(), 100);
-        cursor = entries.iter().fold(cursor, |cursor, entry| cursor.after(entry));
+        cursor = entries
+            .iter()
+            .fold(cursor, |cursor, entry| cursor.after(entry));
     }
     if file == "journal.sqlite" {
         // Then everything is in this file. Otherwise it is as after a kill.

@@ -200,7 +200,9 @@ impl Observer {
     fn send(&self, ops: Vec<Op>) {
         let batch: Batch = ops.into_iter().map(|op| (op, Vec::new())).collect();
         // Whoever has not seen everything may not change anything.
-        let entries = self.sync(cursor_after(Cursor::START, &self.entries()), &batch).unwrap();
+        let entries = self
+            .sync(cursor_after(Cursor::START, &self.entries()), &batch)
+            .unwrap();
         assert_eq!(entries.len(), batch.len());
     }
 

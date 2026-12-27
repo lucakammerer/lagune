@@ -2986,6 +2986,60 @@ fn what_replaces_an_earlier_version_at_an_ignored_path_is_not_sent() {
     assert!(!Observer::new(&process).has("secret"));
 }
 
+/// The first device never learned that the server got its last version. The better backup has the same
+/// version from before, but that is an older one, and what came after it must not replace the last.
+/// `is_rewound` says whether the server has lost something that came before the last version.
+fn lose_the_answer_and_restore_a_newer_backup(is_rewound: bool) {
+    let (process, folder) = start(&format!("restored-lost-answer-{is_rewound}"));
+    let mut server = Restorable::new(process, &folder);
+    let mut first = Computer::new(server.process(), &folder, "first");
+    first.write("a", "0");
+    // The server knows these bytes, so it does not have to ask for them.
+    first.write("same", "1");
+    first.sync();
+    server.copy("server", "older");
+    for bytes in ["1", "2"] {
+        first.write("a", bytes);
+        first.sync_after_restart().unwrap();
+    }
+    server.copy("server", "newer");
+    server.copy("older", "server");
+    // The first answer only says what others did, or that the journal is another one. Then the second one
+    // has all of it.
+    let number = if is_rewound { 2 } else { 3 };
+    if is_rewound {
+        first.sync_after_restart().unwrap();
+    }
+    first.write("a", "1");
+    let observer = Observer::new(server.process());
+    let len = observer.journal().len();
+    first.url = lose_answer(&server.process().address, number);
+    first.start();
+    let result = first.device.as_mut().unwrap().sync();
+    assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
+    assert_eq!(observer.journal().len(), len + 1);
+
+    server.copy("newer", "server");
+    first.url = server.process().url();
+    first.start();
+    first.sync_after_restart().unwrap();
+    let mut files = first.files();
+    files.remove("same");
+    let has = |bytes: &str| files.values().flatten().any(|other| other == bytes);
+    assert!(["1", "2"].into_iter().all(has), "{files:?}");
+}
+
+#[test]
+fn an_older_version_in_a_newer_backup_is_not_the_answer_that_got_lost() {
+    lose_the_answer_and_restore_a_newer_backup(true);
+}
+
+#[test]
+#[ignore = "the journal looks as if it was only longer: a decision, see \"A restored server\" in DECISIONS.md"]
+fn an_older_version_right_after_the_last_known_entry_is_not_the_answer_either() {
+    lose_the_answer_and_restore_a_newer_backup(false);
+}
+
 /// What is left of the plan relies on a folder that the server has lost in the meantime.
 #[test]
 fn a_server_can_be_restored_in_the_middle_of_a_sync() {

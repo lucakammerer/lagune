@@ -576,6 +576,10 @@ impl Device {
         }
         self.state.rewind(self.cursor, cursor);
         self.cursor = cursor;
+        // What was sent without an answer came after something that this server does not have, so it is not
+        // in `later` either. What looks like it is an older change by this device.
+        self.pending.clear();
+        self.state.set_pending(&self.pending);
         self.receive(later)?;
         self.scan()
     }

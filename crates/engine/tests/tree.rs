@@ -1219,3 +1219,52 @@ fn what_is_held_does_not_hide_that_something_ignored_is_in_the_way() {
     let merged = merge(&mut synced, &remote, &local, &ignored, &held).unwrap();
     assert_eq!(merged.get(FileId(4)), None);
 }
+
+/// If one side puts a folder in place of a file with the same id, the plan deletes the file. While it is
+/// held, neither side may do that. The random tests meet this too rarely.
+#[test]
+fn what_is_held_is_never_deleted() {
+    let id = FileId(1);
+    let create = |id: u128, name: &str, kind| Op::Create {
+        id: FileId(id),
+        parent: FileId::ROOT,
+        name: name.into(),
+        kind,
+    };
+    let content = |byte| Content([byte; 32]);
+    let becomes_folder = [Op::Delete { id }, create(1, "a", Kind::Folder)];
+    let edited = [Op::Edit {
+        id,
+        content: content(3),
+    }];
+    let moved = [Op::Move {
+        id,
+        parent: FileId::ROOT,
+        name: "b".into(),
+    }];
+    let other = [create(2, "b", Kind::File(content(2)))];
+    let old = changed(&Tree::default(), &[create(1, "a", Kind::File(content(1)))]);
+    // Without a copy, and then without a new name, where either side can have the folder.
+    for (remote, local) in [
+        (becomes_folder.to_vec(), edited.to_vec()),
+        ([&becomes_folder[..], &other].concat(), moved.to_vec()),
+        (other.to_vec(), [&becomes_folder[..], &moved].concat()),
+    ] {
+        let (remote, local) = (changed(&old, &remote), changed(&old, &local));
+        let mut synced = synced_with(&old);
+        let mut held = Held::default();
+        let asides = merge(&mut synced, &remote, &local, &NONE, &held).unwrap_err();
+        assert_eq!(asides.iter().map(|it| it.id).collect::<Vec<_>>(), [id]);
+        held.insert(&asides[0]);
+        let merged = merge(&mut synced, &remote, &local, &NONE, &held).unwrap();
+        let (mut downloads, mut uploads) = (plan(&local, &merged), plan(&remote, &merged));
+        let is_deletion = |op: &Op| *op == Op::Delete { id };
+        assert!(downloads.iter().chain(&uploads).any(is_deletion));
+        downloads.retain(|op| is_deletion(op) && held.allows_local(op));
+        uploads.retain(|op| is_deletion(op) && held.allows_remote(op));
+        assert!(
+            downloads.is_empty() && uploads.is_empty(),
+            "{downloads:?}, {uploads:?}"
+        );
+    }
+}

@@ -419,7 +419,19 @@ impl Device {
         }
         self.commit()?;
         let entries = self.server.sync(self.sent, self.seen, batch)?;
-        self.receive(entries)
+        // Either the batch is in the answer or what others did before it, unless the server had a later
+        // request already. The next number may still be too low, for years if a clock was wrong.
+        let is_ignored = entries.is_empty() && !batch.is_empty();
+        self.receive(entries)?;
+        if is_ignored {
+            let message = "the server ignores what this device sends, because it had a later request \
+                           from it. Maybe the clock was wrong, or a copy of this computer syncs too. \
+                           If this goes on, the device has to log in as a new one";
+            let error = Error::Disk(io::Error::other(message));
+            self.problem.get_or_insert(error);
+            self.uploads.clear();
+        }
+        Ok(!is_ignored)
     }
 
     /// `entries` are those of the journal after `seen`.
@@ -431,9 +443,6 @@ impl Device {
                            has to log in as a new one";
             return Err(Error::Disk(io::Error::new(ErrorKind::InvalidData, message)));
         }
-        // Either the batch is in the answer or what others did before it, unless the server had a later
-        // request already. The next number may still be too low, for years if a clock was wrong.
-        let is_ignored = entries.is_empty() && !batch.is_empty();
         if !self.pending.is_empty() {
             self.state.set_pending(&Vec::new());
         }
@@ -463,15 +472,7 @@ impl Device {
             }
             self.forget_plans();
         }
-        if is_ignored {
-            let message = "the server ignores what this device sends, because it had a later request \
-                           from it. Maybe the clock was wrong, or a copy of this computer syncs too. \
-                           If this goes on, the device has to log in as a new one";
-            let error = Error::Disk(io::Error::other(message));
-            self.problem.get_or_insert(error);
-            self.uploads.clear();
-        }
-        Ok(!is_ignored)
+        Ok(())
     }
 
     /// Does the next step, on either side. False if there is none that is possible now.

@@ -5,7 +5,7 @@ use std::{
     fs::{self, File},
     io::{self, ErrorKind, Read, Seek, SeekFrom},
     iter, mem,
-    path::Path,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
     vec,
@@ -39,6 +39,8 @@ pub struct Device {
     /// What the journal calls this device.
     number: i64,
     folder: Folder,
+    /// Where its user sees that folder.
+    path: PathBuf,
     state: State,
     synced: Synced,
     /// The server, up to the entry `seen` of its journal.
@@ -93,6 +95,7 @@ impl Device {
             return Err(io::Error::new(ErrorKind::InvalidInput, message));
         }
         let (state, loaded) = State::open(state)?;
+        let path = folder.into();
         let folder = match loaded.mark {
             Some(mark) => Folder::open_again(folder, mark, loaded.keys)?,
             None => Folder::open(folder)?,
@@ -101,6 +104,7 @@ impl Device {
             server,
             number,
             folder,
+            path,
             state,
             synced: loaded.synced,
             remote: loaded.remote,
@@ -138,6 +142,8 @@ impl Device {
         self.began = SystemTime::now();
         self.interrupted.clear();
         self.scan()?;
+        // After the scan, because that takes the events. Otherwise there would be no rest.
+        self.folder.check_is_at(&self.path).map_err(Error::Disk)?;
         if self.is_restarted {
             // The last change of the folder may not be in `synced`. The engine notices that both sides
             // are alike, but only until the user changes that file, so it has to look at once. The

@@ -529,3 +529,103 @@ fn a_pause_begins_between_two_changes_in_the_folder() {
     // One more for what is not finished.
     assert_eq!(count(), FOLDERS + 1);
 }
+
+/// A server and a computer that is logged in.
+fn start_one(test: &str) -> (Process, String, Computer) {
+    let (folder, process, address) = start(test);
+    let url = format!("http://{address}");
+    let computer = Computer::new(&folder, "computer");
+    assert!(computer.login(&url, PASSWORD).status.success());
+    (process, url, computer)
+}
+
+/// Asks the server until a file has these bytes.
+fn wait_for_upload(url: &str, bytes: &str) {
+    let content = Content(blake3::hash(bytes.as_bytes()).into());
+    let (_, token) = client::login(url, "ada", PASSWORD, "observer").unwrap();
+    let observer = Remote::new(url, &token);
+    let mut requests = 1..;
+    wait_until(&format!("nobody sends {bytes:?}"), || {
+        let number = requests.next().unwrap();
+        let journal = observer.sync(number, 0, &Batch::new()).unwrap();
+        journal.iter().any(|(_, op)| op.content() == Some(content))
+    });
+}
+
+/// The disk with its log is full, or the terminal in which it was started is closed.
+#[test]
+fn the_program_goes_on_if_it_cannot_say_anything() {
+    let (_process, url, computer) = start_one("cli-full-log");
+    let full = fs::File::options().write(true).open("/dev/full").unwrap();
+    let mut command = computer.command();
+    command.arg("sync").arg(computer.path("")).stderr(full);
+    let mut running = Process(command.spawn().unwrap());
+    computer.write("a", "first");
+    wait_for_upload(&url, "first");
+    // It says that everything is synced after that.
+    computer.write("a", "second");
+    wait_for_upload(&url, "second");
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(running.0.try_wait().unwrap(), None);
+}
+
+#[test]
+fn a_second_program_says_that_one_is_running() {
+    let (_process, url, computer) = start_one("cli-twice");
+    let _running = computer.sync();
+    computer.write("a", "first");
+    wait_for_upload(&url, "first");
+    let mut command = computer.command();
+    let output = command.arg("sync").arg(computer.path("")).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("running already"), "{message}");
+}
+
+/// The limit for the size of a file stands for a full disk.
+#[test]
+#[ignore = "it downloads the file again every 10 seconds"]
+fn what_does_not_fit_is_not_downloaded_again_and_again() {
+    let (_process, url, computer) = start_one("cli-does-not-fit");
+    let other = Computer::new(&computer.folder, "other");
+    assert!(other.login(&url, PASSWORD).status.success());
+    let mut bytes = vec![0; 16 << 20];
+    blake3::Hasher::new().finalize_xof().fill(&mut bytes);
+    fs::write(other.path("large"), &bytes).unwrap();
+    other.write("a", "sent after it");
+    let _other = other.sync();
+    let content = Content(blake3::hash(&bytes).into());
+    let (_, token) = client::login(&url, "ada", PASSWORD, "observer").unwrap();
+    let observer = Remote::new(&url, &token);
+    wait_until("nobody sends the large file", || {
+        observer.chunks(content).unwrap().is_some()
+    });
+
+    let program = computer.command();
+    let mut command = Command::new("bash");
+    // In KiB. The other files of the device are smaller.
+    let script = "trap '' XFSZ; ulimit -f 12288; exec \"$@\"";
+    command
+        .args(["-c", script, "bash"])
+        .arg(program.get_program());
+    command.envs(
+        program
+            .get_envs()
+            .filter_map(|(key, value)| Some((key, value?))),
+    );
+    command.arg("sync").arg(computer.path(""));
+    let said = fs::File::create(computer.folder.join("said")).unwrap();
+    let running = Process(command.stderr(said).spawn().unwrap());
+    let said = || fs::read_to_string(computer.folder.join("said")).unwrap();
+    wait_until("it fits", || said().contains("large"));
+    // The system counts what it writes to files, but not what it gets from the server.
+    let written = || {
+        let io = fs::read_to_string(format!("/proc/{}/io", running.0.id())).unwrap();
+        let count = io.lines().find_map(|line| line.strip_prefix("wchar: "));
+        count.unwrap().parse::<u64>().unwrap()
+    };
+    let before = written();
+    thread::sleep(Duration::from_secs(35));
+    let again = written() - before;
+    assert!(again < 12 << 20, "{} MiB more, {}", again >> 20, said());
+}

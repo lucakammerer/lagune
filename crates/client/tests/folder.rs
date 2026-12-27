@@ -1563,6 +1563,53 @@ fn a_scan_that_fails_after_a_file_moved_forgets_nothing() {
     assert_eq!(device.paths(), device.paths_on_disk());
 }
 
+/// A device tries again every few seconds, as long as something is wrong.
+#[test]
+fn a_scan_that_fails_keeps_what_it_has_read() {
+    let mut device = Device::new("fails-again");
+    let old = vec![7; 1 << 20];
+    for name in ["a", "b"] {
+        device.write(name, &old);
+    }
+    fs::create_dir(device.path.join("d")).unwrap();
+    device.write("d/closed", "x");
+    device.sync();
+    device.set_mode("d/closed", 0o0);
+    // Whatever is as old as the scan is read again.
+    thread::sleep(Duration::from_millis(50));
+    // The system counts what a thread reads.
+    let count = || -> u64 {
+        let io = fs::read_to_string("/proc/thread-self/io").unwrap();
+        let count = io.lines().find_map(|line| line.strip_prefix("rchar: "));
+        count.unwrap().parse().unwrap()
+    };
+    let read = |device: &mut Device| {
+        let before = count();
+        assert!(device.try_scan().is_err());
+        count() - before
+    };
+    // Twice, because a verification after a failure has to read everything too.
+    for _ in 0..2 {
+        // As after a start, when nothing is known about the files.
+        device.folder.verify();
+        assert!(read(&mut device) > 2 << 20);
+        for _ in 0..2 {
+            let again = read(&mut device);
+            assert!(again < 1 << 20, "{again} bytes");
+        }
+    }
+    device.write("a", "new");
+    assert!(device.try_scan().is_err());
+    device.set_mode("d/closed", 0o600);
+    device.scan();
+    assert_eq!(device.found("a"), Kind::File(content("new")));
+    assert_eq!(
+        device.found("b"),
+        Kind::File(Content(blake3::hash(&old).into()))
+    );
+    assert_eq!(device.found("closed"), Kind::File(content("x")));
+}
+
 /// The rules that decide about a folder are often in another one.
 #[test]
 fn a_rule_applies_in_a_folder_where_nothing_changed() {

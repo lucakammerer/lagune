@@ -2,6 +2,7 @@ mod status;
 
 use std::{
     env,
+    fmt::Display,
     fs::{self, DirBuilder, File},
     io::{self, ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
@@ -46,17 +47,23 @@ fn main() -> ExitCode {
         ["pause"] => pause().map_err(Error::Disk),
         ["resume"] => resume().map_err(Error::Disk),
         _ => {
-            eprintln!("{USAGE}");
+            say(USAGE);
             return ExitCode::FAILURE;
         }
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("{error}");
+            say(error);
             ExitCode::FAILURE
         }
     }
+}
+
+/// Unlike `eprintln`, this does not end the program if nobody listens any more, or if the disk with the
+/// log is full.
+fn say(message: impl Display) {
+    let _ = writeln!(io::stderr(), "{message}");
 }
 
 fn login(url: &str, account: &str, device: &str) -> Result<(), Error> {
@@ -115,7 +122,7 @@ fn sync(folder: &Path) -> Result<(), Error> {
             Err(error) => format!("not everything is synced: {error}"),
         };
         if now != said {
-            eprintln!("{now}");
+            say(&now);
             said = now;
         }
     });

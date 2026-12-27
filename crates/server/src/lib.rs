@@ -1,6 +1,7 @@
 //! The server: what every device has to know, in the order in which it happened.
 
 mod accounts;
+mod changes;
 mod garbage;
 mod history;
 mod network;
@@ -19,6 +20,7 @@ use rusqlite::{Connection, OptionalExtension, Row, types::Type};
 use storage::Store;
 use tokio::sync::Semaphore;
 
+use changes::Now;
 use garbage::Uses;
 use history::{History, seconds};
 
@@ -43,6 +45,8 @@ pub enum Error {
     Refused(Refusal),
     Storage(io::Error),
     Database(rusqlite::Error),
+    /// Another device has changed what a browser was about to undo, and its user did not see that.
+    Changed,
 }
 
 impl From<Refusal> for Error {
@@ -65,6 +69,10 @@ impl From<rusqlite::Error> for Error {
 
 /// The files of one account. While one device waits for the disk, others can use it.
 pub struct Server {
+    /// For what looks through the whole journal, which takes a while. The devices go on meanwhile.
+    history: Mutex<Connection>,
+    /// For a few entries of the journal, so that nobody waits for [`Server::history`].
+    details: Mutex<Connection>,
     // Closed before the store, whose lock is also that of the journal.
     journal: Mutex<Journal>,
     uses: Mutex<Uses>,
@@ -96,10 +104,14 @@ const TABLES: &str = "
         -- older than this column.
         time INTEGER
     ) STRICT;
+    -- What happened to one file.
+    CREATE INDEX IF NOT EXISTS journal_by_id ON journal (id);
     -- The hashes of the chunks of every content that is not gone, one after the other.
     CREATE TABLE IF NOT EXISTS contents (
         content BLOB PRIMARY KEY,
-        chunks BLOB NOT NULL
+        chunks BLOB NOT NULL,
+        -- In bytes. NULL in rows that are older than this column.
+        size INTEGER
     ) STRICT, WITHOUT ROWID;
     -- What was in there until its last version was gone. What is in the journal but in neither is lost.
     CREATE TABLE IF NOT EXISTS gone (
@@ -127,9 +139,14 @@ impl Server {
         if database.prepare("SELECT time FROM journal").is_err() {
             database.execute_batch("ALTER TABLE journal ADD COLUMN time INTEGER")?;
         }
+        if database.prepare("SELECT size FROM contents").is_err() {
+            database.execute_batch("ALTER TABLE contents ADD COLUMN size INTEGER")?;
+        }
         let current = Some(replay(&database, |_, _, _| {})?);
         let journal = Mutex::new(Journal { database, current });
         Ok(Self {
+            history: Mutex::new(open_to_read(folder)?),
+            details: Mutex::new(open_to_read(folder)?),
             journal,
             uses: Mutex::default(),
             store,
@@ -149,7 +166,7 @@ impl Server {
         // This can take minutes, so others must not wait for it.
         let verified = self.verify(&request.batch, request.device, request.number);
         let mut journal = lock(&self.journal);
-        let result = verified.and_then(|()| journal.answer(request));
+        let result = verified.and_then(|sizes| journal.answer(request, &sizes));
         if result.is_err() {
             // What failed took the number back with it.
             is_latest(&journal.database, request.device, request.number)?;
@@ -164,20 +181,20 @@ impl Server {
     /// Every version of what is or was at `path`, unless it is gone, the newest first. The names in it
     /// are separated by `/`.
     pub fn versions(&self, path: &str) -> Result<Vec<Version>, Error> {
-        let history = History::read(&lock(&self.journal).database, path)?;
+        let history = History::read(&lock(&self.history).unchecked_transaction()?, path)?;
         Ok(history.versions.into_iter().map(|(it, _)| it).collect())
     }
 
     /// Every file that is not there any more but can be restored, the one that was deleted last first.
     pub fn deleted(&self) -> Result<Vec<Deleted>, Error> {
-        history::deleted(&lock(&self.journal).database)
+        history::deleted(&lock(&self.history).unchecked_transaction()?)
     }
 
     /// Brings one of [`Server::versions`] back to `path`. To the devices this is like a change by
     /// another one, and what it replaces is one of the versions from then on.
     pub fn restore(&self, device: i64, path: &str, version: i64) -> Result<(), Error> {
         loop {
-            let history = History::read(&lock(&self.journal).database, path)?;
+            let history = History::read(&lock(&self.history).unchecked_transaction()?, path)?;
             let cursor = history.cursor;
             let mut batch = Batch::new();
             for op in history.restore(path, version)? {
@@ -195,18 +212,19 @@ impl Server {
             }
             // As in `handle`. Only a revocation stops it.
             let _held = self.hold(&batch);
-            self.verify(&batch, device, i64::MAX)?;
+            let sizes = self.verify(&batch, device, i64::MAX)?;
             let mut journal = lock(&self.journal);
             if is_retired(&journal.database, device)? {
                 return Err(Refusal::Denied.into());
             }
             let ops: Vec<_> = batch.iter().map(|(op, _)| op.clone()).collect();
-            let entries = journal.answer(&Request {
+            let request = Request {
                 device: RESTORED,
                 number: 0,
                 cursor,
                 batch,
-            })?;
+            };
+            let entries = journal.answer(&request, &sizes)?;
             // Otherwise somebody was faster, and another file may be there by now.
             if entries.into_iter().map(|(_, op)| op).eq(ops) {
                 return Ok(());
@@ -233,37 +251,8 @@ impl Server {
     /// it is read.
     fn look(&self) -> Result<(Tree, Cursor), Error> {
         let mut journal = lock(&self.journal);
-        let (tree, cursor) = journal.now()?;
-        Ok((tree.clone(), cursor))
-    }
-
-    /// Creates something for a device that has not seen the journal. That undoes nothing that it does
-    /// not know: the id is new, and a name that is taken is refused. Unless the same is there already:
-    /// then the answer to a first try was lost, and a browser may even repeat that by itself.
-    fn create(&self, device: i64, op: Op, chunks: Vec<Hash>) -> Result<(), Error> {
-        let batch = vec![(op, chunks)];
-        // As in `handle`. Only a revocation stops it.
-        let _held = self.hold(&batch);
-        self.verify(&batch, device, i64::MAX)?;
-        let mut journal = lock(&self.journal);
-        if is_retired(&journal.database, device)? {
-            return Err(Refusal::Denied.into());
-        }
-        let (tree, cursor) = journal.now()?;
-        if is_there(tree, &batch[0].0) {
-            return Ok(());
-        }
-        // If `answer` refused it, the tree would be made anew from the whole journal every time.
-        tree.check(&batch[0].0).map_err(Refusal::Op)?;
-        refuse_foreign(&batch[0].0)?;
-        let number = next_number(&journal.database, device)?;
-        journal.answer(&Request {
-            device,
-            number,
-            cursor,
-            batch,
-        })?;
-        Ok(())
+        let now = journal.now()?;
+        Ok((now.tree.clone(), now.end()))
     }
 
     /// Reads all chunks of the batch, because what the journal names must be there.
@@ -271,8 +260,11 @@ impl Server {
     /// Stops if a later request was faster or the device was revoked, because then the journal does not
     /// take the batch. This could go on for hours otherwise: a file can name the same chunk any number
     /// of times.
-    fn verify(&self, batch: &Batch, device: i64, number: i64) -> Result<(), Error> {
+    ///
+    /// Returns how large the files are, in the order of the batch.
+    fn verify(&self, batch: &Batch, device: i64, number: i64) -> Result<Vec<u64>, Error> {
         let mut missing = Vec::new();
+        let mut sizes = Vec::new();
         for (op, chunks) in batch {
             let Some(Content(content)) = op.content() else {
                 continue;
@@ -280,7 +272,7 @@ impl Server {
             let mut hasher = Hasher::new();
             for hash in chunks {
                 if is_overtaken(&lock(&self.journal).database, device, number)? {
-                    return Ok(());
+                    return Ok(sizes);
                 }
                 match self.store.secure(hash) {
                     Ok(bytes) => {
@@ -293,9 +285,10 @@ impl Server {
             if missing.is_empty() && hasher.finalize() != content {
                 return Err(Refusal::WrongContent.into());
             }
+            sizes.push(hasher.count());
         }
         if missing.is_empty() {
-            Ok(())
+            Ok(sizes)
         } else {
             Err(Refusal::Missing(missing).into())
         }
@@ -303,17 +296,22 @@ impl Server {
 }
 
 impl Journal {
-    /// What the whole journal leads to, and its end.
-    fn now(&mut self) -> Result<(&Tree, Cursor), Error> {
+    /// What the whole journal leads to.
+    fn now(&mut self) -> Result<Now<'_>, Error> {
         let current = match self.current.take() {
             Some(current) => current,
             None => replay(&self.database, |_, _, _| {})?,
         };
         let (tree, cursors) = self.current.insert(current);
-        Ok((tree, cursors.last().copied().unwrap_or(Cursor::START)))
+        Ok(Now {
+            tree,
+            cursors,
+            database: &self.database,
+        })
     }
 
-    fn answer(&mut self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
+    /// `sizes` is from [`Server::verify`].
+    fn answer(&mut self, request: &Request, sizes: &[u64]) -> Result<Vec<(i64, Op)>, Error> {
         let Request {
             device,
             number,
@@ -335,14 +333,15 @@ impl Journal {
         let is_latest = device == RESTORED || is_latest(&transaction, device, number)?;
         if is_latest && cursors.last() == Some(&cursor) {
             let mut end = cursor;
+            let mut sizes = sizes.iter();
             for (op, chunks) in batch {
                 tree.apply(op).map_err(Refusal::Op)?;
                 refuse_foreign(op)?;
                 if let Some(Content(content)) = op.content() {
                     let chunks: Vec<u8> = chunks.iter().flat_map(Hash::as_bytes).copied().collect();
                     transaction
-                        .prepare_cached("INSERT OR REPLACE INTO contents VALUES (?1, ?2)")?
-                        .execute((content, chunks))?;
+                        .prepare_cached("INSERT OR REPLACE INTO contents VALUES (?1, ?2, ?3)")?
+                        .execute((content, chunks, sizes.next().map(|size| size.cast_signed())))?;
                     transaction
                         .prepare_cached("DELETE FROM gone WHERE content = ?1")?
                         .execute([content])?;
@@ -382,18 +381,6 @@ fn refuse_foreign(op: &Op) -> Result<(), Refusal> {
     }
 }
 
-/// Whether somebody has created the same already, in the same place.
-fn is_there(tree: &Tree, op: &Op) -> bool {
-    let Op::Create {
-        parent, name, kind, ..
-    } = op
-    else {
-        return false;
-    };
-    let there = tree.at(*parent, name).and_then(|id| tree.get(id));
-    there.is_some_and(|node| node.kind == *kind)
-}
-
 /// Whether the device has to send the chunk again.
 fn is_missing(error: &io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::InvalidData)
@@ -428,6 +415,13 @@ fn open_database(folder: &Path, name: &str, tables: &str) -> Result<Connection, 
     }
     // SQLite does this too, but goes on if it fails. Then a power failure could take the whole WAL.
     storage::sync_folder(folder)?;
+    Ok(database)
+}
+
+/// The journal once more, after [`open_database`]. SQLite lets it be read while another connection writes.
+fn open_to_read(folder: &Path) -> rusqlite::Result<Connection> {
+    let database = Connection::open(folder.join("journal.sqlite"))?;
+    database.pragma_update(None, "query_only", true)?;
     Ok(database)
 }
 

@@ -2,7 +2,8 @@
 //! journal, and the server cuts files into chunks for it and puts them together again.
 
 use std::{
-    io::{self, Read},
+    collections::HashMap,
+    io::{self, ErrorKind, Read},
     iter,
     sync::Arc,
     time::Duration,
@@ -12,7 +13,7 @@ use axum::{
     Json, Router,
     body::{Body, BodyDataStream, Bytes},
     extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, Version, header, request::Parts},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, Version, header, request::Parts},
     middleware::{Next, from_fn, map_response},
     response::{IntoResponse, Response},
     routing::{MethodRouter, get, post},
@@ -20,13 +21,16 @@ use axum::{
 use blake3::{Hash, Hasher};
 use engine::{Content, FileId, Kind, Node, Op};
 use futures_util::{StreamExt, stream};
-use protocol::{Refusal, Token};
-use serde::{Deserialize, Serialize};
+use protocol::{Cursor, LIMIT, Refusal, Token};
+use rusqlite::{Connection, ErrorCode};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{runtime::Handle, sync::Semaphore, time::timeout};
 
 use crate::{
     Accounts, Error, Server,
-    network::{ONE_AT_A_TIME, PATIENCE, SMALL, Shared, aside, with_files},
+    history::{self, Detail},
+    lock,
+    network::{HALF, LISTS, ONE_AT_A_TIME, PATIENCE, SMALL, Shared, aside, with_files},
 };
 
 /// `__Host-` makes browsers refuse it from any other computer, also from one with a similar name.
@@ -35,10 +39,16 @@ const COOKIE: &str = "__Host-token";
 /// Scripts cannot read it, and it is never sent without TLS or by a page of somebody else.
 const COOKIE_RULES: &str = "Path=/; Secure; HttpOnly; SameSite=Strict";
 
-/// Only our own files run, and the browser refuses to make HTML out of a string.
-const PAGE_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-    connect-src 'self'; img-src blob:; base-uri 'none'; form-action 'none'; \
-    frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
+/// Only our own files run, and the browser refuses to make HTML out of a string. What it shows of a
+/// file is a copy in its memory.
+const APP_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
+    connect-src 'self'; img-src blob:; font-src 'self'; frame-src blob:; base-uri 'none'; \
+    form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; \
+    trusted-types 'none'";
+
+/// Nothing runs there.
+const SITE_POLICY: &str = "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; \
+    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// For everything else. If a browser shows a file anyway, it is not in our origin and runs nothing.
 const FILE_POLICY: &str = "default-src 'none'; frame-ancestors 'none'; sandbox";
@@ -47,6 +57,7 @@ const FILE_POLICY: &str = "default-src 'none'; frame-ancestors 'none'; sandbox";
 const LONGEST_NAME: usize = 255;
 
 pub fn routes() -> Router<Arc<Accounts>> {
+    let limited = || DefaultBodyLimit::max(LIMIT);
     Router::new()
         .route(
             "/web/login",
@@ -56,38 +67,64 @@ pub fn routes() -> Router<Arc<Accounts>> {
         .route("/web/folder/{id}", get(folder))
         .route("/web/file/{id}", get(file))
         .route("/web/upload", post(upload))
+        .route("/web/create", post(create).layer(limited()))
+        .route("/web/move", post(relocate).layer(limited()))
+        .route("/web/delete", post(delete).layer(limited()))
+        .route("/web/versions/{id}", get(versions))
+        .route("/web/deleted", get(deleted))
+        .route("/web/restore", post(restore).layer(limited()))
         .layer(from_fn(only_for_the_app))
-        .route(
-            "/",
-            page("text/html", include_str!("../../../web/index.html")),
-        )
-        .route(
-            "/style.css",
-            page("text/css", include_str!("../../../web/style.css")),
-        )
-        .route(
-            "/app.js",
-            page("text/javascript", include_str!("../../../web/dist/app.js")),
-        )
-        .route(
-            "/api.js",
-            page("text/javascript", include_str!("../../../web/dist/api.js")),
-        )
+        .merge(pages())
         .layer(map_response(protect))
 }
 
-fn page(kind: &'static str, content: &'static str) -> MethodRouter<Arc<Accounts>> {
-    let headers = [
-        (header::CONTENT_TYPE, kind),
-        (header::CONTENT_SECURITY_POLICY, PAGE_POLICY),
-    ];
-    get(move || async move { (headers, content) })
+/// The address, the type and the bytes of every file of the website and of the app. See `build.rs`.
+const FILES: &[(&str, &str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/files.rs"));
+
+/// What users call all this. It is nowhere else, so that it can be changed.
+const NAME: &str = include_str!("../../../web/name.txt");
+
+fn pages() -> Router<Arc<Accounts>> {
+    let name = NAME.trim().replace('&', "&amp;").replace('<', "&lt;");
+    let name = name.replace('"', "&quot;");
+    FILES
+        .iter()
+        .fold(Router::new(), |router, &(address, kind, content)| {
+            let content: Bytes = match str::from_utf8(content) {
+                Ok(page) if kind == "text/html" => page.replace("{{name}}", &name).into(),
+                _ => Bytes::from_static(content),
+            };
+            let is_site = address == "/" || address.starts_with("/site/");
+            let policy = if is_site { SITE_POLICY } else { APP_POLICY };
+            router.route(address, page(kind, policy, content))
+        })
+}
+
+/// The browser asks every time whether it still has the newest one, because the address stays the same
+/// after an update.
+fn page(kind: &'static str, policy: &'static str, content: Bytes) -> MethodRouter<Arc<Accounts>> {
+    let tag = format!("\"{}\"", blake3::hash(&content));
+    get(move |request: HeaderMap| async move {
+        let known = request.get(header::IF_NONE_MATCH);
+        // A proxy that compresses it puts something in front of the tag.
+        let is_known = known.is_some_and(|it| it.to_str().is_ok_and(|it| it.contains(&tag)));
+        let headers = [
+            (header::CONTENT_TYPE, kind.into()),
+            (header::CONTENT_SECURITY_POLICY, policy.into()),
+            (header::CACHE_CONTROL, "no-cache".into()),
+            (header::ETAG, tag),
+        ];
+        if is_known {
+            (StatusCode::NOT_MODIFIED, headers).into_response()
+        } else {
+            (headers, content).into_response()
+        }
+    })
 }
 
 async fn protect(mut response: Response) -> Response {
     let headers = response.headers_mut();
     for (name, value) in [
-        (header::CACHE_CONTROL, "no-store"),
         (header::REFERRER_POLICY, "no-referrer"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
     ] {
@@ -101,9 +138,14 @@ async fn protect(mut response: Response) -> Response {
         "cross-origin-resource-policy",
         HeaderValue::from_static("same-origin"),
     );
-    headers
-        .entry(header::CONTENT_SECURITY_POLICY)
-        .or_insert(HeaderValue::from_static(FILE_POLICY));
+    for (name, value) in [
+        (header::CACHE_CONTROL, "no-store"),
+        (header::CONTENT_SECURITY_POLICY, FILE_POLICY),
+    ] {
+        headers
+            .entry(name)
+            .or_insert(HeaderValue::from_static(value));
+    }
     response
 }
 
@@ -126,11 +168,19 @@ struct Login {
     device: String,
 }
 
+/// The body of a request, unless it takes too long. A form cannot send this: it has another type.
+async fn json<T: DeserializeOwned>(request: Request) -> Result<T, Response> {
+    match timeout(PATIENCE, Json::from_request(request, &())).await {
+        Ok(Ok(Json(value))) => Ok(value),
+        Ok(Err(wrong)) => Err(wrong.into_response()),
+        Err(_) => Err(StatusCode::REQUEST_TIMEOUT.into_response()),
+    }
+}
+
 async fn login(State(accounts): Shared, request: Request) -> Result<Response, Failure> {
-    let Json(login) = match timeout(PATIENCE, Json::<Login>::from_request(request, &())).await {
-        Ok(Ok(login)) => login,
-        Ok(Err(wrong)) => return Ok(wrong.into_response()),
-        Err(_) => return Ok(StatusCode::REQUEST_TIMEOUT.into_response()),
+    let login: Login = match json(request).await {
+        Ok(login) => login,
+        Err(wrong) => return Ok(wrong),
     };
     let permit = ONE_AT_A_TIME.acquire().await;
     let token = aside(move || {
@@ -153,6 +203,8 @@ struct Folder {
     /// The way to it, itself included, without the root.
     path: Vec<Entry>,
     entries: Vec<Entry>,
+    /// What the journal was like. The browser gives it back with every change, see [`Seen`].
+    seen: String,
 }
 
 #[derive(Serialize)]
@@ -160,15 +212,21 @@ struct Entry {
     id: String,
     name: String,
     folder: bool,
+    size: Option<i64>,
+    changed: Option<i64>,
 }
 
 impl Entry {
-    fn new((id, node): (FileId, &Node)) -> Self {
-        Self {
-            id: format!("{:032x}", id.0),
+    /// As it was when the journal had `seen` entries.
+    fn new(database: &Connection, seen: i64, id: FileId, node: &Node) -> Result<Self, Error> {
+        let Detail { size, time } = history::last_change(database, id, seen)?;
+        Ok(Self {
+            id: write_id(id),
             name: node.name.clone(),
             folder: node.kind == Kind::Folder,
-        }
+            size,
+            changed: time,
+        })
     }
 }
 
@@ -179,16 +237,21 @@ async fn folder(
 ) -> Result<Json<Folder>, Failure> {
     let folder = with_files(accounts, token, None, move |_, server| {
         let id = parse(&id)?;
-        let (tree, _) = server.look()?;
+        let (tree, end) = server.look()?;
         let node = |id| Some((id, tree.get(id)?));
         if id != FileId::ROOT && node(id).is_none_or(|(_, node)| node.kind != Kind::Folder) {
             return Err(not_found());
         }
+        let database = lock(&server.details);
+        let entry = |(id, node)| Entry::new(&database, end.seen, id, node);
         let above = iter::successors(node(id), |(_, child)| node(child.parent));
-        let mut path: Vec<_> = above.map(Entry::new).collect();
+        let mut path = above.map(entry).collect::<Result<Vec<_>, _>>()?;
         path.reverse();
-        let entries = tree.children(id).map(Entry::new).collect();
-        Ok(Folder { path, entries })
+        Ok(Folder {
+            path,
+            entries: tree.children(id).map(entry).collect::<Result<_, _>>()?,
+            seen: format!("{}-{}", end.seen, end.check),
+        })
     })
     .await?;
     Ok(Json(folder))
@@ -198,21 +261,38 @@ async fn folder(
 async fn file(
     State(accounts): Shared,
     Session(token): Session,
-    version: Version,
+    protocol: Version,
     Path(id): Path<String>,
+    uri: Uri,
 ) -> Result<Response, Failure> {
     // In HTTP/1.0, only the end of the connection says where a file ends, so half of one looks like a
     // whole one. Some proxies ask like this.
-    if version < Version::HTTP_11 {
+    if protocol < Version::HTTP_11 {
         return Ok(StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response());
     }
+    let version = match uri.query().map(|query| query.strip_prefix("version=")) {
+        None => None,
+        Some(version) => match version.and_then(|version| version.parse().ok()) {
+            Some(version) => Some(version),
+            None => return Ok(StatusCode::BAD_REQUEST.into_response()),
+        },
+    };
     let chunks = with_files(accounts.clone(), token, None, move |_, server| {
         let id = parse(&id)?;
-        let Some(Kind::File(content)) = server.look()?.0.get(id).map(|node| node.kind) else {
-            return Err(not_found());
+        let content = match version {
+            // It says which file it is of. That can be another one, which was at the same path before.
+            Some(version) => history::content(&lock(&server.details), version)?,
+            None => match server.look()?.0.get(id).map(|node| node.kind) {
+                Some(Kind::File(content)) => Some(content),
+                _ => None,
+            },
         };
-        let chunks = server.chunks(content)?;
-        Ok(chunks.ok_or_else(|| io::Error::other("the journal has no chunks for it"))?)
+        match server.chunks(content.ok_or_else(not_found)?)? {
+            Some(chunks) => Ok(chunks),
+            // An old one may be gone.
+            None if version.is_some() => Err(not_found()),
+            None => Err(io::Error::other("the journal has no chunks for it").into()),
+        }
     })
     .await?;
     let chunks = stream::iter(chunks).then(move |hash| {
@@ -233,14 +313,29 @@ async fn file(
     Ok((headers, Body::from_stream(chunks)).into_response())
 }
 
-/// Where an uploaded file goes. This is in a header, as JSON that is only ASCII. In the address, the
-/// name would be in the logs of the proxy.
+/// Where something new goes. For an upload this is in a header, as JSON that is only ASCII. In the
+/// address, the name would be in the logs of the proxy.
 #[derive(Deserialize)]
 struct Place {
     /// New and random, as on every device.
     id: String,
     parent: String,
     name: String,
+}
+
+/// What a change is about, and what its user knows of it.
+#[derive(Deserialize)]
+struct Seen {
+    id: String,
+    /// From [`Folder::seen`].
+    seen: String,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Uploaded {
+    New(Place),
+    Version(Seen),
 }
 
 /// Each one keeps a thread until its last byte is there, also over a slow line. Everybody else needs
@@ -262,11 +357,14 @@ async fn upload(
     body: Body,
 ) -> Result<Response, Failure> {
     let place = headers.get("cloud-file");
-    let place = place.and_then(|place| serde_json::from_slice::<Place>(place.as_bytes()).ok());
-    let place = place.filter(|place| place.name.len() <= LONGEST_NAME);
-    let Some(Place { id, parent, name }) = place else {
+    let Some(place) =
+        place.and_then(|place| serde_json::from_slice::<Uploaded>(place.as_bytes()).ok())
+    else {
         return Ok(StatusCode::BAD_REQUEST.into_response());
     };
+    if let Uploaded::New(place) = &place {
+        check_len(&place.name)?;
+    }
     let same = accounts.clone();
     let (device, server) = aside(move || same.enter(&token)).await?;
     // In this order for the same reason as in `wait_for_place`.
@@ -274,7 +372,6 @@ async fn upload(
     let shared = UPLOADS.acquire().await;
     aside(move || {
         let _places = (own, shared);
-        let (id, parent) = (parse(&id)?, parse(&parent)?);
         let (mut hasher, mut chunks) = (Hasher::new(), Vec::new());
         for chunk in storage::chunks(Upload::new(body)) {
             let chunk = chunk?;
@@ -283,16 +380,181 @@ async fn upload(
             hasher.update(&chunk);
             chunks.push(server.store.put(&chunk)?);
         }
-        let op = Op::Create {
-            id,
-            parent,
-            name,
-            kind: Kind::File(Content(hasher.finalize().into())),
-        };
-        server.create(device, op, chunks)
+        let content = Content(hasher.finalize().into());
+        match place {
+            Uploaded::New(place) => {
+                let op = place.create(Kind::File(content))?;
+                server.create(device, op, chunks)
+            }
+            Uploaded::Version(Seen { id, seen }) => {
+                server.replace(device, parse(&id)?, parse_seen(&seen)?, content, chunks)
+            }
+        }
     })
     .await?;
     Ok(StatusCode::OK.into_response())
+}
+
+impl Place {
+    fn create(self, kind: Kind) -> Result<Op, Error> {
+        Ok(Op::Create {
+            id: parse(&self.id)?,
+            parent: parse(&self.parent)?,
+            name: self.name,
+            kind,
+        })
+    }
+}
+
+async fn create(State(accounts): Shared, Ask(token, place): Ask<Place>) -> Result<(), Failure> {
+    check_len(&place.name)?;
+    let work = |device, server: &Server| {
+        let op = place.create(Kind::Folder)?;
+        server.create(device, op, Vec::new())
+    };
+    Ok(with_files(accounts, token, None, work).await?)
+}
+
+#[derive(Deserialize)]
+struct Move {
+    #[serde(flatten)]
+    place: Place,
+    seen: String,
+}
+
+async fn relocate(State(accounts): Shared, Ask(token, ask): Ask<Move>) -> Result<(), Failure> {
+    let Place { id, parent, name } = ask.place;
+    check_len(&name)?;
+    let work = move |device, server: &Server| {
+        let (id, parent, seen) = (parse(&id)?, parse(&parent)?, parse_seen(&ask.seen)?);
+        server.relocate(device, id, parent, name, seen)
+    };
+    Ok(with_files(accounts, token, None, work).await?)
+}
+
+async fn delete(State(accounts): Shared, Ask(token, ask): Ask<Seen>) -> Result<(), Failure> {
+    let work = move |device, server: &Server| {
+        server.delete(device, parse(&ask.id)?, parse_seen(&ask.seen)?)
+    };
+    Ok(with_files(accounts, token, None, work).await?)
+}
+
+#[derive(Serialize)]
+struct Versions {
+    path: String,
+    versions: Vec<OldVersion>,
+}
+
+#[derive(Serialize)]
+struct OldVersion {
+    version: i64,
+    size: Option<i64>,
+    changed: Option<i64>,
+    device: Option<String>,
+    current: bool,
+}
+
+async fn versions(
+    State(accounts): Shared,
+    Session(token): Session,
+    Path(id): Path<String>,
+) -> Result<Json<Versions>, Failure> {
+    let same = accounts.clone();
+    let versions = with_files(accounts, token, Some(&LISTS), move |_, server| {
+        let id = parse(&id)?;
+        let (tree, _) = server.look()?;
+        if tree.get(id).is_none_or(|node| node.kind == Kind::Folder) {
+            return Err(not_found());
+        }
+        let path = tree.names(id).join("/");
+        let names = names_of_devices(&same, &token)?;
+        let mut versions = Vec::new();
+        for version in server.versions(&path)? {
+            let detail = history::of_entry(&lock(&server.details), version.number)?;
+            versions.push(OldVersion {
+                version: version.number,
+                size: detail.size,
+                changed: detail.time,
+                device: names.get(&version.device).cloned(),
+                current: version.is_current,
+            });
+        }
+        Ok(Versions { path, versions })
+    })
+    .await?;
+    Ok(Json(versions))
+}
+
+#[derive(Serialize)]
+struct DeletedFiles {
+    files: Vec<DeletedFile>,
+}
+
+#[derive(Serialize)]
+struct DeletedFile {
+    path: String,
+    version: i64,
+    size: Option<i64>,
+    /// When it was deleted, and by which device.
+    changed: Option<i64>,
+    device: Option<String>,
+}
+
+async fn deleted(
+    State(accounts): Shared,
+    Session(token): Session,
+) -> Result<Json<DeletedFiles>, Failure> {
+    let same = accounts.clone();
+    let files = with_files(accounts, token, Some(&LISTS), move |_, server| {
+        let names = names_of_devices(&same, &token)?;
+        let mut files = Vec::new();
+        for file in server.deleted()? {
+            let ago = |age: u64| history::seconds().saturating_sub_unsigned(age);
+            files.push(DeletedFile {
+                size: history::of_entry(&lock(&server.details), file.version)?.size,
+                path: file.path,
+                version: file.version,
+                changed: file.age.map(ago),
+                device: names.get(&file.device).cloned(),
+            });
+        }
+        Ok(DeletedFiles { files })
+    })
+    .await?;
+    Ok(Json(files))
+}
+
+/// Without those that were revoked or have signed out.
+fn names_of_devices(accounts: &Accounts, token: &Token) -> Result<HashMap<i64, String>, Error> {
+    Ok(accounts.devices(token)?.into_iter().collect())
+}
+
+#[derive(Deserialize)]
+struct Restore {
+    path: String,
+    version: i64,
+}
+
+#[derive(Serialize)]
+struct Restored {
+    /// `None` if somebody was so fast that it is not there any more.
+    id: Option<String>,
+}
+
+async fn restore(
+    State(accounts): Shared,
+    Ask(token, ask): Ask<Restore>,
+) -> Result<Json<Restored>, Failure> {
+    // It verifies a file too.
+    let restored = with_files(accounts, token, Some(&HALF), move |device, server| {
+        server.restore(device, &ask.path, ask.version)?;
+        let id = history::find(&server.look()?.0, &ask.path);
+        Ok(Restored {
+            id: id.map(write_id),
+        })
+    })
+    .await?;
+    Ok(Json(restored))
 }
 
 /// Waits for the bytes, so it has to be on a thread that may do that. If the connection breaks, that
@@ -328,6 +590,26 @@ impl Read for Upload {
     }
 }
 
+fn check_len(name: &str) -> Result<(), Refusal> {
+    match name.len() <= LONGEST_NAME {
+        true => Ok(()),
+        false => Err(Refusal::Op(engine::Error::InvalidName)),
+    }
+}
+
+fn write_id(id: FileId) -> String {
+    format!("{:032x}", id.0)
+}
+
+/// What is not from [`Folder::seen`] is something that nobody has ever seen.
+fn parse_seen(seen: &str) -> Result<Cursor, Error> {
+    let (seen, check) = seen.split_once('-').ok_or(Error::Changed)?;
+    Ok(Cursor {
+        seen: seen.parse().map_err(|_| Error::Changed)?,
+        check: Hash::from_hex(check).map_err(|_| Error::Changed)?,
+    })
+}
+
 fn parse(id: &str) -> Result<FileId, Error> {
     let id = u128::from_str_radix(id, 16);
     id.map(FileId).map_err(|_| not_found())
@@ -361,6 +643,20 @@ impl FromRequestParts<Arc<Accounts>> for Session {
     }
 }
 
+/// The token from the cookie, and what the app asks. The token is checked before the body is read.
+struct Ask<T>(Token, T);
+
+impl<T: DeserializeOwned + Send> FromRequest<Arc<Accounts>> for Ask<T> {
+    type Rejection = Response;
+
+    async fn from_request(request: Request, accounts: &Arc<Accounts>) -> Result<Self, Response> {
+        let (mut parts, body) = request.into_parts();
+        let session = Session::from_request_parts(&mut parts, accounts).await;
+        let Session(token) = session.map_err(IntoResponse::into_response)?;
+        Ok(Self(token, json(Request::from_parts(parts, body)).await?))
+    }
+}
+
 /// Unlike to a device, a refusal is a status, because a browser would save anything else as the file.
 struct Failure(Error);
 
@@ -372,20 +668,41 @@ impl<E: Into<Error>> From<E> for Failure {
 
 impl IntoResponse for Failure {
     fn into_response(self) -> Response {
-        use engine::Error::{IdTaken, InvalidName, NameTaken, NotFound};
-        use engine::Error::{ParentNotAFolder, ParentNotFound};
-        let status = match self.0 {
-            Error::Refused(Refusal::Denied) => StatusCode::UNAUTHORIZED,
-            Error::Refused(Refusal::Op(InvalidName)) => StatusCode::BAD_REQUEST,
-            Error::Refused(Refusal::Op(NameTaken | IdTaken)) => StatusCode::CONFLICT,
-            Error::Refused(Refusal::Op(NotFound | ParentNotFound | ParentNotAFolder)) => {
-                StatusCode::NOT_FOUND
-            }
+        use engine::Error::{IdTaken, InvalidName, MoveIntoItself, NameTaken, NotAFile, NotFound};
+        use engine::Error::{NotEmpty, ParentNotAFolder, ParentNotFound};
+        let why =
+            |status, error| (status, Json(serde_json::json!({ "error": error }))).into_response();
+        match self.0 {
+            Error::Refused(Refusal::Denied) => StatusCode::UNAUTHORIZED.into_response(),
+            Error::Changed => why(StatusCode::CONFLICT, "changed"),
+            Error::Refused(Refusal::Op(error)) => match error {
+                InvalidName => why(StatusCode::BAD_REQUEST, "name"),
+                MoveIntoItself => why(StatusCode::BAD_REQUEST, "itself"),
+                NameTaken | IdTaken => why(StatusCode::CONFLICT, "taken"),
+                NotEmpty => why(StatusCode::CONFLICT, "changed"),
+                NotFound | NotAFile | ParentNotFound | ParentNotAFolder => {
+                    StatusCode::NOT_FOUND.into_response()
+                }
+            },
             error => {
                 eprintln!("{error:?}");
-                StatusCode::INTERNAL_SERVER_ERROR
+                if is_disk_full(&error) {
+                    StatusCode::INSUFFICIENT_STORAGE.into_response()
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR.into_response()
+                }
             }
-        };
-        status.into_response()
+        }
+    }
+}
+
+fn is_disk_full(error: &Error) -> bool {
+    match error {
+        Error::Storage(error) => matches!(
+            error.kind(),
+            ErrorKind::StorageFull | ErrorKind::QuotaExceeded
+        ),
+        Error::Database(error) => error.sqlite_error_code() == Some(ErrorCode::DiskFull),
+        _ => false,
     }
 }

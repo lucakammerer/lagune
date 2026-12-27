@@ -8,10 +8,11 @@ use axum::{
     extract::{self, DefaultBodyLimit, FromRequest, State},
     http::{
         StatusCode,
-        header::{AUTHORIZATION, CONNECTION},
+        header::{AUTHORIZATION, CONNECTION, ORIGIN},
     },
+    middleware::{Next, from_fn},
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get as when_get, post},
 };
 use blake3::Hash;
 use protocol::{LIMIT, Refusal, Token, decode, encode};
@@ -31,17 +32,20 @@ pub const PATIENCE: Duration = Duration::from_secs(30);
 
 /// For what verifies files, which can take hours. There are 512 threads, and the others are for what is
 /// quick, such as revoking the device that asked for this.
-static HALF: Semaphore = Semaphore::const_new(256);
+pub static HALF: Semaphore = Semaphore::const_new(256);
 
 /// For what only looks through the whole journal. Those of one account wait for each other, and each keeps
 /// a thread meanwhile. Not a part of [`HALF`], so that this holds up no sync.
-static LISTS: Semaphore = Semaphore::const_new(64);
+pub static LISTS: Semaphore = Semaphore::const_new(64);
 
 /// How many questions about the files of one account are answered at once. Each keeps a thread while it
 /// waits for the disk or for the journal of the account, however quick it is itself.
 pub const PLACES: usize = 32;
 
 pub type Shared = State<Arc<Accounts>>;
+/// Whatever needs longer to look into a small file is not working.
+const ENOUGH: Duration = Duration::from_secs(5);
+
 type Answer = Result<Response, Error>;
 
 /// Between two collections of garbage. Each looks at the names of all chunks, and nothing is urgent.
@@ -74,6 +78,8 @@ pub fn serve(accounts: Accounts, address: &str, days: Option<u32>) -> Result<(),
         .layer(DefaultBodyLimit::disable())
         // Anybody can send this, on many connections at once.
         .route("/login", post(login).layer(DefaultBodyLimit::max(SMALL)))
+        .layer(from_fn(not_for_pages))
+        .route("/health", when_get(health))
         .merge(web::routes())
         .with_state(accounts);
     Runtime::new()?.block_on(async {
@@ -81,6 +87,27 @@ pub fn serve(accounts: Accounts, address: &str, days: Option<u32>) -> Result<(),
         println!("listening on {}", listener.local_addr()?);
         Ok(axum::serve(listener, router).await?)
     })
+}
+
+/// For whoever watches over the server. Anybody can ask, so it says nothing else.
+async fn health(State(accounts): Shared) -> Response {
+    let check = timeout(ENOUGH, aside(move || accounts.check())).await;
+    match check {
+        Ok(Ok(())) => "ok".into_response(),
+        _ => (StatusCode::SERVICE_UNAVAILABLE, "not ready").into_response(),
+    }
+}
+
+/// A page of somebody else can send anything to a server on the computer of its visitor, also to one that
+/// only listens there. Under a name of its own that leads to this computer, it could even read the
+/// answers. So nothing here is for browsers. They always say from which page such a request comes, and
+/// our program never does.
+async fn not_for_pages(request: extract::Request, next: Next) -> Response {
+    if request.headers().contains_key(ORIGIN) {
+        StatusCode::FORBIDDEN.into_response()
+    } else {
+        next.run(request).await
+    }
 }
 
 /// Hashing a password needs a lot of memory, so that guessing is slow. Many at once would need all of

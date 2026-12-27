@@ -3,8 +3,8 @@
     "answer": {
       "file": "index.html",
       "headers": {
-        "cache-control": "no-store",
-        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'",
+        "cache-control": "no-cache",
+        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; font-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'",
         "content-type": "text/html",
         "cross-origin-opener-policy": "same-origin",
         "cross-origin-resource-policy": "same-origin",
@@ -13,15 +13,15 @@
       },
       "status": 200
     },
-    "ask": "GET /",
+    "ask": "GET /app",
     "headers": {}
   },
   {
     "answer": {
       "file": "style.css",
       "headers": {
-        "cache-control": "no-store",
-        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'",
+        "cache-control": "no-cache",
+        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; font-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'",
         "content-type": "text/css",
         "cross-origin-opener-policy": "same-origin",
         "cross-origin-resource-policy": "same-origin",
@@ -30,15 +30,15 @@
       },
       "status": 200
     },
-    "ask": "GET /style.css",
+    "ask": "GET /app/style.css",
     "headers": {}
   },
   {
     "answer": {
       "file": "dist/app.js",
       "headers": {
-        "cache-control": "no-store",
-        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'",
+        "cache-control": "no-cache",
+        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; font-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'",
         "content-type": "text/javascript",
         "cross-origin-opener-policy": "same-origin",
         "cross-origin-resource-policy": "same-origin",
@@ -47,15 +47,15 @@
       },
       "status": 200
     },
-    "ask": "GET /app.js",
+    "ask": "GET /app/app.js",
     "headers": {}
   },
   {
     "answer": {
       "file": "dist/api.js",
       "headers": {
-        "cache-control": "no-store",
-        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'",
+        "cache-control": "no-cache",
+        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; font-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'",
         "content-type": "text/javascript",
         "cross-origin-opener-policy": "same-origin",
         "cross-origin-resource-policy": "same-origin",
@@ -64,7 +64,7 @@
       },
       "status": 200
     },
-    "ask": "GET /api.js",
+    "ask": "GET /app/api.js",
     "headers": {}
   },
   {
@@ -175,7 +175,7 @@
         "x-content-type-options": "nosniff"
       },
       "status": 200,
-      "text": "{\"path\":[],\"entries\":[{\"id\":\"00000000000000000000000000000002\",\"name\":\"\\\"><img src=x onerror=\\\"document.title='attacked'\\\">\",\"folder\":true},{\"id\":\"00000000000000000000000000000005\",\"name\":\"<img src=x onerror=\\\"document.title='attacked'\\\">.txt\",\"folder\":false},{\"id\":\"00000000000000000000000000000001\",\"name\":\"Documents\",\"folder\":true},{\"id\":\"0000000000000000000000000000000a\",\"name\":\"Names\",\"folder\":true},{\"id\":\"00000000000000000000000000000004\",\"name\":\"blue.png\",\"folder\":false},{\"id\":\"00000000000000000000000000000007\",\"name\":\"drawing.svg\",\"folder\":false},{\"id\":\"00000000000000000000000000000008\",\"name\":\"fake.png\",\"folder\":false},{\"id\":\"00000000000000000000000000000009\",\"name\":\"invoice‮gnp.exe\",\"folder\":false},{\"id\":\"00000000000000000000000000000006\",\"name\":\"page.html\",\"folder\":false}]}"
+      "text": "{\"entries\":[{\"changed\":1766880000,\"folder\":true,\"id\":\"00000000000000000000000000000002\",\"name\":\"\\\"><img src=x onerror=\\\"document.title='attacked'\\\">\",\"size\":null},{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000005\",\"name\":\"<img src=x onerror=\\\"document.title='attacked'\\\">.txt\",\"size\":8},{\"changed\":1766880000,\"folder\":true,\"id\":\"00000000000000000000000000000001\",\"name\":\"Documents\",\"size\":null},{\"changed\":1766880000,\"folder\":true,\"id\":\"0000000000000000000000000000000a\",\"name\":\"Names\",\"size\":null},{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000004\",\"name\":\"blue.png\",\"size\":74},{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000007\",\"name\":\"drawing.svg\",\"size\":78},{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000008\",\"name\":\"fake.png\",\"size\":86},{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000009\",\"name\":\"invoice‮gnp.exe\",\"size\":4},{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000006\",\"name\":\"page.html\",\"size\":86}],\"path\":[],\"seen\":\"0-7777777777777777777777777777777777777777777777777777777777777777\"}"
     },
     "ask": "GET /web/folder/00000000000000000000000000000000",
     "headers": {
@@ -195,7 +195,7 @@
         "x-content-type-options": "nosniff"
       },
       "status": 200,
-      "text": "{\"path\":[{\"id\":\"00000000000000000000000000000001\",\"name\":\"Documents\",\"folder\":true}],\"entries\":[{\"id\":\"00000000000000000000000000000003\",\"name\":\"hello.txt\",\"folder\":false}]}"
+      "text": "{\"entries\":[{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000003\",\"name\":\"hello.txt\",\"size\":15}],\"path\":[{\"changed\":1766880000,\"folder\":true,\"id\":\"00000000000000000000000000000001\",\"name\":\"Documents\",\"size\":null}],\"seen\":\"0-7777777777777777777777777777777777777777777777777777777777777777\"}"
     },
     "ask": "GET /web/folder/00000000000000000000000000000001",
     "headers": {
@@ -215,7 +215,7 @@
         "x-content-type-options": "nosniff"
       },
       "status": 200,
-      "text": "{\"path\":[{\"id\":\"00000000000000000000000000000002\",\"name\":\"\\\"><img src=x onerror=\\\"document.title='attacked'\\\">\",\"folder\":true}],\"entries\":[]}"
+      "text": "{\"entries\":[],\"path\":[{\"changed\":1766880000,\"folder\":true,\"id\":\"00000000000000000000000000000002\",\"name\":\"\\\"><img src=x onerror=\\\"document.title='attacked'\\\">\",\"size\":null}],\"seen\":\"0-7777777777777777777777777777777777777777777777777777777777777777\"}"
     },
     "ask": "GET /web/folder/00000000000000000000000000000002",
     "headers": {
@@ -235,7 +235,7 @@
         "x-content-type-options": "nosniff"
       },
       "status": 200,
-      "text": "{\"path\":[{\"id\":\"0000000000000000000000000000000a\",\"name\":\"Names\",\"folder\":true}],\"entries\":[{\"id\":\"00000000000000000000000000000011\",\"name\":\"   \",\"folder\":false},{\"id\":\"0000000000000000000000000000000d\",\"name\":\" a.txt\",\"folder\":false},{\"id\":\"0000000000000000000000000000000c\",\"name\":\"a.txt\",\"folder\":false},{\"id\":\"0000000000000000000000000000000b\",\"name\":\"a​.txt\",\"folder\":false},{\"id\":\"0000000000000000000000000000000e\",\"name\":\"line\\nbreak.txt\",\"folder\":false},{\"id\":\"00000000000000000000000000000010\",\"name\":\"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long .exe\",\"folder\":false},{\"id\":\"0000000000000000000000000000000f\",\"name\":\"שלום.txt\",\"folder\":false},{\"id\":\"00000000000000000000000000000012\",\"name\":\"ㅤ\",\"folder\":false}]}"
+      "text": "{\"entries\":[{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000011\",\"name\":\"   \",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"0000000000000000000000000000000d\",\"name\":\" a.txt\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"0000000000000000000000000000000c\",\"name\":\"a.txt\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"0000000000000000000000000000000b\",\"name\":\"a​.txt\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"0000000000000000000000000000000e\",\"name\":\"line\\nbreak.txt\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000010\",\"name\":\"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long .exe\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"0000000000000000000000000000000f\",\"name\":\"שלום.txt\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000012\",\"name\":\"ㅤ\",\"size\":8}],\"path\":[{\"changed\":1766880000,\"folder\":true,\"id\":\"0000000000000000000000000000000a\",\"name\":\"Names\",\"size\":null}],\"seen\":\"0-7777777777777777777777777777777777777777777777777777777777777777\"}"
     },
     "ask": "GET /web/folder/0000000000000000000000000000000a",
     "headers": {
@@ -475,13 +475,14 @@
       "headers": {
         "cache-control": "no-store",
         "content-security-policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+        "content-type": "application/json",
         "cross-origin-opener-policy": "same-origin",
         "cross-origin-resource-policy": "same-origin",
         "referrer-policy": "no-referrer",
         "x-content-type-options": "nosniff"
       },
       "status": 409,
-      "text": ""
+      "text": "{\"error\":\"taken\"}"
     },
     "ask": "POST /web/upload",
     "body": "second\n",
@@ -496,13 +497,14 @@
       "headers": {
         "cache-control": "no-store",
         "content-security-policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+        "content-type": "application/json",
         "cross-origin-opener-policy": "same-origin",
         "cross-origin-resource-policy": "same-origin",
         "referrer-policy": "no-referrer",
         "x-content-type-options": "nosniff"
       },
       "status": 409,
-      "text": ""
+      "text": "{\"error\":\"taken\"}"
     },
     "ask": "POST /web/upload",
     "body": "first\n",
@@ -545,7 +547,7 @@
         "x-content-type-options": "nosniff"
       },
       "status": 200,
-      "text": "{\"path\":[{\"id\":\"00000000000000000000000000000001\",\"name\":\"Documents\",\"folder\":true}],\"entries\":[{\"id\":\"00000000000000000000000000000003\",\"name\":\"hello.txt\",\"folder\":false},{\"id\":\"01010101010101010101010101010101\",\"name\":\"neu \\\"ä\\\" 😀.txt\",\"folder\":false}]}"
+      "text": "{\"entries\":[{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000003\",\"name\":\"hello.txt\",\"size\":15},{\"changed\":1766880000,\"folder\":false,\"id\":\"01010101010101010101010101010101\",\"name\":\"neu \\\"ä\\\" 😀.txt\",\"size\":6}],\"path\":[{\"changed\":1766880000,\"folder\":true,\"id\":\"00000000000000000000000000000001\",\"name\":\"Documents\",\"size\":null}],\"seen\":\"0-7777777777777777777777777777777777777777777777777777777777777777\"}"
     },
     "ask": "GET /web/folder/00000000000000000000000000000001",
     "headers": {

@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashSet,
+    io,
     sync::{Arc, Weak},
 };
 
@@ -22,8 +23,9 @@ const KEPT: i64 = 30 * 24 * 60 * 60;
 /// Whoever needs the journal too locks that one first.
 #[derive(Default)]
 pub struct Uses {
-    /// What the requests under way rely on, as long as somebody has the other end.
-    held: Vec<Weak<[Hash]>>,
+    /// What the requests under way rely on, as long as somebody has the other end. Not `[Hash]`,
+    /// because that would stay in memory as long as there is a [`Weak`].
+    held: Vec<Weak<Vec<Hash>>>,
     /// What the collection is about to remove.
     doomed: HashSet<Hash>,
 }
@@ -41,12 +43,13 @@ impl Server {
 
     /// As long as somebody has the result, the chunks of the batch are not removed. Any that are gone
     /// already are missing when they are read after this.
-    pub(crate) fn hold(&self, batch: &Batch) -> Arc<[Hash]> {
-        let chunks: Arc<[_]> = batch
+    pub(crate) fn hold(&self, batch: &Batch) -> Arc<Vec<Hash>> {
+        let chunks: Vec<_> = batch
             .iter()
             .flat_map(|(_, chunks)| chunks)
             .copied()
             .collect();
+        let chunks = Arc::new(chunks);
         let mut uses = lock(&self.uses);
         for chunk in &*chunks {
             uses.doomed.remove(chunk);
@@ -61,6 +64,9 @@ impl Server {
         // Until this is done, no request can add a version.
         let mut journal = lock(&self.journal);
         let transaction = journal.database.transaction()?;
+        if has_lost_chunks(&transaction)? {
+            return Err(io::Error::other("the journal has a version without chunks").into());
+        }
         spare_versions(&transaction, &mut garbage)?;
         let mut uses = lock(&self.uses);
         for held in uses.held.iter().filter_map(Weak::upgrade) {
@@ -103,6 +109,14 @@ impl Server {
         }
         Ok(is_doomed)
     }
+}
+
+/// SQLite does not notice every damaged page. If the row of a content is lost, its chunks would look like
+/// garbage, although the journal still has the version.
+fn has_lost_chunks(database: &Connection) -> rusqlite::Result<bool> {
+    let lost = "SELECT 1 FROM journal WHERE content IS NOT NULL AND NOT EXISTS
+                (SELECT 1 FROM contents WHERE contents.content = journal.content)";
+    database.prepare(lost)?.exists(())
 }
 
 /// Leaves only the chunks that no version of any file has.

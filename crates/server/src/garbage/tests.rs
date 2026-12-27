@@ -52,7 +52,7 @@ enum Next {
     Answer(Held, Result<(), Error>, Batch),
 }
 
-type Held = std::sync::Arc<[Hash]>;
+type Held = std::sync::Arc<Vec<Hash>>;
 
 #[derive(Default)]
 enum Collection {
@@ -274,6 +274,60 @@ fn collection_never_removes_a_reachable_chunk() {
     assert!(removed > 100, "{removed} chunks were removed");
     assert!(accepted > 1000, "{accepted} changes were accepted");
     fs::remove_dir(folder).unwrap();
+}
+
+/// The version is still in the journal, and its bytes are there. Only the table that says which ones is
+/// damaged.
+#[test]
+fn a_version_that_lost_its_list_keeps_its_chunks() {
+    let folder = empty_folder("lost-list");
+    let server = Server::open(&folder).unwrap();
+    server.store.put(b"a").unwrap();
+    let op = Op::Create {
+        id: FileId(1),
+        parent: FileId::ROOT,
+        name: "x".into(),
+        kind: Kind::File(Content(blake3::hash(b"a").into())),
+    };
+    let request = Request {
+        device: 1,
+        number: 1,
+        cursor: Cursor::START,
+        batch: vec![(op, vec![blake3::hash(b"a")])],
+    };
+    server.handle(&request).unwrap();
+    let forget = "DELETE FROM contents";
+    let forgotten = lock(&server.journal).database.execute(forget, ());
+    assert_eq!(forgotten.unwrap(), 1);
+    for now in [0, KEPT] {
+        server.collect(now).unwrap_err();
+        assert!(is_there(&server, b"a"), "at {now}");
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// In bytes.
+#[cfg(target_os = "linux")]
+fn memory() -> usize {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:"));
+    let kib = line.unwrap().trim().strip_suffix(" kB").unwrap();
+    kib.parse::<usize>().unwrap() * 1024
+}
+
+/// Until the next request of the account, which may never come.
+#[test]
+#[cfg(target_os = "linux")]
+fn nothing_of_a_request_that_is_done_stays_in_memory() {
+    let folder = empty_folder("held-memory");
+    let server = Server::open(&folder).unwrap();
+    let op = Op::Delete { id: FileId(1) };
+    let batch = vec![(op, vec![blake3::hash(b"a"); 2 << 20])];
+    let before = memory();
+    drop(server.hold(&batch));
+    let growth = memory().saturating_sub(before);
+    assert!(growth < 32 << 20, "{growth} bytes");
+    fs::remove_dir_all(folder).unwrap();
 }
 
 /// Sending a large file over a slow line takes days. The bytes may also be much older than that, if

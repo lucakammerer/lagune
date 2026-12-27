@@ -42,13 +42,18 @@ impl Process {
 
     #[allow(dead_code, reason = "some tests start it in another way")]
     pub fn start_at(folder: &Path, address: &str) -> Self {
-        Self::start_with(Command::new("env"), folder, address)
+        Self::start_with(Command::new("env"), folder, address, &[])
     }
 
     /// With a program that starts the server in its own place.
-    pub fn start_with(mut command: Command, folder: &Path, address: &str) -> Self {
+    pub fn start_with(
+        mut command: Command,
+        folder: &Path,
+        address: &str,
+        options: &[&str],
+    ) -> Self {
         command.args([env!("CARGO_BIN_EXE_server"), "serve"]);
-        command.args([folder, address.as_ref()]);
+        command.args([folder, address.as_ref()]).args(options);
         Self::spawn(command)
     }
 

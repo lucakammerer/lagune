@@ -493,7 +493,7 @@ impl Folder {
     /// The path of everything that is not synced, and why.
     pub fn not_synced(&self) -> impl Iterator<Item = (String, String)> {
         self.ignored().iter().map(|&id| {
-            let names = names(self.local(), id);
+            let names = self.local().names(id);
             let reason = match self.left_out().get(&id) {
                 Some(reason) => reason.to_string(),
                 None if names.last() == Some(&".git") => {
@@ -1223,7 +1223,7 @@ impl Folder {
             self.keys.settle(id, *prepared == key);
         }
         Some(id.unwrap_or_else(|| {
-            let mut path = names(&now.local, place.0);
+            let mut path = now.local.names(place.0);
             let name = place.1.to_string_lossy();
             path.push(&name);
             let id = new_id(&path.join("/"));
@@ -1302,7 +1302,7 @@ impl Folder {
         if id == FileId::ROOT {
             return Ok(Some(folder));
         }
-        for name in names(tree, id) {
+        for name in tree.names(id) {
             folder = match open_folder(&folder, name) {
                 Ok(folder) => folder,
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
@@ -1868,18 +1868,10 @@ impl Found {
     }
 
     fn not_possible(&self, id: FileId, reason: &Reason) -> io::Error {
-        let path = names(&self.local, id).join("/");
+        let path = self.local.names(id).join("/");
         let message = format!("{path:?} is synced, but that is not possible any more: {reason:?}");
         io::Error::other(message)
     }
-}
-
-/// The names on the way from the root to `id`.
-pub(crate) fn names(tree: &Tree, id: FileId) -> Vec<&str> {
-    let nodes = iter::successors(tree.get(id), |node| tree.get(node.parent));
-    let mut names: Vec<_> = nodes.map(|node| &*node.name).collect();
-    names.reverse();
-    names
 }
 
 fn unreadable(error: io::Error) -> Reason {

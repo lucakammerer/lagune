@@ -13,7 +13,7 @@ use std::{
 
 use blake3::{Hash, Hasher};
 use engine::{Content, FileId, Kind, Op, Tree, is_never_synced};
-use protocol::{Batch, Cursor, RESTORED, Refusal, Version};
+use protocol::{Batch, Cursor, Deleted, RESTORED, Refusal, Version};
 use rusqlite::{Connection, OptionalExtension, Row, types::Type};
 use storage::Store;
 use tokio::sync::Semaphore;
@@ -93,17 +93,21 @@ const TABLES: &str = "
         -- older than this column.
         time INTEGER
     ) STRICT;
-    -- The hashes of the chunks of every content, one after the other.
+    -- The hashes of the chunks of every content that is not gone, one after the other.
     CREATE TABLE IF NOT EXISTS contents (
         content BLOB PRIMARY KEY,
         chunks BLOB NOT NULL
+    ) STRICT, WITHOUT ROWID;
+    -- What was in there until its last version was gone. What is in the journal but in neither is lost.
+    CREATE TABLE IF NOT EXISTS gone (
+        content BLOB PRIMARY KEY
     ) STRICT, WITHOUT ROWID;
     -- The highest number of a request from each device.
     CREATE TABLE IF NOT EXISTS devices (
         device INTEGER PRIMARY KEY,
         latest INTEGER NOT NULL
     ) STRICT;
-    -- The chunks that no content had in the last collection, and the time of the first one that found
+    -- The chunks that no content needed in the last collection, and the time of the first one that found
     -- that, in seconds since 1970.
     CREATE TABLE IF NOT EXISTS garbage (
         chunk BLOB PRIMARY KEY,
@@ -120,7 +124,7 @@ impl Server {
         if database.prepare("SELECT time FROM journal").is_err() {
             database.execute_batch("ALTER TABLE journal ADD COLUMN time INTEGER")?;
         }
-        let current = Some(replay(&database, &mut |_, _| {})?);
+        let current = Some(replay(&database, |_, _, _| {})?);
         let journal = Mutex::new(Journal { database, current });
         Ok(Self {
             journal,
@@ -153,11 +157,16 @@ impl Server {
         result
     }
 
-    /// Every version of what is or was at `path`, the newest first. The names in it are separated by
-    /// `/`.
+    /// Every version of what is or was at `path`, unless it is gone, the newest first. The names in it
+    /// are separated by `/`.
     pub fn versions(&self, path: &str) -> Result<Vec<Version>, Error> {
         let history = History::read(&lock(&self.journal).database, path)?;
         Ok(history.versions.into_iter().map(|(it, _)| it).collect())
+    }
+
+    /// Every file that is not there any more but can be restored, the one that was deleted last first.
+    pub fn deleted(&self) -> Result<Vec<Deleted>, Error> {
+        history::deleted(&lock(&self.journal).database)
     }
 
     /// Brings one of [`Server::versions`] back to `path`. To the devices this is like a change by
@@ -169,7 +178,10 @@ impl Server {
             let mut batch = Batch::new();
             for op in history.restore(path, version)? {
                 let chunks = match op.content() {
-                    Some(content) => self.chunks(content)?.unwrap_or_default(),
+                    // It can have gone since it was found.
+                    Some(content) => self
+                        .chunks(content)?
+                        .ok_or(Refusal::Op(engine::Error::NotFound))?,
                     None => Vec::new(),
                 };
                 batch.push((op, chunks));
@@ -203,7 +215,7 @@ impl Server {
         is_latest(&lock(&self.journal).database, device, i64::MAX)
     }
 
-    /// The chunks of a content, in order. `None` if no file ever had it.
+    /// The chunks of a content, in order. `None` if no file ever had it, or if it is gone.
     pub fn chunks(&self, content: Content) -> Result<Option<Vec<Hash>>, Error> {
         let chunks: Option<Vec<u8>> = lock(&self.journal)
             .database
@@ -259,7 +271,7 @@ impl Journal {
         } = *request;
         let (mut tree, mut cursors) = match self.current.take() {
             Some(current) => current,
-            None => replay(&self.database, &mut |_, _| {})?,
+            None => replay(&self.database, |_, _, _| {})?,
         };
         let known = usize::try_from(cursor.seen);
         if known.ok().and_then(|seen| cursors.get(seen)) != Some(&cursor) {
@@ -284,6 +296,9 @@ impl Journal {
                     transaction
                         .prepare_cached("INSERT OR REPLACE INTO contents VALUES (?1, ?2)")?
                         .execute((content, chunks))?;
+                    transaction
+                        .prepare_cached("DELETE FROM gone WHERE content = ?1")?
+                        .execute([content])?;
                 }
                 end = end.after(&(device, op.clone()));
                 cursors.push(end);
@@ -346,10 +361,10 @@ fn open_database(folder: &Path, name: &str, tables: &str) -> Result<Connection, 
 }
 
 /// What the whole journal leads to, and the cursor before the first entry and after every one. Calls
-/// `each` with the tree after every entry, and its number.
+/// `each` before every entry, with the tree and the number of entries until then.
 fn replay(
     database: &Connection,
-    each: &mut dyn FnMut(&Tree, i64),
+    mut each: impl FnMut(&Tree, i64, &(i64, Op)),
 ) -> Result<(Tree, Vec<Cursor>), Error> {
     let mut entries = database.prepare(
         "SELECT device, op, id, parent, name, content, entry FROM journal ORDER BY entry",
@@ -358,6 +373,7 @@ fn replay(
     let mut cursors = vec![cursor];
     for entry in entries.query_map((), |row| Ok((row.get(6)?, read(row)?)))? {
         let (number, entry): (i64, _) = entry?;
+        each(&tree, cursor.seen, &entry);
         cursor = cursor.after(&entry);
         // SQLite does not notice every damaged page, and cursors count the entries.
         if number != cursor.seen {
@@ -367,7 +383,6 @@ fn replay(
         let applied = tree.apply(&entry.1);
         applied.map_err(|error| io::Error::other(format!("the journal is damaged: {error:?}")))?;
         cursors.push(cursor);
-        each(&tree, cursor.seen);
     }
     Ok((tree, cursors))
 }

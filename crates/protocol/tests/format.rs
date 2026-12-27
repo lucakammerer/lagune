@@ -1,6 +1,6 @@
 use blake3::Hash;
 use engine::{Content, FileId, Kind, Op};
-use protocol::{Cursor, RESTORED, Refusal, Version, decode, encode};
+use protocol::{Cursor, Deleted, RESTORED, Refusal, Version, decode, encode};
 
 /// Devices and the server are not updated at the same time. If somebody only changes the order of
 /// the operations, an old device could read a deletion where a new one wrote something else.
@@ -57,6 +57,13 @@ fn what_is_sent_never_changes() {
         is_current: true,
     };
     assert_eq!(encode(&version), [2, 0, 1, 5, 1]);
+    let deleted = Deleted {
+        path: name(),
+        version: 1,
+        device: 2,
+        age: None,
+    };
+    assert_eq!(encode(&deleted), [2, 0xc3, 0xa4, 2, 4, 0]);
 
     let refused = |error| encode(&Err::<(), _>(Refusal::Op(error)));
     let errors = [

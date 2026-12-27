@@ -59,6 +59,19 @@ pub struct Version {
     pub is_current: bool,
 }
 
+/// A file that is not there any more.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Deleted {
+    /// Where it was last, from the synced folder on. The names are separated by `/`.
+    pub path: String,
+    /// The [`Version::number`] of its last version.
+    pub version: i64,
+    /// Who deleted it.
+    pub device: i64,
+    /// How long ago that was, in seconds. `None` if it is older than the dates in the journal.
+    pub age: Option<u64>,
+}
+
 /// Why the server did not do what a device asked for, or does not say what came of it.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Refusal {

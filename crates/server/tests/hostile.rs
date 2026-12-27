@@ -575,7 +575,7 @@ fn damaged_requests_do_no_harm() {
     let start = || {
         let mut command = Command::new("env");
         command.stderr(File::create(&log).unwrap());
-        Process::start_with(command, &folder, "127.0.0.1:0")
+        Process::start_with(command, &folder, "127.0.0.1:0", &[])
     };
     let process = start();
     let url = process.url();

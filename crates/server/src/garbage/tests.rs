@@ -16,6 +16,7 @@ use protocol::{Batch, Cursor, RESTORED, Refusal};
 use super::KEPT;
 use crate::{Error, Request, Server, lock};
 
+const DAY: i64 = 24 * 60 * 60;
 const DEVICES: usize = 3;
 /// So few that files share them, and that one which was garbage is needed again.
 const CHUNKS: [&[u8]; 6] = [b"a", b"b", b"c", b"d", b"e", b"f"];
@@ -68,6 +69,10 @@ struct World {
     server: Option<Server>,
     rng: Rand64,
     now: i64,
+    /// After how many days a version that was replaced may go.
+    days: Option<u32>,
+    /// When each entry of the journal was made, by the clock of this simulation.
+    times: Vec<i64>,
     number: i64,
     devices: [Next; DEVICES],
     collection: Collection,
@@ -77,12 +82,14 @@ struct World {
 }
 
 impl World {
-    fn new(folder: &Path, seed: u128) -> Self {
+    fn new(folder: &Path, seed: u128, days: Option<u32>) -> Self {
         Self {
             folder: folder.into(),
             server: Some(Server::open(folder).unwrap()),
             rng: Rand64::new(seed),
             now: 0,
+            days,
+            times: Vec::new(),
             number: 0,
             devices: Default::default(),
             collection: Collection::default(),
@@ -186,7 +193,7 @@ impl World {
             Collection::Nothing => Collection::Listed(self.server().store.list().unwrap()),
             Collection::Listed(chunks) => {
                 self.now += self.pick(2 * KEPT as usize) as i64;
-                Collection::Condemned(self.server().condemn(chunks, self.now).unwrap())
+                Collection::Condemned(self.server().condemn(chunks, self.now, self.days).unwrap())
             }
             Collection::Condemned(mut chunks) => match chunks.pop() {
                 Some(chunk) => {
@@ -226,10 +233,24 @@ impl World {
                 self.step_of_device(device);
             }
         }
+        self.date_entries();
     }
 
-    /// All chunks of every version, also of those that were replaced or deleted. Takes them from the
-    /// entries of the journal, not from the table that the collection reads.
+    /// The server took the time of the real clock for them.
+    fn date_entries(&mut self) {
+        let journal = lock(&self.server().journal);
+        let dated = journal.database.execute(
+            "UPDATE journal SET time = ?1 WHERE entry > ?2",
+            (self.now, self.times.len() as i64),
+        );
+        drop(journal);
+        let len = self.times.len() + dated.unwrap();
+        self.times.resize(len, self.now);
+    }
+
+    /// All chunks of every version, also of those that were replaced or deleted, unless that was too
+    /// long ago. Takes them from the entries of the journal, not from the table that the collection
+    /// reads.
     fn reachable(&self) -> HashSet<Hash> {
         let look = Request {
             device: i64::MAX,
@@ -238,7 +259,18 @@ impl World {
             batch: Batch::new(),
         };
         let entries = lock(&self.server().journal).answer(&look).unwrap();
-        let contents = entries.iter().filter_map(|(_, op)| op.content());
+        let is_needed = |entry: usize, id| {
+            // Nothing is ever moved here.
+            let mut later = entries.iter().zip(&self.times).skip(entry + 1);
+            let replaced = later.find(|((_, op), _)| op.id() == id);
+            let age = replaced.map(|(_, time)| self.now - time);
+            let kept = self.days.map(|days| i64::from(days) * DAY);
+            age.is_none_or(|age| kept.is_none_or(|kept| age < kept))
+        };
+        let versions = entries.iter().enumerate();
+        let contents = versions
+            .filter(|(entry, (_, op))| is_needed(*entry, op.id()))
+            .filter_map(|(_, (_, op))| op.content());
         let chunks = contents.map(|content| self.server().chunks(content).unwrap().unwrap());
         chunks.flatten().collect()
     }
@@ -247,11 +279,18 @@ impl World {
 #[test]
 fn collection_never_removes_a_reachable_chunk() {
     let folder = empty_folder("simulation");
+    for days in [None, Some(20)] {
+        simulate(&folder, days);
+    }
+    fs::remove_dir(folder).unwrap();
+}
+
+fn simulate(folder: &Path, days: Option<u32>) {
     let (mut removed, mut accepted) = (0, 0);
     for seed in 0..60 {
         let account = folder.join(seed.to_string());
         fs::create_dir(&account).unwrap();
-        let mut world = World::new(&account, seed);
+        let mut world = World::new(&account, seed, days);
         for step in 0..300 {
             world.step();
             for chunk in world.reachable() {
@@ -262,8 +301,10 @@ fn collection_never_removes_a_reachable_chunk() {
 
         // When nobody does anything any more, exactly the garbage goes.
         world.restart();
-        world.server().collect(world.now).unwrap();
-        world.server().collect(world.now + KEPT).unwrap();
+        world.now += i64::from(days.unwrap_or_default()) * DAY;
+        world.server().collect(world.now, days).unwrap();
+        world.now += KEPT;
+        world.server().collect(world.now, days).unwrap();
         let left = world.server().store.list().unwrap();
         assert_eq!(left, world.reachable(), "seed {seed}");
         removed += world.removed;
@@ -273,7 +314,49 @@ fn collection_never_removes_a_reachable_chunk() {
     // Otherwise the histories show nothing.
     assert!(removed > 100, "{removed} chunks were removed");
     assert!(accepted > 1000, "{accepted} changes were accepted");
-    fs::remove_dir(folder).unwrap();
+}
+
+/// If the clock was at its beginning for a while, as after a power failure, what was replaced then
+/// looks older than anything. But no entry is older than the one before it.
+#[test]
+fn a_version_that_was_replaced_while_the_clock_was_wrong_is_not_old() {
+    let folder = empty_folder("wrong-clock");
+    let mut world = World::new(&folder, 0, Some(20));
+    let id = FileId(1);
+    let content = |chunk: &[u8]| Content(blake3::hash(chunk).into());
+    let ops = [
+        Op::Create {
+            id,
+            parent: FileId::ROOT,
+            name: "x".into(),
+            kind: Kind::File(content(b"a")),
+        },
+        Op::Edit {
+            id,
+            content: content(b"b"),
+        },
+    ];
+    let start = 100 * KEPT;
+    for (op, (chunk, time)) in ops.into_iter().zip([(b"a", start), (b"b", 0)]) {
+        world.now = time;
+        world.number += 1;
+        let request = Request {
+            device: 1,
+            number: world.number,
+            cursor: world.cursor(),
+            batch: vec![(op, vec![world.server().store.put(chunk).unwrap()])],
+        };
+        world.server().handle(&request).unwrap();
+        world.date_entries();
+    }
+    let server = world.server();
+    for days in [0, 19, 20, 49, 50] {
+        server.collect(start + days * DAY, Some(20)).unwrap();
+        assert_eq!(is_there(server, b"a"), days < 50, "after {days} days");
+        assert!(is_there(server, b"b"));
+    }
+    drop(world);
+    fs::remove_dir_all(folder).unwrap();
 }
 
 /// The version is still in the journal, and its bytes are there. Only the table that says which ones is
@@ -300,7 +383,7 @@ fn a_version_that_lost_its_list_keeps_its_chunks() {
     let forgotten = lock(&server.journal).database.execute(forget, ());
     assert_eq!(forgotten.unwrap(), 1);
     for now in [0, KEPT] {
-        server.collect(now).unwrap_err();
+        server.collect(now, None).unwrap_err();
         assert!(is_there(&server, b"a"), "at {now}");
     }
     fs::remove_dir_all(folder).unwrap();
@@ -338,7 +421,7 @@ fn garbage_stays_for_thirty_days_after_it_was_noticed() {
     let server = Server::open(&folder).unwrap();
     server.store.put(b"a").unwrap();
     for (now, is_left) in [(5, true), (KEPT + 4, true), (KEPT + 5, false)] {
-        server.collect(now).unwrap();
+        server.collect(now, None).unwrap();
         assert_eq!(is_there(&server, b"a"), is_left, "at {now}");
     }
     // It has as much time as the first time.
@@ -348,7 +431,7 @@ fn garbage_stays_for_thirty_days_after_it_was_noticed() {
         (2 * KEPT + 5, true),
         (2 * KEPT + 6, false),
     ] {
-        server.collect(now).unwrap();
+        server.collect(now, None).unwrap();
         assert_eq!(is_there(&server, b"a"), is_left, "at {now}");
     }
     fs::remove_dir_all(folder).unwrap();
@@ -376,13 +459,13 @@ fn a_lost_journal_does_not_take_the_chunks_with_it() {
         batch: vec![(op, vec![blake3::hash(b"a")])],
     };
     server.handle(&request).unwrap();
-    server.collect(0).unwrap();
+    server.collect(0, None).unwrap();
     drop(server);
 
     fs::rename(&journal, &backup).unwrap();
     let server = Server::open(&folder).unwrap();
     for now in [10 * KEPT, 11 * KEPT - 1] {
-        server.collect(now).unwrap();
+        server.collect(now, None).unwrap();
         assert!(is_there(&server, b"a"), "at {now}");
     }
     drop(server);
@@ -390,7 +473,7 @@ fn a_lost_journal_does_not_take_the_chunks_with_it() {
     fs::rename(&backup, &journal).unwrap();
     let server = Server::open(&folder).unwrap();
     for now in [11 * KEPT, 13 * KEPT] {
-        server.collect(now).unwrap();
+        server.collect(now, None).unwrap();
         assert!(is_there(&server, b"a"), "at {now}");
     }
     fs::remove_dir_all(folder).unwrap();
@@ -406,7 +489,7 @@ fn an_old_journal_does_not_take_the_chunks_with_it() {
     let server = Server::open(&folder).unwrap();
     // An upload that takes long, or one that was given up and is tried again later.
     server.store.put(b"a").unwrap();
-    server.collect(0).unwrap();
+    server.collect(0, None).unwrap();
     drop(server);
     fs::copy(&journal, &backup).unwrap();
 
@@ -435,14 +518,14 @@ fn an_old_journal_does_not_take_the_chunks_with_it() {
     let answer = server.handle(&request);
     assert!(matches!(answer, Err(Error::Refused(Refusal::Ahead))));
     for now in [10 * KEPT, 11 * KEPT - 1] {
-        server.collect(now).unwrap();
+        server.collect(now, None).unwrap();
         assert!(is_there(&server, b"a"), "at {now}");
     }
     drop(server);
 
     fs::rename(&right, &journal).unwrap();
     let server = Server::open(&folder).unwrap();
-    server.collect(13 * KEPT).unwrap();
+    server.collect(13 * KEPT, None).unwrap();
     assert!(is_there(&server, b"a"));
     fs::remove_dir_all(folder).unwrap();
 }

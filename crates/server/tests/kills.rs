@@ -159,8 +159,8 @@ fn run(folder: &Path) {
     // Garbage goes at the second of these times. What the files need has to stay, see `check`.
     let try_once = || {
         let garbage = [b"five", b"nine"].map(|chunk| server.store.put(chunk));
-        server.collect(0)?;
-        server.collect(LATER)?;
+        server.collect(0, None)?;
+        server.collect(LATER, None)?;
         for chunk in garbage {
             assert!(server.store.get(&chunk?).is_err(), "still there");
         }

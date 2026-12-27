@@ -463,11 +463,22 @@ fn others_get_answers_while_browsers_upload_slowly() {
     thread::spawn(move || sender.send(client::login(&url, "bob", PASSWORD, "laptop").is_ok()));
     assert_eq!(answer.recv_timeout(Duration::from_secs(10)), Ok(true));
 
-    // Nor may silent ones keep the places of others for ever.
-    let timeout = Some(Duration::from_secs(100));
-    uploads[0].set_read_timeout(timeout).unwrap();
+    // Nor may silent ones keep the places of others for ever. Which of them got one is not certain.
+    for upload in &uploads {
+        upload.set_nonblocking(true).unwrap();
+    }
+    let start = Instant::now();
+    let first = loop {
+        let mut answered = uploads.iter_mut().filter(|it| it.peek(&mut [0]).is_ok());
+        if let Some(upload) = answered.next() {
+            break upload;
+        }
+        assert!(start.elapsed() < Duration::from_secs(100));
+        thread::sleep(Duration::from_millis(100));
+    };
+    first.set_nonblocking(false).unwrap();
     let mut start = [0; 12];
-    uploads[0].read_exact(&mut start).unwrap();
+    first.read_exact(&mut start).unwrap();
     assert_eq!(&start, b"HTTP/1.1 500");
 }
 

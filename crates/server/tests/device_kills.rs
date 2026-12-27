@@ -2,6 +2,8 @@
 //! user and others did before must end as if nothing had happened.
 
 mod common;
+#[path = "common/lock.rs"]
+mod lock;
 #[path = "common/disk.rs"]
 mod disk;
 #[path = "common/strace.rs"]
@@ -18,8 +20,9 @@ use std::{
 
 use blake3::Hash;
 use client::{Device, Remote};
-use common::{PASSWORD, Process, STARTING, create_account, empty_folder, spawn};
+use common::{PASSWORD, Process, create_account, empty_folder};
 use disk::Disk;
+use lock::wait_for_lock;
 use rusqlite::Connection;
 
 /// Set in the process that is killed: the folder of the device, the address of the server, the number
@@ -33,15 +36,8 @@ type Files = BTreeMap<String, Option<String>>;
 
 fn open(folder: &Path, url: &str, (number, token): &Login) -> Device {
     let server = Remote::new(url, token);
-    // Otherwise a new process may still have a copy of the lock from the last time.
-    let _starting = STARTING.lock();
-    Device::open(
-        &folder.join("state/known"),
-        &folder.join("synced"),
-        server,
-        *number,
-    )
-    .unwrap()
+    let [state, synced] = ["state/known", "synced"].map(|name| folder.join(name));
+    wait_for_lock(|| Device::open(&state, &synced, server.clone(), *number)).unwrap()
 }
 
 /// The process that is killed.
@@ -111,7 +107,7 @@ fn save_as_new_file(folder: &Path, path: &str, bytes: &str) {
 }
 
 fn copy(from: &Path, to: &Path) {
-    let copied = spawn(Command::new("cp").arg("-r").args([from, to])).wait();
+    let copied = Command::new("cp").arg("-r").args([from, to]).spawn().unwrap().wait();
     assert!(copied.unwrap().success());
 }
 
@@ -190,7 +186,7 @@ fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
     let calls = format!("{},?sendto", strace::WRITES);
     let mut command = strace::command(&trace, &calls, args, DEVICE, device.as_ref());
     // What it says when it is killed is no news.
-    let mut process = spawn(command.stdout(Stdio::null()).stderr(Stdio::null()));
+    let mut process = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let is_done = process.wait().unwrap().success();
 
     let mut device = open(first, &url, &logins[0]);

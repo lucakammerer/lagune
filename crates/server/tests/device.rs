@@ -1,6 +1,8 @@
 //! Real devices, each with its own folder, and the real server.
 
 mod common;
+#[path = "common/lock.rs"]
+mod lock;
 
 use std::{
     cell::Cell,
@@ -26,8 +28,9 @@ use std::{
 
 use blake3::Hash;
 use client::{Device, Error, Pace, Remote};
-use common::{PASSWORD, Process, STARTING, create_account, empty_folder, spawn};
+use common::{PASSWORD, Process, create_account, empty_folder};
 use engine::{Content, FileId, Kind, Op};
+use lock::wait_for_lock;
 use oorandom::Rand64;
 use protocol::{Batch, Refusal};
 use rusqlite::Connection;
@@ -68,9 +71,7 @@ impl Computer {
     fn open(&self) -> io::Result<Device> {
         let [state, synced] = ["state", "synced"].map(|name| self.folder.join(name));
         let server = Remote::new(&self.url, &self.token);
-        // Otherwise a new process may still have a copy of the lock from the last time.
-        let _starting = STARTING.lock();
-        Device::open(&state, &synced, server, self.number)
+        wait_for_lock(|| Device::open(&state, &synced, server.clone(), self.number))
     }
 
     fn sync(&mut self) {
@@ -350,7 +351,7 @@ fn lose_answer(address: &str, number: usize) -> String {
 }
 
 fn run(program: &str, args: &[&str]) {
-    let status = spawn(Command::new(program).args(args)).wait();
+    let status = Command::new(program).args(args).spawn().unwrap().wait();
     assert!(status.unwrap().success(), "{program} {args:?}");
 }
 
@@ -452,7 +453,7 @@ fn may_mount(name: &str) -> bool {
     let is_possible = |flags: &&str| {
         let mut command = Command::new("unshare");
         command.args([*flags, "true"]).stderr(Stdio::null());
-        spawn(&mut command).wait().unwrap().success()
+        command.spawn().unwrap().wait().unwrap().success()
     };
     let Some(flags) = ["-m", "-Urm"].into_iter().find(is_possible) else {
         println!("{name} is skipped, because this user may not mount anything");
@@ -462,7 +463,7 @@ fn may_mount(name: &str) -> bool {
     let mut command = Command::new("unshare");
     command.arg(flags).arg(test);
     command.args(["--exact", name, "--nocapture"]);
-    let status = spawn(command.env(INNER, "1")).wait();
+    let status = command.env(INNER, "1").spawn().unwrap().wait();
     assert!(status.unwrap().success());
     false
 }
@@ -694,8 +695,7 @@ fn a_device_says_which_file_the_server_has_lost() {
     first.sync();
     let hash = blake3::hash(b"bytes").to_hex();
     let mut find = Command::new("find");
-    find.arg(folder.join("server")).stdout(Stdio::piped());
-    let list = spawn(&mut find).wait_with_output().unwrap();
+    let list = find.arg(folder.join("server")).output().unwrap();
     let list = String::from_utf8(list.stdout).unwrap();
     let is_chunk = |path: &&str| path.replace('/', "").ends_with(&hash[2..]);
     fs::remove_file(list.lines().find(is_chunk).unwrap()).unwrap();
@@ -790,7 +790,7 @@ fn a_running_device_notices_what_git_tracks_from_now_on() {
     let git = |args: &[&str]| {
         let mut command = Command::new("git");
         command.arg("-C").arg(&path).args(args);
-        assert!(spawn(&mut command).wait().unwrap().success());
+        assert!(command.spawn().unwrap().wait().unwrap().success());
     };
     git(&["init", "--quiet"]);
     first.write(".gitignore", "build");
@@ -837,7 +837,7 @@ fn a_running_device_verifies_everything_from_time_to_time() {
         }
         let mut command = Command::new("python3");
         command.args(["-c", WRITER]).arg(first.path("a"));
-        let mut writer = spawn(command.stdin(Stdio::piped()));
+        let mut writer = command.stdin(Stdio::piped()).spawn().unwrap();
         observer.wait_for("new");
         drop(writer.stdin.take());
         assert!(writer.wait().unwrap().success());
@@ -1991,6 +1991,78 @@ fn a_disk_over_a_synced_folder_stops_the_sync_even_if_that_is_empty() {
     first.write("mine", "1");
     first.sync();
     assert!(first.path("moved").exists());
+}
+
+/// Passes everything on to `server`, and creates `pause` when a device asks for a chunk.
+fn pause_during_a_download(server: String, pause: PathBuf) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    thread::spawn(move || {
+        for mut device in listener.incoming().map(Result::unwrap) {
+            let mut server = TcpStream::connect(&server).unwrap();
+            let mut answers = (server.try_clone().unwrap(), device.try_clone().unwrap());
+            thread::spawn(move || io::copy(&mut answers.0, &mut answers.1));
+            let pause = pause.clone();
+            thread::spawn(move || {
+                let mut buffer = [0; 10_000];
+                while let Ok(len @ 1..) = device.read(&mut buffer) {
+                    if buffer.starts_with(b"POST /get ") {
+                        File::create(&pause).unwrap();
+                    }
+                    server.write_all(&buffer[..len]).unwrap();
+                }
+            });
+        }
+    });
+    address
+}
+
+/// The server lost a chunk, and the pause begins while the device asks for it. What comes next in the
+/// plan does not need the server.
+#[test]
+fn a_pause_also_begins_after_something_that_is_not_possible() {
+    const FOLDERS: usize = 50;
+    let (process, folder) = start("pause");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("lost", "lost");
+    for number in 0..FOLDERS {
+        fs::create_dir(first.path(&number.to_string())).unwrap();
+    }
+    first.sync();
+    let lost = blake3::hash(b"lost").to_string();
+    let found = Command::new("find")
+        .arg(folder.join("server"))
+        .args(["-type", "f", "-name", &format!("*{}", &lost[2..]), "-print"])
+        .arg("-delete")
+        .output();
+    assert!(!found.unwrap().stdout.is_empty(), "the chunk is not there");
+
+    let mut second = Computer::new(&process, &folder, "second");
+    let pause = folder.join("paused");
+    let server = process.url().replace("http://", "");
+    let url = format!("http://{}", pause_during_a_download(server, pause.clone()));
+    let server = Remote::new(&url, &second.token).paused_by(pause.clone());
+    let [state, synced] = ["state", "synced"].map(|name| second.folder.join(name));
+    second.device = None;
+    let open = || Device::open(&state, &synced, server.clone(), second.number);
+    let mut device = wait_for_lock(open).unwrap();
+    // How much was left before the last step, and after it.
+    let mut before = 0;
+    let pace = Pace {
+        scan: HOUR,
+        verification: HOUR,
+    };
+    let (sender, paused) = mpsc::channel();
+    thread::spawn(move || {
+        device.keep_synced(&pace, &mut |device, result| match result {
+            None => before = device.changes_left(),
+            Some(_) => drop(sender.send((before, device.changes_left()))),
+        })
+    });
+    let (before, after) = paused.recv_timeout(LONG).unwrap();
+    assert!(pause.exists());
+    // The file was left out, and nothing came after it.
+    assert_eq!(after, before - 1);
 }
 
 /// Users of three devices do anything at any time, also while their device does not run.

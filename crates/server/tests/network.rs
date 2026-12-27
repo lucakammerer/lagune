@@ -19,7 +19,7 @@ use std::{
 
 use blake3::{Hash, Hasher};
 use client::{Error, Remote};
-use common::{PASSWORD, Process, create_account, empty_folder, spawn};
+use common::{PASSWORD, Process, create_account, empty_folder};
 use engine::{Content, FileId, Kind, Op};
 use protocol::Refusal;
 use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
@@ -411,7 +411,7 @@ fn start_with_files(folder: &Path, limit: usize) -> Process {
     command.args(["-c", &format!("ulimit -n {limit} && exec \"$@\""), "sh"]);
     command.args([env!("CARGO_BIN_EXE_server"), "serve"]);
     command.arg(folder).arg("127.0.0.1:0");
-    let mut child = spawn(command.stdout(Stdio::piped()));
+    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     let stdout = child.stdout.take().unwrap();
     BufReader::new(stdout).read_line(&mut line).unwrap();
@@ -475,7 +475,7 @@ fn make_pipe(folder: &Path, chunk: &Hash) -> impl AsRef<Path> {
     let pipe = account.unwrap().join(&name[..2]).join(name);
     fs::remove_file(&pipe).unwrap();
     let mut command = Command::new("mkfifo");
-    assert!(spawn(command.arg(&pipe)).wait().unwrap().success());
+    assert!(command.arg(&pipe).spawn().unwrap().wait().unwrap().success());
     pipe
 }
 
@@ -586,7 +586,11 @@ fn is_run_with(variable: &str, value: &OsStr, name: &str) -> bool {
     }
     let mut command = Command::new(env::current_exe().unwrap());
     command.args(["--exact", name, "--nocapture"]);
-    let mut process = spawn(command.env(variable, value).env(INNER, "1"));
+    let mut process = command
+        .env(variable, value)
+        .env(INNER, "1")
+        .spawn()
+        .unwrap();
     assert!(process.wait().unwrap().success());
     false
 }
@@ -716,7 +720,11 @@ fn a_device_gives_up_on_a_dead_connection() {
     let gives_up = |when: &str| {
         let mut command = Command::new("python3");
         command.args(["-c", VANISHING, when]);
-        let mut other = spawn(command.stdin(Stdio::piped()).stdout(Stdio::piped()));
+        let mut other = command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
         let mut port = String::new();
         let mut stdout = BufReader::new(other.stdout.take().unwrap());
         stdout.read_line(&mut port).unwrap();

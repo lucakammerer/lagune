@@ -5,12 +5,15 @@ mod common;
 use std::{
     collections::HashMap,
     fs,
+    io::ErrorKind,
     path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
 };
 
 use blake3::Hash;
 use client::Remote;
-use common::{PASSWORD, Process, STARTING, create_account, empty_folder};
+use common::{PASSWORD, Process, create_account, empty_folder};
 use engine::{Content, FileId, Kind, Op};
 use protocol::{Refusal, Token};
 use server::{Error, Request, Server};
@@ -60,9 +63,23 @@ impl Devices for InProcess {
     }
 
     fn restart(&mut self) {
-        let _starting = STARTING.lock();
         self.server = None;
-        self.server = Some(Server::open(&self.folder).unwrap());
+        // A process that another test has just started has a copy of the lock for a moment.
+        let start = Instant::now();
+        let is_locked = |error: &Error| {
+            let Error::Storage(error) = error else {
+                return false;
+            };
+            error.kind() == ErrorKind::WouldBlock
+        };
+        self.server = loop {
+            match Server::open(&self.folder) {
+                Err(error) if is_locked(&error) && start.elapsed() < Duration::from_secs(10) => {
+                    thread::sleep(Duration::from_millis(1));
+                }
+                server => break Some(server.unwrap()),
+            }
+        };
     }
 
     fn store(&self) -> &Path {

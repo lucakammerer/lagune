@@ -12,19 +12,20 @@ use std::{
 use axum::{
     Json, Router,
     body::{Body, BodyDataStream, Bytes},
-    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, Uri, Version, header, request::Parts},
+    extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State},
+    http::{HeaderMap, HeaderValue, StatusCode, Version, header, request::Parts},
     middleware::{Next, from_fn, map_response},
     response::{IntoResponse, Response},
     routing::{MethodRouter, get, post},
 };
 use blake3::{Hash, Hasher};
-use engine::{Content, FileId, Kind, Node, Op};
+use engine::{Content, FileId, Kind, Node, Op, Tree};
 use futures_util::{StreamExt, stream};
 use protocol::{Cursor, LIMIT, Refusal, Token};
 use rusqlite::{Connection, ErrorCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::{runtime::Handle, sync::Semaphore, time::timeout};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     Accounts, Error, Server,
@@ -72,6 +73,9 @@ pub fn routes() -> Router<Arc<Accounts>> {
         .route("/web/delete", post(delete).layer(limited()))
         .route("/web/versions/{id}", get(versions))
         .route("/web/deleted", get(deleted))
+        .route("/web/recent", get(recent))
+        .route("/web/search", get(search))
+        .route("/web/devices", get(devices))
         .route("/web/restore", post(restore).layer(limited()))
         .layer(from_fn(only_for_the_app))
         .merge(pages())
@@ -185,7 +189,7 @@ async fn login(State(accounts): Shared, request: Request) -> Result<Response, Fa
     let permit = ONE_AT_A_TIME.acquire().await;
     let token = aside(move || {
         let _permit = permit;
-        accounts.login(&login.name, &login.password, &login.device)
+        accounts.login_browser(&login.name, &login.password, &login.device)
     })
     .await?;
     let cookie = format!("{COOKIE}={}; {COOKIE_RULES}", Hash::from_bytes(token));
@@ -214,6 +218,47 @@ struct Entry {
     folder: bool,
     size: Option<i64>,
     changed: Option<i64>,
+    /// How many are in a folder and all those in it. Left out if that would take too long.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<usize>,
+}
+
+/// How much the server looks at to count the files in the folders of one answer.
+const COUNTED: usize = 200_000;
+
+/// `left` is how much of [`COUNTED`] there is still.
+fn count_files(tree: &Tree, folder: FileId, left: &mut usize) -> Option<usize> {
+    let (mut folders, mut files) = (vec![folder], 0);
+    while let Some(folder) = folders.pop() {
+        for (id, node) in tree.children(folder) {
+            *left = left.checked_sub(1)?;
+            match node.kind {
+                Kind::Folder => folders.push(id),
+                Kind::File(_) => files += 1,
+            }
+        }
+    }
+    Some(files)
+}
+
+/// With the place where it is, for a list of files from everywhere.
+#[derive(Serialize)]
+struct Found {
+    #[serde(flatten)]
+    entry: Entry,
+    parent: String,
+    path: String,
+}
+
+impl Found {
+    fn new(database: &Connection, seen: i64, tree: &Tree, id: FileId) -> Result<Self, Error> {
+        let node = tree.get(id).ok_or_else(not_found)?;
+        Ok(Self {
+            entry: Entry::new(database, seen, id, node)?,
+            parent: write_id(node.parent),
+            path: tree.names(id).join("/"),
+        })
+    }
 }
 
 impl Entry {
@@ -226,6 +271,7 @@ impl Entry {
             folder: node.kind == Kind::Folder,
             size,
             changed: time,
+            files: None,
         })
     }
 }
@@ -247,14 +293,28 @@ async fn folder(
         let above = iter::successors(node(id), |(_, child)| node(child.parent));
         let mut path = above.map(entry).collect::<Result<Vec<_>, _>>()?;
         path.reverse();
+        let mut left = COUNTED;
+        let entries = tree.children(id).map(|(id, node)| {
+            let mut entry = entry((id, node))?;
+            if entry.folder {
+                entry.files = count_files(&tree, id, &mut left);
+            }
+            Ok::<_, Error>(entry)
+        });
         Ok(Folder {
             path,
-            entries: tree.children(id).map(entry).collect::<Result<_, _>>()?,
+            entries: entries.collect::<Result<_, _>>()?,
             seen: format!("{}-{}", end.seen, end.check),
         })
     })
     .await?;
     Ok(Json(folder))
+}
+
+#[derive(Deserialize)]
+struct Wanted {
+    /// The current one if this is not there.
+    version: Option<i64>,
 }
 
 /// If a chunk is damaged, the answer breaks off, so the browser never takes it for the whole file.
@@ -263,20 +323,13 @@ async fn file(
     Session(token): Session,
     protocol: Version,
     Path(id): Path<String>,
-    uri: Uri,
+    Query(Wanted { version }): Query<Wanted>,
 ) -> Result<Response, Failure> {
     // In HTTP/1.0, only the end of the connection says where a file ends, so half of one looks like a
     // whole one. Some proxies ask like this.
     if protocol < Version::HTTP_11 {
         return Ok(StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response());
     }
-    let version = match uri.query().map(|query| query.strip_prefix("version=")) {
-        None => None,
-        Some(version) => match version.and_then(|version| version.parse().ok()) {
-            Some(version) => Some(version),
-            None => return Ok(StatusCode::BAD_REQUEST.into_response()),
-        },
-    };
     let chunks = with_files(accounts.clone(), token, None, move |_, server| {
         let id = parse(&id)?;
         let content = match version {
@@ -522,6 +575,113 @@ async fn deleted(
     })
     .await?;
     Ok(Json(files))
+}
+
+/// How many files a list from everywhere has at most.
+const LONGEST_LIST: usize = 50;
+
+#[derive(Serialize)]
+struct Recent {
+    files: Vec<Found>,
+}
+
+async fn recent(State(accounts): Shared, Session(token): Session) -> Result<Json<Recent>, Failure> {
+    let recent = with_files(accounts, token, Some(&LISTS), |_, server| {
+        let (tree, end) = server.look()?;
+        // Among many deleted files it may have to look far back.
+        let database = lock(&server.history);
+        let ids = history::recent(&database, &tree, end.seen, LONGEST_LIST)?;
+        let found = |id| Found::new(&database, end.seen, &tree, id);
+        Ok(Recent {
+            files: ids.into_iter().map(found).collect::<Result<_, _>>()?,
+        })
+    })
+    .await?;
+    Ok(Json(recent))
+}
+
+#[derive(Deserialize)]
+struct Search {
+    q: String,
+}
+
+#[derive(Serialize)]
+struct Results {
+    found: Vec<Found>,
+}
+
+/// Those that begin with the text come first.
+async fn search(
+    State(accounts): Shared,
+    Session(token): Session,
+    Query(Search { q }): Query<Search>,
+) -> Result<Json<Results>, Failure> {
+    let results = with_files(accounts, token, Some(&LISTS), move |_, server| {
+        let text = fold(&q);
+        let (tree, end) = server.look()?;
+        let mut matches = Vec::new();
+        for (id, node) in tree.iter().filter(|_| !text.is_empty()) {
+            let name = fold(&node.name);
+            if let Some(place) = name.find(&text) {
+                matches.push((place > 0, name, id));
+            }
+        }
+        matches.sort_unstable();
+        matches.truncate(LONGEST_LIST);
+        let database = lock(&server.details);
+        let found = |(_, _, id)| Found::new(&database, end.seen, &tree, id);
+        Ok(Results {
+            found: matches.into_iter().map(found).collect::<Result<_, _>>()?,
+        })
+    })
+    .await?;
+    Ok(Json(results))
+}
+
+/// The same for names that differ only in upper and lower case, or in how a letter like `ä` is written:
+/// macOS makes two characters of it.
+fn fold(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
+    name.chars().flat_map(char::to_lowercase).nfc().collect()
+}
+
+#[derive(Serialize)]
+struct Devices {
+    devices: Vec<Device>,
+}
+
+#[derive(Serialize)]
+struct Device {
+    name: String,
+    seen: Option<i64>,
+    /// `false` if it has not even heard of the newest state. Otherwise nobody here knows: it says what it
+    /// has heard of, and not whether the files are on its disk already.
+    current: Option<bool>,
+}
+
+async fn devices(
+    State(accounts): Shared,
+    Session(token): Session,
+) -> Result<Json<Devices>, Failure> {
+    let same = accounts.clone();
+    let devices = with_files(accounts, token, None, move |_, server| {
+        // In this order, or a device could look late that has heard of something newer.
+        let (_, end) = server.look()?;
+        let devices = same.known(&token)?.into_iter().map(|device| Device {
+            name: device.name,
+            seen: device.time,
+            current: device
+                .cursor
+                .and_then(|cursor| (cursor.seen < end.seen).then_some(false)),
+        });
+        Ok(Devices {
+            devices: devices.collect(),
+        })
+    })
+    .await?;
+    Ok(Json(devices))
 }
 
 /// Without those that were revoked or have signed out.

@@ -169,7 +169,12 @@ async fn wait_for_place(
 }
 
 async fn sync(State(accounts): Shared, question: Question) -> Answer {
-    let work = |device, server: &Server, (number, cursor, batch)| {
+    let same = accounts.clone();
+    let work = move |device, server: &Server, (number, cursor, batch)| {
+        // Nobody needs this, so it must not keep a device from its files.
+        if let Err(error) = same.hear(device, cursor) {
+            eprintln!("{error:?}");
+        }
         server.handle(&Request {
             device,
             number,

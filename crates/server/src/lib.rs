@@ -179,23 +179,33 @@ impl Server {
         result
     }
 
+    /// The journal stays as it is for `read`, but not for anybody else.
+    fn read_history<T>(
+        &self,
+        read: impl FnOnce(&Connection) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let mut database = lock(&self.history);
+        let unchanged = database.transaction()?;
+        read(&unchanged)
+    }
+
     /// Every version of what is or was at `path`, unless it is gone, the newest first. The names in it
     /// are separated by `/`.
     pub fn versions(&self, path: &str) -> Result<Vec<Version>, Error> {
-        let history = History::read(&lock(&self.history).unchecked_transaction()?, path)?;
+        let history = self.read_history(|database| History::read(database, path))?;
         Ok(history.versions.into_iter().map(|(it, _)| it).collect())
     }
 
     /// Every file that is not there any more but can be restored, the one that was deleted last first.
     pub fn deleted(&self) -> Result<Vec<Deleted>, Error> {
-        history::deleted(&lock(&self.history).unchecked_transaction()?)
+        self.read_history(history::deleted)
     }
 
     /// Brings one of [`Server::versions`] back to `path`. To the devices this is like a change by
     /// another one, and what it replaces is one of the versions from then on.
     pub fn restore(&self, device: i64, path: &str, version: i64) -> Result<(), Error> {
         loop {
-            let history = History::read(&lock(&self.history).unchecked_transaction()?, path)?;
+            let history = self.read_history(|database| History::read(database, path))?;
             let cursor = history.cursor;
             let mut batch = Batch::new();
             for op in history.restore(path, version)? {

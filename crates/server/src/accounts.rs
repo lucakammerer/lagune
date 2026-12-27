@@ -14,7 +14,7 @@ use argon2::{
     Argon2,
     password_hash::{self, PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
-use protocol::{Refusal, Token};
+use protocol::{Cursor, Refusal, Token};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use crate::{Error, Server, history::seconds, lock, open_database, random};
@@ -24,6 +24,29 @@ pub struct Accounts {
     database: Mutex<Connection>,
     /// The accounts that were used since the start.
     servers: Mutex<HashMap<String, Arc<Server>>>,
+    /// What every device has said since the start.
+    heard: Mutex<HashMap<i64, Heard>>,
+}
+
+/// From the last `sync` of a device.
+struct Heard {
+    time: i64,
+    /// The last time that the database knows. A device can ask every second, and each time in there costs
+    /// a write.
+    noted: i64,
+    cursor: Cursor,
+}
+
+/// How much later than in the database a device can have asked, in seconds.
+const NOTED_EVERY: i64 = 10 * 60;
+
+/// What the server knows of a device that syncs.
+pub struct Known {
+    pub name: String,
+    /// When it last asked, in seconds since 1970.
+    pub time: Option<i64>,
+    /// How much of the journal it had seen then. `None` if that was before the last start of the server.
+    pub cursor: Option<Cursor>,
 }
 
 const TABLES: &str = "
@@ -39,7 +62,11 @@ const TABLES: &str = "
         device INTEGER PRIMARY KEY,
         account TEXT NOT NULL REFERENCES accounts,
         name TEXT NOT NULL,
-        token BLOB NOT NULL UNIQUE
+        token BLOB NOT NULL UNIQUE,
+        -- 1 if this is a browser, which syncs nothing.
+        is_browser INTEGER NOT NULL DEFAULT 0,
+        -- About when it last asked for changes, in seconds since 1970. NULL if it never did.
+        heard INTEGER
     ) STRICT;
     COMMIT;
 ";
@@ -64,6 +91,14 @@ impl Accounts {
             close_to_others(&folder.join(name))?;
         }
         let database = open_database(folder, "accounts.sqlite", TABLES)?;
+        if database.prepare("SELECT heard FROM devices").is_err() {
+            database.execute_batch(
+                "BEGIN;
+                 ALTER TABLE devices ADD COLUMN is_browser INTEGER NOT NULL DEFAULT 0;
+                 ALTER TABLE devices ADD COLUMN heard INTEGER;
+                 COMMIT;",
+            )?;
+        }
         for id in database
             .prepare("SELECT id FROM accounts")?
             .query_map((), |row| row.get::<_, String>(0))?
@@ -74,6 +109,7 @@ impl Accounts {
             folder: folder.into(),
             database: database.into(),
             servers: Mutex::default(),
+            heard: Mutex::default(),
         })
     }
 
@@ -104,6 +140,26 @@ impl Accounts {
 
     /// Adds a device to the account. Its user knows it by the name `device`.
     pub fn login(&self, name: &str, password: &str, device: &str) -> Result<Token, Error> {
+        self.add(name, password, device, false)
+    }
+
+    /// The same for a browser.
+    pub(crate) fn login_browser(
+        &self,
+        name: &str,
+        password: &str,
+        device: &str,
+    ) -> Result<Token, Error> {
+        self.add(name, password, device, true)
+    }
+
+    fn add(
+        &self,
+        name: &str,
+        password: &str,
+        device: &str,
+        is_browser: bool,
+    ) -> Result<Token, Error> {
         let account: Option<(String, String)> = lock(&self.database)
             .query_row(
                 "SELECT id, password FROM accounts WHERE name = ?1",
@@ -127,8 +183,8 @@ impl Accounts {
         // that of one that a restored backup of the accounts has forgotten.
         let number = i64::from_ne_bytes(random()?);
         lock(&self.database).execute(
-            "INSERT INTO devices VALUES (?1, ?2, ?3, ?4)",
-            (number, account, device, key(&token)),
+            "INSERT INTO devices VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
+            (number, account, device, key(&token), is_browser),
         )?;
         Ok(token)
     }
@@ -166,6 +222,53 @@ impl Accounts {
         Ok(devices.collect::<Result<_, _>>()?)
     }
 
+    /// Notes that a device has asked what happened after `cursor`.
+    pub(crate) fn hear(&self, device: i64, cursor: Cursor) -> Result<(), Error> {
+        let time = seconds();
+        let mut heard = lock(&self.heard);
+        let noted = heard.get(&device).map(|heard| heard.noted);
+        // The clock may have been set back.
+        let is_noted = noted.is_some_and(|noted| (noted..noted + NOTED_EVERY).contains(&time));
+        let noted = noted.filter(|_| is_noted).unwrap_or(time);
+        heard.insert(
+            device,
+            Heard {
+                time,
+                noted,
+                cursor,
+            },
+        );
+        drop(heard);
+        if !is_noted {
+            lock(&self.database).execute(
+                "UPDATE devices SET heard = ?2 WHERE device = ?1",
+                (device, time),
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Every device of the account that syncs, by name.
+    pub(crate) fn known(&self, token: &Token) -> Result<Vec<Known>, Error> {
+        let (_, account) = self.find(token)?;
+        let database = lock(&self.database);
+        let mut devices = database.prepare_cached(
+            "SELECT device, name, heard FROM devices WHERE account = ?1 AND NOT is_browser
+             ORDER BY name, device",
+        )?;
+        let devices = devices.query_map([account], |row| {
+            let device: i64 = row.get(0)?;
+            let heard = lock(&self.heard);
+            let heard = heard.get(&device);
+            Ok(Known {
+                name: row.get(1)?,
+                time: heard.map_or(row.get(2)?, |heard| Some(heard.time)),
+                cursor: heard.map(|heard| heard.cursor),
+            })
+        })?;
+        Ok(devices.collect::<Result<_, _>>()?)
+    }
+
     /// When this returns, the token of that device is worth nothing. Does nothing if the account of
     /// `token` has no such device.
     pub fn revoke(&self, token: &Token, device: i64) -> Result<(), Error> {
@@ -179,6 +282,7 @@ impl Accounts {
                 (device, account),
             )?;
         }
+        lock(&self.heard).remove(&device);
         server.retire(device)?;
         Ok(())
     }

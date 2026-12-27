@@ -1256,6 +1256,97 @@ fn a_new_name_of_a_hard_link_is_not_the_old_file() {
     assert_eq!(device.folder.ignored().len(), 20);
 }
 
+/// The first scan after a restart begins with what the server has. Another device may have moved
+/// something there that is still in its old place here, and only that place says which name is which.
+#[test]
+fn after_a_restart_no_name_of_a_hard_link_has_the_id_of_another() {
+    let mut device = Device::new("restarted-links");
+    fs::create_dir(device.path.join("p")).unwrap();
+    fs::create_dir_all(device.path.join("q/d")).unwrap();
+    device.write("a", "1");
+    let link = |name: &str| {
+        fs::hard_link(device.path.join("a"), device.path.join(name)).unwrap();
+    };
+    link("b");
+    link("q/d/c");
+    // This scan fails at the end. As after a restart, the ids are known then, but no place.
+    let no_text = device.path.join("q/d").join(OsStr::from_bytes(b"\xe9"));
+    fs::write(&no_text, "").unwrap();
+    let mut synced = Synced::default();
+    let create = |id: u128, parent, name: &str, kind| Op::Create {
+        id: FileId(id),
+        parent,
+        name: name.into(),
+        kind,
+    };
+    synced.apply(&create(1, FileId::ROOT, "old", Kind::Folder));
+    let mut ids = BTreeMap::new();
+    let failed = device.folder.scan(&synced, &device.remote, &mut |path| {
+        let is_last = path.ends_with(char::REPLACEMENT_CHARACTER);
+        let id = FileId(if is_last { 1 } else { ids.len() as u128 + 2 });
+        ids.insert(path.to_string(), id);
+        id
+    });
+    failed.unwrap_err();
+    assert!(device.folder.local().iter().next().is_none());
+    fs::remove_file(&no_text).unwrap();
+    ids.retain(|_, id| *id != FileId(1));
+    assert_eq!(ids.len(), 6, "{ids:?}");
+
+    let content = Kind::File(Content(blake3::hash(b"1").into()));
+    for (path, id) in &ids {
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let is_file = ["a", "b", "c"].contains(&name);
+        let kind = if is_file { content } else { Kind::Folder };
+        let parent = ids.get(parent).copied().unwrap_or(FileId::ROOT);
+        let op = create(id.0, parent, name, kind);
+        device.remote.apply(&op).unwrap();
+        device.synced.apply(&op);
+    }
+    let moves = [
+        ("a", FileId::ROOT, "other"),
+        ("b", FileId::ROOT, "a"),
+        ("a", FileId::ROOT, "b"),
+        ("q/d", ids["p"], "d"),
+    ];
+    for (path, parent, name) in moves {
+        let (id, name) = (ids[path], name.into());
+        device.remote.apply(&Op::Move { id, parent, name }).unwrap();
+    }
+    // Nobody knows this one yet.
+    link("new");
+    device.last_id = 100;
+    device.scan();
+    for (path, id) in ids {
+        let node = device.folder.local().get(id);
+        let found = node.map(|node| device.path_of(node));
+        assert_eq!(found, Some(path));
+    }
+}
+
+/// The other one is deleted, but its last sync was in this place, so both ids fit there.
+#[test]
+fn a_hard_link_in_the_place_of_another_one_has_its_real_name() {
+    let mut device = Device::new("replaced-link");
+    device.write("a", "1");
+    fs::hard_link(device.path.join("a"), device.path.join("b")).unwrap();
+    device.sync();
+    // Of two that fit, the larger id is taken.
+    let (moves, stays) = match device.id("a") > device.id("b") {
+        true => ("a", "b"),
+        false => ("b", "a"),
+    };
+    fs::rename(device.path.join(moves), device.path.join("c")).unwrap();
+    device.scan();
+    fs::rename(device.path.join(stays), device.path.join(moves)).unwrap();
+    device.scan();
+    fs::remove_file(device.path.join("c")).unwrap();
+    device.scan();
+    device.write("d", "2");
+    device.scan();
+    assert_eq!(device.paths(), device.paths_on_disk());
+}
+
 /// Backups and package managers do that. If each name looked at all others in every scan, the second
 /// one would take longer than the first, which has to give each of them an id.
 #[test]

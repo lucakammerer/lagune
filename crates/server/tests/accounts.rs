@@ -5,8 +5,8 @@ use std::{
 };
 
 use engine::{Content, FileId, Kind, Op};
-use protocol::{Refusal, Token};
-use server::{Accounts, Error, Request};
+use protocol::{Cursor, Refusal, Token};
+use server::{Accounts, Error, Request, Server};
 
 fn empty_folder(test: &str) -> PathBuf {
     let folder = Path::new(env!("CARGO_TARGET_TMPDIR")).join(test);
@@ -35,9 +35,22 @@ fn upload(
     server.handle(&Request {
         device,
         number: 1,
-        seen: 0,
+        cursor: Cursor::START,
         batch: vec![(op, vec![hash])],
     })
+}
+
+/// Of the journal.
+fn end(server: &Server) -> Cursor {
+    let look = Request {
+        device: 1,
+        number: 0,
+        cursor: Cursor::START,
+        batch: Vec::new(),
+    };
+    let entries = server.handle(&look).unwrap();
+    let after = |cursor: Cursor, entry| cursor.after(entry);
+    entries.iter().fold(Cursor::START, after)
 }
 
 fn is_denied<T>(result: Result<T, Error>) -> bool {
@@ -125,7 +138,7 @@ fn a_revoked_token_is_worth_nothing_and_its_number_never_comes_back() {
     let entries = server.handle(&Request {
         device: new_device,
         number: 1,
-        seen: 1,
+        cursor: end(&server),
         batch: vec![(folder.clone(), Vec::new())],
     });
     assert_eq!(entries.unwrap(), [(new_device, folder)]);
@@ -149,7 +162,7 @@ fn a_request_under_way_changes_nothing_after_the_device_was_revoked() {
     let entries = server.handle(&Request {
         device,
         number: 1,
-        seen: 0,
+        cursor: Cursor::START,
         batch: vec![(folder, Vec::new())],
     });
     assert_eq!(entries.unwrap(), []);
@@ -164,7 +177,7 @@ fn a_request_under_way_changes_nothing_after_the_device_was_revoked() {
     let deletion = Request {
         device: phone_device,
         number: 2,
-        seen: 1,
+        cursor: end(&server),
         batch: vec![(deletion, Vec::new())],
     };
     server.handle(&deletion).unwrap();

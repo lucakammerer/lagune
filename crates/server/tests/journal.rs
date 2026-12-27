@@ -15,7 +15,7 @@ use blake3::Hash;
 use client::Remote;
 use common::{PASSWORD, Process, create_account, empty_folder};
 use engine::{Content, FileId, Kind, Op};
-use protocol::{Refusal, Token};
+use protocol::{Cursor, Refusal, Token};
 use server::{Error, Request, Server};
 
 /// A server as its devices see it. They have the numbers 1, 2 and 3.
@@ -23,6 +23,8 @@ trait Devices {
     fn handle(&mut self, request: &Request) -> Result<Vec<(i64, Op)>, Refusal>;
     fn put(&self, bytes: &[u8]) -> Hash;
     fn chunks(&self, content: Content) -> Option<Vec<Hash>>;
+    /// The whole journal, with the numbers that the server gave the devices.
+    fn entries(&self) -> Vec<(i64, Op)>;
     fn restart(&mut self);
     /// Where the chunks are.
     fn store(&self) -> &Path;
@@ -60,6 +62,11 @@ impl Devices for InProcess {
 
     fn chunks(&self, content: Content) -> Option<Vec<Hash>> {
         self.server().chunks(content).unwrap()
+    }
+
+    fn entries(&self) -> Vec<(i64, Op)> {
+        let entries = self.server().handle(&request(1, 0, Cursor::START, &[]));
+        entries.unwrap()
     }
 
     fn restart(&mut self) {
@@ -134,7 +141,7 @@ impl OverTheNetwork {
 impl Devices for OverTheNetwork {
     fn handle(&mut self, request: &Request) -> Result<Vec<(i64, Op)>, Refusal> {
         let remote = &self.remotes[request.device as usize - 1];
-        match remote.sync(request.number, request.seen, &request.batch) {
+        match remote.sync(request.number, request.cursor, &request.batch) {
             Err(client::Error::Refused(refusal)) => Err(refusal),
             result => {
                 let entries = result.unwrap().into_iter();
@@ -151,6 +158,11 @@ impl Devices for OverTheNetwork {
 
     fn chunks(&self, content: Content) -> Option<Vec<Hash>> {
         self.remotes[2].chunks(content).unwrap()
+    }
+
+    fn entries(&self) -> Vec<(i64, Op)> {
+        let entries = self.remotes[0].sync(0, Cursor::START, &Vec::new());
+        entries.unwrap()
     }
 
     fn restart(&mut self) {
@@ -183,16 +195,22 @@ both_ways! {
     a_refused_request_overtakes_too
     a_file_counts_only_when_all_its_chunks_are_verified
     a_device_that_has_seen_more_than_there_is_gets_an_error
+    a_device_that_has_seen_something_else_gets_an_error
 }
 
 type Open = fn(&str) -> Box<dyn Devices>;
 
-fn request(device: i64, number: i64, seen: i64, ops: &[Op]) -> Request {
+fn cursor_after(entries: &[(i64, Op)]) -> Cursor {
+    let after = |cursor: Cursor, entry| cursor.after(entry);
+    entries.iter().fold(Cursor::START, after)
+}
+
+fn request(device: i64, number: i64, cursor: Cursor, ops: &[Op]) -> Request {
     let batch = ops.iter().map(|op| (op.clone(), Vec::new())).collect();
     Request {
         device,
         number,
-        seen,
+        cursor,
         batch,
     }
 }
@@ -237,18 +255,19 @@ fn a_device_learns_what_happened_since_its_cursor(open: Open) {
         },
         Op::Delete { id: FileId(2) },
     ];
-    let mut first = request(1, 1, 0, &ops[..3]);
+    let mut first = request(1, 1, Cursor::START, &ops[..3]);
     first.batch[1].1 = halves.to_vec();
-    let mut second = request(2, 1, 3, &ops[3..]);
-    second.batch[0].1 = vec![halves[1]];
     let by = |device, ops: &[Op]| -> Vec<_> { ops.iter().map(|op| (device, op.clone())).collect() };
     assert_eq!(server.handle(&first).unwrap(), by(1, &ops[..3]));
+    let mut second = request(2, 1, cursor_after(&server.entries()[..3]), &ops[3..]);
+    second.batch[0].1 = vec![halves[1]];
     assert_eq!(server.handle(&second).unwrap(), by(2, &ops[3..]));
 
     for number in 2..4 {
         let all = [by(1, &ops[..3]), by(2, &ops[3..])].concat();
         for seen in 0..=all.len() {
-            let entries = server.handle(&request(3, number, seen as i64, &[]));
+            let request = request(3, number, cursor_after(&server.entries()[..seen]), &[]);
+            let entries = server.handle(&request);
             assert_eq!(entries.unwrap(), all[seen..]);
         }
         let chunks = |bytes: &[u8]| server.chunks(content(bytes));
@@ -263,23 +282,27 @@ fn a_device_learns_what_happened_since_its_cursor(open: Open) {
 /// half either.
 fn a_batch_is_applied_as_a_whole_or_not_at_all(open: Open) {
     let mut server = open("batch");
-    let bad = request(1, 1, 0, &[folder(1, "a"), folder(2, "a")]);
+    let bad = request(1, 1, Cursor::START, &[folder(1, "a"), folder(2, "a")]);
     let error = server.handle(&bad).unwrap_err();
     assert!(matches!(error, Refusal::Op(engine::Error::NameTaken)));
-    assert_eq!(server.handle(&request(2, 1, 0, &[])).unwrap(), []);
+    assert_eq!(
+        server.handle(&request(2, 1, Cursor::START, &[])).unwrap(),
+        []
+    );
 
     let good = [folder(2, "a"), folder(1, "b")];
-    let entries = server.handle(&request(1, 2, 0, &good)).unwrap();
+    let entries = server.handle(&request(1, 2, Cursor::START, &good)).unwrap();
     assert_eq!(entries, good.map(|op| (1, op)));
 }
 
 fn a_device_changes_nothing_before_it_has_seen_everything(open: Open) {
     let mut server = open("seen");
     let [a, b] = [[folder(1, "a")], [folder(2, "b")]];
-    server.handle(&request(1, 1, 0, &a)).unwrap();
-    let entries = server.handle(&request(2, 1, 0, &b)).unwrap();
+    server.handle(&request(1, 1, Cursor::START, &a)).unwrap();
+    let entries = server.handle(&request(2, 1, Cursor::START, &b)).unwrap();
     assert_eq!(entries, a.map(|op| (1, op)));
-    let entries = server.handle(&request(2, 2, 1, &b)).unwrap();
+    let cursor = cursor_after(&server.entries()[..1]);
+    let entries = server.handle(&request(2, 2, cursor, &b)).unwrap();
     assert_eq!(entries, b.map(|op| (2, op)));
 }
 
@@ -287,16 +310,16 @@ fn a_device_changes_nothing_before_it_has_seen_everything(open: Open) {
 /// make the server forget that.
 fn an_overtaken_request_changes_nothing_even_after_a_restart(open: Open) {
     let mut server = open("overtaken");
-    server.handle(&request(1, 2, 0, &[])).unwrap();
+    server.handle(&request(1, 2, Cursor::START, &[])).unwrap();
     for _ in 0..2 {
         for number in 1..=2 {
-            let late = request(1, number, 0, &[folder(1, "a")]);
+            let late = request(1, number, Cursor::START, &[folder(1, "a")]);
             assert_eq!(server.handle(&late).unwrap(), []);
         }
         server.restart();
     }
     // The numbers of another device have nothing to do with it.
-    let entries = server.handle(&request(2, 1, 0, &[folder(1, "a")]));
+    let entries = server.handle(&request(2, 1, Cursor::START, &[folder(1, "a")]));
     assert_eq!(entries.unwrap().len(), 1);
 }
 
@@ -304,18 +327,19 @@ fn an_overtaken_request_changes_nothing_even_after_a_restart(open: Open) {
 /// was. That chunks are missing is the usual one, and sending them takes time.
 fn a_refused_request_overtakes_too(open: Open) {
     let mut server = open("refused");
-    let mut missing = request(1, 2, 0, &[file(2, "b", b"some bytes")]);
+    let mut missing = request(1, 2, Cursor::START, &[file(2, "b", b"some bytes")]);
     missing.batch[0].1 = vec![blake3::hash(b"some bytes")];
+    let ahead = cursor_after(&[(1, folder(1, "a"))]);
     let refused = [
         missing,
-        request(1, 4, 0, &[file(2, "b", b"some bytes")]),
-        request(1, 6, 0, &[Op::Delete { id: FileId(2) }]),
-        request(1, 8, 1, &[]),
+        request(1, 4, Cursor::START, &[file(2, "b", b"some bytes")]),
+        request(1, 6, Cursor::START, &[Op::Delete { id: FileId(2) }]),
+        request(1, 8, ahead, &[]),
     ];
     for later in refused {
         server.handle(&later).unwrap_err();
         server.restart();
-        let late = request(1, later.number - 1, 0, &[folder(1, "a")]);
+        let late = request(1, later.number - 1, Cursor::START, &[folder(1, "a")]);
         assert_eq!(server.handle(&late).unwrap(), [], "{}", later.number);
     }
 }
@@ -326,7 +350,7 @@ fn a_file_counts_only_when_all_its_chunks_are_verified(open: Open) {
     let mut number = 0;
     let mut upload = |server: &mut dyn Devices, chunks: &[Hash]| {
         number += 1;
-        let mut request = request(1, number, 0, &[file(1, "a", b"some bytes")]);
+        let mut request = request(1, number, Cursor::START, &[file(1, "a", b"some bytes")]);
         request.batch[0].1 = chunks.to_vec();
         server.handle(&request)
     };
@@ -349,7 +373,10 @@ fn a_file_counts_only_when_all_its_chunks_are_verified(open: Open) {
         let result = upload(&mut *server, wrong);
         assert!(matches!(result, Err(Refusal::WrongContent)), "{result:?}");
     }
-    assert_eq!(server.handle(&request(2, 1, 0, &[])).unwrap(), []);
+    assert_eq!(
+        server.handle(&request(2, 1, Cursor::START, &[])).unwrap(),
+        []
+    );
     assert_eq!(server.chunks(content(b"some bytes")), None);
     assert_eq!(upload(&mut *server, &both).unwrap().len(), 1);
 }
@@ -358,7 +385,45 @@ fn a_file_counts_only_when_all_its_chunks_are_verified(open: Open) {
 /// all is well.
 fn a_device_that_has_seen_more_than_there_is_gets_an_error(open: Open) {
     let mut server = open("ahead");
-    let error = server.handle(&request(1, 1, 1, &[folder(1, "a")]));
+    let ahead = cursor_after(&[(1, folder(1, "a"))]);
+    let error = server.handle(&request(1, 1, ahead, &[folder(1, "a")]));
     assert!(matches!(error, Err(Refusal::Ahead)));
-    assert_eq!(server.handle(&request(1, 1, 0, &[])).unwrap(), []);
+    assert_eq!(
+        server.handle(&request(1, 1, Cursor::START, &[])).unwrap(),
+        []
+    );
+}
+
+/// After that, the journal has grown again. The device would take the wrong entries for the next ones,
+/// and nothing about their number is wrong.
+fn a_device_that_has_seen_something_else_gets_an_error(open: Open) {
+    let mut server = open("something-else");
+    let others = [folder(1, "a"), folder(2, "b"), folder(3, "c")];
+    server
+        .handle(&request(1, 1, Cursor::START, &others))
+        .unwrap();
+    let mut wrong = vec![];
+    // Only the first entry is another one, or only the last.
+    for replaced in [0, 2] {
+        let mut entries = server.entries();
+        entries[replaced].1 = folder(4, "d");
+        wrong.extend((replaced + 1..=3).map(|seen| cursor_after(&entries[..seen])));
+    }
+    wrong.push(Cursor {
+        seen: -1,
+        ..Cursor::START
+    });
+    for _ in 0..2 {
+        for (number, cursor) in (1..).zip(&wrong) {
+            for batch in [&[][..], &[folder(5, "e")]] {
+                let result = server.handle(&request(2, number, *cursor, batch));
+                assert!(
+                    matches!(result, Err(Refusal::Ahead)),
+                    "{cursor:?}: {result:?}"
+                );
+            }
+        }
+        server.restart();
+    }
+    assert_eq!(server.entries().len(), 3);
 }

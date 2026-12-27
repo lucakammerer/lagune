@@ -12,6 +12,7 @@ use std::{
 
 use blake3::Hash;
 use engine::{Content, FileId, Kind, Op, Tree};
+use protocol::Cursor;
 use server::{Error, Request, Server};
 
 /// Set in the process that is killed: the folder of the server.
@@ -68,6 +69,12 @@ fn batches() -> Vec<Batch> {
     ]
 }
 
+fn cursor_after(cursor: Cursor, entries: &[(i64, Op)]) -> Cursor {
+    entries
+        .iter()
+        .fold(cursor, |cursor, entry| cursor.after(entry))
+}
+
 /// Sends what the server does not have yet, as a device does that got no answer. Calls `told` with
 /// the length of the journal and the number of the request after every answer.
 fn sync(
@@ -75,19 +82,21 @@ fn sync(
     number: &mut i64,
     mut told: impl FnMut(usize, i64) -> io::Result<()>,
 ) -> Result<(), Error> {
-    let mut send = |server: &mut Server, seen: usize, batch| {
+    let mut cursor = Cursor::START;
+    let mut send = |server: &mut Server, batch| {
         *number += 1;
         let request = Request {
             device: DEVICE,
             number: *number,
-            seen: seen as i64,
+            cursor,
             batch,
         };
         let entries = server.handle(&request)?;
-        told(seen + entries.len(), *number)?;
+        cursor = cursor_after(cursor, &entries);
+        told(cursor.seen as usize, *number)?;
         Ok::<_, Error>(entries.len())
     };
-    let known = send(server, 0, Vec::new())?;
+    let known = send(server, Vec::new())?;
     let mut end = 0;
     for batch in batches() {
         let start = end;
@@ -101,7 +110,7 @@ fn sync(
             let hashes = chunks.iter().map(|chunk| server.store.put(chunk));
             sent.push((op, hashes.collect::<Result<_, _>>()?));
         }
-        assert_eq!(send(server, start, sent)?, end - start);
+        assert_eq!(send(server, sent)?, end - start);
     }
     Ok(())
 }
@@ -167,7 +176,7 @@ fn check(folder: &Path) -> bool {
         let late = Request {
             device: DEVICE,
             number,
-            seen: entries.len() as i64,
+            cursor: cursor_after(Cursor::START, &entries),
             batch: vec![(op, Vec::new())],
         };
         assert_eq!(server.handle(&late).unwrap(), []);
@@ -186,7 +195,7 @@ fn pull(server: &mut Server) -> Vec<(i64, Op)> {
     let request = Request {
         device: DEVICE + 1,
         number: 1,
-        seen: 0,
+        cursor: Cursor::START,
         batch: Vec::new(),
     };
     server.handle(&request).unwrap()

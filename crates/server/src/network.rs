@@ -65,12 +65,12 @@ async fn login(State(accounts): Shared, body: Bytes) -> Answer {
 }
 
 async fn sync(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
-    answer(body, move |(number, seen, batch)| {
+    answer(body, move |(number, cursor, batch)| {
         let (device, server) = accounts.enter(&token)?;
         server.handle(&Request {
             device,
             number,
-            seen,
+            cursor,
             batch,
         })
     })

@@ -17,7 +17,7 @@ use blake3::Hash;
 use client::{Error, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
 use engine::{Content, FileId, Kind, Op};
-use protocol::Refusal;
+use protocol::{Cursor, Refusal};
 use rcgen::{CertifiedKey, KeyPair, generate_simple_self_signed};
 use tokio::{io::copy_bidirectional, net, runtime::Runtime};
 use tokio_rustls::{
@@ -68,7 +68,7 @@ fn others_get_answers_while_one_sends_a_large_file() {
     };
     let start = Instant::now();
     let sending = thread::spawn(move || {
-        let entries = sender.sync(1, 0, &vec![(op, chunks)]).unwrap();
+        let entries = sender.sync(1, Cursor::START, &vec![(op, chunks)]).unwrap();
         assert_eq!(entries.len(), 1);
         start.elapsed()
     });
@@ -79,7 +79,7 @@ fn others_get_answers_while_one_sends_a_large_file() {
         number += 1;
         for other in &others {
             let start = Instant::now();
-            other.sync(number, 0, &Vec::new()).unwrap();
+            other.sync(number, Cursor::START, &Vec::new()).unwrap();
             longest = longest.max(start.elapsed());
         }
     }
@@ -111,7 +111,7 @@ fn only_a_device_that_is_logged_in_gets_an_answer() {
         // The server hangs up in the middle of this, so the device learns the reason only when it
         // asks again.
         denied.put(&vec![0; 4 * 1024 * 1024]).unwrap_err();
-        assert!(is_denied(denied.sync(1, 0, &Vec::new())));
+        assert!(is_denied(denied.sync(1, Cursor::START, &Vec::new())));
         assert!(is_denied(denied.put(b"bytes")));
         assert!(is_denied(denied.get(&hash)));
         assert!(is_denied(denied.chunks(Content(hash.into()))));

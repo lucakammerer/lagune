@@ -12,7 +12,7 @@ use std::{
 
 use blake3::{Hash, Hasher};
 use engine::{Content, FileId, Kind, Op, Tree};
-use protocol::{Batch, RESTORED, Refusal, Version};
+use protocol::{Batch, Cursor, RESTORED, Refusal, Version};
 use rusqlite::{Connection, OptionalExtension, Row, types::Type};
 use storage::Store;
 
@@ -21,13 +21,13 @@ use history::{History, seconds};
 pub use accounts::Accounts;
 pub use network::serve;
 
-/// Asks what happened since the device knew `seen` entries of the journal.
+/// Asks what happened since the device had seen the journal up to `cursor`.
 pub struct Request {
     /// From [`Accounts::enter`], never from the device itself.
     pub device: i64,
     /// Higher than that of every earlier request of this device.
     pub number: i64,
-    pub seen: i64,
+    pub cursor: Cursor,
     /// What the server should do before.
     pub batch: Batch,
 }
@@ -68,9 +68,9 @@ pub struct Server {
 
 struct Journal {
     database: Connection,
-    /// What the whole journal leads to, and its length. `None` if a request failed halfway, because
+    /// What the whole journal leads to, see [`replay`]. `None` if a request failed halfway, because
     /// then only the database knows what is true.
-    current: Option<(Tree, i64)>,
+    current: Option<(Tree, Vec<Cursor>)>,
 }
 
 const TABLES: &str = "
@@ -113,7 +113,7 @@ impl Server {
         Ok(Self { journal, store })
     }
 
-    /// Everything that happened after entry `seen` of the journal, and which device did it.
+    /// Everything that happened after the cursor of the request, and which device did it.
     ///
     /// Applies the batch first, unless the device has not seen the whole journal: it may be about to
     /// undo what it does not know. Nor if a later request was faster, even one that was refused: the
@@ -142,7 +142,7 @@ impl Server {
     pub fn restore(&self, device: i64, path: &str, version: i64) -> Result<(), Error> {
         loop {
             let history = History::read(&lock(&self.journal).database, path)?;
-            let seen = history.len;
+            let cursor = history.cursor;
             let mut batch = Batch::new();
             for op in history.restore(path, version)? {
                 let chunks = match op.content() {
@@ -164,7 +164,7 @@ impl Server {
             let entries = journal.answer(&Request {
                 device: RESTORED,
                 number: 0,
-                seen,
+                cursor,
                 batch,
             })?;
             // Otherwise somebody was faster, and another file may be there by now.
@@ -227,22 +227,24 @@ impl Journal {
         let Request {
             device,
             number,
-            seen,
+            cursor,
             ref batch,
         } = *request;
-        let (mut tree, mut len) = match self.current.take() {
+        let (mut tree, mut cursors) = match self.current.take() {
             Some(current) => current,
             None => replay(&self.database, &mut |_, _| {})?,
         };
-        if seen > len {
-            self.current = Some((tree, len));
+        let known = usize::try_from(cursor.seen);
+        if known.ok().and_then(|seen| cursors.get(seen)) != Some(&cursor) {
+            self.current = Some((tree, cursors));
             return Err(Refusal::Ahead.into());
         }
 
         let transaction = self.database.transaction()?;
         // Nobody sends a restoration again without a new look at the journal, so it has no number.
         let is_latest = device == RESTORED || is_latest(&transaction, device, number)?;
-        if is_latest && seen == len {
+        if is_latest && cursors.last() == Some(&cursor) {
+            let mut end = cursor;
             for (op, chunks) in batch {
                 tree.apply(op).map_err(Refusal::Op)?;
                 if let Some(Content(content)) = op.content() {
@@ -251,18 +253,19 @@ impl Journal {
                         .prepare_cached("INSERT OR REPLACE INTO contents VALUES (?1, ?2)")?
                         .execute((content, chunks))?;
                 }
-                len += 1;
-                append(&transaction, len, device, op)?;
+                end = end.after(&(device, op.clone()));
+                cursors.push(end);
+                append(&transaction, end.seen, device, op)?;
             }
         }
         transaction.commit()?;
-        self.current = Some((tree, len));
+        self.current = Some((tree, cursors));
 
         let mut entries = self.database.prepare_cached(
             "SELECT device, op, id, parent, name, content FROM journal
              WHERE entry > ?1 ORDER BY entry",
         )?;
-        let entries = entries.query_map([seen], read)?;
+        let entries = entries.query_map([cursor.seen], read)?;
         Ok(entries.collect::<Result<_, _>>()?)
     }
 }
@@ -289,18 +292,25 @@ fn open_database(path: &Path, tables: &str) -> rusqlite::Result<Connection> {
     Ok(database)
 }
 
-/// What the whole journal leads to, and its length. Calls `each` with the tree after every entry.
-fn replay(database: &Connection, each: &mut dyn FnMut(&Tree, i64)) -> Result<(Tree, i64), Error> {
+/// What the whole journal leads to, and the cursor before the first entry and after every one. Calls
+/// `each` with the tree after every entry, and its number.
+fn replay(
+    database: &Connection,
+    each: &mut dyn FnMut(&Tree, i64),
+) -> Result<(Tree, Vec<Cursor>), Error> {
     let mut entries = database
         .prepare("SELECT device, op, id, parent, name, content FROM journal ORDER BY entry")?;
-    let (mut tree, mut len) = (Tree::default(), 0);
+    let (mut tree, mut cursor) = (Tree::default(), Cursor::START);
+    let mut cursors = vec![cursor];
     for entry in entries.query_map((), read)? {
-        let applied = tree.apply(&entry?.1);
+        let entry = entry?;
+        let applied = tree.apply(&entry.1);
         applied.map_err(|error| io::Error::other(format!("the journal is damaged: {error:?}")))?;
-        len += 1;
-        each(&tree, len);
+        cursor = cursor.after(&entry);
+        cursors.push(cursor);
+        each(&tree, cursor.seen);
     }
-    Ok((tree, len))
+    Ok((tree, cursors))
 }
 
 /// Whether the device sent no later request before. Notes the number of this one.

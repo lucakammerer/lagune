@@ -3,16 +3,16 @@
 use std::{collections::BTreeMap, time::SystemTime};
 
 use engine::{Content, FileId, Kind, Op, Tree};
-use protocol::{Refusal, Version};
+use protocol::{Cursor, Refusal, Version};
 use rusqlite::Connection;
 
 use crate::{Error, random, read, replay};
 
 /// What was in one place.
 pub struct History {
-    /// How everything is now, and the length of the journal.
+    /// How everything is now, and the end of the journal.
     pub tree: Tree,
-    pub len: i64,
+    pub cursor: Cursor,
     /// The newest first.
     pub versions: Vec<(Version, Content)>,
 }
@@ -23,7 +23,7 @@ impl History {
     pub fn read(database: &Connection, path: &str) -> Result<Self, Error> {
         // The last entry after which each of them was there.
         let mut last = BTreeMap::new();
-        let (tree, len) = replay(database, &mut |tree, entry| {
+        let (tree, mut cursors) = replay(database, &mut |tree, entry| {
             if let Some(id) = find(tree, path) {
                 last.insert(id, entry);
             }
@@ -57,7 +57,7 @@ impl History {
         }
         Ok(Self {
             tree,
-            len,
+            cursor: cursors.pop().unwrap_or(Cursor::START),
             versions,
         })
     }

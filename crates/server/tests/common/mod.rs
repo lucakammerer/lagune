@@ -36,8 +36,12 @@ pub struct Process {
 
 impl Process {
     pub fn start(folder: &Path) -> Self {
+        Self::start_at(folder, "127.0.0.1:0")
+    }
+
+    pub fn start_at(folder: &Path, address: &str) -> Self {
         let mut command = Command::new(env!("CARGO_BIN_EXE_server"));
-        command.arg("serve").args([folder, "127.0.0.1:0".as_ref()]);
+        command.arg("serve").args([folder, address.as_ref()]);
         let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         let stdout = child.stdout.take().unwrap();

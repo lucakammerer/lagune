@@ -16,6 +16,7 @@ use std::{
 use blake3::Hash;
 use client::{Device, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
+use protocol::Cursor;
 
 /// Set in the process that is killed: the folder of the device, the address of the server, the number
 /// of the device and its token, and then the names of files that its user creates later.
@@ -189,7 +190,12 @@ fn main() {
     // So that the account has its folder and the copies are quick to start.
     for (_, token) in &logins {
         let server = Remote::new(&process.url(), token);
-        assert!(server.sync(1, 0, &Vec::new()).unwrap().is_empty());
+        assert!(
+            server
+                .sync(1, Cursor::START, &Vec::new())
+                .unwrap()
+                .is_empty()
+        );
     }
     drop(process);
 

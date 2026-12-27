@@ -19,6 +19,30 @@ pub type Batch = Vec<(Op, Vec<Hash>)>;
 /// that asked for it, a running sync there would not know its own entry.
 pub const RESTORED: i64 = 0;
 
+/// How much of a journal somebody has seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    /// The number of entries.
+    pub seen: i64,
+    /// Made from all of them. A server that was restored from a backup can have as many others.
+    pub check: Hash,
+}
+
+impl Cursor {
+    pub const START: Self = Self {
+        seen: 0,
+        check: Hash::from_bytes([0; 32]),
+    };
+
+    /// `entry` is the next one, with the device that did it.
+    pub fn after(&self, entry: &(i64, Op)) -> Self {
+        Self {
+            seen: self.seen + 1,
+            check: blake3::hash(&encode(&(self.check, entry))),
+        }
+    }
+}
+
 /// An earlier version of a file, or the current one.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Version {
@@ -39,7 +63,8 @@ pub enum Refusal {
     /// The chunks are not what the operation says.
     WrongContent,
     Op(engine::Error),
-    /// The device has seen more than the journal has.
+    /// The device has seen something that the journal does not have, because the server was restored
+    /// from a backup.
     Ahead,
     /// The name, the password or the token is wrong, or the token was revoked.
     Denied,

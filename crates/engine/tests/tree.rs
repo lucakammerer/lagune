@@ -586,7 +586,14 @@ proptest! {
         prop_assert!(is_tree(&nodes(&merged)));
         check_conflict(&old, &one, &other, &nodes(&merged));
         check_conflict(&old, &other, &one, &nodes(&merged));
-        exchange(&mut synced, &mut remote, &mut local, &merged, &turns, true);
+        // Something new that its user called like the detour of a file looks like a new version of that one
+        // as soon as it is on its detour. Then it gets the old name of the file, so merging anew leads
+        // elsewhere. Both sides still have to become `merged`.
+        let detour = format!(".cloud-{:032x}", 1);
+        let takes_detour = |op: &Op| matches!(op, Op::Move { id: FileId(1), name, .. } if name.starts_with(&detour));
+        let is_like_detour = local.iter().any(|(id, node)| !old.contains_key(&id) && node.name == detour);
+        let is_unclear = is_like_detour && plan(&local, &merged).iter().any(takes_detour);
+        exchange(&mut synced, &mut remote, &mut local, &merged, &turns, !is_unclear);
     }
 
     /// The local side stops while something is on a detour, and both change more. That counts as if

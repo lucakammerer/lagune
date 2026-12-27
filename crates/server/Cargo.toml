@@ -35,3 +35,7 @@ harness = false
 [[test]]
 name = "device_kills"
 harness = false
+
+[[bench]]
+name = "many_files"
+harness = false

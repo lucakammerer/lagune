@@ -2736,6 +2736,73 @@ fn a_newer_backup_after_an_older_one_loses_nothing() {
     }
 }
 
+/// Brings back the first version of `path`.
+fn restore_first(computer: &Computer, path: &str) {
+    let server = Remote::new(&computer.url, &computer.token);
+    let version = server.versions(path).unwrap().pop().unwrap();
+    server.restore(path, version.number).unwrap();
+}
+
+/// A device still has a folder that others deleted, or a file where they have none, because it is
+/// ignored. An earlier version that comes back there does not take it along.
+#[test]
+fn an_earlier_version_sends_nothing_that_is_ignored() {
+    let (process, folder) = start("versions-ignored");
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(&process, &folder, name));
+    fs::create_dir(first.path("web")).unwrap();
+    for (path, bytes) in [("web/.gitignore", ".env\n"), ("web/x", "x"), (".env", "old")] {
+        first.write(path, bytes);
+    }
+    first.sync();
+    second.sync();
+    second.write("web/.env", "secret");
+    second.sync();
+    fs::remove_dir_all(first.path("web")).unwrap();
+    fs::remove_file(first.path(".env")).unwrap();
+    first.write(".cloudignore", "/.env\n");
+    first.sync();
+    second.sync();
+    second.write(".env", "another secret");
+    second.sync();
+
+    restore_first(&first, "web/x");
+    restore_first(&first, ".env");
+    for _ in 0..2 {
+        second.sync();
+        first.sync();
+    }
+    let observer = Observer::new(&process);
+    assert!(!observer.has("secret") && !observer.has("another secret"));
+    let [first, second] = [first.files(), second.files()];
+    let get = |path| second.get(path).cloned().flatten();
+    assert_eq!(get("web/.env").as_deref(), Some("secret"));
+    assert_eq!(get("web/x").as_deref(), Some("x"));
+    assert_eq!(get(".env").as_deref(), Some("old"));
+    assert_eq!(get(".env (conflict)").as_deref(), Some("another secret"));
+    assert_eq!(first.len(), 4, "{first:?}");
+}
+
+/// Its user has what is ignored in the place of the earlier version again.
+#[test]
+#[ignore = "a decision: what comes back at a path that is ignored by now is synced from then on"]
+fn what_replaces_an_earlier_version_at_an_ignored_path_is_not_sent() {
+    let (process, folder) = start("versions-replaced");
+    let mut computer = Computer::new(&process, &folder, "first");
+    computer.write(".env", "old");
+    computer.sync();
+    fs::remove_file(computer.path(".env")).unwrap();
+    computer.write(".gitignore", ".env\n");
+    computer.sync();
+    computer.write(".env", "secret");
+    computer.sync();
+    restore_first(&computer, ".env");
+    computer.sync();
+    fs::rename(computer.path(".env (conflict)"), computer.path(".env")).unwrap();
+    computer.sync();
+    assert!(!Observer::new(&process).has("secret"));
+}
+
 /// What is left of the plan relies on a folder that the server has lost in the meantime.
 #[test]
 fn a_server_can_be_restored_in_the_middle_of_a_sync() {

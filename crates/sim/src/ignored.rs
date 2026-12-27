@@ -1761,3 +1761,30 @@ fn what_is_not_forbidden_any_more_before_its_folder_makes_room_is_sent() {
         assert!(on_server(&world).contains("web (conflict)/.env=mine"));
     }
 }
+
+/// Another device deleted the rules, so the `.env` stays ignored without them. Then its user saves it
+/// as a new file, or makes the folder again in which it is, also if the others have deleted that.
+#[test]
+fn what_stays_ignored_does_so_when_it_is_made_again() {
+    let cases = ["saved", "folder", "deleted folder"];
+    let mut sent = [0; 3];
+    for (case, seed) in with_seeds([0, 1, 2]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env", "web/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=old"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        if case == 2 {
+            remove(&mut world.disks[0], "web");
+        }
+        sync(&mut world);
+        assert!(!world.kept.contains(&b"old"[..]));
+        remove(&mut world.disks[1], ["web/.env", "web", "web"][case]);
+        add(&mut world, 1, &["web/x=0", "web/.env=secret"]);
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        sent[case] += usize::from(world.kept.contains(&b"secret"[..]));
+    }
+    assert_eq!(sent, [0; 3], "sent in so many of 32 for {cases:?}");
+}

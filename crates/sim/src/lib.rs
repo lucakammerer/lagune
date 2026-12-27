@@ -36,6 +36,9 @@ pub type IsIgnored = fn(&Scan, &Tree, &Rules, FileId, FileId, &str, bool) -> boo
 pub type WithIgnored = fn(&Synced, &Tree, &Tree, &Ids) -> Tree;
 /// Whether an operation must not be sent yet. The trees are the remote and the local one.
 pub type WaitsForRules = fn(&Synced, &Op, &Tree, &Tree, &Held) -> bool;
+/// Whether something on the disk only has the same id as what another device has just created. The trees
+/// are the remote and the local one.
+pub type IsAnother = fn(&Synced, FileId, &Tree, &Tree, &Ids) -> bool;
 /// How the first tree becomes the second one.
 pub type Plan = fn(&Tree, &Tree) -> Vec<Op>;
 
@@ -46,6 +49,7 @@ pub struct Engine {
     pub merge: Merge,
     pub with_ignored: WithIgnored,
     pub waits_for_rules: WaitsForRules,
+    pub is_another: IsAnother,
     pub plan: Plan,
 }
 
@@ -58,6 +62,7 @@ impl Default for Engine {
             merge: engine::merge,
             with_ignored: engine::with_ignored,
             waits_for_rules: Synced::waits_for_rules,
+            is_another: Synced::is_another,
             plan: engine::plan,
         }
     }
@@ -973,20 +978,21 @@ mod tests {
         let take_name: Change =
             |disk, rng| disk.create("a (conflict)".into(), Some(b"new".into()), rng);
         let move_away: Change = |disk, _| disk.relocate("a", "new");
-        for (is_same_file, new) in [
-            (true, take_name),
-            (true, move_away),
-            (false, take_name),
-            (false, move_away),
-        ] {
+        // The same file, edited on both sides. Two files. Two files with the same id, as after one was out of
+        // the sync: the second one gets a new id first, and for that the device looks at the disk again.
+        let files = [(true, 1), (false, 2), (false, 1)];
+        let cases = files.into_iter().flat_map(|it| [(it, take_name, true), (it, move_away, false)]);
+        for ((is_same_file, second), new, takes_name) in cases {
             let mut world = World::new(Engine::default(), 2, Rand64::new(0));
-            let mut id = FileId(1);
-            for (device, bytes) in ["first", "second"].into_iter().enumerate() {
-                let bytes = Some(bytes.into());
+            if is_same_file {
+                let (id, bytes) = (FileId(1), Some(b"old".into()));
+                world.disks[0].put("a".into(), Entry { id, bytes });
+                world.catch_up(0).unwrap();
+                world.catch_up(1).unwrap();
+            }
+            for (device, id, bytes) in [(0, 1, "first"), (1, second, "second")] {
+                let (id, bytes) = (FileId(id), Some(bytes.into()));
                 world.disks[device].put("a".into(), Entry { id, bytes });
-                if !is_same_file {
-                    id = FileId(2);
-                }
             }
             world.catch_up(0).unwrap();
             world.devices[1].scan(&world.disks[1]).unwrap();
@@ -994,9 +1000,15 @@ mod tests {
             new(&mut world.disks[1], &mut world.rng);
             let before = world.disks[1].clone();
             world.sync_one(1).unwrap();
-            assert!(world.disks[1].iter().eq(before.iter()));
+            if is_same_file || second == 2 {
+                assert!(world.disks[1].iter().eq(before.iter()));
+            }
             world.catch_up(1).unwrap();
             assert!(world.disks[1].has(b"first") && world.disks[1].has(b"second"));
+            if takes_name {
+                let new = world.disks[1].get("a (conflict)");
+                assert_eq!(new.and_then(|new| new.bytes.as_deref()), Some(&b"new"[..]));
+            }
         }
     }
 

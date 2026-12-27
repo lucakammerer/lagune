@@ -668,8 +668,8 @@ impl Device {
                 self.forget_plans();
             }
         }
-        let (local, ignored) = (&self.local, &self.ignored);
-        created.retain(|&id| self.synced.is_another(id, &self.remote, local, ignored));
+        let (synced, local, ignored) = (&self.synced, &self.local, &self.ignored);
+        created.retain(|&id| (self.engine.is_another)(synced, id, &self.remote, local, ignored));
         self.others.extend(created);
         Ok(())
     }

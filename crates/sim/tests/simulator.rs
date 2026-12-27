@@ -398,8 +398,8 @@ fn catches_an_engine_whose_new_rules_delete_synced_files() {
 }
 
 /// A user moved a synced file to where it is ignored, so the others deleted it, but one of them brings
-/// it back. This engine takes the ignored one for it because of the id. Rare, so these seeds are known
-/// to have it.
+/// it back. This engine takes the ignored one for it because of the id, and does not give it another one
+/// when that arrives, which would be enough. Rare, so these seeds are known to have it.
 #[test]
 fn catches_an_engine_that_knows_ignored_files_only_by_their_id() {
     let engine = Engine {
@@ -407,6 +407,7 @@ fn catches_an_engine_that_knows_ignored_files_only_by_their_id() {
             let is_known = name != ".git" && remote.get(id).is_some();
             !is_known && scan.is_ignored(rules, id, parent, name, is_folder)
         },
+        is_another: |_, _, _, _, _| false,
         ..Engine::default()
     };
     for seed in [52195, 100371, 126215] {

@@ -77,35 +77,35 @@ impl Display for Reason {
     }
 }
 
-/// Seconds and nanoseconds, by the clock of the file system.
-type Time = (i64, u32);
+/// Nanoseconds since 1970, by the clock of the file system. There are not enough of them for all times,
+/// but two that look the same are 584 years apart.
+type Time = i64;
 
-/// What usually shows that a file was changed.
+fn time(seconds: i64, nanoseconds: i64) -> Time {
+    seconds
+        .wrapping_mul(1_000_000_000)
+        .wrapping_add(nanoseconds)
+}
+
+/// What usually shows that a file was changed. There is one for every file, so it has to be small.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Stamp {
+    /// Another file can get it later, but `changed` is later then too.
+    inode: u64,
     size: i64,
-    /// In seconds.
-    modified: i64,
+    modified: Time,
     /// Programs can set `modified` to whatever they like, but not this one.
-    changed: i64,
-    /// What both have in addition. There is one stamp for every file, and like this it is smaller.
-    nanoseconds: [u32; 2],
+    changed: Time,
 }
 
 impl Stamp {
     fn of(stat: &Stat) -> Self {
         Self {
+            inode: stat.st_ino,
             size: stat.st_size,
-            modified: stat.st_mtime,
-            changed: stat.st_ctime,
-            // Always less than a billion.
-            nanoseconds: [stat.st_mtime_nsec, stat.st_ctime_nsec].map(|it| it as u32),
+            modified: time(stat.st_mtime, stat.st_mtime_nsec as i64),
+            changed: time(stat.st_ctime, stat.st_ctime_nsec as i64),
         }
-    }
-
-    fn changed(&self) -> Time {
-        let [_, nanoseconds] = self.nanoseconds;
-        (self.changed, nanoseconds)
     }
 }
 
@@ -298,6 +298,7 @@ impl Folder {
     /// it is in the tree.
     pub fn change_id(&mut self, old: FileId, new: FileId) {
         self.found.distrust(old);
+        self.found.stamps.remove(&old);
         if let Some(key) = self.keys.forget(old) {
             self.keys.know(new, key);
         }
@@ -588,26 +589,42 @@ impl Folder {
             // Names that only look similar must not take the place of real ones.
             entries.sort_by_key(|name| name.to_str().is_none());
             let mut found = Vec::new();
+            let children = now.local.children(parent);
+            let mut gone: BTreeMap<_, _> = children
+                .map(|(id, node)| (OsStr::new(&node.name), id))
+                .collect();
             for name in entries {
                 if parent == FileId::ROOT && name == UNFINISHED {
                     continue;
                 }
-                let looked = self.look(&folder, &name).map_err(|error| {
+                let failed = |error: io::Error| {
                     io::Error::new(error.kind(), format!("cannot look at {name:?}: {error}"))
-                });
-                match looked? {
-                    Some((key, stat)) => found.push((name, key, stat)),
-                    None => wait_for_event(&folder),
+                };
+                let Some(stat) = look(&folder, &name).map_err(failed)? else {
+                    wait_for_event(&folder);
+                    continue;
+                };
+                let before = gone.get(&*name).copied();
+                // Most files are like this, so nothing else may take long for them.
+                if let Some(id) = before
+                    && let Some(shown) = name.to_str()
+                    && (stat.st_dev, stat.st_nlink) == (self.disk, 1)
+                    && now.stamps.get(&id) == Some(&Stamp::of(&stat))
+                    && !scan.is_ignored(&rules, id, parent, shown, false)
+                {
+                    gone.remove(&*name);
+                    continue;
                 }
+                let Some(key) = self.key(&folder, &name, &stat).map_err(failed)? else {
+                    wait_for_event(&folder);
+                    continue;
+                };
+                if before.is_some_and(|id| self.keys.get(id) == Some(&key)) {
+                    gone.remove(&*name);
+                }
+                found.push((name, key, stat));
             }
-            let places = found.iter().map(|(name, key, _)| (name.as_os_str(), key));
-            let places: BTreeMap<_, _> = places.collect();
-            let children = now.local.children(parent);
-            let gone = children.filter(|(id, node)| {
-                let key = places.get(OsStr::new(&node.name));
-                key.is_none() || key.copied() != self.keys.get(*id)
-            });
-            for id in gone.map(|(id, _)| id).collect::<Vec<_>>() {
+            for id in gone.into_values().collect::<Vec<_>>() {
                 now.take(id);
                 lost.push(id);
             }
@@ -652,7 +669,7 @@ impl Folder {
                             continue;
                         }
                         // Whatever changes it from now on also changes its stamp then.
-                        if content.is_ok() && start.is_some_and(|start| stamp.changed() < start) {
+                        if content.is_ok() && start.is_some_and(|start| stamp.changed < start) {
                             new_stamp = Some(stamp);
                         }
                         content.map_err(unreadable)
@@ -724,7 +741,7 @@ impl Folder {
         // This file has no name and disappears at once.
         let flags = OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC;
         let file = openat(&self.root, ".", flags, Mode::empty()).ok()?;
-        Some(Stamp::of(&fstat(&file).ok()?).changed())
+        Some(Stamp::of(&fstat(&file).ok()?).changed)
     }
 
     /// The content of the file `id` when it was read last if it still has the same stamp.
@@ -773,23 +790,27 @@ impl Folder {
         }))
     }
 
-    /// What `name` in `folder` is, without following a link. `None` if there is nothing.
-    fn look(&self, folder: &OwnedFd, name: &OsStr) -> io::Result<Option<(Key, Stat)>> {
-        let stat = match statat(folder, name, AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(stat) => stat,
-            Err(Errno::NOENT) => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
+    /// The key of `name` in `folder`, which looks like `stat`. `None` if there is nothing any more.
+    fn key(&self, folder: &OwnedFd, name: &OsStr, stat: &Stat) -> io::Result<Option<Key>> {
         if stat.st_dev != self.disk {
             // Something here may have the same key as something on that disk.
             let key = [stat.st_dev, stat.st_ino].map(u64::to_le_bytes).concat();
-            return Ok(Some(([&b"other disk"[..], &key].concat().into(), stat)));
+            return Ok(Some([&b"other disk"[..], &key].concat().into()));
         }
         match name_to_handle_at(folder, name.as_ref(), 0) {
-            Ok((key, _)) => Ok(Some((key.handle.into(), stat))),
+            Ok((key, _)) => Ok(Some(key.handle.into())),
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
             Err(error) => Err(error),
         }
+    }
+
+    /// The same with how it looks.
+    fn look(&self, folder: &OwnedFd, name: &OsStr) -> io::Result<Option<(Key, Stat)>> {
+        let Some(stat) = look(folder, name)? else {
+            return Ok(None);
+        };
+        let key = self.key(folder, name, &stat)?;
+        Ok(key.map(|key| (key, stat)))
     }
 
     /// Opens the folder `id` of `tree`. `None` if it is not there any more. Never follows a link, so
@@ -1373,6 +1394,15 @@ fn open_folder(folder: impl AsFd, path: impl Arg) -> Result<OwnedFd, Errno> {
 fn make_folder(folder: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
     match mkdirat(folder, name, Mode::RWXU) {
         Ok(()) | Err(Errno::EXIST) => Ok(open_folder(folder, name)?),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// How `name` in `folder` looks, without following a link. `None` if there is nothing.
+fn look(folder: &OwnedFd, name: &OsStr) -> io::Result<Option<Stat>> {
+    match statat(folder, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => Ok(Some(stat)),
+        Err(Errno::NOENT) => Ok(None),
         Err(error) => Err(error.into()),
     }
 }

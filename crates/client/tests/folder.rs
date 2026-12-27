@@ -247,6 +247,18 @@ fn a_file_or_folder_keeps_its_id_when_it_moves() {
     assert_eq!(device.folder.local().iter().count(), 3);
 }
 
+/// Otherwise the device would go on with an id that means something else for the others.
+#[test]
+fn a_new_id_is_not_forgotten_although_the_file_is_unchanged() {
+    let mut device = Device::new("new-id");
+    device.write("a", "a");
+    thread::sleep(Duration::from_millis(50));
+    device.scan();
+    device.folder.change_id(device.id("a"), FileId(99));
+    device.scan();
+    assert_eq!(device.id("a"), FileId(99));
+}
+
 /// The clock for the times of files stands still for up to 10 ms, so a file that was saved again
 /// right after a scan can look as if nothing had happened.
 #[test]
@@ -782,6 +794,42 @@ fn a_change_among_many_files_does_not_cost_as_much_as_a_look_at_all() {
         for_one < for_all / 10,
         "took {for_one:?}, and {for_all:?} for all"
     );
+}
+
+/// Set in the process whose system calls are counted.
+const COUNTED: &str = "COUNTED_SCAN";
+
+/// If the system dropped events, the device looks at every file. Most of that time is spent in system
+/// calls, and with 700,000 files each one more adds up.
+#[test]
+fn a_look_at_an_unchanged_file_is_one_system_call() {
+    const FILES: usize = 100;
+    if env::var_os(COUNTED).is_some() {
+        let mut device = Device::new("system-calls");
+        for file in 0..FILES {
+            device.write(&format!("unchanged-{file}"), "");
+        }
+        thread::sleep(Duration::from_millis(50));
+        device.sync();
+        device.write("changed", "");
+        device.scan();
+        assert_eq!(device.paths(), device.paths_on_disk());
+        return;
+    }
+    let trace = Path::new(env!("CARGO_TARGET_TMPDIR")).join("system-calls.trace");
+    let status = Command::new("strace")
+        .args(["-f", "-qq", "-e", "trace=%file,name_to_handle_at", "-o"])
+        .arg(&trace)
+        .arg(env::current_exe().unwrap())
+        .args(["--exact", "a_look_at_an_unchanged_file_is_one_system_call"])
+        .env(COUNTED, "")
+        .stdout(Stdio::null())
+        .status();
+    assert!(status.expect("this test needs strace").success());
+    let trace = fs::read_to_string(trace).unwrap();
+    let (_, scan) = trace.split_once("/changed\"").expect("it is written");
+    let looks = scan.matches("\"unchanged-").count();
+    assert_eq!(looks, FILES);
 }
 
 #[test]

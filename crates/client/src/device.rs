@@ -4,6 +4,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     fs::{self, File},
     io::{self, ErrorKind, Read, Seek},
+    mem,
     path::Path,
     thread,
     time::{Duration, Instant, SystemTime},
@@ -14,7 +15,12 @@ use blake3::{Hash, Hasher};
 use engine::{Aside, Content, FileId, Held, Kind, Node, Op, RULE_FILES, Synced, Tree};
 use protocol::{Batch, Refusal};
 
-use crate::{Error, Folder, Remote, folder::names, state::State};
+use crate::{
+    Error, Folder, Plan, Remote,
+    folder::names,
+    plan::after,
+    state::{Loaded, State},
+};
 
 /// The least time from one sync to the next. What a program saves within this time is sent once, and one
 /// that saves all the time does not keep the device busy.
@@ -78,20 +84,17 @@ impl Device {
     /// know after a restart, which is created if it does not exist.
     ///
     /// # Errors
-    /// If the state is in the synced folder, if another process uses it, or if the folder is not the
-    /// one that was synced with it before, for example because its disk is not mounted.
+    /// If the state is in the synced folder, if another process syncs with it, or if the folder is not
+    /// the one that was synced with it before, for example because its disk is not mounted.
     pub fn open(state: &Path, folder: &Path, server: Remote, number: i64) -> io::Result<Self> {
-        let within = fs::canonicalize(state.parent().unwrap_or(state))?;
-        if within.starts_with(fs::canonicalize(folder)?) {
-            let message = format!("{state:?} is in the synced folder, so it would be sent too");
-            return Err(io::Error::new(ErrorKind::InvalidInput, message));
-        }
-        let (state, loaded) = State::open(state)?;
-        let folder = match loaded.mark {
-            Some(mark) => Folder::open_again(folder, mark, loaded.keys)?,
-            None => Folder::open(folder)?,
-        };
-        Ok(Self {
+        check_place(state, folder)?;
+        let (state, mut loaded) = State::open(state)?;
+        let folder = open_folder(folder, &mut loaded)?;
+        Ok(Self::new(state, loaded, folder, server, number))
+    }
+
+    fn new(state: State, loaded: Loaded, folder: Folder, server: Remote, number: i64) -> Self {
+        Self {
             server,
             number,
             folder,
@@ -113,7 +116,85 @@ impl Device {
             problem: None,
             problems: BTreeMap::new(),
             began: SystemTime::now(),
-        })
+        }
+    }
+
+    /// What the next sync would do if nothing else happened before it. The arguments are those of
+    /// [`Device::open`]. Changes nothing, neither here nor on the server. Another process can sync
+    /// meanwhile, but has to wait for a moment in the end.
+    ///
+    /// # Errors
+    /// As for [`Device::open`] and [`Device::sync`]. If only the server is out of reach, there is a
+    /// plan nevertheless.
+    pub fn plan_only(
+        state: &Path,
+        path: &Path,
+        server: Remote,
+        number: i64,
+    ) -> Result<Plan, Error> {
+        check_place(state, path).map_err(Error::Disk)?;
+        let look = || {
+            let (state, mut loaded) = State::look(state)?;
+            let folder = open_folder(path, &mut loaded)?;
+            Ok((state, loaded, folder))
+        };
+        // Reading all files can take hours, and nobody has to wait for that.
+        let (held, loaded, mut folder) = look().map_err(Error::Disk)?;
+        drop(held);
+        folder.only_look(BTreeMap::new());
+        let scanned = folder.scan(&loaded.synced, &loaded.remote, &mut |_| new_id());
+        scanned.map_err(Error::Disk)?;
+        let (contents, seen) = (folder.contents(), loaded.seen);
+        let (entries, away) = match server.look(seen) {
+            Ok(entries) => (entries, None),
+            Err(error @ Error::Failed(_)) => (Vec::new(), Some(error)),
+            Err(error) => return Err(error),
+        };
+
+        // What is in the folder now fits to what is stored as after a kill. It would not if the other
+        // process went on.
+        let (state, loaded, mut folder) = look().map_err(Error::Disk)?;
+        folder.only_look(contents);
+        let mut device = Self::new(state, loaded, folder, server, number);
+        device.scan()?;
+        device.recognise_changes()?;
+        let known = usize::try_from(device.seen - seen).unwrap_or_default();
+        device.receive(entries.into_iter().skip(known).collect())?;
+        let local = device.pretend_asides()?;
+        let target = after(device.folder.local(), &device.downloads);
+        let remote_target = after(&device.remote, &device.uploads);
+        Ok(Plan::new(
+            away,
+            (&device.remote, &remote_target),
+            (&local, &target),
+        ))
+    }
+
+    /// Plans as if everything had got out of the way that has to. Returns the folder as it is.
+    fn pretend_asides(&mut self) -> Result<Tree, Error> {
+        let mut local = None;
+        loop {
+            self.plan()?;
+            let asides = mem::take(&mut self.asides);
+            // This changes only what is known about the folder, and scans it again.
+            if let Some(aside) = asides.iter().find(|aside| is_new_id(&aside.op)) {
+                if !self.set_aside(aside)? {
+                    self.held.insert(aside);
+                }
+                local = None;
+                continue;
+            }
+            let local = local.get_or_insert_with(|| self.folder.local().clone());
+            if asides.is_empty() {
+                return Ok(mem::take(local));
+            }
+            for aside in &asides {
+                self.folder.pretend(&aside.op).map_err(|error| {
+                    let message = format!("not possible: {aside:?}, {error:?}");
+                    Error::Disk(io::Error::other(message))
+                })?;
+            }
+        }
     }
 
     /// Scans the folder, asks the server for changes and does everything that is to be done on either
@@ -131,14 +212,7 @@ impl Device {
         self.interrupted.clear();
         self.scan()?;
         if self.is_restarted {
-            // The last change of the folder may not be in `synced`. The engine notices that both sides
-            // are alike, but only until the user changes that file, so it has to look at once. The
-            // first scan did not know that yet.
-            let before = self.synced.clone();
-            self.synced.restarted(&self.remote, self.folder.local());
-            self.note_changes(&before);
-            self.plan()?;
-            self.scan()?;
+            self.recognise_changes()?;
             self.is_restarted = false;
         }
         self.send(&Vec::new())?;
@@ -154,6 +228,17 @@ impl Device {
         }
         self.commit()?;
         self.problem.take().map_or(Ok(()), Err)
+    }
+
+    /// The last change of the folder by the process before this one may not be in `synced`. The engine
+    /// notices that both sides are alike, but only until the user changes that file, so it has to look
+    /// at once. The first scan did not know that yet.
+    fn recognise_changes(&mut self) -> Result<(), Error> {
+        let before = self.synced.clone();
+        self.synced.restarted(&self.remote, self.folder.local());
+        self.note_changes(&before);
+        self.plan()?;
+        self.scan()
     }
 
     /// When the last sync began. Nothing is known about what changed in the folder after that.
@@ -301,6 +386,11 @@ impl Device {
         }
         self.commit()?;
         let entries = self.server.sync(self.sent, self.seen, batch)?;
+        self.receive(entries)
+    }
+
+    /// `entries` are those of the journal after `seen`.
+    fn receive(&mut self, entries: Vec<(i64, Op)>) -> Result<(), Error> {
         let own = entries.iter().filter(|(device, _)| *device == self.number);
         let own: Vec<_> = own.map(|(_, op)| op).collect();
         if !own.is_empty() && !own.into_iter().eq(&self.pending) {
@@ -404,27 +494,20 @@ impl Device {
     /// Copies or renames something in the folder only, as if the user had done it. False if that is not
     /// possible now.
     fn set_aside(&mut self, Aside { id, op }: &Aside) -> Result<bool, Error> {
-        let is_copy = match op {
-            Op::Create {
-                id: new,
-                kind: Kind::Folder,
-                ..
-            } => {
-                let is_current = self.folder.is_current(*id).map_err(Error::Disk)?;
-                if !is_current {
-                    return self.scan_again(*id);
-                }
-                let before = self.synced.clone();
-                self.folder.change_id(*id, *new);
-                self.synced.change_id(*id, *new);
-                self.synced.apply(op);
-                self.note_changes(&before);
-                self.scan()?;
-                return Ok(true);
+        if is_new_id(op) {
+            let is_current = self.folder.is_current(*id).map_err(Error::Disk)?;
+            if !is_current {
+                return self.scan_again(*id);
             }
-            Op::Create { .. } => true,
-            _ => false,
-        };
+            let before = self.synced.clone();
+            self.folder.change_id(*id, op.id());
+            self.synced.change_id(*id, op.id());
+            self.synced.apply(op);
+            self.note_changes(&before);
+            self.scan()?;
+            return Ok(true);
+        }
+        let is_copy = matches!(op, Op::Create { .. });
         let mut set_aside = || {
             if !is_copy {
                 return apply(
@@ -573,6 +656,34 @@ impl Device {
         self.synced.get(id).is_some_and(has_content)
             || self.remote.iter().any(|(_, node)| has_content(node))
     }
+}
+
+/// Otherwise the token would be sent, and every sync would change something that has to be synced.
+fn check_place(state: &Path, folder: &Path) -> io::Result<()> {
+    let within = fs::canonicalize(state.parent().unwrap_or(state))?;
+    if within.starts_with(fs::canonicalize(folder)?) {
+        let message = format!("{state:?} is in the synced folder, so it would be sent too");
+        return Err(io::Error::new(ErrorKind::InvalidInput, message));
+    }
+    Ok(())
+}
+
+fn open_folder(path: &Path, loaded: &mut Loaded) -> io::Result<Folder> {
+    match loaded.mark.take() {
+        Some(mark) => Folder::open_again(path, mark, mem::take(&mut loaded.keys)),
+        None => Folder::open(path),
+    }
+}
+
+/// Whether `op`, which gets something out of the way, only gives a folder another id.
+fn is_new_id(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Create {
+            kind: Kind::Folder,
+            ..
+        }
+    )
 }
 
 /// Does `op` in the folder. Everything until now is stored before that. For `is_sent` see

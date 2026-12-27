@@ -14,7 +14,7 @@ use std::{
         atomic::{AtomicUsize, Ordering::Relaxed},
     },
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 use client::Remote;
@@ -169,6 +169,13 @@ impl Computer {
         String::from_utf8(output.stdout).unwrap()
     }
 
+    fn plan(&self) -> String {
+        let mut command = self.command();
+        let output = command.arg("plan").arg(self.path("")).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    }
+
     fn run(&self, what: &str) {
         let output = self.command().arg(what).output().unwrap();
         assert!(output.status.success(), "{output:?}");
@@ -208,6 +215,22 @@ impl Computer {
         }
         files
     }
+}
+
+/// Everything in `folder`, also what is never synced, with the time of its last change.
+fn everything_in(folder: &Path) -> BTreeMap<PathBuf, (SystemTime, Option<Vec<u8>>)> {
+    let mut found = BTreeMap::new();
+    for entry in fs::read_dir(folder).unwrap().map(Result::unwrap) {
+        let (path, time) = (entry.path(), entry.metadata().unwrap().modified().unwrap());
+        if entry.file_type().unwrap().is_dir() {
+            found.append(&mut everything_in(&path));
+            found.insert(path, (time, None));
+        } else {
+            let bytes = fs::read(&path).unwrap();
+            found.insert(path, (time, Some(bytes)));
+        }
+    }
+    found
 }
 
 fn wait_until(problem: &str, mut is_so: impl FnMut() -> bool) {
@@ -528,4 +551,203 @@ fn a_pause_begins_between_two_changes_in_the_folder() {
     laptop.wait_for_status(&["Everything is synced."]);
     // One more for what is not finished.
     assert_eq!(count(), FOLDERS + 1);
+}
+
+const NOTHING: &str = "Nothing is left to be done.\n";
+
+#[test]
+fn plan_names_what_would_happen_and_does_none_of_it() {
+    let (folder, process, address) = start("cli-plan");
+    let url = format!("http://{address}");
+    let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
+    for computer in [&laptop, &desktop] {
+        assert!(computer.login(&url, PASSWORD).status.success());
+    }
+    let (_, token) = client::login(&url, "ada", PASSWORD, "observer").unwrap();
+    let mut requests = 1..;
+    let mut journal = || {
+        let number = requests.next().unwrap();
+        let observer = Remote::new(&url, &token);
+        observer.sync(number, 0, &Batch::new()).unwrap()
+    };
+
+    // Before the first sync, when nobody knows yet what it will do.
+    for name in ["both", "deleted", "edited", "gone", "moved", "old name"] {
+        laptop.write(name, name);
+    }
+    fs::create_dir(laptop.path("d")).unwrap();
+    laptop.write("d/x", "x");
+    let before = everything_in(&laptop.path(""));
+    let plan = "On the server:
+  \"both\": new
+  \"d\": new
+  \"d/x\": new
+  \"deleted\": new
+  \"edited\": new
+  \"gone\": new
+  \"moved\": new
+  \"old name\": new
+";
+    assert_eq!(laptop.plan(), plan);
+    assert_eq!(everything_in(&laptop.path("")), before);
+    assert_eq!(journal(), []);
+    assert_eq!(desktop.plan(), NOTHING);
+
+    let on_laptop = laptop.sync();
+    wait_until("not everything is sent", || laptop.plan() == NOTHING);
+    let on_desktop = desktop.sync();
+    wait_until("not everything arrives", || desktop.plan() == NOTHING);
+    drop((on_laptop, on_desktop));
+    assert_eq!(desktop.files(), laptop.files());
+
+    // Of every kind on both sides.
+    for (name, bytes) in [("both", "on the desktop"), ("theirs", "theirs")] {
+        desktop.write(name, bytes);
+    }
+    fs::remove_file(desktop.path("gone")).unwrap();
+    fs::rename(desktop.path("old name"), desktop.path("new name")).unwrap();
+    fs::create_dir(desktop.path("cache")).unwrap();
+    desktop.write("cache/theirs", "theirs");
+    let on_desktop = desktop.sync();
+    wait_until("not everything is sent", || desktop.plan() == NOTHING);
+    drop(on_desktop);
+    for (name, bytes) in [("both", "on the laptop"), ("edited", "2"), ("new", "new")] {
+        laptop.write(name, bytes);
+    }
+    fs::remove_file(laptop.path("deleted")).unwrap();
+    fs::rename(laptop.path("moved"), laptop.path("moved too")).unwrap();
+    fs::rename(laptop.path("d"), laptop.path("e")).unwrap();
+    laptop.write("e/x", "2");
+    // The other one does not know this rule yet.
+    laptop.write(".cloudignore", "cache\n");
+    fs::create_dir(laptop.path("cache")).unwrap();
+    laptop.write("cache/own", "own");
+    // As a killed process leaves it.
+    laptop.write(".cloud-unfinished/partial", "th");
+    laptop.write(".cloud-unfinished/complete/edited", "edited");
+
+    let on_server = "On the server:
+  \".cloudignore\": new
+  \"both (conflict)\": new
+  \"d\": moves to \"e\"
+  \"d/x\": new version
+  \"deleted\": is deleted
+  \"edited\": new version
+  \"moved\": moves to \"moved too\"
+  \"new\": new
+";
+    let in_folder = "In the folder:
+  \"both\": new version
+  \"both (conflict)\": new
+  \"cache/theirs\": new
+  \"gone\": is deleted
+  \"old name\": moves to \"new name\"
+  \"theirs\": new
+";
+    let plan = format!("{on_server}{in_folder}");
+    let (entries, before) = (journal(), everything_in(&laptop.path("")));
+    assert_eq!(laptop.plan(), plan);
+    laptop.run("pause");
+    assert_eq!(laptop.plan(), plan);
+    let on_laptop = laptop.sync();
+    laptop.wait_for_status(&["is running", "paused"]);
+    assert_eq!(laptop.plan(), plan);
+
+    // Then the server is away, and nobody knows what others did.
+    drop(process);
+    let waiting = laptop.plan();
+    let (reason, rest) = waiting.split_once('\n').unwrap();
+    assert!(reason.contains("no valid answer"), "{reason}");
+    assert!(reason.contains("waits"), "{reason}");
+    let own = on_server.replace("  \"both (conflict)\": new\n", "");
+    let own = own.replace(
+        ".cloudignore\": new\n",
+        ".cloudignore\": new\n  \"both\": new version\n",
+    );
+    assert_eq!(rest, own);
+    let process = start_server(&folder.join("server"), &address).0;
+    assert_eq!(everything_in(&laptop.path("")), before);
+    assert_eq!(journal(), entries);
+
+    // It was right.
+    laptop.run("resume");
+    wait_until("not everything is synced", || laptop.plan() == NOTHING);
+    let on_desktop = desktop.sync();
+    let files = [
+        (".cloudignore", "cache\n"),
+        ("both", "on the desktop"),
+        ("both (conflict)", "on the laptop"),
+        ("edited", "2"),
+        ("moved too", "moved"),
+        ("new", "new"),
+        ("new name", "old name"),
+        ("theirs", "theirs"),
+    ];
+    wait_for([&laptop, &desktop], &files);
+    for (computer, path, bytes) in [
+        (&laptop, "cache/theirs", "theirs"),
+        (&laptop, "cache/own", "own"),
+        (&desktop, "cache/theirs", "theirs"),
+    ] {
+        assert_eq!(fs::read_to_string(computer.path(path)).unwrap(), bytes);
+    }
+    assert!(!desktop.path("cache/own").exists());
+
+    // While it runs, what waits for the server is what the user has done since.
+    drop(process);
+    laptop.write("later", "later");
+    let plan = laptop.plan();
+    let (_, rest) = plan.split_once('\n').unwrap();
+    assert_eq!(rest, "On the server:\n  \"later\": new\n");
+    drop((on_laptop, on_desktop));
+}
+
+/// What arrives between a look at the folder and one at what the device knows would seem to be a new
+/// file of its user, or one that they deleted.
+#[test]
+fn plan_takes_nothing_that_sync_does_for_a_change_by_the_user() {
+    const FILES: usize = 150;
+    let (folder, _process, address) = start("cli-plan-meanwhile");
+    let url = format!("http://{address}");
+    let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
+    for computer in [&laptop, &desktop] {
+        assert!(computer.login(&url, PASSWORD).status.success());
+    }
+    let _on_laptop = laptop.sync();
+    let _on_desktop = desktop.sync();
+    let create = |number: usize| desktop.write(&number.to_string(), &number.to_string());
+    let rename = |number: usize| {
+        let new = desktop.path(&format!("{number} moved"));
+        fs::rename(desktop.path(&number.to_string()), new).unwrap();
+    };
+    let delete = |number: usize| {
+        fs::remove_file(desktop.path(&format!("{number} moved"))).unwrap();
+    };
+    let kinds: [(&dyn Fn(usize), &str); 3] = [
+        (&create, ": new"),
+        (&rename, ": moves to "),
+        (&delete, ": is deleted"),
+    ];
+    for (change, what) in kinds {
+        laptop.run("pause");
+        (0..FILES).for_each(change);
+        wait_until("not everything is sent", || desktop.plan() == NOTHING);
+        laptop.run("resume");
+        let mut halfway = 0;
+        wait_until("not everything arrives", || {
+            let plan = laptop.plan();
+            if plan == NOTHING {
+                return true;
+            }
+            let mut lines = plan.lines();
+            assert_eq!(lines.next(), Some("In the folder:"), "{plan}");
+            assert!(lines.all(|line| line.contains(what)), "{plan}");
+            halfway += usize::from(plan.lines().count() <= FILES);
+            false
+        });
+        assert!(halfway > 0, "it was never in the way");
+        assert_eq!(laptop.files(), desktop.files());
+    }
+    let said = fs::read_to_string(laptop.folder.join("said")).unwrap();
+    assert!(!said.contains("not everything"), "{said}");
 }

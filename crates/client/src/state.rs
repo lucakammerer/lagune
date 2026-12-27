@@ -2,13 +2,20 @@
 
 use std::{
     collections::BTreeMap,
+    fs::File,
     io::{self, ErrorKind},
     path::Path,
+    time::Duration,
 };
 
 use engine::{FileId, Kind, Node, Op, Record, Synced, Tree};
 use protocol::{decode, encode};
 use rusqlite::Connection;
+use rustix::{
+    fs::{FlockOperation, fcntl_lock},
+    io::Errno,
+    process::{Flock, FlockType, fcntl_getlk},
+};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::folder::{Changes, Key};
@@ -33,11 +40,16 @@ const PENDING: &[u8] = b"pending";
 /// How to recognise the synced folder.
 const MARK: &[u8] = b"mark";
 
+/// The file beside the state that the process that syncs has locked.
+const LOCK: &str = "running";
+
 /// Collects changes until [`State::commit`] stores them all at once. If that fails, they are part of
 /// the next one.
 pub(crate) struct State {
     database: Connection,
     changes: BTreeMap<(Part, Vec<u8>), Option<Vec<u8>>>,
+    /// It ends with the process.
+    _lock: Option<File>,
 }
 
 /// What the last process knew.
@@ -53,12 +65,25 @@ pub(crate) struct Loaded {
 }
 
 impl State {
-    /// Opens the file `path`, or creates it. Its folder has to exist. Fails if another process has it.
+    /// Opens the file `path`, or creates it. Its folder has to exist. Fails if another process has
+    /// opened a state in that folder like this.
     pub fn open(path: &Path) -> io::Result<(Self, Loaded)> {
+        let lock = lock(path.parent().unwrap_or(path))?;
+        Self::load(path, Some(lock))
+    }
+
+    /// The same, but only to look at it, also while another process has it. That one cannot commit
+    /// anything before this is dropped, so it does nothing meanwhile, except for what it has begun.
+    /// This one never can.
+    pub fn look(path: &Path) -> io::Result<(Self, Loaded)> {
+        Self::load(path, None)
+    }
+
+    fn load(path: &Path, lock: Option<File>) -> io::Result<(Self, Loaded)> {
         let open = || {
             let database = Connection::open(path)?;
-            // The lock is from the system, so it ends with the process.
-            database.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+            // Whoever looks at a large folder needs a while.
+            database.busy_timeout(Duration::from_secs(24 * 60 * 60))?;
             database.pragma_update(None, "journal_mode", "WAL")?;
             // The number of a request must survive a power failure before the request is sent.
             database.pragma_update(None, "synchronous", "FULL")?;
@@ -72,11 +97,15 @@ impl State {
                 ) STRICT, WITHOUT ROWID;
                 COMMIT",
             )?;
+            if lock.is_none() {
+                database.execute_batch("BEGIN IMMEDIATE")?;
+            }
             Ok(database)
         };
         let state = Self {
             database: open().map_err(failed)?,
             changes: BTreeMap::new(),
+            _lock: lock,
         };
         let mut nodes = BTreeMap::<_, Vec<_>>::new();
         for (key, value) in state.read(Part::Remote)? {
@@ -177,6 +206,30 @@ impl State {
         commit().map_err(failed)?;
         self.changes.clear();
         Ok(())
+    }
+}
+
+fn lock(folder: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    let file = options.create(true).truncate(false).write(true);
+    let file = file.open(folder.join(LOCK))?;
+    match fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(file),
+        Err(Errno::ACCESS | Errno::AGAIN) => {
+            let message = "`client sync` is running already";
+            Err(io::Error::new(ErrorKind::WouldBlock, message))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Whether a process syncs with a state in `folder`. Only looks, so it is never in the way of one that
+/// wants the lock.
+pub fn is_running(folder: &Path) -> io::Result<bool> {
+    match File::open(folder.join(LOCK)) {
+        Ok(file) => Ok(fcntl_getlk(&file, &Flock::from(FlockType::WriteLock))?.is_some()),
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 

@@ -2572,6 +2572,31 @@ fn a_restored_server_changes_nothing_about_what_is_ignored() {
     assert_eq!(first.files(), expected);
 }
 
+/// The user had deleted the rules after the backup and writes new ones. The device sends both at once, so
+/// it must not wait until it has the old ones again. No other device is there to delete those.
+#[test]
+fn new_rules_do_not_wait_for_deleted_ones_that_are_back() {
+    let (process, folder) = start("restored-new-rules");
+    let mut server = Restorable::new(process, &folder);
+    let mut first = Computer::new(server.process(), &folder, "first");
+    first.write("a", "a");
+    first.write(".gitignore", "*.env\n");
+    first.sync();
+    server.back_up();
+    fs::remove_file(first.path(".gitignore")).unwrap();
+    first.sync_after_restart().unwrap();
+
+    server.restore();
+    first.write(".gitignore", "other\n");
+    first.write("new", "new");
+    first.sync_after_restart().unwrap();
+    let mut second = Computer::new(server.process(), &folder, "second");
+    second.sync();
+    let files = second.files();
+    assert_eq!(files.len(), 3, "{files:?}");
+    assert_eq!(first.files(), files);
+}
+
 /// The second device knew more than what it had in its folder, both when the backup was made and when
 /// it was restored. What it did not have yet is no change by its user, but what only it still has is
 /// not old either.

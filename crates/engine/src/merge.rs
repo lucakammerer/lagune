@@ -200,7 +200,10 @@ impl Synced {
             let rules = remote.at(folder, name);
             let rules = rules.and_then(|id| Some((id, remote.get(id)?)));
             rules.is_some_and(|(id, node)| {
-                !is_folder(node) && (self.get(id) != Some(node) || self.left.contains(&id))
+                // If it is neither here nor on a detour, this device is about to take it away there too.
+                // So no download brings it back, also if a restore of the server did.
+                let is_on_detour = local.get(id).is_some_and(|node| is_detour(id, &node.name));
+                !is_folder(node) && (self.get(id) != Some(node) || is_on_detour)
             })
         };
         // Also on a detour. Only downloads end that, so nothing waits for an upload here.

@@ -90,6 +90,7 @@ const de = {
     "Der Ordner wird mit allem darin gelöscht. Die Dateien kannst du im Papierkorb wiederherstellen.",
   moveTitle: (text: string) => `${name(text)} verschieben`,
   moveHere: "Hierher verschieben",
+  backTo: (folder: string) => `Zurück zu ${name(folder)}`,
   noFolders: "Hier sind keine weiteren Ordner.",
   whyNotInto: {
     "inside itself": "Ein Ordner passt nicht in sich selbst.",
@@ -99,6 +100,7 @@ const de = {
 
   // One file
   look: "Ansehen",
+  browser: "Browser",
   preview: (text: string) => `Vorschau von ${name(text)}`,
   loading: "Wird geladen",
   currentVersion: "Aktuell",
@@ -248,6 +250,7 @@ const en: Words = {
     "The folder is deleted with everything in it. You can restore the files from the trash.",
   moveTitle: (text) => `Move ${name(text)}`,
   moveHere: "Move here",
+  backTo: (folder) => `Back to ${name(folder)}`,
   noFolders: "There are no more folders in here.",
   whyNotInto: {
     "inside itself": "A folder does not fit into itself.",
@@ -256,6 +259,7 @@ const en: Words = {
   },
 
   look: "View",
+  browser: "Browser",
   preview: (text) => `Preview of ${name(text)}`,
   loading: "Loading",
   currentVersion: "Current",

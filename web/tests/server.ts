@@ -100,9 +100,9 @@ export class Files {
   place(parent: unknown, name: unknown, id?: string): { parent: string; name: string } {
     if (typeof name !== "string" || typeof parent !== "string") throw new Refusal(400);
     const isWrong = name === "" || name === "." || name === ".." || /[/\0]/.test(name);
-    if (isWrong || Buffer.byteLength(name) > 255) throw new Refusal(400);
+    if (isWrong || Buffer.byteLength(name) > 255) throw new Refusal(400, "name");
     if (/^\.git$/i.test(name) || (parent === ROOT && name === ".cloud-unfinished")) {
-      throw new Refusal(400);
+      throw new Refusal(400, "name");
     }
     this.folder(parent);
     const other = this.at(parent, name);
@@ -262,7 +262,7 @@ export async function start(): Promise<Server> {
       const node = files.get(body["id"]);
       if (node.parent === body["parent"] && node.name === body["name"]) return {};
       files.unchanged(device, body["seen"], new Set([node.id]));
-      if (files.isInside(String(body["parent"]), node.id)) throw new Refusal(400);
+      if (files.isInside(String(body["parent"]), node.id)) throw new Refusal(400, "itself");
       const place = files.place(body["parent"], body["name"], node.id);
       files.put(device, { ...node, ...place }, false);
     } else if (what === "delete") {

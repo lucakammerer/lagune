@@ -108,6 +108,7 @@ test("refuses what is not a list of versions", () => {
 test("every refusal has a word", () => {
   for (const [status, body, why] of [
     [400, "", "name"],
+    [400, '{"error": "itself"}', "changed"],
     [401, "", "signed out"],
     [404, "", "gone"],
     [409, `{"error":"taken"}`, "taken"],

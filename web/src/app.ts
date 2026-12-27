@@ -29,7 +29,7 @@ import { endUploads, isUploading, onArrival, upload } from "./transfer.ts";
 import { language, words } from "./words.ts";
 
 /** More rows at once are too slow for the browser. The next ones come when their user gets there. */
-const ROWS = 300;
+const ROWS = 150;
 
 const NAME = document.documentElement.dataset["name"] ?? "";
 const HOME = writeAddress({ view: "folder", id: api.ROOT });

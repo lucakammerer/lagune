@@ -135,6 +135,15 @@ h1:focus, .panel:focus { outline: none; }
 .uploads ::-moz-progress-bar { background: var(--accent); }
 .uploads ul { max-height: 240px; margin-top: 12px; overflow: auto; }
 
+/* A small window with a file beside the list, which is as narrow as on a phone then */
+
+@media (max-width: 1120px) {
+  .note.open .head { flex-direction: column; align-items: flex-start; }
+  .note.open .g3 { grid-template-columns: minmax(0, 1fr); }
+  .note.open .files .size:not(button) { display: none; }
+  .note.open .files th.changed { width: 112px; }
+}
+
 /* Phone and touch */
 
 @media (max-width: 820px) {

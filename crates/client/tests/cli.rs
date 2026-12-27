@@ -868,6 +868,61 @@ fn plan_names_what_would_happen_and_does_none_of_it() {
     drop((on_laptop, on_desktop));
 }
 
+/// Before that, such a plan was not possible at all, and the program ended.
+#[test]
+fn plan_does_not_name_what_has_no_place_in_the_folder() {
+    let (folder, _process, address) = start("cli-plan-closed");
+    let url = format!("http://{address}");
+    let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
+    for (computer, name) in [(&laptop, "x"), (&desktop, "own")] {
+        assert!(computer.login(&url, PASSWORD).status.success());
+        fs::create_dir(computer.path("d")).unwrap();
+        computer.write(&format!("d/{name}"), name);
+    }
+    let _on_laptop = laptop.sync();
+    laptop.wait_for_status(&["Everything is synced."]);
+    let allow = |mode| {
+        fs::set_permissions(desktop.path("d"), fs::Permissions::from_mode(mode)).unwrap();
+    };
+    allow(0);
+    assert_eq!(desktop.plan(), NOTHING);
+    let _on_desktop = desktop.sync();
+    desktop.wait_for_status(&["\"d\"", "has its place"]);
+    assert_eq!(desktop.plan(), NOTHING);
+    allow(0o700);
+    wait_until("not everything is synced", || {
+        laptop.path("d/own").exists() && desktop.path("d/x").exists()
+    });
+}
+
+/// Nobody knows what they say before they are here.
+#[test]
+fn plan_says_what_waits_for_rules() {
+    let (folder, _process, address) = start("cli-plan-rules");
+    let url = format!("http://{address}");
+    let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
+    for computer in [&laptop, &desktop] {
+        assert!(computer.login(&url, PASSWORD).status.success());
+    }
+    laptop.write(".cloudignore", "*.log\n");
+    let _on_laptop = laptop.sync();
+    laptop.wait_for_status(&["Everything is synced."]);
+    desktop.write("a", "a");
+    desktop.write("x.log", "x");
+    let plan = "On the server:
+  \"a\": new, unless a rule leaves it out then
+  \"x.log\": new, unless a rule leaves it out then
+In the folder:
+  \".cloudignore\": new
+";
+    assert_eq!(desktop.plan(), plan);
+    let _on_desktop = desktop.sync();
+    wait_until("it is not synced", || laptop.path("a").exists());
+    desktop.wait_for_status(&["\"x.log\"", "a rule"]);
+    assert_eq!(desktop.plan(), NOTHING);
+    assert!(!laptop.path("x.log").exists());
+}
+
 /// What arrives between a look at the folder and one at what the device knows would seem to be a new
 /// file of its user, or one that they deleted.
 #[test]

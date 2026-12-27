@@ -5,7 +5,7 @@ use std::{
     fmt::{self, Display, Formatter},
 };
 
-use engine::{FileId, Node, Op, Tree};
+use engine::{FileId, Node, Tree};
 
 use crate::{Error, folder::names};
 
@@ -19,12 +19,18 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// For both sides how it is, and how it would be.
-    pub(crate) fn new(away: Option<Error>, server: (&Tree, &Tree), folder: (&Tree, &Tree)) -> Self {
+    /// For both sides how it is, and how it would be. Rules that arrive with the sync may forbid to send
+    /// what is `unsure`.
+    pub(crate) fn new(
+        away: Option<Error>,
+        server: (&Tree, &Tree),
+        folder: (&Tree, &Tree),
+        unsure: &BTreeSet<FileId>,
+    ) -> Self {
         Self {
             away,
-            server: changes(server),
-            folder: changes(folder),
+            server: changes(server, unsure),
+            folder: changes(folder, &BTreeSet::new()),
         }
     }
 }
@@ -55,23 +61,17 @@ impl Display for Plan {
     }
 }
 
-/// What the operations of a plan lead to.
-pub(crate) fn after<'a>(tree: &Tree, ops: impl IntoIterator<Item = &'a Op>) -> Tree {
-    let mut tree = tree.clone();
-    for op in ops {
-        tree.apply(op).expect("a plan is possible");
-    }
-    tree
-}
-
 /// Everything under the path that it has until then, by path. What moves with its folder is not in it.
-fn changes((from, to): (&Tree, &Tree)) -> Vec<(String, String)> {
+fn changes((from, to): (&Tree, &Tree), unsure: &BTreeSet<FileId>) -> Vec<(String, String)> {
     let path = |tree, id| names(tree, id).join("/");
     let place = |node: &Node| (node.parent, node.name.clone());
     let ids: BTreeSet<FileId> = from.iter().chain(to.iter()).map(|(id, _)| id).collect();
     let mut changes = Vec::new();
     for id in ids {
         match (from.get(id), to.get(id)) {
+            (None, _) if unsure.contains(&id) => {
+                changes.push((path(to, id), "new, unless a rule leaves it out then".into()));
+            }
             (None, _) => changes.push((path(to, id), "new".into())),
             (_, None) => changes.push((path(from, id), "is deleted".into())),
             (Some(old), Some(new)) => {

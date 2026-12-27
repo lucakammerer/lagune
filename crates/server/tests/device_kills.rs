@@ -74,6 +74,48 @@ fn check_files_are_safe_before_they_count(folder: &Path, url: &str, (number, tok
     assert!(before.lines().any(is_sync), "{trace}");
 }
 
+/// The disk cannot read one new file any more, from its first read on or from a later one: while its
+/// chunks are looked for or while they are sent. All others get to the server nevertheless.
+fn check_what_cannot_be_read_holds_up_nothing(folder: &Path, logins: &[Login; 2]) {
+    let folders = ["first", "second"].map(|name| folder.join(name));
+    let [first, second] = &folders;
+    for step in 1.. {
+        let process = copy_of_template(folder);
+        for folder in &folders {
+            for name in ["state", "synced"] {
+                fs::create_dir_all(folder.join(name)).unwrap();
+            }
+        }
+        // Ids are random, so some of them come after it.
+        for number in 0..30 {
+            write(first, &number.to_string(), "good");
+        }
+        write(first, "bad", "bad");
+        let (number, token) = &logins[0];
+        let token = Hash::from_bytes(*token);
+        let device = format!("{} {} {number} {token}", first.display(), process.url());
+        let path = first.join("synced/bad").display().to_string();
+        let fault = format!("inject=read:error=EIO:when={step}+");
+        let args = ["-P", &path, "-e", &fault];
+        let trace = folder.with_extension("trace");
+        strace::strace(&trace, "read", &args, DEVICE, device.as_ref());
+        let is_done = !fs::read_to_string(trace).unwrap().contains("(INJECTED)");
+
+        let mut other = open(second, &process.url(), &logins[1]);
+        other.sync().unwrap();
+        let [mut found, mut expected] = [second, first].map(|folder| files(folder));
+        if is_done {
+            assert_eq!(found, expected);
+            assert!(step > 3, "it was read only {step} times");
+            return;
+        }
+        for files in [&mut found, &mut expected] {
+            files.remove("bad");
+        }
+        assert_eq!(found, expected, "{fault}");
+    }
+}
+
 fn write(folder: &Path, path: &str, bytes: &str) {
     fs::write(folder.join("synced").join(path), bytes).unwrap();
 }
@@ -279,6 +321,7 @@ fn main() {
     let process = copy_of_template(&safe);
     check_files_are_safe_before_they_count(&safe.join("first"), &process.url(), &logins[0]);
     drop(process);
+    check_what_cannot_be_read_holds_up_nothing(&folder.join("unreadable"), &logins);
 
     // The first ones are those in which the state is created.
     let faults = (1..=16)

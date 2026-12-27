@@ -1136,6 +1136,45 @@ fn a_device_that_forgot_its_last_number_is_heard_at_once() {
     assert!(one < many / 10, "{one:?} of {many:?}");
 }
 
+/// The clock of its computer was years ahead once, and then the computer went back to a snapshot. The
+/// server ignores what has a lower number than the last request. Nobody else can say so, because the
+/// answer looks as if nothing had happened.
+#[test]
+fn a_device_whose_requests_are_ignored_says_so() {
+    let (process, folder) = start("low-number");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    first.sync();
+    let same_login = Remote::new(&process.url(), &first.token);
+    let answer = same_login.sync(i64::MAX - 1, 0, &Vec::new());
+    assert_eq!(answer.unwrap(), []);
+    for name in ["1", "2", "3"] {
+        first.write(&format!("mine {name}"), name);
+        second.write(&format!("theirs {name}"), name);
+    }
+    second.sync();
+
+    let mut device = first.device.take().unwrap();
+    let (sender, receiver) = mpsc::channel();
+    let syncing = thread::spawn(move || sender.send(device.sync()));
+    let result = receiver.recv_timeout(Duration::from_secs(30));
+    let result = result.expect("the sync comes to an end");
+    assert!(matches!(result, Err(Error::Disk(_))), "{result:?}");
+    syncing.join().unwrap().unwrap();
+    // It still gets what others did.
+    assert_eq!(first.files().len(), 6);
+    assert_eq!(Observer::new(&process).journal().len(), 3);
+
+    // As a new device, but with what it knew before.
+    let login = client::login(&process.url(), "ada", PASSWORD, "again");
+    (first.number, first.token) = login.unwrap();
+    first.start();
+    first.sync();
+    second.sync();
+    assert_eq!(second.files().len(), 6);
+    assert_eq!(second.files(), first.files());
+}
+
 /// Of two versions, the one of this device is only in a copy until that is sent. The other one is
 /// large, and while it arrives, the user deletes the copy.
 #[test]
@@ -1222,6 +1261,86 @@ fn a_rule_that_is_written_while_a_file_is_sent_counts_for_it() {
     });
     let journal = Observer::new(&process).journal();
     assert!(journal.is_empty(), "{journal:?}");
+}
+
+/// The copy has the same bytes, so nobody may read it who may not read the file.
+#[test]
+fn a_copy_after_a_conflict_is_as_private_as_the_file() {
+    let (process, folder) = start("private-copy");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    first.write("a", "old");
+    first.sync();
+    second.sync();
+    // Nothing else gives a file this mode.
+    set_mode(&second.path("a"), 0o601);
+    for (computer, bytes) in [(&mut first, "first"), (&mut second, "second")] {
+        computer.write("a", bytes);
+        computer.sync();
+    }
+    for name in ["a", "a (conflict)"] {
+        let mode = fs::metadata(second.path(name))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o601, "{name}");
+    }
+}
+
+/// Such as the log of a database in a folder with many files. Nothing about them is sent, but a new file
+/// is.
+#[test]
+#[ignore = "after lost events the rules may be other ones, so it scans again and again: a decision"]
+fn a_program_that_writes_to_ignored_files_does_not_hold_up_a_new_one() {
+    let (process, folder) = start("busy-and-ignored");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write(".gitignore", "*.log");
+    for number in 0..20_000 {
+        first.write(&format!("{number}.log"), "");
+    }
+    first.sync();
+    first.write("new", "new");
+    let logs = ["a.log", "b.log"].map(|name| File::create(first.path(name)).unwrap());
+    let is_over = AtomicBool::new(false);
+    let start = Instant::now();
+    let is_writing = || !is_over.load(Ordering::Relaxed) && start.elapsed().as_secs() < 30;
+    let time = thread::scope(|scope| {
+        scope.spawn(|| {
+            while is_writing() {
+                // Two of them, because the system reports the same event only once in a row.
+                for mut log in &logs {
+                    log.write_all(b"x").unwrap();
+                }
+            }
+        });
+        let result = first.device.as_mut().unwrap().sync();
+        let time = start.elapsed();
+        is_over.store(true, Ordering::Relaxed);
+        result.unwrap();
+        time
+    });
+    assert!(time.as_secs() < 30, "only after the program: {time:?}");
+}
+
+/// Another device saves the file by putting a new one in its place. Whoever could not read it here before
+/// cannot do so afterwards.
+#[test]
+#[ignore = "the new version has another id, so it is a new file there: whether it keeps the old one is a decision"]
+fn a_file_that_others_save_as_a_new_one_stays_private() {
+    let (process, folder) = start("saved-private");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    first.write("a", "old");
+    first.sync();
+    second.sync();
+    // Nothing else gives a file this mode.
+    set_mode(&second.path("a"), 0o601);
+    first.write("new", "new");
+    fs::rename(first.path("new"), first.path("a")).unwrap();
+    first.sync();
+    second.sync();
+    let file = fs::metadata(second.path("a")).unwrap();
+    assert_eq!(file.permissions().mode() & 0o777, 0o601);
 }
 
 /// The file system takes the name, but not with the remark that it needs after a conflict.
@@ -1480,6 +1599,40 @@ fn rules_that_cannot_make_room_count_also_if_others_could() {
     second.sync();
     first.sync();
     assert_eq!(first.files(), second.files());
+}
+
+/// The same, but the first user has a folder in place of the rules that cannot make room, so nothing would
+/// have replaced them. Later it is gone, and they never had to.
+#[test]
+fn rules_that_did_not_have_to_make_room_after_all_are_not_missed() {
+    let (process, folder) = start("read-only-rules-folder");
+    let mut first = Computer::new(&process, &folder, "first");
+    let mut second = Computer::new(&process, &folder, "second");
+    fs::create_dir(first.path("d")).unwrap();
+    first.sync();
+    second.sync();
+    first.write(".gitignore", "x\n");
+    fs::create_dir(first.path("d/.gitignore")).unwrap();
+    first.sync();
+    for name in [".gitignore", "d/.gitignore"] {
+        second.write(name, ".env\n");
+    }
+    second.write("d/.env", "secret");
+    let closed = second.path("d");
+    let allow = |mode| fs::set_permissions(&closed, fs::Permissions::from_mode(mode)).unwrap();
+    allow(0o555);
+    let result = second.device.as_mut().unwrap().sync();
+    allow(0o755);
+    assert!(matches!(result, Err(Error::Disk(_))), "{result:?}");
+
+    first.sync();
+    assert!(!first.path("d/.env").exists(), "a rule matches it");
+    fs::remove_dir(first.path("d/.gitignore")).unwrap();
+    first.sync();
+    second.write("d/.gitignore", "other\n");
+    second.sync();
+    first.sync();
+    assert!(first.path("d/.env").exists(), "no rule matches it any more");
 }
 
 /// The first user turns a folder inside out, and the second one has something in the way of the last step.
@@ -2178,4 +2331,17 @@ fn change(computer: &Computer, rng: &mut Rand64) {
         (_, Some(old)) => fs::remove_file(old),
         _ => Ok(()),
     };
+}
+
+/// It has the names of all files, also of those that nobody else on this computer may see.
+#[test]
+fn only_its_user_can_read_the_state() {
+    let (process, folder) = start("state-is-private");
+    let mut computer = Computer::new(&process, &folder, "first");
+    computer.write("a", "0");
+    computer.sync();
+    for name in ["state", "state-wal", "state-shm"] {
+        let metadata = fs::metadata(folder.join("first").join(name)).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o077, 0, "{name}");
+    }
 }

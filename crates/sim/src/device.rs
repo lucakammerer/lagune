@@ -209,7 +209,6 @@ impl Device {
         let folder_now = |mut id: FileId| {
             let mut names = Vec::new();
             while id != FileId::ROOT && !items.contains_key(&id) {
-                self.remote.get(id)?;
                 let (parent, name) = self.shared.get(&id)?.as_ref()?;
                 names.push(name.clone());
                 if names.len() > self.shared.len() {

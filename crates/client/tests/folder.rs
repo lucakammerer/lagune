@@ -235,11 +235,17 @@ fn create(id: u128, parent: FileId, name: &str, bytes: Option<&str>) -> Op {
 /// Runs the test `name` again in a process in which `fault` happens to every system call for `path`.
 /// False in that process.
 fn runs_with_fault(name: &str, path: &str, fault: &str) -> bool {
+    runs_with_faults(name, &["-P", path], fault)
+}
+
+/// The same for every system call that `filter` takes.
+fn runs_with_faults(name: &str, filter: &[&str], fault: &str) -> bool {
     if env::var_os("HAS_FAULT").is_some() {
         return false;
     }
     let output = Command::new("strace")
-        .args(["-f", "-qq", "-P", path, "-e", &format!("inject={fault}")])
+        .args(["-f", "-qq", "-e", &format!("inject={fault}")])
+        .args(filter)
         .arg("-o")
         .arg(Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.trace")))
         .arg(env::current_exe().unwrap())
@@ -504,12 +510,14 @@ fn a_file_that_becomes_unreadable_during_a_download_stays() {
     assert_eq!(device.contents(), BTreeSet::from(["old".into()]));
 }
 
-/// The user saves at the very moment at which a new version replaces the file.
+/// The user saves at the very moment at which a new version replaces the file. Only once in every second
+/// round, because whoever saves again and again has the last version anyway.
 #[test]
 fn a_new_version_does_not_replace_what_is_saved_at_that_moment() {
     let mut device = Device::new("moment-of-edit");
     let new = device.path.join("../outside/new");
     let path = device.path.join("a");
+    let mut time = Duration::ZERO;
     for number in 0..300 {
         device.write("a", "old");
         device.sync();
@@ -517,21 +525,28 @@ fn a_new_version_does_not_replace_what_is_saved_at_that_moment() {
         let op = Op::Edit { id, content };
         let start = Barrier::new(2);
         let is_over = AtomicBool::new(false);
+        let is_once = number % 2 == 0;
+        // At another step of what took so long in the last round.
+        let wait = time * (number % 50) / 50;
         let last = thread::scope(|scope| {
             let user = scope.spawn(|| {
                 start.wait();
+                let begin = Instant::now();
+                while is_once && begin.elapsed() < wait {}
                 for save in 0.. {
                     let mine = format!("mine {number} {save}");
                     fs::write(&new, &mine).unwrap();
                     fs::rename(&new, &path).unwrap();
-                    if is_over.load(Ordering::Relaxed) {
+                    if is_once || is_over.load(Ordering::Relaxed) {
                         return mine;
                     }
                 }
                 unreachable!()
             });
             start.wait();
+            let begin = Instant::now();
             device.folder.apply(&op, &mut &b"new"[..]).unwrap();
+            time = begin.elapsed();
             is_over.store(true, Ordering::Relaxed);
             user.join().unwrap()
         });
@@ -915,6 +930,30 @@ fn a_new_version_that_cannot_be_read_is_not_a_deletion() {
     assert!(error.to_string().contains("\"a\""), "{error}");
 }
 
+/// A build in a container deletes its folder and makes it again, with files that only itself can read.
+#[test]
+fn a_new_version_in_a_folder_that_was_made_again_is_not_a_deletion() {
+    let mut device = Device::new("made-again");
+    let folder = device.path.join("d");
+    fs::create_dir_all(folder.join("e")).unwrap();
+    device.write("d/e/x", "old");
+    device.sync();
+    // The second one also after a scan that failed.
+    for _ in 0..2 {
+        fs::remove_dir_all(&folder).unwrap();
+        fs::create_dir_all(folder.join("e")).unwrap();
+        device.write("d/e/x", "new");
+        device.set_mode("d/e/x", 0);
+        let result = device.try_scan();
+        device.set_mode("d/e/x", 0o600);
+        let error = result.unwrap_err();
+        assert!(error.to_string().contains("\"d/e/x\""), "{error}");
+    }
+    // Without it, the user has deleted the old one.
+    fs::remove_file(folder.join("e/x")).unwrap();
+    device.scan();
+}
+
 /// The same if that is not where the server has the old one now, or where it was synced last. For its
 /// device, a folder that is mounted over another one looks just like the closed one here.
 #[test]
@@ -942,10 +981,17 @@ fn what_is_hidden_does_not_look_deleted_wherever_it_was() {
         fs::create_dir(device.path.join("d")).unwrap();
         device.set_mode("d", 0);
     };
+    let new_folder_is_closed: Change = |device| {
+        fs::create_dir(device.path.join("d")).unwrap();
+        fs::rename(device.path.join("a"), device.path.join("d/a")).unwrap();
+        device.scan();
+        device.set_mode("d", 0);
+    };
     for (change, name) in [
         (moved_there, "a"),
         (moved_here, "c"),
         (moved_into_a_new_folder, "d"),
+        (new_folder_is_closed, "d"),
     ] {
         let mut device = Device::new("hidden");
         device.write("a", "old");
@@ -1004,6 +1050,40 @@ fn what_a_damaged_folder_does_not_list_is_not_deleted() {
     let fault = format!("inject=newfstatat:error=EBADMSG:when={questions}");
     let told = run(&fault);
     assert!(told.contains("1 passed; 0 failed"), "{told}");
+}
+
+/// The same if the system still knows the name from the last scan. Then it answers without a look at the
+/// disk, and the answer is that the file is there. It can also be a folder with something synced in it
+/// that is not synced itself yet.
+#[test]
+fn what_is_there_but_not_listed_is_not_deleted() {
+    const NAME: &str = "what_is_there_but_not_listed_is_not_deleted";
+    let folder = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    // Only this name does not list anything.
+    let damaged = folder.join("not-listed/synced/damaged");
+    if runs_with_fault(NAME, damaged.to_str().unwrap(), "getdents64:retval=0") {
+        return;
+    }
+    for is_in_new_folder in [false, true] {
+        let mut device = Device::new("not-listed");
+        fs::create_dir(device.path.join("d")).unwrap();
+        device.write("d/x", "x");
+        device.sync();
+        let mut missing = "\"x\"";
+        if is_in_new_folder {
+            fs::create_dir(device.path.join("d/new")).unwrap();
+            fs::rename(device.path.join("d/x"), device.path.join("d/new/x")).unwrap();
+            device.scan();
+            missing = "\"new\"";
+        }
+        fs::rename(device.path.join("d"), device.path.join("damaged")).unwrap();
+        device.folder.verify();
+        let result = device.try_scan();
+        // Otherwise nobody could delete what is in it either.
+        fs::rename(device.path.join("damaged"), device.path.join("d")).unwrap();
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains(missing), "{error}");
+    }
 }
 
 /// The user makes a new folder, moves something synced into it and gives it to another program, all between
@@ -1157,7 +1237,7 @@ fn a_new_name_of_a_hard_link_is_not_the_old_file() {
 }
 
 /// Backups and package managers do that. If each name looked at all others in every scan, the second
-/// one would take several times as long as the first, which has to read everything.
+/// one would take longer than the first, which has to give each of them an id.
 #[test]
 fn a_file_with_many_names_does_not_hold_up_a_scan() {
     let mut device = Device::new("many-names");
@@ -1171,7 +1251,7 @@ fn a_file_with_many_names_does_not_hold_up_a_scan() {
         device.scan();
         start.elapsed()
     });
-    assert!(second < first * 2, "{first:?}, then {second:?}");
+    assert!(second < first, "{first:?}, then {second:?}");
 }
 
 /// The user writes the rule before the file. The scan has read the rules before both, and comes to
@@ -1189,6 +1269,42 @@ fn a_rule_from_the_time_of_the_scan_counts() {
         let secret = nodes.find(|(_, node)| node.name == "secret").unwrap().0;
         assert!(device.folder.ignored().contains(&secret), "{rules}");
     }
+}
+
+/// Such as a compiler. While something is missing, the scan looks for it behind every event, and that takes
+/// longer than to create the next file.
+#[test]
+#[ignore = "only as many events as at the start could count, but then one more look has to do: a decision"]
+fn a_program_with_temporary_files_does_not_hold_up_a_scan() {
+    let mut device = Device::new("temporary-files");
+    let deep = device.path.join("1/2/3/4/5/6");
+    fs::create_dir_all(&deep).unwrap();
+    device.write("gone", "x");
+    device.sync();
+    fs::remove_file(device.path.join("gone")).unwrap();
+    let is_over = AtomicBool::new(false);
+    let was_faster = thread::scope(|scope| {
+        let program = scope.spawn(|| {
+            let start = Instant::now();
+            for number in 0.. {
+                let path = deep.join(number.to_string());
+                fs::write(&path, "").unwrap();
+                fs::remove_file(&path).unwrap();
+                if is_over.load(Ordering::Relaxed) {
+                    return true;
+                }
+                if start.elapsed() > Duration::from_secs(10) {
+                    return false;
+                }
+            }
+            unreachable!()
+        });
+        thread::sleep(Duration::from_millis(100));
+        device.scan();
+        is_over.store(true, Ordering::Relaxed);
+        program.join().unwrap()
+    });
+    assert!(was_faster, "the scan waited for the program");
 }
 
 /// Folders appear faster than they can be watched, go away and come back, and files are saved in
@@ -1406,6 +1522,67 @@ fn a_file_that_moves_during_a_scan_never_looks_deleted() {
     }
 }
 
+/// The first look can watch every folder. The second one finds new folders and reaches the limit for that.
+/// Then a file moves to one of them that was read already, and no event says so.
+#[test]
+fn a_file_that_moves_to_a_folder_that_nobody_watches_never_looks_deleted() {
+    const NAME: &str = "a_file_that_moves_to_a_folder_that_nobody_watches_never_looks_deleted";
+    // Four for the first scan, and three for the first look of the second one.
+    let fault = "inotify_add_watch:error=ENOSPC:when=8+";
+    if runs_with_faults(NAME, &["-e", "trace=inotify_add_watch"], fault) {
+        return;
+    }
+    let mut device = Device::with_three_folders("moves-to-unwatched");
+    let synced: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
+    for folder in FOLDERS {
+        device.write(&format!("{folder}/new"), folder);
+    }
+    let path = device.path.clone();
+    let (mut first_look, mut second_look) = (0, BTreeSet::new());
+    let (mut has_moved, mut last_id) = (false, 100);
+    let mut new_id = |name: &str| {
+        match name.split_once('/') {
+            Some((folder, "new")) if FOLDERS.contains(&folder) => {
+                first_look += 1;
+                if first_look == FOLDERS.len() {
+                    for folder in FOLDERS {
+                        fs::write(path.join(folder).join("again"), folder).unwrap();
+                    }
+                    // So many that one of them is read before the last of the others.
+                    for number in 0..40 {
+                        let folder = path.join(format!("new-{number}"));
+                        fs::create_dir(&folder).unwrap();
+                        fs::write(folder.join("new"), "").unwrap();
+                    }
+                    fs::write(path.join(".gitignore"), "nothing").unwrap();
+                }
+            }
+            Some((folder, "again")) => {
+                second_look.insert(folder.to_owned());
+            }
+            Some((to, "new")) if !has_moved => {
+                let mut folders = FOLDERS.into_iter();
+                let from = folders.find(|folder| !second_look.contains(*folder));
+                if let Some(from) = from {
+                    fs::rename(path.join(from).join("x"), path.join(to).join("x")).unwrap();
+                    has_moved = true;
+                }
+            }
+            _ => {}
+        }
+        last_id += 1;
+        FileId(last_id)
+    };
+    let folder = &mut device.folder;
+    folder
+        .scan(&device.synced, &device.remote, &mut new_id)
+        .unwrap();
+    assert!(has_moved);
+    for id in synced {
+        assert!(device.folder.local().get(id).is_some(), "{id:?} is gone");
+    }
+}
+
 /// The first look finds the file, but there is a new rule. During the second one the file moves, and the
 /// system drops the event about that. So this is the first look that misses it.
 #[test]
@@ -1451,27 +1628,112 @@ fn a_file_that_moves_during_a_second_look_never_looks_deleted() {
     }
 }
 
-/// What is in the closed folder may change without an event, so every scan has to read the folder above it
-/// again. A file that was deleted elsewhere must not make it wait for ever.
+/// The first look misses the file. The second one finds it, but is not complete, because a folder moves
+/// away. During the third one the file moves again. Events are dropped each time, so nobody says so.
 #[test]
-fn a_closed_folder_does_not_keep_a_scan_from_ending() {
-    let mut device = Device::with_three_folders("closed-and-deleted");
-    let closed = device.path.join("closed");
-    fs::create_dir(&closed).unwrap();
-    device.set_mode("closed", 0);
-    device.scan();
-    fs::remove_file(device.path.join("d/x")).unwrap();
-    let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || {
+fn a_file_that_an_incomplete_look_found_never_looks_deleted() {
+    /// In the order in which a look reads them.
+    fn folders(path: &Path) -> [String; 3] {
+        let entries = fs::read_dir(path).unwrap().map(Result::unwrap);
+        let names = entries.map(|entry| entry.file_name().into_string().unwrap());
+        let mut names: Vec<_> = names.filter(|name| !name.starts_with('.')).collect();
+        names.reverse();
+        names.try_into().unwrap()
+    }
+
+    let mut device = Device::with_three_folders("found-in-between");
+    let path = device.path.clone();
+    for folder in FOLDERS {
+        // Because of a hard link, every look reads the folder.
+        device.write(&format!("{folder}/one name"), folder);
+        let [one, other] = ["one name", "other name"].map(|name| path.join(folder).join(name));
+        fs::hard_link(one, other).unwrap();
+    }
+    device.sync();
+    let synced: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
+    let [first, second, third] = folders(&path);
+    for folder in [&first, &third] {
+        device.write(&format!("{folder}/look 1"), "");
+    }
+    let mut file = path.join(&third).join("x");
+    let mut move_to = |folder: &str, name: &str| {
+        let new = path.join(folder).join(name);
+        fs::rename(&file, &new).unwrap();
+        file = new;
+    };
+    let (mut last, mut steps, mut last_id) = (String::new(), 0, 100);
+    let mut new_id = |name: &str| {
+        if name == format!("{first}/look 1") {
+            flood(&path.join(&first));
+            move_to(&first, "moved");
+            steps += 1;
+        } else if name == format!("{third}/look 1") {
+            fs::write(path.join(&second).join("look 2"), "").unwrap();
+            steps += 1;
+        } else if name == format!("{second}/look 2") {
+            // It was read already, and this one not yet.
+            fs::rename(path.join(&third), path.join("moved")).unwrap();
+            let [next, _, unread] = folders(&path);
+            move_to(&unread, "moved again");
+            fs::write(path.join(&next).join("look 3"), "").unwrap();
+            last = next;
+            steps += 1;
+        } else if name == format!("{last}/look 3") {
+            flood(&path.join(&last));
+            move_to(&last, "moved at last");
+            steps += 1;
+        }
+        last_id += 1;
+        FileId(last_id)
+    };
+    let folder = &mut device.folder;
+    folder
+        .scan(&device.synced, &device.remote, &mut new_id)
+        .unwrap();
+    assert_eq!(steps, 4);
+    for id in synced {
+        assert!(device.folder.local().get(id).is_some(), "{id:?} is gone");
+    }
+}
+
+/// What is in a closed folder may change without an event, so every scan has to read the folder above it
+/// again. Neither a file that was deleted elsewhere nor a second closed folder must make it wait for ever.
+#[test]
+fn closed_folders_do_not_keep_a_scan_from_ending() {
+    let delete: fn(&Path) = |path| fs::remove_file(path.join("d/x")).unwrap();
+    let write: fn(&Path) = |path| fs::write(path.join("d/x"), "new").unwrap();
+    for (closed, change) in [
+        (&["closed"][..], delete),
+        (&["d/closed", "e/closed"], write),
+        (&["d/closed", "e/closed"], delete),
+    ] {
+        let mut device = Device::with_three_folders("closed-folders");
+        let path = device.path.clone();
+        for folder in closed {
+            fs::create_dir(path.join(folder)).unwrap();
+            device.set_mode(folder, 0);
+        }
         device.scan();
-        let _ = sender.send(device.paths());
-    });
-    let paths = receiver.recv_timeout(Duration::from_secs(20));
-    // Otherwise nobody can delete it before the next run.
-    fs::set_permissions(&closed, fs::Permissions::from_mode(0o700)).unwrap();
-    let paths = paths.expect("the scan should end");
-    let expected = ["closed", "d", "e", "e/x", "f", "f/x"];
-    assert_eq!(paths, expected.map(String::from).into());
+        change(&path);
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            device.scan();
+            let _ = sender.send(device.paths());
+        });
+        let found = receiver.recv_timeout(Duration::from_secs(20));
+        // Otherwise nobody can delete them before the next run.
+        for folder in closed {
+            let mode = fs::Permissions::from_mode(0o700);
+            fs::set_permissions(path.join(folder), mode).unwrap();
+        }
+        let found = found.unwrap_or_else(|_| panic!("the scan should end: {closed:?}"));
+        let mut expected = BTreeSet::from(["d", "d/x", "e", "e/x", "f", "f/x"]);
+        expected.extend(closed);
+        if !path.join("d/x").exists() {
+            expected.remove("d/x");
+        }
+        assert!(found.iter().map(String::as_str).eq(expected), "{found:?}");
+    }
 }
 
 /// Such as a database. The system drops events in every look at a large folder then.
@@ -1844,7 +2106,8 @@ fn a_new_version_belongs_to_the_same_group() {
     }
 }
 
-/// Then nobody else may read it.
+/// Then the old group may not read it, and the others only if the group could too: whoever is in it is one
+/// of them now.
 #[test]
 fn a_new_version_that_cannot_belong_to_the_same_group_is_private() {
     const NAME: &str = "a_new_version_that_cannot_belong_to_the_same_group_is_private";
@@ -1858,14 +2121,16 @@ fn a_new_version_that_cannot_belong_to_the_same_group_is_private() {
         return;
     }
     let mut device = Device::new("other-group");
-    device.write("a", "old");
-    device.set_mode("a", 0o664);
-    device.sync();
-    let (id, content) = (device.id("a"), content("new"));
-    let op = Op::Edit { id, content };
-    assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
-    let mode = fs::metadata(device.path.join("a")).unwrap().mode();
-    assert_eq!(mode & 0o777, 0o604);
+    for (old, new) in [(0o664, 0o604), (0o604, 0o600), (0o745, 0o704)] {
+        device.write("a", "old");
+        device.set_mode("a", old);
+        device.scan();
+        let (id, content) = (device.id("a"), content("new"));
+        let op = Op::Edit { id, content };
+        assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+        let mode = fs::metadata(device.path.join("a")).unwrap().mode();
+        assert_eq!(mode & 0o777, new, "{old:o}");
+    }
 }
 
 /// The kernel takes no path with more than 4,096 bytes at once.

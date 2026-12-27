@@ -14,9 +14,11 @@ pub struct Scan<'a> {
     places: BTreeMap<(FileId, &'a str, bool), FileId>,
     /// The same for what is ignored without a rule.
     ignored_places: BTreeSet<(FileId, &'a str)>,
-    /// The new folders in the place of synced ones, and the id of those. A build deletes its folder
-    /// and makes it again, for example.
-    made_again: RefCell<BTreeMap<FileId, FileId>>,
+    /// Folders that others have deleted. Only what is ignored in them still has its place.
+    deleted: BTreeMap<(FileId, &'a str), FileId>,
+    /// The new folders in the place of synced ones, the id of those, and whether they or one above are
+    /// deleted. A build deletes its folder and makes it again, for example.
+    made_again: RefCell<BTreeMap<FileId, (FileId, bool)>>,
 }
 
 impl<'a> Scan<'a> {
@@ -25,6 +27,7 @@ impl<'a> Scan<'a> {
             synced,
             places: synced.places(remote).collect(),
             ignored_places: synced.ignored_places().collect(),
+            deleted: synced.deleted_folders(remote).collect(),
             made_again: RefCell::default(),
         }
     }
@@ -48,17 +51,24 @@ impl<'a> Scan<'a> {
             return false;
         }
         let old_parent = self.made_again.borrow().get(&parent).copied();
-        let old_parent = old_parent.unwrap_or(parent);
+        let (old_parent, is_deleted) = old_parent.unwrap_or((parent, false));
         let old = self.places.get(&(old_parent, name, is_folder));
-        if is_folder && let Some(&old) = old {
-            self.made_again.borrow_mut().insert(id, old);
+        if is_folder {
+            let old = old.map(|&old| (old, is_deleted));
+            let deleted = || Some((*self.deleted.get(&(old_parent, name))?, true));
+            if let Some(old) = old.or_else(deleted) {
+                self.made_again.borrow_mut().insert(id, old);
+            }
         }
+        let was_synced = old.is_some() && !is_deleted;
         let exception = self.synced.exception(id, parent, name);
         exception.unwrap_or_else(|| {
             // The rules know the name that the file had, and not the one of its detour.
             let is_saved_on_detour = !is_folder && self.synced.replaced(id, name).is_some();
-            let stays_ignored = self.ignored_places.contains(&(old_parent, name));
-            old.is_none()
+            // The last merge may know the new folder already, but not yet that the old one is gone.
+            let mut folders = [parent, old_parent].into_iter();
+            let stays_ignored = folders.any(|it| self.ignored_places.contains(&(it, name)));
+            !was_synced
                 && !is_saved_on_detour
                 && (stays_ignored || rules.is_ignored(name, is_folder))
         })

@@ -1547,6 +1547,88 @@ fn what_stays_ignored_does_so_when_its_folder_is_made_again() {
     }
 }
 
+/// The same if the others have deleted the folder, so that it is only there because of what is ignored
+/// in it.
+#[test]
+fn what_stays_ignored_does_so_when_its_deleted_folder_is_made_again() {
+    for (within, seed) in with_seeds(["web", "web/deep"]) {
+        let mut world = world(seed);
+        let [file, env] = ["x", ".env"].map(|name| format!("{within}/{name}"));
+        add(&mut world, 0, &[".gitignore=.env", &format!("{file}=0")]);
+        sync(&mut world);
+        add(&mut world, 1, &[&format!("{env}=old")]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        remove(&mut world.disks[0], "web");
+        sync(&mut world);
+        assert!(world.disks[1].has(b"old"));
+        remove(&mut world.disks[1], "web");
+        let new = [format!("{file}=1"), format!("{env}=secret")];
+        add(&mut world, 1, &new.each_ref().map(|entry| &**entry));
+        sync(&mut world);
+        assert!(world.disks[0].has(b"1"));
+        assert!(world.disks[1].has(b"secret"));
+        assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
+    }
+}
+
+/// What was synced in such a folder is something new after that, so the rules decide about it.
+#[test]
+fn what_was_synced_in_a_deleted_folder_is_ignored_when_that_is_made_again() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &["web/x=0", "web/.env=old"]);
+        sync(&mut world);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        remove(&mut world.disks[0], "web");
+        world.catch_up(0).unwrap();
+        // The second device knows about it, but has done nothing yet.
+        world.pull(1, None).unwrap();
+        remove(&mut world.disks[1], "web");
+        add(&mut world, 1, &["web/x=1", "web/.env=secret"]);
+        sync(&mut world);
+        assert!(world.disks[0].has(b"1"));
+        assert!(world.disks[1].has(b"secret"));
+        assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
+    }
+}
+
+/// And if it is saved once more before the server knows that the old folder is gone.
+#[test]
+fn what_stays_ignored_does_so_when_it_is_saved_while_its_folder_is_made_again() {
+    let cases = [(false, 1), (false, 2), (false, 3), (true, 1), (true, 2)];
+    for ((is_deleted, steps), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env", "web/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=old"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        if is_deleted {
+            remove(&mut world.disks[0], "web");
+        }
+        sync(&mut world);
+        remove(&mut world.disks[1], "web");
+        add(&mut world, 1, &["web/x=1", "web/.env=new"]);
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        for _ in 0..steps {
+            world.sync_one(1).unwrap();
+        }
+        save(&mut world, 1, "web/.env=secret", false);
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        for bytes in ["new", "secret"] {
+            let is_sent = world.kept.contains(bytes.as_bytes());
+            assert!(
+                !is_sent,
+                "{bytes}, {is_deleted}, {steps} steps, seed {seed}"
+            );
+        }
+    }
+}
+
 /// Both users create the folder `web`, so that of the second one makes room. The rule does not match
 /// its new name, but it was not its user who moved it.
 #[test]
@@ -1655,5 +1737,27 @@ fn what_is_forbidden_before_its_folder_made_room_is_not_sent() {
         add(&mut world, 1, &["web/x=1", "web/.env=secret"]);
         world.catch_up(1).unwrap();
         assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
+    }
+}
+
+/// The folder of the second user cannot make room yet. Its user changes the rules while it still has its
+/// old name, where they decided about the `.env` until then.
+#[test]
+#[ignore = "it stays ignored until its user moves it, because it is noted before the folder has its new name"]
+fn what_is_not_forbidden_any_more_before_its_folder_makes_room_is_sent() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=/web/.env"]);
+        sync(&mut world);
+        add(&mut world, 0, &["web/x=0"]);
+        world.catch_up(0).unwrap();
+        add(&mut world, 1, &["web/x=1", "web/.env=mine"]);
+        world.sync_all(1, Some(Fault::NamesFail)).unwrap();
+        assert!(world.disks[1].get("web/.env").is_some());
+        add(&mut world, 1, &[".gitignore=other"]);
+        world.sync_all(1, Some(Fault::NamesFail)).unwrap();
+        sync(&mut world);
+        assert!(on_server(&world).contains("web (conflict)/x=1"));
+        assert!(on_server(&world).contains("web (conflict)/.env=mine"));
     }
 }

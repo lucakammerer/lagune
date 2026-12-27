@@ -18,7 +18,6 @@ use protocol::{Batch, Refusal};
 use crate::{
     Error, Folder, Plan, Remote,
     folder::names,
-    plan::after,
     state::{Loaded, State},
 };
 
@@ -178,13 +177,52 @@ impl Device {
         let known = usize::try_from(device.seen - seen).unwrap_or_default();
         device.receive(entries.into_iter().skip(known).collect())?;
         let local = device.pretend_asides()?;
-        let target = after(device.folder.local(), &device.downloads);
-        let remote_target = after(&device.remote, &device.uploads);
+        let (target, remote_target, unsure) = device.outcome();
         Ok(Plan::new(
             away,
             (&device.remote, &remote_target),
             (&local, &target),
+            &unsure,
         ))
+    }
+
+    /// The folder and the server after everything in the plans that is possible, as far as anybody can say
+    /// before. Rules that arrive with it may still forbid to send the last ones.
+    fn outcome(&mut self) -> (Tree, Tree, BTreeSet<FileId>) {
+        let new = self.uploads.iter().filter(|op| self.waits_for_rules(op));
+        let unsure = new.map(Op::id).collect();
+        let mut local = self.folder.local().clone();
+        for op in &self.downloads {
+            // What relies on something that was left out fails too.
+            if self.held.allows_local(op)
+                && self.folder.in_the_way(op).is_none()
+                && local.apply(op).is_ok()
+            {
+                self.synced.apply(op);
+            }
+        }
+        let mut remote = self.remote.clone();
+        let mut left_out = false;
+        let uploads = self.uploads.make_contiguous();
+        let mut rest = &*uploads;
+        while !rest.is_empty() {
+            let (ops, others) = rest.split_at(engine::batch_len(&remote, rest));
+            rest = others;
+            let waits = |op: &Op| {
+                let synced = &self.synced;
+                synced.waits_for_rules(op, &self.remote, &local, &self.held)
+            };
+            if ops.iter().any(|op| !self.held.allows_remote(op) || waits(op))
+                || left_out && !is_possible(&remote, ops)
+            {
+                left_out = true;
+                continue;
+            }
+            for op in ops {
+                remote.apply(op).expect("a plan is possible");
+            }
+        }
+        (local, remote, unsure)
     }
 
     /// Plans as if everything had got out of the way that has to. Returns the folder as it is.
@@ -404,8 +442,9 @@ impl Device {
         self.synced.separate(id, new);
     }
 
-    /// Asks the server what changed, after it did everything in `batch`.
-    fn send(&mut self, batch: &Batch) -> Result<(), Error> {
+    /// Asks the server what changed, after it did everything in `batch`. False if the server ignored
+    /// that. Then the rest of the plan for it is given up too.
+    fn send(&mut self, batch: &Batch) -> Result<bool, Error> {
         // After a restore from a backup, `sent` is lower than what the server has already had. It
         // ignores everything up to that.
         let now = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -418,7 +457,19 @@ impl Device {
         }
         self.commit()?;
         let entries = self.server.sync(self.sent, self.seen, batch)?;
-        self.receive(entries)
+        // Either the batch is in the answer or what others did before it, unless the server had a later
+        // request already. The next number may still be too low, for years if a clock was wrong.
+        let is_ignored = entries.is_empty() && !batch.is_empty();
+        self.receive(entries)?;
+        if is_ignored {
+            let message = "the server ignores what this device sends, because it had a later request \
+                           from it. Maybe the clock was wrong, or a copy of this computer syncs too. \
+                           If this goes on, the device has to log in as a new one";
+            let error = Error::Disk(io::Error::other(message));
+            self.problem.get_or_insert(error);
+            self.uploads.clear();
+        }
+        Ok(!is_ignored)
     }
 
     /// `entries` are those of the journal after `seen`.
@@ -554,10 +605,13 @@ impl Device {
                     true,
                 );
             }
-            let Some(mut file) = self.folder.read(*id)? else {
-                return Ok(false);
-            };
-            match apply(&mut self.folder, &mut self.state, op, &mut file, true) {
+            self.folder.secure()?;
+            let state = &mut self.state;
+            let copy = self.folder.copy_after(*id, op, &mut |changes| {
+                state.set_keys(changes);
+                state.commit()
+            });
+            match copy {
                 // Changed while it was copied.
                 Err(error) if error.kind() == ErrorKind::InvalidData => Ok(false),
                 result => result,
@@ -608,7 +662,7 @@ impl Device {
             self.send_ops(ops)?
         };
         if !is_sent {
-            self.uploads.drain(..len);
+            self.uploads.drain(..len.min(self.uploads.len()));
         }
         Ok(is_sent)
     }
@@ -639,16 +693,15 @@ impl Device {
         }
         let mut missing: HashSet<_> = match self.send(&batch) {
             Err(Error::Refused(Refusal::Missing(missing))) => missing.into_iter().collect(),
-            result => return result.map(|()| true),
+            result => return result,
         };
-        for (_, file) in &mut files {
-            file.rewind().map_err(Error::Disk)?;
-            for chunk in storage::chunks(file) {
-                let chunk = chunk.map_err(Error::Disk)?;
-                // A file can have the same one many times.
-                if missing.remove(&blake3::hash(&chunk)) {
-                    self.server.put(&chunk)?;
-                }
+        for (id, file) in &mut files {
+            let result = file.rewind().map_err(Error::Disk);
+            // A file can have the same one many times.
+            let result = result.and_then(|()| put(&self.server, file, |hash| missing.remove(hash)));
+            match result {
+                Err(error @ Error::Disk(_)) => return Ok(self.leave_out(*id, error)),
+                result => result?,
             }
         }
         // That can take hours, and only what comes now makes it visible for the others.
@@ -659,7 +712,7 @@ impl Device {
         match (self.send(&batch), files.first()) {
             // Changed after it was cut.
             (Err(Error::Refused(Refusal::Missing(_))), Some((id, _))) => self.scan_again(*id),
-            (result, _) => result.map(|()| true),
+            (result, _) => result,
         }
     }
 
@@ -785,6 +838,21 @@ fn apply(
         state.set_keys(changes);
         state.commit()
     })
+}
+
+/// Sends the chunks of a file that the server needs.
+fn put(
+    server: &Remote,
+    file: &mut File,
+    mut is_needed: impl FnMut(&Hash) -> bool,
+) -> Result<(), Error> {
+    for chunk in storage::chunks(file) {
+        let chunk = chunk.map_err(Error::Disk)?;
+        if is_needed(&blake3::hash(&chunk)) {
+            server.put(&chunk)?;
+        }
+    }
+    Ok(())
 }
 
 /// The chunks of a file, unless it has another content by now.

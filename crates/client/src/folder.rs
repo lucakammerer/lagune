@@ -154,8 +154,8 @@ impl Rights {
         let mode = self.mode - (Mode::SUID | Mode::SGID);
         let mode = match fchown(file, None, Some(self.group)) {
             // The user is not in that group, or it has no number in this container. What it may do is
-            // not for another one.
-            Err(Errno::PERM | Errno::INVAL) => mode - Mode::RWXG,
+            // not for another one, and what it may not do is now not for all others either.
+            Err(Errno::PERM | Errno::INVAL) => mode - Mode::RWXG - self.refused_to_group(),
             result => result.map(|()| mode)?,
         };
         if self.acl.is_empty() {
@@ -168,6 +168,15 @@ impl Rights {
             fsetxattr(file, ACL, &self.acl, XattrFlags::empty())?;
         }
         fchmod(file, mode)
+    }
+
+    /// What all others may do, but not the group.
+    fn refused_to_group(&self) -> Mode {
+        if !self.acl.is_empty() {
+            return Mode::RWXO; // The list may give the group less than `mode` says.
+        }
+        let group = (self.mode & Mode::RWXG).bits() >> 3;
+        Mode::RWXO - Mode::from_bits_truncate(group)
     }
 }
 
@@ -659,12 +668,13 @@ impl Folder {
         expected: &[FileId],
         mut is_complete: bool,
     ) -> io::Result<()> {
-        // There may be no event about some of the folders, or the system dropped some. One more look for
-        // what is missing has to do for them, because that can happen in every look if a program writes all the time.
-        let is_told = self.folders().all(|id| self.found.settled.contains(&id));
         // What the look before did not find either.
         let mut missed = None;
         loop {
+            // There may be no event about some of the folders, also about new ones that only this look
+            // found, or the system dropped some. One more look for what is missing has to do for them,
+            // because that can happen in every look if a program writes all the time.
+            let is_told = self.folders().all(|id| self.found.settled.contains(&id));
             let is_missing = |id: &FileId| self.local().get(*id).is_none();
             let missing: BTreeSet<_> = expected.iter().copied().filter(is_missing).collect();
             if is_complete {
@@ -675,11 +685,7 @@ impl Folder {
                     return Ok(());
                 }
             }
-            // A look that was not complete says nothing, but takes nothing back either. If nobody can look
-            // into a folder, every second one is like that.
-            if is_complete {
-                missed = Some(missing);
-            }
+            missed = is_complete.then_some(missing);
             (self.has_news, self.has_new_rules) = (false, false);
             (self.found, is_complete) = self.walk(synced, remote, new_id)?;
         }
@@ -693,9 +699,11 @@ impl Folder {
         Ok(self.has_new_rules || is_dropped)
     }
 
-    /// Fails if something synced only looks deleted: where it was, in `synced`, in `remote` or at the
-    /// last scan, something is mounted now, or there is a new version that nobody can read.
+    /// Fails if something synced only looks deleted: it is still there, or where it was, in `synced`, in
+    /// `remote` or at the last scan, something is mounted now, or there is a new version that nobody can
+    /// read.
     fn check_missing(&self, synced: &Synced, remote: &Tree, before: &Tree) -> io::Result<()> {
+        let mut asked = BTreeSet::new();
         for (id, there) in remote.iter() {
             // What only the server has does not look deleted.
             let Some(old) = synced.get(id) else {
@@ -704,13 +712,13 @@ impl Folder {
             if self.local().get(id).is_some() {
                 continue;
             }
-            self.check_place(before.get(id).unwrap_or(old))?;
             // It may have moved to a new folder that is not synced yet, and that one is hidden now.
-            let last = iter::successors(before.get(id), |node| before.get(node.parent));
-            for node in [old, there].into_iter().chain(last) {
-                let Some(other) = self.local().at(node.parent, &node.name) else {
-                    continue;
-                };
+            let ways = [
+                self.now_on_the_way(id, |id| synced.get(id)),
+                self.now_on_the_way(id, |id| before.get(id)),
+            ];
+            let there = self.local().at(there.parent, &there.name);
+            for other in there.into_iter().chain(ways.into_iter().flatten()) {
                 // What a rule ignores is not in `left_out`, but can be mounted too.
                 let reason = match self.is_mounted(other) {
                     true => Some(Reason::OtherDisk),
@@ -720,25 +728,80 @@ impl Folder {
                     return Err(self.found.not_possible(other, &reason));
                 }
             }
+            self.check_place(id, old, before, &mut asked)?;
         }
         Ok(())
     }
 
-    /// Fails if nobody can say whether something still is where `node` was. If a part of a folder is
-    /// damaged, `ext4` lists the rest and reports nothing, but it does when asked for a name in there.
-    fn check_place(&self, node: &Node) -> io::Result<()> {
-        let Node { parent, name, .. } = node;
-        if *parent != FileId::ROOT && self.local().get(*parent).is_none() {
-            return Ok(()); // That is missing too, and asked for itself.
+    /// What is now on the way to where `id` was, and there, by the names that `get` knows. Starts with the
+    /// folder that is still the same. Its user or a build may have made the others again, so that they
+    /// have other ids.
+    fn now_on_the_way<'a>(
+        &self,
+        id: FileId,
+        get: impl Fn(FileId) -> Option<&'a Node>,
+    ) -> Vec<FileId> {
+        let mut names = Vec::new();
+        let mut gone = BTreeSet::new();
+        let mut above = id;
+        while above != FileId::ROOT && self.local().get(above).is_none() {
+            // The places in `Synced` can form a circle.
+            let Some(node) = get(above).filter(|_| gone.insert(above)) else {
+                return Vec::new();
+            };
+            names.push(&node.name);
+            above = node.parent;
         }
+        let mut way = vec![above];
+        for name in names.into_iter().rev() {
+            let Some(next) = self.local().at(above, name) else {
+                break;
+            };
+            way.push(next);
+            above = next;
+        }
+        way
+    }
+
+    /// Fails if `id`, which was synced as `old`, is still where it was before, or if nobody can say. If a
+    /// part of a folder is damaged, `ext4` lists the rest and reports nothing. Asked for a name in there it
+    /// does, unless the system still knows the answer. `asked` are those that are not there any more.
+    fn check_place(
+        &self,
+        mut id: FileId,
+        old: &Node,
+        before: &Tree,
+        asked: &mut BTreeSet<FileId>,
+    ) -> io::Result<()> {
+        let mut node = before.get(id).unwrap_or(old);
+        // If its folder is missing too, that is what has to be asked for.
+        while node.parent != FileId::ROOT && self.local().get(node.parent).is_none() {
+            id = node.parent;
+            let Some(folder) = before.get(id) else {
+                return Ok(()); // It was synced, so this happens for itself.
+            };
+            node = folder;
+        }
+        // Nobody looked into an ignored folder, so what is in there does not look deleted.
+        if self.ignored().contains(&node.parent) || !asked.insert(id) {
+            return Ok(());
+        }
+        let Node { parent, name, .. } = node;
         let found = self.folder(self.local(), *parent).and_then(|folder| {
             let folder = folder.map(|folder| self.look(&folder, name.as_ref()));
             folder.transpose()
         });
-        found.map(|_| ()).map_err(|error| {
+        let found = found.map_err(|error| {
             let message = format!("cannot say whether {name:?} is still there: {error}");
             io::Error::new(error.kind(), message)
-        })
+        })?;
+        let ids = found.flatten().and_then(|(key, _)| self.ids.get(&key));
+        // Another name of a hard link can have this place by now, and then the scan has seen it.
+        if ids.is_some_and(|ids| ids.contains(&id)) && self.local().at(*parent, name).is_none() {
+            let message = format!("{name:?} is still there, but its folder does not list it");
+            return Err(io::Error::other(message));
+        }
+        Ok(())
     }
 
     /// Every folder that is synced.
@@ -899,6 +962,11 @@ impl Folder {
                     continue;
                 }
                 Err(reason) => {
+                    // Read in every look, as with everything that is left out. Otherwise the next one is not
+                    // complete, and with two of them that can alternate for ever.
+                    if let Some(node) = now.local.get(parent) {
+                        now.settled.remove(&node.parent);
+                    }
                     now.leave_out(synced, remote, parent, reason)?;
                     continue;
                 }
@@ -1019,10 +1087,10 @@ impl Folder {
                 now.settled.insert(parent);
             }
         }
-        for id in linked {
-            // One of these may have been the only one until now.
-            let names = self.keys.get(&id).and_then(|key| self.ids.get(key));
-            let names = names.into_iter().flatten();
+        // One of the names may have been the only one until now.
+        let linked: BTreeSet<_> = linked.iter().filter_map(|id| self.keys.get(id)).collect();
+        for key in linked {
+            let names = self.ids.get(key).into_iter().flatten();
             for id in names.filter(|id| !now.ignored.contains(id)) {
                 if let Some(node) = now.local.get(*id) {
                     is_complete &= !now.settled.remove(&node.parent);
@@ -1084,7 +1152,19 @@ impl Folder {
         synced: &Synced,
         new_id: &mut dyn FnMut(&str) -> FileId,
     ) -> Option<FileId> {
-        let known = self.ids.get(&key).into_iter().flatten().copied();
+        let ids = self.ids.get(&key);
+        // There can be thousands of names, and what follows looks at all of them for each one.
+        if may_be_twice
+            && let Some(id) = self.local().at(place.0, place.1)
+            && ids.is_some_and(|ids| ids.contains(&id))
+            && now.get(id).is_none()
+        {
+            if let Some(prepared) = self.prepared.get(&id) {
+                self.settle(id, *prepared == key);
+            }
+            return Some(id);
+        }
+        let known = ids.into_iter().flatten().copied();
         let (used, mut free): (Vec<_>, Vec<_>) = known.partition(|&id| now.get(id).is_some());
         if !used.is_empty() && !may_be_twice {
             return None;
@@ -1092,7 +1172,7 @@ impl Folder {
         // Each name of a hard link keeps the id that it had. So does each place of a mounted folder.
         let old = |id: &FileId| self.local().get(*id).or_else(|| synced.get(*id));
         let is_here = |id: &FileId| old(id).is_some_and(|old| (old.parent, &*old.name) == place);
-        // There can be thousands of names, and this looks at all others.
+        // This looks at all others too.
         if may_be_twice && !free.iter().any(is_here) {
             free.retain(|&id| !self.is_elsewhere(id, &key, place, synced, now));
         }
@@ -1267,12 +1347,7 @@ impl Folder {
         store: &mut dyn FnMut(Changes) -> io::Result<()>,
     ) -> io::Result<bool> {
         let is_done = match op {
-            Op::Create {
-                id,
-                parent,
-                name,
-                kind,
-            } => self.create(*id, *parent, name, *kind, bytes, store)?,
+            Op::Create { .. } => self.create(op, bytes, None, store)?,
             Op::Edit { id, content } => self.replace(*id, *content, bytes, is_sent, store)?,
             Op::Move { id, parent, name } => {
                 store(self.take_changes())?;
@@ -1286,20 +1361,47 @@ impl Folder {
         Ok(is_done && self.found.local.apply(op).is_ok())
     }
 
-    fn create(
+    /// Does `op`, which creates a copy of the file `id`. Whoever may not read that one may not read the
+    /// copy either. Otherwise as [`Folder::apply_after`].
+    pub(crate) fn copy_after(
         &mut self,
         id: FileId,
-        parent: FileId,
-        name: &str,
-        kind: Kind,
-        bytes: &mut dyn Read,
+        op: &Op,
         store: &mut dyn FnMut(Changes) -> io::Result<()>,
     ) -> io::Result<bool> {
+        let Some((folder, name)) = self.find(id)? else {
+            return Ok(false);
+        };
+        let rights = Rights::of(&folder, &name);
+        let (Some(rights), Some(mut file)) = (rights, open_file(&folder, name.as_ref())?) else {
+            return Ok(false);
+        };
+        let is_done = self.create(op, &mut file, Some(&rights), store)?;
+        Ok(is_done && self.found.local.apply(op).is_ok())
+    }
+
+    fn create(
+        &mut self,
+        op: &Op,
+        bytes: &mut dyn Read,
+        rights: Option<&Rights>,
+        store: &mut dyn FnMut(Changes) -> io::Result<()>,
+    ) -> io::Result<bool> {
+        let Op::Create {
+            id,
+            parent,
+            name,
+            kind,
+        } = op
+        else {
+            return Ok(false);
+        };
+        let (id, parent) = (*id, *parent);
         let Some(folder) = self.free_place(parent, name)? else {
             return Ok(false);
         };
         may_change(&folder)?;
-        let unfinished = self.prepare(id, kind, bytes, None, store)?;
+        let unfinished = self.prepare(id, *kind, bytes, rights, store)?;
         // That can take minutes, and the user may have moved the folder out of here.
         let Some(folder) = self.free_place(parent, name)? else {
             clear(&unfinished)?;

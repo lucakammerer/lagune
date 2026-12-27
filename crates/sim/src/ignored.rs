@@ -1739,3 +1739,25 @@ fn what_is_forbidden_before_its_folder_made_room_is_not_sent() {
         assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
     }
 }
+
+/// The folder of the second user cannot make room yet. Its user changes the rules while it still has its
+/// old name, where they decided about the `.env` until then.
+#[test]
+#[ignore = "it stays ignored until its user moves it, because it is noted before the folder has its new name"]
+fn what_is_not_forbidden_any_more_before_its_folder_makes_room_is_sent() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=/web/.env"]);
+        sync(&mut world);
+        add(&mut world, 0, &["web/x=0"]);
+        world.catch_up(0).unwrap();
+        add(&mut world, 1, &["web/x=1", "web/.env=mine"]);
+        world.sync_all(1, Some(Fault::NamesFail)).unwrap();
+        assert!(world.disks[1].get("web/.env").is_some());
+        add(&mut world, 1, &[".gitignore=other"]);
+        world.sync_all(1, Some(Fault::NamesFail)).unwrap();
+        sync(&mut world);
+        assert!(on_server(&world).contains("web (conflict)/x=1"));
+        assert!(on_server(&world).contains("web (conflict)/.env=mine"));
+    }
+}

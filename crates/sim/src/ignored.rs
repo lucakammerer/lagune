@@ -16,7 +16,7 @@ fn world(seed: u128) -> World {
 }
 
 /// Writes `path=bytes`, or creates the folder `path/`, with the folders above.
-fn add(world: &mut World, device: usize, entries: &[&str]) {
+pub fn add(world: &mut World, device: usize, entries: &[&str]) {
     for entry in entries {
         let (path, bytes) = match entry.split_once('=') {
             Some((path, bytes)) => (path, Some(bytes.as_bytes().to_vec())),
@@ -33,7 +33,7 @@ fn add(world: &mut World, device: usize, entries: &[&str]) {
     }
 }
 
-fn remove(disk: &mut Disk, folder: &str) {
+pub fn remove(disk: &mut Disk, folder: &str) {
     let paths: Vec<_> = disk.iter().map(|(path, _)| path.to_string()).collect();
     let within = format!("{folder}/");
     for path in paths {
@@ -91,12 +91,12 @@ fn sync(world: &mut World) {
 }
 
 /// What is killed when, and which side syncs first, depends on the seed.
-fn with_seeds<T: Copy, const N: usize>(cases: [T; N]) -> impl Iterator<Item = (T, u128)> {
+pub fn with_seeds<T: Copy, const N: usize>(cases: [T; N]) -> impl Iterator<Item = (T, u128)> {
     let cases = cases.into_iter();
     cases.flat_map(|case| (0..32).map(move |seed| (case, seed)))
 }
 
-type Paths = BTreeSet<String>;
+pub type Paths = BTreeSet<String>;
 
 fn entry(path: &str, bytes: Option<&[u8]>) -> String {
     match bytes {
@@ -105,20 +105,20 @@ fn entry(path: &str, bytes: Option<&[u8]>) -> String {
     }
 }
 
-fn on_disk(world: &World, device: usize) -> Paths {
+pub fn on_disk(world: &World, device: usize) -> Paths {
     let entries = world.disks[device].iter();
     entries
         .map(|(path, it)| entry(path, it.bytes.as_deref()))
         .collect()
 }
 
-fn on_server(world: &World) -> Paths {
+pub fn on_server(world: &World) -> Paths {
     let paths = world.server.paths();
     let entries = paths.iter().map(|(path, bytes)| entry(path, *bytes));
     entries.collect()
 }
 
-fn paths(paths: &[&str]) -> Paths {
+pub fn paths(paths: &[&str]) -> Paths {
     paths.iter().map(|path| path.to_string()).collect()
 }
 
@@ -1094,7 +1094,7 @@ fn an_ignored_file_is_not_sent_when_its_deletion_is_confirmed_late() {
     }
 }
 
-const ENV_RULES: &str = ".gitignore=.env\nout";
+pub const ENV_RULES: &str = ".gitignore=.env\nout";
 
 /// `.env` is synced although a rule matches it, because a conflict kept the version of the second user
 /// or a program saved it as a new file.

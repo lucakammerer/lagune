@@ -1226,6 +1226,7 @@ dependencies = [
  "client",
  "engine",
  "oorandom",
+ "protocol",
  "rustix",
 ]
 

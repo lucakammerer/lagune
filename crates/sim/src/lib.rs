@@ -5,6 +5,8 @@ mod disk;
 #[cfg(test)]
 mod ignored;
 mod real;
+#[cfg(test)]
+mod restored;
 mod server;
 mod users;
 
@@ -22,7 +24,7 @@ use disk::{CHOSEN_DETOUR, Disk, Item, Items, NAMES, NAMES_WITH_RULES};
 use engine::{Aside, FileId, Held, Op, Rules, Scan, Synced, Tree};
 use oorandom::Rand64;
 use real::Real;
-use server::{Fault, Server};
+use server::{Data, Fault, Server};
 use users::Users;
 
 type Ids = BTreeSet<FileId>;
@@ -39,6 +41,9 @@ pub type WaitsForRules = fn(&Synced, &Op, &Tree, &Tree, &Held) -> bool;
 /// Whether something on the disk only has the same id as what another device has just created. The trees
 /// are the remote and the local one.
 pub type IsAnother = fn(&Synced, FileId, &Tree, &Tree, &Ids) -> bool;
+/// Goes back to what the restored server still has. The trees are what it had before, the local one and
+/// what is in both histories, with the operations that led to that.
+pub type Rewind = fn(&mut Synced, &Tree, &Tree, &Ids, &Tree, &[Op]);
 /// How the first tree becomes the second one.
 pub type Plan = fn(&Tree, &Tree) -> Vec<Op>;
 
@@ -50,6 +55,7 @@ pub struct Engine {
     pub with_ignored: WithIgnored,
     pub waits_for_rules: WaitsForRules,
     pub is_another: IsAnother,
+    pub rewind: Rewind,
     pub plan: Plan,
 }
 
@@ -63,6 +69,9 @@ impl Default for Engine {
             with_ignored: engine::with_ignored,
             waits_for_rules: Synced::waits_for_rules,
             is_another: Synced::is_another,
+            rewind: |synced, remote, local, ignored, common, journal| {
+                synced.rewind(remote, local, ignored, common, journal);
+            },
             plan: engine::plan,
         }
     }
@@ -134,10 +143,22 @@ fn usual_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(),
     // The same goes for rules, in half of either kind.
     world.users.have_rules = seed / 2 % 2 == 1;
     let mut faults = Rand64::new(!u128::from(seed));
+    // And for a server that is restored from a backup, in one of eleven of every kind.
+    let may_restore = seed / 4 % 11 == 10;
+    let mut restores = Rand64::new(u128::from(seed) << 64);
     // And for computers that go back to a snapshot, in one of 13 without rules. A real folder cannot.
-    let may_go_back = seed / 4 % 13 == 12 && !world.users.have_rules && folder.is_none();
+    // Not both: a device that goes back to before a restore that it had noticed can lose changes.
+    let may_go_back =
+        seed / 4 % 13 == 12 && !may_restore && !world.users.have_rules && folder.is_none();
     let mut snapshots = Rand64::new(u128::from(seed) << 32);
     for _ in 0..events {
+        if may_restore {
+            match restores.rand_range(0..20) {
+                0 | 1 => world.backup = world.server.back_up(),
+                2 => world.restore(),
+                _ => {}
+            }
+        }
         let device = world.rng.rand_range(0..devices as u64) as usize;
         if may_go_back {
             match snapshots.rand_range(0..20) {
@@ -256,6 +277,11 @@ struct World {
     /// One did since the last pause. So what its user did before that may be gone, whether somebody
     /// disputes it or not.
     has_gone_back: bool,
+    backup: Data,
+    /// The server was restored from it since the last pause. So the same goes for that.
+    is_restored: bool,
+    /// What the devices still had when they noticed that. No user has replaced or deleted it since.
+    had: BTreeSet<Vec<u8>>,
 }
 
 impl World {
@@ -272,6 +298,9 @@ impl World {
             is_wide: false,
             snapshots: (0..devices).map(empty).collect(),
             has_gone_back: false,
+            backup: Data::default(),
+            is_restored: false,
+            had: BTreeSet::new(),
         }
     }
 
@@ -301,7 +330,7 @@ impl World {
             {
                 let place = (*parent, name.clone());
                 let item = Item { place, bytes: None };
-                self.users.sent_new(*device, *id, &item);
+                self.users.sent_new(*device as usize, *id, &item);
             }
         }
     }
@@ -329,6 +358,20 @@ impl World {
         self.has_gone_back = true;
         self.devices[device].restart(&mut self.disks[device])?;
         self.change_ids(device)
+    }
+
+    /// The server loses everything since the last backup. What the users did before that and after it
+    /// can contradict each other.
+    fn restore(&mut self) {
+        self.note_sent();
+        self.server.restore(self.backup.clone());
+        self.noted = self.server.since(0).len();
+        // If a user has replaced or deleted the rest, the server was the only one that still had it.
+        let disks = &self.disks;
+        let is_left = |bytes: &Vec<u8>| disks.iter().any(|disk| disk.has(bytes));
+        self.had.retain(is_left);
+        self.is_restored = true;
+        self.users.contradicted = true;
     }
 
     fn change(&mut self, device: usize) -> Result<(), String> {
@@ -370,6 +413,13 @@ impl World {
             let names = now.iter().filter_map(|id| Some(&new.get(id)?.place.1));
             let on_detour = names.filter(|name| name.starts_with(DETOUR));
             self.users.names.extend(on_detour.cloned());
+            for (id, item) in &old {
+                if let Some(bytes) = &item.bytes
+                    && new.get(id).is_none_or(|now| now.bytes != item.bytes)
+                {
+                    self.had.remove(bytes);
+                }
+            }
             if let Some(real) = &this.real {
                 let result = real.change(disk, &changed);
                 result.map_err(|error| format!("the user cannot do that: {error}"))?;
@@ -396,6 +446,7 @@ impl World {
             &mut self.rng,
             fault,
         )?;
+        self.had.extend(self.devices[device].had.drain(..));
         self.change_ids(device)?;
         if fault == Some(Fault::Killed) {
             self.kill(device)?;
@@ -527,9 +578,11 @@ impl World {
         let (now, left) = self.check_devices()?;
         // How a conflict ends is up to the engine, but all devices have to agree on it.
         let has_gone_back = std::mem::take(&mut self.has_gone_back);
+        let is_restored = std::mem::take(&mut self.is_restored);
+        let is_unknown = has_gone_back || is_restored;
         if !std::mem::take(&mut self.users.contradicted) {
             self.check_wanted(&now)?;
-        } else if self.users.may_contradict && !self.users.have_rules && !has_gone_back {
+        } else if self.users.may_contradict && !self.users.have_rules && !is_unknown {
             self.check_undisputed(&now)?;
         }
         self.users.disputed.clear();
@@ -539,6 +592,15 @@ impl World {
         self.users.returned = left;
         self.users.collided.clear();
         let is_lost = |bytes: &&Vec<u8>| self.server.read(server::hash(bytes)) != Some(bytes);
+        let had = std::mem::take(&mut self.had);
+        let mut had = had.iter().filter(|bytes| !on_disk.contains(bytes));
+        if let Some(bytes) = had.find(is_lost) {
+            return Err(format!("lost {bytes:?}, which a device still had"));
+        }
+        if is_restored {
+            // Nobody has the others any more.
+            self.kept.retain(|bytes| !is_lost(&bytes));
+        }
         match self.kept.iter().find(is_lost) {
             Some(bytes) => Err(format!("lost {bytes:?}")),
             None => Ok(()),

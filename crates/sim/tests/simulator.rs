@@ -125,6 +125,46 @@ fn rare_histories_with_ignored_files_pass() {
     }
 }
 
+/// Those in which the server is restored from backups.
+fn seeds_with_restores(count: u64) -> impl Iterator<Item = u64> {
+    (0..count).map(|number| number / 4 * 44 + 40 + number % 4)
+}
+
+/// `SEEDS` has only a few of these. The others were found by a wide run of a simulator that restored its
+/// server in another way.
+#[test]
+fn histories_with_restores_pass() {
+    let rare = [300782, 490555, 556906, 583878, 5569343, 5712871, 7043531, 7048039];
+    for seed in seeds_with_restores(1000).chain(rare) {
+        assert_eq!(check(seed, Engine::default()), Ok(()));
+    }
+}
+
+/// What the server has forgotten looks deleted there, or like an old version that is new.
+#[test]
+fn catches_an_engine_that_does_not_notice_a_restore() {
+    let engine = Engine {
+        rewind: |_, _, _, _, _, _| {},
+        ..Engine::default()
+    };
+    let mut failures = seeds_with_restores(4000).filter_map(|seed| check(seed, engine).err());
+    assert!(failures.any(|failure| failure.contains("lost")));
+}
+
+/// It takes what is only on its way for a deletion by the user, and sends what is ignored.
+#[test]
+fn catches_an_engine_that_takes_a_backup_for_what_it_had() {
+    let engine = Engine {
+        rewind: |synced, _, _, _, _, journal| {
+            *synced = Default::default();
+            journal.iter().for_each(|op| synced.apply(op));
+        },
+        ..Engine::default()
+    };
+    let mut failures = seeds_with_restores(4000).filter_map(|seed| check(seed, engine).err());
+    assert!(failures.any(|failure| failure.contains("which is ignored")));
+}
+
 /// Something is synced only since the rules changed on another device. The next one gets it and is
 /// killed before it records that. If its user moves it to where it is ignored, it comes back. If they
 /// move it elsewhere, that is a conflict.

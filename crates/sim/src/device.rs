@@ -8,6 +8,7 @@ use engine::{
     Tree,
 };
 use oorandom::Rand64;
+use protocol::Cursor;
 
 use crate::{
     DETOUR, Engine,
@@ -25,9 +26,13 @@ pub struct Device {
     /// What the server calls it.
     pub id: usize,
     synced: Synced,
-    /// The server, up to the entry `seen` of its journal.
+    /// The server, up to the last of `cursors`. There is one after every entry of its journal.
     remote: Tree,
-    seen: usize,
+    cursors: Vec<Cursor>,
+    /// The server has another journal, because it was restored from a backup. This is not stored.
+    is_restored: bool,
+    /// The bytes of everything that was synced here when the device noticed that.
+    pub had: Vec<Vec<u8>>,
     /// The number of the last request.
     sent: u64,
     /// The disk at the last scan. The user may have changed it since.
@@ -106,7 +111,9 @@ impl Device {
             id,
             synced: Synced::default(),
             remote: Tree::default(),
-            seen: 0,
+            cursors: Vec::new(),
+            is_restored: false,
+            had: Vec::new(),
             sent: 0,
             local: Tree::default(),
             is_outdated: false,
@@ -139,7 +146,7 @@ impl Device {
         Self {
             synced: self.synced.clone(),
             remote: self.remote.clone(),
-            seen: self.seen,
+            cursors: self.cursors.clone(),
             shared: self.shared.clone(),
             stays: self.stays.clone(),
             exempt: self.exempt.clone(),
@@ -407,7 +414,7 @@ impl Device {
         }
     }
 
-    /// The process was killed and starts again. `synced`, `remote`, `seen` and `sent` were stored.
+    /// The process was killed and starts again. `synced`, `remote`, `cursors` and `sent` were stored.
     ///
     /// The last change of the disk may not be in `synced`. The engine notices that both sides are
     /// alike, but only until the user changes that file, so it has to look at once. The first scan
@@ -419,6 +426,7 @@ impl Device {
 
     /// Stops when `merge` has changed what is stored, but nothing else is done.
     pub fn restart_halfway(&mut self, disk: &mut Disk) -> Result<(), String> {
+        self.is_restored = false;
         self.scan(disk)?;
         self.synced.restarted(&self.remote, &self.local);
         self.plan(disk)
@@ -616,31 +624,109 @@ impl Device {
         kept: &mut BTreeSet<Vec<u8>>,
         fault: Option<Fault>,
     ) -> Result<(), String> {
+        let answer = self.ask(self.cursor(), batch, server, kept, fault)?;
+        answer.map_or(Ok(()), |answer| self.receive(&answer))
+    }
+
+    fn ask(
+        &mut self,
+        seen: Cursor,
+        batch: Vec<(Op, Option<Vec<u8>>)>,
+        server: &mut Server,
+        kept: &mut BTreeSet<Vec<u8>>,
+        fault: Option<Fault>,
+    ) -> Result<Option<Answer>, String> {
         self.sent += 1;
         let request = Request {
             device: self.id,
             number: self.sent,
-            seen: self.seen,
+            seen,
             batch,
         };
-        match server.send(request, kept, fault)? {
-            Some(answer) => self.receive(&answer),
-            None => Ok(()),
+        server.send(request, kept, fault)
+    }
+
+    fn cursor(&self) -> Cursor {
+        self.cursors.last().copied().unwrap_or(Cursor::START)
+    }
+
+    /// The server was restored from an old backup, so this does the same as `compare` of the real
+    /// device. Nothing is recorded before all of it is known. If the device is killed before that, it
+    /// notices it again. False if there was no answer.
+    fn start_over(
+        &mut self,
+        disk: &mut Disk,
+        server: &mut Server,
+        kept: &mut BTreeSet<Vec<u8>>,
+        fault: Option<Fault>,
+    ) -> Result<bool, String> {
+        let answer = self.ask(Cursor::START, Vec::new(), server, kept, fault)?;
+        let Some(mut journal) = answer.and_then(|answer| answer.entries) else {
+            return Ok(false);
+        };
+        self.is_restored = false;
+        let mut common = Tree::default();
+        let mut cursor = Cursor::START;
+        let mut len = 0;
+        for (entry, seen) in journal.iter().zip(&self.cursors) {
+            let next = cursor.after(entry);
+            if next != *seen {
+                break;
+            }
+            let applied = common.apply(&entry.1);
+            applied.map_err(|error| format!("engine refused {entry:?}: {error:?}"))?;
+            (cursor, len) = (next, len + 1);
         }
+        let later = Answer {
+            device: self.id,
+            seen: cursor,
+            entries: Some(journal.split_off(len)),
+        };
+        if cursor == self.cursor() {
+            return self.receive(&later).map(|()| true);
+        }
+
+        self.scan(disk)?;
+        let (synced, local, ignored) = (&self.synced, &self.local, &self.ignored);
+        let is_another = |id| (self.engine.is_another)(synced, id, &self.remote, local, ignored);
+        let ids = disk.iter().map(|(_, entry)| entry.id);
+        let ids = ids.filter(|&id| common.get(id).is_some() && is_another(id));
+        for id in ids.collect::<Vec<_>>() {
+            self.give_new_id(id, disk);
+        }
+        self.scan(disk)?;
+        let items = disk.items();
+        let here = self.local.iter();
+        let here = here.filter(|(id, _)| !self.ignored.contains(id));
+        let here = here.filter_map(|(id, _)| items.get(&id)?.bytes.clone());
+        self.had = here.collect();
+
+        let ops: Vec<_> = journal.into_iter().map(|(_, op)| op).collect();
+        let (synced, local, ignored) = (&mut self.synced, &self.local, &self.ignored);
+        (self.engine.rewind)(synced, &self.remote, local, ignored, &common, &ops);
+        self.remote = common;
+        self.cursors.truncate(len);
+        self.receive(&later)?;
+        self.scan(disk).map(|()| true)
     }
 
     pub fn receive(&mut self, answer: &Answer) -> Result<(), String> {
-        if answer.seen != self.seen {
+        if answer.seen != self.cursor() {
             // A later answer was faster.
             return Ok(());
         }
+        let Some(entries) = &answer.entries else {
+            self.is_restored = true;
+            return Ok(());
+        };
         let mut created = Vec::new();
-        for (device, op) in &answer.entries {
+        for entry in entries {
+            let (device, op) = entry;
             self.remote
                 .apply(op)
                 .map_err(|error| format!("engine refused {op:?} from the server: {error:?}"))?;
-            self.seen += 1;
-            let is_own = *device == self.id;
+            self.cursors.push(self.cursor().after(entry));
+            let is_own = *device == self.id as i64;
             if !is_own && matches!(op, Op::Create { .. }) {
                 created.push(op.id());
             }
@@ -698,6 +784,9 @@ impl Device {
         rng: &mut Rand64,
         fault: Option<Fault>,
     ) -> Result<bool, String> {
+        if self.is_restored && !self.start_over(disk, server, kept, fault)? {
+            return Ok(true);
+        }
         self.prepare(disk)?;
         let is_full = self.is_full || fault == Some(Fault::DiskFull);
         let names_fail = fault == Some(Fault::NamesFail);
@@ -933,6 +1022,15 @@ impl Device {
         {
             return Err(format!("{op:?}, but the server still has {:?}", node.name));
         }
+        let bytes = match op.content().map(|content| server.read(content)) {
+            Some(None) if server.was_restored() => {
+                // The plan is older than that. The device notices it with its next request.
+                self.left_out = true;
+                return Ok(false);
+            }
+            Some(bytes) => Some(bytes.ok_or("server lost a file")?.to_vec()),
+            None => None,
+        };
         let old_path = path(&self.local, id);
         let node = self.local.get(id);
         let old_rules = node.filter(|node| has_rules(node));
@@ -955,10 +1053,6 @@ impl Device {
             }
             Op::Edit { .. } => true,
             Op::Delete { .. } => disk.is_empty_folder(&old_path),
-        };
-        let bytes = match op.content() {
-            Some(content) => Some(server.read(content).ok_or("server lost a file")?.to_vec()),
-            None => None,
         };
         if !is_current {
             // The user was faster. Whatever is there now must not be touched.

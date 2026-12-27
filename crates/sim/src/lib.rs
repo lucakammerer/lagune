@@ -981,7 +981,9 @@ mod tests {
         // The same file, edited on both sides. Two files. Two files with the same id, as after one was out of
         // the sync: the second one gets a new id first, and for that the device looks at the disk again.
         let files = [(true, 1), (false, 2), (false, 1)];
-        let cases = files.into_iter().flat_map(|it| [(it, take_name, true), (it, move_away, false)]);
+        let cases = files
+            .into_iter()
+            .flat_map(|it| [(it, take_name, true), (it, move_away, false)]);
         for ((is_same_file, second), new, takes_name) in cases {
             let mut world = World::new(Engine::default(), 2, Rand64::new(0));
             if is_same_file {

@@ -117,10 +117,11 @@ pub fn read(state: &Path, number: i64) -> io::Result<String> {
     ))
 }
 
-fn in_words(time: Duration) -> String {
+pub fn in_words(time: Duration) -> String {
     match time.as_secs() {
         seconds @ 0..120 => format!("{seconds} s"),
         seconds @ 120..7200 => format!("{} min", seconds / 60),
-        seconds => format!("{} h", seconds / 3600),
+        seconds @ 7200..172_800 => format!("{} h", seconds / 3600),
+        seconds => format!("{} days", seconds / 86_400),
     }
 }

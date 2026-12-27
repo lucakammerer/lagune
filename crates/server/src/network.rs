@@ -29,6 +29,10 @@ const SMALL: usize = 64 * 1024;
 /// allows no more.
 const PATIENCE: Duration = Duration::from_secs(30);
 
+/// For what verifies files, which can take hours. There are 512 threads, and the others are for what is
+/// quick, such as revoking the device that asked for this.
+static HALF: Semaphore = Semaphore::const_new(256);
+
 type Shared = State<Arc<Accounts>>;
 type Answer = Result<Response, Error>;
 
@@ -41,6 +45,8 @@ pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
         .route("/put", post(put).layer(limited()))
         .route("/get", post(get).layer(limited()))
         .route("/chunks", post(chunks).layer(limited()))
+        .route("/versions", post(versions).layer(limited()))
+        .route("/restore", post(restore).layer(limited()))
         .route("/devices", post(devices).layer(limited()))
         .route("/revoke", post(revoke).layer(limited()))
         // A batch can be large, and only devices that are logged in get this far.
@@ -73,9 +79,6 @@ async fn login(State(accounts): Shared, Small(body): Small) -> Answer {
 }
 
 async fn sync(State(accounts): Shared, question: Question) -> Answer {
-    // Verifying files can take hours. There are 512 threads, and the others are for what is quick, such
-    // as revoking the device that asked for this.
-    static HALF: Semaphore = Semaphore::const_new(256);
     let permit = HALF.acquire().await;
     let work = move |device, server: &Server, (number, seen, batch)| {
         // As above, not released before this is done.
@@ -110,6 +113,21 @@ async fn get(State(accounts): Shared, question: Question) -> Answer {
 
 async fn chunks(State(accounts): Shared, question: Question) -> Answer {
     let work = |_, server: &Server, content| server.chunks(content);
+    answer_device(accounts, question, work).await
+}
+
+async fn versions(State(accounts): Shared, question: Question) -> Answer {
+    let work = |_, server: &Server, path: String| server.versions(&path);
+    answer_device(accounts, question, work).await
+}
+
+async fn restore(State(accounts): Shared, question: Question) -> Answer {
+    // It verifies a file too.
+    let permit = HALF.acquire().await;
+    let work = move |device, server: &Server, (path, version): (String, i64)| {
+        let _permit = permit;
+        server.restore(device, &path, version)
+    };
     answer_device(accounts, question, work).await
 }
 

@@ -55,6 +55,12 @@ fn the_first_start_makes_an_account_with_a_history() {
     let expected = ["Arbeitsrechner", "Zweitrechner", "Laptop"].map(of);
     assert_eq!(from, expected);
     assert!(list[0].is_current);
+    let hours: Vec<_> = list.iter().map(|it| it.age.unwrap() / 3600).collect();
+    assert!(hours[0] >= 24 && hours[0] < 48, "{hours:?}");
+    assert!(hours.windows(2).all(|it| it[1] > it[0] + 12), "{hours:?}");
+    let copy = server.versions("Rezepte/Linsensuppe (conflict).md");
+    let from: Vec<_> = copy.unwrap().iter().map(|it| it.device).collect();
+    assert_eq!(from, [of("Arbeitsrechner")]);
     let deleted = server.deleted().unwrap();
     let paths: Vec<_> = deleted.iter().map(|it| &*it.path).collect();
     let expected = ["Reisen/Lissabon 2027/Alte Route.txt", "Notizen/Einkauf.txt"];

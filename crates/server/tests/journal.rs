@@ -300,7 +300,8 @@ fn a_batch_is_applied_as_a_whole_or_not_at_all(open: Open) {
 fn what_is_never_synced_is_refused(open: Open) {
     let mut server = open("never-synced");
     let first = [folder(1, "a"), folder(2, "b")];
-    server.handle(&request(1, 1, 0, &first)).unwrap();
+    let entries = server.handle(&request(1, 1, Cursor::START, &first));
+    let cursor = cursor_after(&entries.unwrap());
     let move_to = |parent, name: &str| Op::Move {
         id: FileId(2),
         parent,
@@ -317,7 +318,7 @@ fn what_is_never_synced_is_refused(open: Open) {
     for (number, op) in (2..).zip(refused) {
         // Nor what is sent together with it.
         let batch = [folder(4, "c"), op];
-        let result = server.handle(&request(1, number, 2, &batch));
+        let result = server.handle(&request(1, number, cursor, &batch));
         let is_refused = matches!(result, Err(Refusal::Op(engine::Error::InvalidName)));
         assert!(is_refused, "{batch:?}: {result:?}");
     }
@@ -325,7 +326,7 @@ fn what_is_never_synced_is_refused(open: Open) {
         move_to(FileId(1), ".cloud-unfinished"),
         folder(3, ".gitignore"),
     ];
-    let entries = server.handle(&request(1, 10, 2, &fine)).unwrap();
+    let entries = server.handle(&request(1, 10, cursor, &fine)).unwrap();
     assert_eq!(entries, fine.map(|op| (1, op)));
 }
 
@@ -474,9 +475,11 @@ fn after_damage(
     let ops: Vec<_> = (1..=300)
         .map(|id| folder(id, &format!("folder-{id}")))
         .collect();
+    let mut cursor = Cursor::START;
     for (number, ops) in (0..).zip(ops.chunks(100)) {
-        let entries = server.handle(&request(1, number, number * 100, ops));
-        assert_eq!(entries.unwrap().len(), 100);
+        let entries = server.handle(&request(1, number, cursor, ops)).unwrap();
+        assert_eq!(entries.len(), 100);
+        cursor = entries.iter().fold(cursor, |cursor, entry| cursor.after(entry));
     }
     if file == "journal.sqlite" {
         // Then everything is in this file. Otherwise it is as after a kill.
@@ -492,7 +495,7 @@ fn after_damage(
     let byte = find(&bytes);
     bytes[byte] &= bytes[byte] - 1;
     fs::write(copy.join(file), bytes).unwrap();
-    Server::open(&copy)?.handle(&request(2, 1, 0, &[]))
+    Server::open(&copy)?.handle(&request(2, 1, Cursor::START, &[]))
 }
 
 /// Where the page with the name starts, and where the name is.

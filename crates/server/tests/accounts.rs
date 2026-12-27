@@ -274,7 +274,7 @@ fn a_restored_list_of_accounts_gives_nobody_what_others_had() {
 
     accounts = Accounts::open(&path).unwrap();
     accounts.create("eve", "password").unwrap();
-    for (name, seen) in [("eve", 0), ("ada", 1)] {
+    for name in ["eve", "ada"] {
         let token = accounts.login(name, "password", "laptop").unwrap();
         let (device, server) = accounts.enter(&token).unwrap();
         assert!(!forgotten.contains(&device));
@@ -288,7 +288,7 @@ fn a_restored_list_of_accounts_gives_nobody_what_others_had() {
         let entries = server.handle(&Request {
             device,
             number: 1,
-            seen,
+            cursor: end(&server),
             batch: vec![(folder.clone(), Vec::new())],
         });
         assert_eq!(entries.unwrap(), [(device, folder)], "{name}");

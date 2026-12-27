@@ -598,7 +598,10 @@ impl Synced {
                 if remote.kind == local.kind {
                     node.kind = remote.kind;
                 }
-                self.nodes.insert(id, node);
+                // Storing the same again would only need memory, because clones no longer share it.
+                if self.nodes.get(&id) != Some(&node) {
+                    self.nodes.insert(id, node);
+                }
             }
             _ => {}
         }

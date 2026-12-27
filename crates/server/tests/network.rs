@@ -537,7 +537,7 @@ fn the_work_for_a_device_ends_when_it_is_revoked() {
 fn one_account_does_not_take_all_threads() {
     let _many = MANY.lock().unwrap_or_else(PoisonError::into_inner);
     let mut held_up = Vec::new();
-    for what in ["get", "put", "chunks", "sync"] {
+    for what in ["get", "put", "chunks", "sync", "versions", "restore"] {
         let folder = empty_folder(&format!("all-threads-{what}"));
         create_account(&folder, "ada");
         // Each request is one, and the pipe that it waits for is another one.
@@ -586,7 +586,11 @@ fn one_account_does_not_take_all_threads() {
                 };
                 requests.extend((1..=4).map(sync));
                 thread::sleep(Duration::from_millis(500));
-                protocol::encode(&Content(chunk.into()))
+                match what {
+                    "versions" => protocol::encode(&"none"),
+                    "restore" => protocol::encode(&("none", 1i64)),
+                    _ => protocol::encode(&Content(chunk.into())),
+                }
             }
         };
         requests.extend((0..600).map(|_| ask(what, &question)));
@@ -597,7 +601,8 @@ fn one_account_does_not_take_all_threads() {
         let (sender, answer) = mpsc::channel();
         thread::spawn(move || {
             let bob = Remote::new(&url, &bob);
-            sender.send(bob.sync(1, Cursor::START, &Vec::new()))
+            let synced = bob.sync(1, Cursor::START, &Vec::new());
+            sender.send(synced.and_then(|_| bob.versions("none")))
         });
         let answer = answer.recv_timeout(Duration::from_secs(3));
         if !matches!(answer, Ok(Ok(_))) {

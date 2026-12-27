@@ -140,22 +140,16 @@ async fn chunks(State(accounts): Shared, question: Question) -> Answer {
 }
 
 async fn versions(State(accounts): Shared, question: Question) -> Answer {
-    let permit = LISTS.acquire().await;
-    let work = move |_, server: &Server, path: String| {
-        let _permit = permit;
-        server.versions(&path)
-    };
-    answer_device(accounts, question, None, work).await
+    let work = |_, server: &Server, path: String| server.versions(&path);
+    answer_device(accounts, question, Some(&LISTS), work).await
 }
 
 async fn restore(State(accounts): Shared, question: Question) -> Answer {
-    // It verifies a file too.
-    let permit = HALF.acquire().await;
-    let work = move |device, server: &Server, (path, version): (String, i64)| {
-        let _permit = permit;
+    let work = |device, server: &Server, (path, version): (String, i64)| {
         server.restore(device, &path, version)
     };
-    answer_device(accounts, question, None, work).await
+    // It verifies a file too.
+    answer_device(accounts, question, Some(&HALF), work).await
 }
 
 async fn devices(State(accounts): Shared, Question(token, body): Question) -> Answer {

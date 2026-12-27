@@ -10,7 +10,7 @@ use engine::{Content, FileId, Kind, Op, Tree};
 use protocol::{Cursor, Deleted, Refusal, Version};
 use rusqlite::Connection;
 
-use crate::{Error, random, read, replay};
+use crate::{Error, check_number, random, read, replay};
 
 /// What was in one place.
 pub struct History {
@@ -111,14 +111,18 @@ impl History {
 /// Every content that a file has now or had at `time` or later, in seconds since 1970.
 pub fn since(database: &Connection, time: i64) -> Result<HashSet<[u8; 32]>, Error> {
     let mut entries = database.prepare(
-        "SELECT device, op, id, parent, name, content, time FROM journal ORDER BY entry",
+        "SELECT device, op, id, parent, name, content, time, entry FROM journal ORDER BY entry",
     )?;
     let mut rows = entries.query(())?;
+    let mut seen = 0;
     let (mut current, mut needed) = (HashMap::new(), HashSet::new());
     // The clock may have been wrong for a while, but no entry is older than the one before it.
     let mut latest: Option<i64> = None;
     while let Some(row) = rows.next()? {
         let (_, op) = read(row)?;
+        seen += 1;
+        // Without the last change of a file, an old version of it would look like the current one.
+        check_number(row.get(7)?, seen)?;
         latest = latest.max(row.get(6)?);
         let replaced = match (&op, op.content()) {
             (Op::Delete { id }, _) => current.remove(id),

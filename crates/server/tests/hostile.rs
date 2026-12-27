@@ -105,7 +105,7 @@ fn strangers_cannot_fill_the_memory() {
 #[test]
 fn the_server_does_not_read_more_than_a_question_can_have() {
     let (process, ada, bob) = start("too-large");
-    for what in ["put", "get", "chunks", "devices", "revoke"] {
+    for what in ["put", "get", "chunks", "deleted", "devices", "revoke"] {
         let mut stream = TcpStream::connect(&process.address).unwrap();
         let head = head(what, &ada, 1 << 40);
         stream.write_all(head.as_bytes()).unwrap();

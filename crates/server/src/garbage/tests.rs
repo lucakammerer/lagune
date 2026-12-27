@@ -41,6 +41,23 @@ fn is_there(server: &Server, chunk: &[u8]) -> bool {
     server.store.get(&blake3::hash(chunk)).is_ok()
 }
 
+/// The only file of a test that needs no more.
+fn create(chunk: &[u8]) -> Op {
+    Op::Create {
+        id: FileId(1),
+        parent: FileId::ROOT,
+        name: "x".into(),
+        kind: Kind::File(Content(blake3::hash(chunk).into())),
+    }
+}
+
+fn edit(chunk: &[u8]) -> Op {
+    Op::Edit {
+        id: FileId(1),
+        content: Content(blake3::hash(chunk).into()),
+    }
+}
+
 /// What a device or the collection is about to do. Everything that can wait for a lock or the disk is
 /// one step.
 #[derive(Default)]
@@ -100,6 +117,19 @@ impl World {
 
     fn server(&self) -> &Server {
         self.server.as_ref().unwrap()
+    }
+
+    /// A device does this now. `chunk` is all that the file has.
+    fn send(&mut self, op: Op, chunk: &[u8]) {
+        self.number += 1;
+        let request = Request {
+            device: 1,
+            number: self.number,
+            cursor: self.cursor(),
+            batch: vec![(op, vec![self.server().store.put(chunk).unwrap()])],
+        };
+        self.server().handle(&request).unwrap();
+        self.date_entries();
     }
 
     fn pick(&mut self, len: usize) -> usize {
@@ -386,6 +416,69 @@ fn a_version_that_lost_its_list_keeps_its_chunks() {
         server.collect(now, None).unwrap_err();
         assert!(is_there(&server, b"a"), "at {now}");
     }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// A version that is gone has no list either, but nothing is damaged then, also if the server is started
+/// without a number of days later. If somebody makes it again, it is like any other.
+#[test]
+fn collection_goes_on_after_a_version_is_gone() {
+    let folder = empty_folder("goes-on");
+    let mut world = World::new(&folder, 0, Some(20));
+    world.send(create(b"a"), b"a");
+    world.send(edit(b"b"), b"b");
+    let server = world.server();
+    for (day, days) in [(20, Some(20)), (50, Some(20)), (51, Some(20)), (52, None)] {
+        server.collect(day * DAY, days).unwrap();
+        assert_eq!(is_there(server, b"a"), day < 50, "after {day} days");
+    }
+    server.store.put(b"c").unwrap();
+    for (day, is_left) in [(53, true), (83, false)] {
+        server.collect(day * DAY, None).unwrap();
+        assert_eq!(is_there(server, b"c"), is_left, "after {day} days");
+        assert!(is_there(server, b"b"));
+    }
+
+    world.send(edit(b"a"), b"a");
+    let server = world.server();
+    let forget = "DELETE FROM contents WHERE content = ?1";
+    let forgotten = lock(&server.journal)
+        .database
+        .execute(forget, [blake3::hash(b"a").as_bytes()]);
+    assert_eq!(forgotten.unwrap(), 1);
+    for day in [84, 114] {
+        server.collect(day * DAY, None).unwrap_err();
+        assert!(is_there(server, b"a"), "after {day} days");
+    }
+    drop(world);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// The server looks for that when it starts, but it can run for years. If the last change of a file is
+/// missing, the version that the file has now looks like one that was replaced long ago.
+#[test]
+fn a_journal_in_which_an_entry_is_missing_takes_no_version_with_it() {
+    let folder = empty_folder("lost-entry");
+    let mut world = World::new(&folder, 0, Some(20));
+    world.send(create(b"a"), b"a");
+    world.send(edit(b"b"), b"b");
+    world.send(edit(b"a"), b"a");
+    let other = Op::Create {
+        id: FileId(2),
+        parent: FileId::ROOT,
+        name: "y".into(),
+        kind: Kind::File(Content(blake3::hash(b"c").into())),
+    };
+    world.send(other, b"c");
+    let server = world.server();
+    let forget = "DELETE FROM journal WHERE entry = 3";
+    let forgotten = lock(&server.journal).database.execute(forget, ());
+    assert_eq!(forgotten.unwrap(), 1);
+    for day in [20, 50] {
+        server.collect(day * DAY, Some(20)).unwrap_err();
+        assert!(is_there(server, b"a"), "after {day} days");
+    }
+    drop(world);
     fs::remove_dir_all(folder).unwrap();
 }
 

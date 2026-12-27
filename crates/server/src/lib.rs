@@ -375,16 +375,22 @@ fn replay(
         let (number, entry): (i64, _) = entry?;
         each(&tree, cursor.seen, &entry);
         cursor = cursor.after(&entry);
-        // SQLite does not notice every damaged page, and cursors count the entries.
-        if number != cursor.seen {
-            let message = format!("the journal has no entry {}", cursor.seen);
-            return Err(io::Error::other(message).into());
-        }
+        check_number(number, cursor.seen)?;
         let applied = tree.apply(&entry.1);
         applied.map_err(|error| io::Error::other(format!("the journal is damaged: {error:?}")))?;
         cursors.push(cursor);
     }
     Ok((tree, cursors))
+}
+
+/// SQLite does not notice every damaged page, and cursors count the entries.
+fn check_number(number: i64, expected: i64) -> io::Result<()> {
+    if number == expected {
+        Ok(())
+    } else {
+        let message = format!("the journal has no entry {expected}");
+        Err(io::Error::other(message))
+    }
 }
 
 /// Whether [`is_latest`] would say no.

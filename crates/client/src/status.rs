@@ -1,5 +1,5 @@
-//! What the user can ask about the sync at any time. `client sync` keeps it in a file beside the state,
-//! which only that process can open.
+//! What `client sync` says about the last sync, or the current one. It keeps that in a file beside the
+//! state.
 
 use std::{
     fs::{self, File},
@@ -8,41 +8,10 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use client::{Device, Error};
-use rustix::{
-    fs::{FlockOperation, fcntl_lock},
-    io::Errno,
-    process::{Flock, FlockType, fcntl_getlk},
-};
+use client::{Device, Error, is_running};
 
 /// How often it changes during a sync.
 const INTERVAL: Duration = Duration::from_secs(1);
-
-const LOCK: &str = "running";
-
-/// Only one process can have this. It ends with the process.
-pub fn lock(state: &Path) -> io::Result<File> {
-    let mut options = File::options();
-    let file = options.create(true).truncate(false).write(true);
-    let file = file.open(state.join(LOCK))?;
-    match fcntl_lock(&file, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => Ok(file),
-        Err(Errno::ACCESS | Errno::AGAIN) => {
-            let message = "`client sync` is running already";
-            Err(io::Error::new(ErrorKind::WouldBlock, message))
-        }
-        Err(error) => Err(error.into()),
-    }
-}
-
-/// Only looks, so it is never in the way of a process that wants the lock.
-fn is_locked(state: &Path) -> io::Result<bool> {
-    match File::open(state.join(LOCK)) {
-        Ok(file) => Ok(fcntl_getlk(&file, &Flock::from(FlockType::WriteLock))?.is_some()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error),
-    }
-}
 
 /// As long as this file is there, the sync is paused.
 pub fn pause(state: &Path) -> PathBuf {
@@ -125,7 +94,7 @@ fn describe(device: &Device, result: Option<&Result<(), Error>>) -> String {
 
 /// What is known about the device `number`, whether it runs or not.
 pub fn read(state: &Path, number: i64) -> io::Result<String> {
-    let first = match (is_locked(state)?, pause(state).try_exists()?) {
+    let first = match (is_running(state)?, pause(state).try_exists()?) {
         (true, false) => "`client sync` is running.",
         (false, false) => "`client sync` is not running, so nothing is synced now.",
         (true, true) => "`client sync` is running, but paused until `client resume`.",

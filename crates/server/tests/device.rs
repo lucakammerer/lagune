@@ -635,15 +635,6 @@ fn what_a_device_stores_is_never_in_the_synced_folder() {
     assert_eq!(error.kind(), ErrorKind::InvalidInput, "{error}");
 }
 
-#[test]
-fn whoever_opens_the_state_of_a_running_device_learns_that_it_runs() {
-    let (process, folder) = start("open-twice");
-    let first = Computer::new(&process, &folder, "first");
-    let error = first.open().err().unwrap();
-    assert_eq!(error.kind(), ErrorKind::WouldBlock, "{error}");
-    assert!(error.to_string().contains("another process"), "{error}");
-}
-
 /// The open folder moves along, so the device would go on there and say that all is well, while its user
 /// works in the new one that nobody syncs.
 #[test]

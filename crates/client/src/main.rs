@@ -25,6 +25,9 @@ usage: client login <url> <account> <device>
            It has to be the same folder every time, but it may have been moved.
        client status
            Says what is not synced, and why.
+       client plan <folder>
+           Says what a sync would do now, on the server and in the folder, but does nothing of it. Asks
+           the server what others changed, also during a pause. Reads all files, which can take long.
        client pause
            Until `client resume`, nothing is sent and nothing in the folder is changed, also after a
            restart. What is on its way at that moment is still finished, but not the rest of a large
@@ -43,6 +46,7 @@ fn main() -> ExitCode {
     let result = match texts[..] {
         ["login", url, account, device] => login(url, account, device),
         ["sync", _] => sync(args[1].as_ref()),
+        ["plan", _] => plan(args[1].as_ref()),
         ["status"] => status().map_err(Error::Disk),
         ["pause"] => pause().map_err(Error::Disk),
         ["resume"] => resume().map_err(Error::Disk),
@@ -105,9 +109,13 @@ fn store(folder: &Path, path: &Path, login: &str) -> io::Result<()> {
 
 fn sync(folder: &Path) -> Result<(), Error> {
     let state = state_folder().map_err(Error::Disk)?;
-    let _lock = status::lock(&state).map_err(Error::Disk)?;
     let login = Login::read(&state).map_err(Error::Disk)?;
-    let mut device = open(&state, folder, &login).map_err(Error::Disk)?;
+    let server = login.server().paused_by(status::pause(&state));
+    let device = Device::open(&login.state(&state), folder, server, login.number);
+    let mut device = device.map_err(|error| {
+        let message = format!("cannot sync {folder:?}: {error}");
+        Error::Disk(io::Error::new(error.kind(), message))
+    })?;
     let mut status = Status::new(&state, login.number);
     let mut said = String::new();
     let error = device.keep_synced(&PACE, &mut |device, result| {
@@ -129,13 +137,13 @@ fn sync(folder: &Path) -> Result<(), Error> {
     Err(error)
 }
 
-fn open(state: &Path, folder: &Path, login: &Login) -> io::Result<Device> {
-    let Login { url, number, token } = login;
-    // Another login may be one to another account, where nothing of the old state is true.
-    let path = state.join(format!("{number}.sqlite"));
-    let server = Remote::new(url, token.as_bytes()).paused_by(status::pause(state));
-    Device::open(&path, folder, server, *number)
-        .map_err(|error| io::Error::new(error.kind(), format!("cannot sync {folder:?}: {error}")))
+fn plan(folder: &Path) -> Result<(), Error> {
+    let state = state_folder().map_err(Error::Disk)?;
+    let login = Login::read(&state).map_err(Error::Disk)?;
+    let path = login.state(&state);
+    let plan = Device::plan_only(&path, folder, login.server(), login.number)?;
+    let written = io::stdout().write_all(plan.to_string().as_bytes());
+    written.map_err(Error::Disk)
 }
 
 fn status() -> io::Result<()> {
@@ -181,6 +189,15 @@ impl Login {
             number: number.parse().map_err(|_| damaged())?,
             token: Hash::from_hex(token).map_err(|_| damaged())?,
         })
+    }
+
+    /// Another login may be one to another account, where nothing of the old state is true.
+    fn state(&self, folder: &Path) -> PathBuf {
+        folder.join(format!("{}.sqlite", self.number))
+    }
+
+    fn server(&self) -> Remote {
+        Remote::new(&self.url, self.token.as_bytes())
     }
 }
 

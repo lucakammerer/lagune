@@ -3,6 +3,7 @@
 mod connection;
 mod device;
 mod folder;
+mod plan;
 mod state;
 
 use std::{
@@ -20,6 +21,8 @@ use ureq::Agent;
 use connection::agent;
 pub use device::{Device, Pace, Report};
 pub use folder::{Folder, Reason};
+pub use plan::Plan;
+pub use state::is_running;
 
 #[derive(Debug)]
 pub enum Error {
@@ -69,6 +72,7 @@ pub fn login(url: &str, name: &str, password: &str, device: &str) -> Result<(i64
 }
 
 /// The connection of a device that is logged in.
+#[derive(Clone)]
 pub struct Remote {
     agent: Agent,
     url: String,
@@ -107,6 +111,11 @@ impl Remote {
     /// did it. `number` is higher than that of every earlier request.
     pub fn sync(&self, number: i64, seen: i64, batch: &Batch) -> Result<Vec<(i64, Op)>, Error> {
         self.ask("sync", &(number, seen, batch))
+    }
+
+    /// The same, but changes nothing on the server, not even which request was the last one.
+    pub(crate) fn look(&self, seen: i64) -> Result<Vec<(i64, Op)>, Error> {
+        self.sync(0, seen, &Batch::new())
     }
 
     pub fn put(&self, bytes: &[u8]) -> Result<Hash, Error> {

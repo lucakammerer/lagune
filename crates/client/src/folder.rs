@@ -92,7 +92,7 @@ type Time = (i64, u64);
 
 /// What usually shows that a file was changed.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Stamp {
+pub(crate) struct Stamp {
     size: i64,
     modified: Time,
     /// Programs can set `modified` to whatever they like, but not this one.
@@ -194,6 +194,10 @@ pub struct Folder {
     is_unsafe: bool,
     /// The key of the folder [`UNFINISHED`], see [`Folder::mark`].
     mark: Option<Key>,
+    /// Nothing in the folder may change.
+    only_looks: bool,
+    /// What another look at the same folder has read, see [`Folder::only_look`].
+    read_before: Contents,
     /// Where the system says what happens in the folders. `None` if it does not.
     events: Option<OwnedFd>,
     /// The folder that each of these is about.
@@ -203,6 +207,9 @@ pub struct Folder {
     /// And that this was about a file with rules.
     has_new_rules: bool,
 }
+
+/// The content of every file that need not be read as long as it looks like this.
+pub(crate) type Contents = BTreeMap<Key, (Stamp, Content)>;
 
 /// What the last scan found, with what was done since.
 #[derive(Default)]
@@ -237,16 +244,21 @@ impl Folder {
 
     /// Opens the folder without trying to swap anything in it.
     fn lock(path: &Path) -> io::Result<Self> {
-        let root = open_folder(CWD, path)?;
+        let folder = Self::new(path)?;
         // Two devices would take what the other one downloads for new files of the user. The lock is
         // from the system, so it leaves nothing behind and ends with the process.
-        flock(&root, FlockOperation::NonBlockingLockExclusive).map_err(|error| {
+        flock(&folder.root, FlockOperation::NonBlockingLockExclusive).map_err(|error| {
             let message = match error {
                 Errno::WOULDBLOCK => format!("another program syncs {path:?} already"),
                 _ => format!("the disk of {path:?} cannot lock a folder: {error}"),
             };
             io::Error::new(error.kind(), message)
         })?;
+        Ok(folder)
+    }
+
+    fn new(path: &Path) -> io::Result<Self> {
+        let root = open_folder(CWD, path)?;
         let handle = name_to_handle_at(&root, Path::new(""), AT_EMPTY_PATH);
         let (_, mount) = handle.map_err(|error| {
             let message = format!("the disk of {path:?} cannot say which file is which: {error}");
@@ -264,6 +276,8 @@ impl Folder {
             kept: BTreeMap::new(),
             is_unsafe: true,
             mark: None,
+            only_looks: false,
+            read_before: Contents::new(),
             events: inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok(),
             watches: BTreeMap::new(),
             has_news: false,
@@ -282,8 +296,31 @@ impl Folder {
         mark: Key,
         known: impl IntoIterator<Item = ((FileId, Key), bool)>,
     ) -> io::Result<Self> {
-        let mut folder = Self::lock(path)?;
-        let found = match open_folder(&folder.root, UNFINISHED) {
+        Self::lock(path)?.recognise(path, mark, known)
+    }
+
+    /// Opens the folder without a lock and without any change in it, also while another process syncs it.
+    /// Only for [`Folder::only_look`]. `mark` is `None` if it was never synced.
+    pub(crate) fn look(
+        path: &Path,
+        mark: Option<Key>,
+        known: impl IntoIterator<Item = ((FileId, Key), bool)>,
+    ) -> io::Result<Self> {
+        let mut folder = Self::new(path)?;
+        folder.only_looks = true;
+        match mark {
+            Some(mark) => folder.recognise(path, mark, known),
+            None => Ok(folder),
+        }
+    }
+
+    fn recognise(
+        mut self,
+        path: &Path,
+        mark: Key,
+        known: impl IntoIterator<Item = ((FileId, Key), bool)>,
+    ) -> io::Result<Self> {
+        let found = match open_folder(&self.root, UNFINISHED) {
             Err(Errno::NOENT) => None,
             unfinished => Some(key_of(&unfinished?)?),
         };
@@ -294,21 +331,46 @@ impl Folder {
             );
             return Err(io::Error::new(ErrorKind::NotFound, message));
         }
-        folder.mark = found;
+        self.mark = found;
         for ((id, key), is_prepared) in known {
-            folder.ids.entry(key.clone()).or_default().insert(id);
+            self.ids.entry(key.clone()).or_default().insert(id);
             let keys = match is_prepared {
-                true => &mut folder.prepared,
-                false => &mut folder.keys,
+                true => &mut self.prepared,
+                false => &mut self.keys,
             };
             keys.insert(id, key);
         }
-        Ok(folder)
+        Ok(self)
+    }
+
+    /// From now on, a scan clears up nothing, because another process may be using what is unfinished.
+    /// It does not read again what is in `read_before`.
+    pub(crate) fn only_look(&mut self, read_before: Contents) {
+        self.only_looks = true;
+        self.read_before = read_before;
+    }
+
+    /// What the last scan has read, for [`Folder::only_look`].
+    pub(crate) fn contents(&self) -> Contents {
+        let stamps = self.found.stamps.iter();
+        let contents = stamps.filter_map(|(&id, stamp)| {
+            let content = self.unchanged(id, stamp)?;
+            Some((self.keys.get(&id)?.clone(), (*stamp, content)))
+        });
+        contents.collect()
+    }
+
+    /// Does an operation only in [`Folder::local`], until the next scan.
+    pub(crate) fn pretend(&mut self, op: &Op) -> Result<(), engine::Error> {
+        self.found.local.apply(op)
     }
 
     /// By what this folder is recognised after a restart, if that has changed. Its own key would not be
     /// enough: the topmost folders of two disks can have the same one.
     pub(crate) fn mark(&mut self) -> io::Result<Option<Key>> {
+        if self.only_looks {
+            return Ok(None);
+        }
         let mark = key_of(&make_folder(&self.root, UNFINISHED)?)?;
         if self.mark.as_ref() == Some(&mark) {
             return Ok(None);
@@ -1003,10 +1065,13 @@ impl Folder {
         {
             return Some(*content);
         }
-        match self.local().get(id)?.kind {
-            Kind::File(content) if self.found.stamps.get(&id) == Some(stamp) => Some(content),
-            _ => None,
+        if let Some(Kind::File(content)) = self.local().get(id).map(|node| node.kind)
+            && self.found.stamps.get(&id) == Some(stamp)
+        {
+            return Some(content);
         }
+        let (before, content) = self.read_before.get(self.keys.get(&id)?)?;
+        (before == stamp).then_some(*content)
     }
 
     /// The id of what is at `place`. `None` if it is in `now` already: it was moved during the scan.
@@ -1387,12 +1452,20 @@ impl Folder {
         result.map(|()| unfinished)
     }
 
+    /// Where a process that was killed may have left something to clear up.
+    fn unfinished(&self) -> io::Result<Option<OwnedFd>> {
+        match open_folder(&self.root, UNFINISHED) {
+            _ if self.only_looks => Ok(None),
+            Err(Errno::NOENT) => Ok(None),
+            unfinished => Ok(Some(unfinished?)),
+        }
+    }
+
     /// Clears up after a process that was killed. A file that it took out of its place is deleted
     /// if the server has it. For the others see [`Folder::give_back`].
     fn recover(&mut self, synced: &Synced, remote: &Tree) -> io::Result<()> {
-        let unfinished = match open_folder(&self.root, UNFINISHED) {
-            Err(Errno::NOENT) => return Ok(()),
-            unfinished => unfinished?,
+        let Some(unfinished) = self.unfinished()? else {
+            return Ok(());
         };
         clear(&unfinished)?;
         let complete = match make_folder(&unfinished, COMPLETE) {
@@ -1425,9 +1498,8 @@ impl Folder {
     /// in the copy after a conflict. Otherwise the user gets it back, but nobody knows where it was.
     /// Says whether there is something new in the folder then.
     fn give_back(&self) -> io::Result<bool> {
-        let unfinished = match open_folder(&self.root, UNFINISHED) {
-            Err(Errno::NOENT) => return Ok(false),
-            unfinished => unfinished?,
+        let Some(unfinished) = self.unfinished()? else {
+            return Ok(false);
         };
         let complete = match open_folder(&unfinished, COMPLETE) {
             Err(Errno::NOENT) => return Ok(false),

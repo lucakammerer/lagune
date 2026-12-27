@@ -1806,6 +1806,7 @@ fn files_from_everywhere_are_found() {
         file(4, 2, "Berg.txt", b"bytes"),
         file(5, 0, "gone.txt", b"bytes"),
         new_folder(6, 0, "empty"),
+        new_folder(7, 1, "Straßenbahn"),
     ];
     batch.extend((100..160).map(|id| file(id, 6, &format!("many {id}"), b"bytes")));
     batch.push((Op::Delete { id: FileId(5) }, Vec::new()));
@@ -1842,6 +1843,10 @@ fn files_from_everywhere_are_found() {
     // As one character, as two, and in capitals.
     for text in ["%C3%BCber", "u%CC%88BER", "%C3%9Cbersicht.txt"] {
         assert_eq!(found(text), [overview], "{text}");
+    }
+    // `ß` and its capital are like `ss`, in the text and in the name.
+    for text in ["stras", "STRASSE", "stra%C3%9F", "stra%E1%BA%9Ee"] {
+        assert_eq!(found(text), ["Urlaub/Straßenbahn"], "{text}");
     }
     assert_eq!(found("be"), ["Urlaub/Der Berg.txt", overview]);
     assert_eq!(found("berg+x"), [] as [&str; 0]);

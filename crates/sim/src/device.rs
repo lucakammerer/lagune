@@ -153,17 +153,6 @@ impl Device {
         self.is_outdated = false;
         self.moved.clear();
         self.ignored.clear();
-        if !self.stays.is_empty() {
-            let items = disk.items();
-            self.note_replaced_stays(&items);
-            let files = items.values().filter(|item| item.bytes.is_some());
-            let files: BTreeSet<_> = files.map(|item| &item.place).collect();
-            for (id, stay) in &mut self.stays {
-                let has_rules = stay.rules.as_ref().is_some_and(|it| files.contains(it));
-                let is_there = items.get(id).is_some_and(|item| item.place == stay.place);
-                stay.must_stay &= is_there && !has_rules;
-            }
-        }
         let decides = |name: &str| name == ".git" || RULE_FILES.contains(&name);
         let mut names = disk.iter().filter_map(|(path, _)| path.rsplit('/').next());
         if self.stays.is_empty() && !names.any(decides) {
@@ -199,6 +188,17 @@ impl Device {
                 folders.insert(path, (id, rules));
             }
         }
+        if !self.stays.is_empty() {
+            let items = disk.items();
+            self.note_replaced_stays(&items);
+            let files = items.values().filter(|item| item.bytes.is_some());
+            let files: BTreeSet<_> = files.map(|item| &item.place).collect();
+            for (id, stay) in &mut self.stays {
+                let has_rules = stay.rules.as_ref().is_some_and(|it| files.contains(it));
+                let is_there = items.get(id).is_some_and(|item| item.place == stay.place);
+                stay.must_stay &= is_there && !has_rules;
+            }
+        }
         self.exempt_replacements();
         if let Some(real) = &mut self.real {
             real.scan(disk, &self.synced, &self.remote, &self.local, &self.ignored)?;
@@ -207,13 +207,15 @@ impl Device {
     }
 
     /// What takes the place of something that stays ignored does so too, also if the folder was made
-    /// again.
+    /// again. Nobody looks into an ignored folder, so one that its user moved in there may count as
+    /// deleted, and what has its place as the same one made again.
     fn note_replaced_stays(&mut self, items: &Items) {
         let ids = items.iter().map(|(id, item)| (&item.place, *id));
         let ids: BTreeMap<_, _> = ids.collect();
-        let folder_now = |mut id: FileId| {
+        // The first folder above that is still there, and the names from there on.
+        let last_place = |mut id: FileId, is_there: &dyn Fn(FileId) -> bool| {
             let mut names = Vec::new();
-            while id != FileId::ROOT && !items.contains_key(&id) {
+            while id != FileId::ROOT && !is_there(id) {
                 let (parent, name) = self.shared.get(&id)?.as_ref()?;
                 names.push(name.clone());
                 if names.len() > self.shared.len() {
@@ -221,24 +223,35 @@ impl Device {
                 }
                 id = *parent;
             }
-            let mut names = names.into_iter().rev();
-            names.try_fold(id, |folder, name| ids.get(&(folder, name)).copied())
+            Some((id, names.into_iter().rev()))
+        };
+        let folder_now = |id| {
+            let (above, mut names) = last_place(id, &|id| items.contains_key(&id))?;
+            names.try_fold(above, |folder, name| ids.get(&(folder, name)).copied())
+        };
+        let folder_seen = |id| {
+            let (above, mut names) = last_place(id, &|id| self.local.get(id).is_some())?;
+            names.try_fold(above, |folder, name| {
+                let new = self.local.at(folder, &name);
+                new.filter(|id| !self.shared.contains_key(id))
+            })
         };
         let mut new = Vec::new();
         for (id, stay) in &self.stays {
-            let Some(parent) = folder_now(stay.place.0) else {
-                continue;
-            };
-            let place = (parent, stay.place.1.clone());
-            if let Some(&other) = ids.get(&place).filter(|other| *other != id) {
-                let rules = stay.rules.clone();
-                let stay = Stay {
-                    place,
-                    rules,
-                    // After a kill, nobody knows whether it is the same folder.
-                    must_stay: stay.must_stay && parent == stay.place.0,
-                };
-                new.push((other, stay));
+            let old_parent = stay.place.0;
+            let parents = BTreeSet::from([folder_now(old_parent), folder_seen(old_parent)]);
+            for parent in parents.into_iter().flatten() {
+                let place = (parent, stay.place.1.clone());
+                if let Some(&other) = ids.get(&place).filter(|other| *other != id) {
+                    let rules = stay.rules.clone();
+                    let stay = Stay {
+                        place,
+                        rules,
+                        // After a kill, nobody knows whether it is the same folder.
+                        must_stay: stay.must_stay && parent == old_parent,
+                    };
+                    new.push((other, stay));
+                }
             }
         }
         for (id, stay) in new {

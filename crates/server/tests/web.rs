@@ -26,7 +26,7 @@ use client::Remote;
 use common::{PASSWORD, Process, create_account, empty_folder};
 use cursor::cursor_after;
 use engine::{Content, FileId, Kind, Op, Tree};
-use protocol::{Batch, Cursor, Refusal};
+use protocol::{Batch, Cursor, Refusal, Token};
 use serde_json::{Value, json};
 use ureq::{Agent, http::Request};
 
@@ -292,6 +292,9 @@ fn only_the_app_gets_an_answer_with_the_cookie() {
         "POST /web/restore",
         &format!("GET /web/versions/{:032x}", 4),
         "GET /web/deleted",
+        "GET /web/recent",
+        "GET /web/search?q=e",
+        "GET /web/devices",
         "POST /web/logout",
         // Or a page of somebody else could sign in as them, and get what is uploaded then.
         "POST /web/login",
@@ -978,6 +981,7 @@ fn move_to(seen: &Value, id: u128, parent: u128, name: &str) -> Value {
 /// A device that has seen everything before it changes something.
 struct Laptop {
     remote: Remote,
+    token: Token,
     number: i64,
     cursor: Cursor,
     journal: Vec<(i64, Op)>,
@@ -985,8 +989,10 @@ struct Laptop {
 
 impl Laptop {
     fn new(process: &Process, name: &str) -> Self {
+        let (_, token) = client::login(&process.url(), name, PASSWORD, "laptop").unwrap();
         Self {
-            remote: device(process, name),
+            remote: Remote::new(&process.url(), &token),
+            token,
             number: 0,
             cursor: Cursor::START,
             journal: Vec::new(),
@@ -1410,7 +1416,8 @@ fn nobody_reaches_the_files_of_others() {
         cookie: "a=b".into(),
     };
     for stranger in [&ada, &nobody] {
-        let gets = ["deleted".into()]
+        let lists = ["deleted", "recent", "search?q=e", "devices"].map(String::from);
+        let gets = lists
             .into_iter()
             .chain(["folder", "file", "versions"].map(|path| format!("{path}/{:032x}", 2)));
         for path in gets {
@@ -1761,4 +1768,158 @@ fn the_server_says_whether_it_works() {
     let answer = ask(&process, "GET /health", &[], b"");
     assert_eq!(answer.status, 503);
     assert_eq!(answer.body.unwrap(), b"not ready");
+}
+
+#[test]
+fn files_from_everywhere_are_found() {
+    let folder = empty_folder("everywhere");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"bytes");
+    laptop.put(b"new");
+    let mut batch = vec![
+        new_folder(1, 0, "Urlaub"),
+        new_folder(2, 1, "Bilder"),
+        file(3, 2, "U\u{308}bersicht.TXT", b"bytes"),
+        file(4, 2, "Berg.txt", b"bytes"),
+        file(5, 0, "gone.txt", b"bytes"),
+        new_folder(6, 0, "empty"),
+    ];
+    batch.extend((100..160).map(|id| file(id, 6, &format!("many {id}"), b"bytes")));
+    batch.push((Op::Delete { id: FileId(5) }, Vec::new()));
+    batch.push(edit(3, b"new"));
+    // This is no new content.
+    batch.push(place_op(4, 1, "Der Berg.txt"));
+    laptop.change(&batch);
+
+    let root = browser.folder(0);
+    let entries = root["entries"].as_array().unwrap().iter();
+    let files: Vec<_> = entries.map(|it| json!([it["name"], it["files"]])).collect();
+    assert_eq!(files, [json!(["Urlaub", 2]), json!(["empty", 60])]);
+
+    let recent = browser.json("recent");
+    let recent = recent["files"].as_array().unwrap();
+    assert_eq!(recent.len(), 50);
+    let first = &recent[0];
+    assert_eq!(first["path"], "Urlaub/Bilder/U\u{308}bersicht.TXT");
+    assert_eq!(first["parent"], format!("{:032x}", 2));
+    assert_eq!(first["size"], 3);
+    let ids = recent[1..].iter().map(|it| it["id"].as_str().unwrap());
+    let ids: Vec<_> = ids
+        .map(|id| u128::from_str_radix(id, 16).unwrap())
+        .collect();
+    assert_eq!(ids, (111..160).rev().collect::<Vec<_>>());
+
+    let found = |text: &str| {
+        let found = browser.json(&format!("search?q={text}"));
+        let found = found["found"].as_array().unwrap().iter();
+        let paths = found.map(|it| it["path"].as_str().unwrap().to_string());
+        paths.collect::<Vec<_>>()
+    };
+    let overview = "Urlaub/Bilder/U\u{308}bersicht.TXT";
+    // As one character, as two, and in capitals.
+    for text in ["%C3%BCber", "u%CC%88BER", "%C3%9Cbersicht.txt"] {
+        assert_eq!(found(text), [overview], "{text}");
+    }
+    assert_eq!(found("be"), ["Urlaub/Der Berg.txt", overview]);
+    assert_eq!(found("berg+x"), [] as [&str; 0]);
+    assert_eq!(found("der%20b"), ["Urlaub/Der Berg.txt"]);
+    assert_eq!(found("der+b"), ["Urlaub/Der Berg.txt"]);
+    assert_eq!(found("bil"), ["Urlaub/Bilder"]);
+    assert_eq!(found("gone"), [] as [&str; 0]);
+    assert_eq!(found(""), [] as [&str; 0]);
+    assert_eq!(found("many").len(), 50);
+    assert_eq!(browser.get("search").status, 400);
+
+    // Whoever runs the server can do this meanwhile.
+    create_account(&folder, "bob");
+    let bob = Browser::new(&process, "bob");
+    assert_eq!(bob.json("recent"), json!({ "files": [] }));
+    assert_eq!(bob.json("search?q=e"), json!({ "found": [] }));
+    assert_eq!(bob.json("devices"), json!({ "devices": [] }));
+}
+
+/// The server must not say that a device has everything if it cannot know that.
+#[test]
+fn a_device_is_only_said_to_be_late() {
+    let folder = empty_folder("late-devices");
+    create_account(&folder, "ada");
+    let mut process = Process::start(&folder);
+    let cookie = login(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    let devices = |process: &Process| {
+        let browser = Browser {
+            process,
+            cookie: cookie.clone(),
+        };
+        let devices = browser.json("devices")["devices"].clone();
+        // The browser itself syncs nothing.
+        assert_eq!(devices.as_array().unwrap().len(), 1);
+        assert_eq!(devices[0]["name"], "laptop");
+        (devices[0]["seen"].as_i64(), devices[0]["current"].clone())
+    };
+    assert_eq!(devices(&process), (None, Value::Null));
+
+    let start = now();
+    laptop.sync(&Batch::new()).unwrap();
+    let (seen, current) = devices(&process);
+    assert!((start..=now()).contains(&seen.unwrap()));
+    assert_eq!(current, Value::Null);
+
+    let browser = Browser {
+        process: &process,
+        cookie: cookie.clone(),
+    };
+    assert_eq!(browser.post("create", &at(1, 0, "folder")), done());
+    assert_eq!(devices(&process), (seen, false.into()));
+    // The first answer says what happened. The next request says that it has arrived.
+    laptop.sync(&Batch::new()).unwrap();
+    assert_eq!(devices(&process).1, json!(false));
+    laptop.sync(&Batch::new()).unwrap();
+    assert_eq!(devices(&process).1, Value::Null);
+
+    drop(process);
+    process = Process::start(&folder);
+    let (later, current) = devices(&process);
+    assert_eq!((later, current), (seen, Value::Null));
+}
+
+/// Nobody has to do anything when the program gets newer.
+#[test]
+fn an_account_from_before_the_web_app_works() {
+    let folder = empty_folder("before");
+    create_account(&folder, "ada");
+    let mut process = Process::start(&folder);
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"bytes");
+    laptop.change(&vec![file(1, 0, "file", b"bytes")]);
+    drop(process);
+    for (database, change) in [
+        (
+            folder.join("accounts.sqlite"),
+            "ALTER TABLE devices DROP COLUMN heard; ALTER TABLE devices DROP COLUMN is_browser;",
+        ),
+        (
+            account(&folder).join("journal.sqlite"),
+            "DROP INDEX journal_by_id; ALTER TABLE contents DROP COLUMN size;",
+        ),
+    ] {
+        let database = rusqlite::Connection::open(database).unwrap();
+        database.execute_batch(change).unwrap();
+    }
+
+    process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let root = browser.folder(0);
+    assert_eq!(root["entries"][0]["size"], Value::Null);
+    assert!(root["entries"][0]["changed"].is_number());
+    assert_eq!(browser.json("devices")["devices"][0]["name"], "laptop");
+    let seen = &root["seen"];
+    assert_eq!(browser.upload(&after(seen, 1), b"new"), done());
+    assert_eq!(browser.folder(0)["entries"][0]["size"], 3);
+    // Its token is still good.
+    laptop.remote = Remote::new(&process.url(), &laptop.token);
+    assert_eq!(laptop.journal().len(), 2);
 }

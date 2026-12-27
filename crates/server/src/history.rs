@@ -220,6 +220,30 @@ fn detail(row: &Row) -> rusqlite::Result<Detail> {
     })
 }
 
+/// The files whose content changed last, the newest first, but at most `len`. Only those in `tree`, which
+/// is how everything was when the journal had `seen` entries.
+pub fn recent(
+    database: &Connection,
+    tree: &Tree,
+    seen: i64,
+    len: usize,
+) -> rusqlite::Result<Vec<FileId>> {
+    let mut entries = database.prepare_cached(
+        "SELECT id FROM journal WHERE content IS NOT NULL AND entry <= ?1 ORDER BY entry DESC",
+    )?;
+    let mut rows = entries.query([seen])?;
+    let (mut known, mut files) = (HashSet::new(), Vec::new());
+    while files.len() < len
+        && let Some(row) = rows.next()?
+    {
+        let id = FileId(u128::from_be_bytes(row.get(0)?));
+        if known.insert(id) && tree.get(id).is_some() {
+            files.push(id);
+        }
+    }
+    Ok(files)
+}
+
 /// What a file had after this entry, if that gave it a content.
 pub fn content(database: &Connection, entry: i64) -> rusqlite::Result<Option<Content>> {
     let content = database

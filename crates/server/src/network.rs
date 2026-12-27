@@ -32,6 +32,8 @@ pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
         .route("/put", post(put))
         .route("/get", post(get))
         .route("/chunks", post(chunks))
+        .route("/versions", post(versions))
+        .route("/restore", post(restore))
         .route("/devices", post(devices))
         .route("/revoke", post(revoke))
         // A batch can be large, and only devices that are logged in get this far.
@@ -101,6 +103,22 @@ async fn chunks(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes)
     answer(body, move |content| {
         let (_, server) = accounts.enter(&token)?;
         server.chunks(content)
+    })
+    .await
+}
+
+async fn versions(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
+    answer(body, move |path: String| {
+        let (_, server) = accounts.enter(&token)?;
+        server.versions(&path)
+    })
+    .await
+}
+
+async fn restore(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
+    answer(body, move |(path, version): (String, i64)| {
+        let (device, server) = accounts.enter(&token)?;
+        server.restore(device, &path, version)
     })
     .await
 }

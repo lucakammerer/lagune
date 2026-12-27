@@ -115,7 +115,7 @@ impl Tree {
     }
 
     /// What is called `name` in `parent`.
-    pub(crate) fn at(&self, parent: FileId, name: &str) -> Option<FileId> {
+    pub fn at(&self, parent: FileId, name: &str) -> Option<FileId> {
         self.places.get(&(parent, String::from(name))).copied()
     }
 

@@ -134,7 +134,7 @@ fn a_revoked_token_is_worth_nothing_and_its_number_never_comes_back() {
 /// The server may still be reading the chunks of a large file from the stolen device.
 #[test]
 fn a_request_under_way_changes_nothing_after_the_device_was_revoked() {
-    let accounts = Accounts::open(&empty_folder("under-way")).unwrap();
+    let mut accounts = Accounts::open(&empty_folder("under-way")).unwrap();
     accounts.create("ada", "password").unwrap();
     let [phone, stolen] =
         ["phone", "laptop"].map(|name| accounts.login("ada", "password", name).unwrap());
@@ -153,6 +153,25 @@ fn a_request_under_way_changes_nothing_after_the_device_was_revoked() {
         batch: vec![(folder, Vec::new())],
     });
     assert_eq!(entries.unwrap(), []);
+
+    // Nor does it restore anything.
+    let (phone_device, _) = accounts.enter(&phone).unwrap();
+    server.store.put(b"bytes").unwrap();
+    let mut entries = upload(&mut accounts, &phone, "a", b"bytes").unwrap();
+    let deletion = Op::Delete {
+        id: entries.remove(0).1.id(),
+    };
+    let deletion = Request {
+        device: phone_device,
+        number: 2,
+        seen: 1,
+        batch: vec![(deletion, Vec::new())],
+    };
+    server.handle(&deletion).unwrap();
+    assert!(is_denied(server.restore(device, "a", 1)));
+    assert!(!server.versions("a").unwrap()[0].is_current);
+    server.restore(phone_device, "a", 1).unwrap();
+    assert_eq!(server.versions("a").unwrap().len(), 2);
 }
 
 #[test]

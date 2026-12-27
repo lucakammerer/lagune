@@ -1,6 +1,7 @@
 //! The server: what every device has to know, in the order in which it happened.
 
 mod accounts;
+mod history;
 mod network;
 
 use std::{
@@ -11,9 +12,11 @@ use std::{
 
 use blake3::{Hash, Hasher};
 use engine::{Content, FileId, Kind, Op, Tree};
-use protocol::{Batch, Refusal};
+use protocol::{Batch, RESTORED, Refusal, Version};
 use rusqlite::{Connection, OptionalExtension, Row, types::Type};
 use storage::Store;
+
+use history::{History, seconds};
 
 pub use accounts::Accounts;
 pub use network::serve;
@@ -79,7 +82,10 @@ const TABLES: &str = "
         id BLOB NOT NULL,
         parent BLOB,
         name TEXT,
-        content BLOB
+        content BLOB,
+        -- In seconds since 1970. Only for users, because clocks can be wrong. NULL in entries that are
+        -- older than this column.
+        time INTEGER
     ) STRICT;
     -- The hashes of the chunks of every content, one after the other.
     CREATE TABLE IF NOT EXISTS contents (
@@ -99,7 +105,10 @@ impl Server {
     pub fn open(folder: &Path) -> Result<Self, Error> {
         let store = Store::open(folder)?;
         let database = open_database(&folder.join("journal.sqlite"), TABLES)?;
-        let current = Some(replay(&database)?);
+        if database.prepare("SELECT time FROM journal").is_err() {
+            database.execute_batch("ALTER TABLE journal ADD COLUMN time INTEGER")?;
+        }
+        let current = Some(replay(&database, &mut |_, _| {})?);
         let journal = Mutex::new(Journal { database, current });
         Ok(Self { journal, store })
     }
@@ -119,6 +128,50 @@ impl Server {
             is_latest(&journal.database, request.device, request.number)?;
         }
         result
+    }
+
+    /// Every version of what is or was at `path`, the newest first. The names in it are separated by
+    /// `/`.
+    pub fn versions(&self, path: &str) -> Result<Vec<Version>, Error> {
+        let history = History::read(&lock(&self.journal).database, path)?;
+        Ok(history.versions.into_iter().map(|(it, _)| it).collect())
+    }
+
+    /// Brings one of [`Server::versions`] back to `path`. To the devices this is like a change by
+    /// another one, and what it replaces is one of the versions from then on.
+    pub fn restore(&self, device: i64, path: &str, version: i64) -> Result<(), Error> {
+        loop {
+            let history = History::read(&lock(&self.journal).database, path)?;
+            let seen = history.len;
+            let mut batch = Batch::new();
+            for op in history.restore(path, version)? {
+                let chunks = match op.content() {
+                    Some(content) => self.chunks(content)?.unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                batch.push((op, chunks));
+            }
+            if batch.is_empty() {
+                return Ok(());
+            }
+            // As in `handle`, others do not wait for this.
+            self.verify(&batch)?;
+            let mut journal = lock(&self.journal);
+            if is_retired(&journal.database, device)? {
+                return Err(Refusal::Denied.into());
+            }
+            let ops: Vec<_> = batch.iter().map(|(op, _)| op.clone()).collect();
+            let entries = journal.answer(&Request {
+                device: RESTORED,
+                number: 0,
+                seen,
+                batch,
+            })?;
+            // Otherwise somebody was faster, and another file may be there by now.
+            if entries.into_iter().map(|(_, op)| op).eq(ops) {
+                return Ok(());
+            }
+        }
     }
 
     /// From now on this device changes nothing, not even with a request that is under way.
@@ -179,7 +232,7 @@ impl Journal {
         } = *request;
         let (mut tree, mut len) = match self.current.take() {
             Some(current) => current,
-            None => replay(&self.database)?,
+            None => replay(&self.database, &mut |_, _| {})?,
         };
         if seen > len {
             self.current = Some((tree, len));
@@ -187,7 +240,9 @@ impl Journal {
         }
 
         let transaction = self.database.transaction()?;
-        if is_latest(&transaction, device, number)? && seen == len {
+        // Nobody sends a restoration again without a new look at the journal, so it has no number.
+        let is_latest = device == RESTORED || is_latest(&transaction, device, number)?;
+        if is_latest && seen == len {
             for (op, chunks) in batch {
                 tree.apply(op).map_err(Refusal::Op)?;
                 if let Some(Content(content)) = op.content() {
@@ -234,8 +289,8 @@ fn open_database(path: &Path, tables: &str) -> rusqlite::Result<Connection> {
     Ok(database)
 }
 
-/// What the whole journal leads to, and its length.
-fn replay(database: &Connection) -> Result<(Tree, i64), Error> {
+/// What the whole journal leads to, and its length. Calls `each` with the tree after every entry.
+fn replay(database: &Connection, each: &mut dyn FnMut(&Tree, i64)) -> Result<(Tree, i64), Error> {
     let mut entries = database
         .prepare("SELECT device, op, id, parent, name, content FROM journal ORDER BY entry")?;
     let (mut tree, mut len) = (Tree::default(), 0);
@@ -243,6 +298,7 @@ fn replay(database: &Connection) -> Result<(Tree, i64), Error> {
         let applied = tree.apply(&entry?.1);
         applied.map_err(|error| io::Error::other(format!("the journal is damaged: {error:?}")))?;
         len += 1;
+        each(&tree, len);
     }
     Ok((tree, len))
 }
@@ -258,6 +314,12 @@ fn is_latest(database: &Connection, device: i64, number: i64) -> rusqlite::Resul
     Ok(changed == 1)
 }
 
+fn is_retired(database: &Connection, device: i64) -> rusqlite::Result<bool> {
+    database
+        .prepare_cached("SELECT 1 FROM devices WHERE device = ?1 AND latest = ?2")?
+        .exists((device, i64::MAX))
+}
+
 fn append(database: &Connection, entry: i64, device: i64, op: &Op) -> rusqlite::Result<usize> {
     let (name_of_op, id, place) = match op {
         Op::Create {
@@ -268,7 +330,7 @@ fn append(database: &Connection, entry: i64, device: i64, op: &Op) -> rusqlite::
         Op::Delete { id } => ("delete", id, None),
     };
     database
-        .prepare_cached("INSERT INTO journal VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?
+        .prepare_cached("INSERT INTO journal VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?
         .execute((
             entry,
             device,
@@ -277,6 +339,7 @@ fn append(database: &Connection, entry: i64, device: i64, op: &Op) -> rusqlite::
             place.map(|(parent, _)| parent.0.to_be_bytes()),
             place.map(|(_, name)| name),
             op.content().map(|content| content.0),
+            seconds(),
         ))
 }
 
@@ -313,4 +376,10 @@ fn read(row: &Row) -> rusqlite::Result<(i64, Op)> {
         }
     };
     Ok((row.get(0)?, op))
+}
+
+fn random<const N: usize>() -> io::Result<[u8; N]> {
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes)?;
+    Ok(bytes)
 }

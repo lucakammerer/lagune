@@ -15,6 +15,22 @@ pub type Token = [u8; 32];
 /// What the server should do all at once, each with the chunks of its content in order.
 pub type Batch = Vec<(Op, Vec<Hash>)>;
 
+/// The device of an entry in the journal that restored something. If it had the number of the device
+/// that asked for it, a running sync there would not know its own entry.
+pub const RESTORED: i64 = 0;
+
+/// An earlier version of a file, or the current one.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Version {
+    /// Of its entry in the journal.
+    pub number: i64,
+    /// Who sent it, or [`RESTORED`].
+    pub device: i64,
+    /// In seconds. `None` if it is older than the dates in the journal.
+    pub age: Option<u64>,
+    pub is_current: bool,
+}
+
 /// Why the server did not do what a device asked for.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Refusal {

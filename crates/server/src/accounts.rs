@@ -15,7 +15,7 @@ use argon2::{
 use protocol::{Refusal, Token};
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::{Error, Server, lock, open_database};
+use crate::{Error, Server, lock, open_database, random};
 
 pub struct Accounts {
     folder: PathBuf,
@@ -154,10 +154,4 @@ fn key(token: &Token) -> [u8; 32] {
 fn hash(password: &str) -> io::Result<PasswordHash> {
     let hash = Argon2::default().hash_password(password.as_bytes());
     hash.map_err(io::Error::other)
-}
-
-fn random<const N: usize>() -> io::Result<[u8; N]> {
-    let mut bytes = [0; N];
-    getrandom::fill(&mut bytes)?;
-    Ok(bytes)
 }

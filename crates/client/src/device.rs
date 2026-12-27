@@ -151,7 +151,7 @@ impl Device {
         let look = || {
             let (state, mut loaded) = State::look(state)?;
             let (mark, known) = (loaded.mark.take(), mem::take(&mut loaded.keys));
-            let folder = Folder::look(path, mark, known)?;
+            let folder = Folder::open_to_look(path, mark, known)?;
             Ok((state, loaded, folder))
         };
         // Reading all files can take hours, and nobody has to wait for that.

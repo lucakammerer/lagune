@@ -1043,8 +1043,7 @@ impl Folder {
                 // What is ignored may be large, and its content does not matter.
                 // But for a hard link that is no text, only the reason says its real name.
                 let has_name = name.to_str().is_some() || !may_be_twice;
-                let is_ignored =
-                    has_name && scan.is_ignored(&rules, id, parent, &shown, is_folder);
+                let is_ignored = has_name && scan.is_ignored(&rules, id, parent, &shown, is_folder);
                 let mut new_stamp = None;
                 let content = match file_type {
                     _ if is_ignored => Ok(None),

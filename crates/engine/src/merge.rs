@@ -268,6 +268,12 @@ impl Synced {
         if self.left.contains(&id) || is_folder(node) && remote.get(id).is_none() {
             return None;
         }
+        self.last_place(id)
+    }
+
+    /// The same, but also if that does not count any more for what is synced.
+    fn last_place(&self, id: FileId) -> Option<(FileId, &str, bool)> {
+        let node = self.get(id)?;
         let (parent, name) = match self.undone.get(&id) {
             Some(old) => old.as_ref().map(|(parent, name)| (*parent, name))?,
             None => (node.parent, &node.name),
@@ -275,23 +281,18 @@ impl Synced {
         Some((parent, name, is_folder(node)))
     }
 
-    /// The folder that is now where `id` was: itself, or a new one with the same name if its user
-    /// deleted it and made it again.
-    fn folder_now(&self, id: FileId, remote: &Tree, local: &Local) -> Option<FileId> {
-        let mut names = Vec::new();
-        let mut gone = BTreeSet::new();
-        let mut above = id;
-        while above != FileId::ROOT && local.get(above).is_none() {
-            // The places can form a circle, see [`Synced`].
-            if !gone.insert(above) {
-                return None;
-            }
-            let (parent, name, _) = self.place(above, remote)?;
-            names.push(name);
-            above = parent;
-        }
-        let mut names = names.into_iter().rev();
-        names.try_fold(above, |folder, name| local.tree.at(folder, name))
+    /// The last places of the folders that the server has deleted. They may only be on the disk because
+    /// of what is ignored in them.
+    pub(crate) fn deleted_folders(
+        &self,
+        remote: &Tree,
+    ) -> impl Iterator<Item = ((FileId, &str), FileId)> {
+        let folders = self.nodes.iter().filter(|(_, node)| is_folder(node));
+        let deleted = folders.filter(|(id, _)| remote.get(**id).is_none());
+        deleted.filter_map(|(&id, _)| {
+            let (parent, name, _) = self.last_place(id)?;
+            Some(((parent, name), id))
+        })
     }
 
     /// Records that a folder on the local side has another id now, see [`Aside`]. Otherwise what is
@@ -434,7 +435,7 @@ impl Synced {
     /// not on the disk any more may be in an ignored folder. If it was synced, that means it was
     /// moved there. What got out of the way has its new place from now on. If something ignored was
     /// saved as a new file, that one stays ignored instead.
-    fn update_exceptions(&mut self, remote: &Tree, local: &Local) {
+    fn update_exceptions(&mut self, local: &Local) {
         let node = |id| local.on_detour.get(&id).or_else(|| local.tree.get(id));
         let is_in = |node: &Node, exception: &Exception| {
             (node.parent, &node.name) == (exception.parent, &exception.name)
@@ -446,7 +447,8 @@ impl Synced {
                 .is_none_or(|node| !self.asides.contains_key(&id) && !is_in(node, exception));
             if is_left
                 && exception.is_ignored
-                && let Some(parent) = self.folder_now(exception.parent, remote, local)
+                // Also if the server has deleted the folder.
+                && let Some(parent) = local.folder_now(exception.parent, |id| self.last_place(id))
                 && let Some(new) = local.tree.at(parent, &exception.name)
             {
                 let mut exception = exception.clone();
@@ -561,6 +563,29 @@ impl<'a> Local<'a> {
         }
         self.on_detour.get(&id).or_else(|| self.tree.get(id))
     }
+
+    /// The folder that is now where `id` was: itself, or a new one with the same name if its user
+    /// deleted it and made it again. `place` says where a folder was.
+    fn folder_now<'b>(
+        &self,
+        id: FileId,
+        place: impl Fn(FileId) -> Option<(FileId, &'b str, bool)>,
+    ) -> Option<FileId> {
+        let mut names = Vec::new();
+        let mut gone = BTreeSet::new();
+        let mut above = id;
+        while above != FileId::ROOT && self.get(above).is_none() {
+            // The places can form a circle, see [`Synced`].
+            if !gone.insert(above) {
+                return None;
+            }
+            let (parent, name, _) = place(above)?;
+            names.push(name);
+            above = parent;
+        }
+        let mut names = names.into_iter().rev();
+        names.try_fold(above, |folder, name| self.tree.at(folder, name))
+    }
 }
 
 /// Something that has to get out of the way on the local side before anything is synced, because the
@@ -649,14 +674,14 @@ pub fn merge(
     let local = &Local::new(synced, local, ignored);
     synced.note_new_names(local);
     synced.restore_old_places(local);
-    synced.update_exceptions(remote, local);
+    synced.update_exceptions(local);
     let mut nodes = BTreeMap::new();
     let mut overruled = Vec::new();
     let mut conflicts = Vec::new();
     for id in ids {
         if local.get(id).is_none()
             && let Some((parent, name, was_folder)) = synced.place(id, remote)
-            && let Some(parent) = synced.folder_now(parent, remote, local)
+            && let Some(parent) = local.folder_now(parent, |id| synced.place(id, remote))
             && let Some(new) = local.tree.at(parent, name)
             && !ignored.contains(&new)
             && local.tree.get(new).map(is_folder) == Some(was_folder)

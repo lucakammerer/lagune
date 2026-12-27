@@ -1547,6 +1547,53 @@ fn what_stays_ignored_does_so_when_its_folder_is_made_again() {
     }
 }
 
+/// The same if the others have deleted the folder, so that it is only there because of what is ignored
+/// in it.
+#[test]
+fn what_stays_ignored_does_so_when_its_deleted_folder_is_made_again() {
+    for (within, seed) in with_seeds(["web", "web/deep"]) {
+        let mut world = world(seed);
+        let [file, env] = ["x", ".env"].map(|name| format!("{within}/{name}"));
+        add(&mut world, 0, &[".gitignore=.env", &format!("{file}=0")]);
+        sync(&mut world);
+        add(&mut world, 1, &[&format!("{env}=old")]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        remove(&mut world.disks[0], "web");
+        sync(&mut world);
+        assert!(world.disks[1].has(b"old"));
+        remove(&mut world.disks[1], "web");
+        let new = [format!("{file}=1"), format!("{env}=secret")];
+        add(&mut world, 1, &new.each_ref().map(|entry| &**entry));
+        sync(&mut world);
+        assert!(world.disks[0].has(b"1"));
+        assert!(world.disks[1].has(b"secret"));
+        assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
+    }
+}
+
+/// What was synced in such a folder is something new after that, so the rules decide about it.
+#[test]
+fn what_was_synced_in_a_deleted_folder_is_ignored_when_that_is_made_again() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &["web/x=0", "web/.env=old"]);
+        sync(&mut world);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        remove(&mut world.disks[0], "web");
+        world.catch_up(0).unwrap();
+        // The second device knows about it, but has done nothing yet.
+        world.pull(1, None).unwrap();
+        remove(&mut world.disks[1], "web");
+        add(&mut world, 1, &["web/x=1", "web/.env=secret"]);
+        sync(&mut world);
+        assert!(world.disks[0].has(b"1"));
+        assert!(world.disks[1].has(b"secret"));
+        assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
+    }
+}
+
 /// Both users create the folder `web`, so that of the second one makes room. The rule does not match
 /// its new name, but it was not its user who moved it.
 #[test]

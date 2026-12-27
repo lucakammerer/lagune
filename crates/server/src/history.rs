@@ -1,9 +1,12 @@
 //! Earlier versions of files. The journal has them all, also those of deleted files.
 
-use std::{collections::BTreeMap, time::SystemTime};
+use std::{
+    collections::{BTreeMap, HashSet},
+    time::SystemTime,
+};
 
 use engine::{Content, FileId, Kind, Op, Tree};
-use protocol::{Cursor, Refusal, Version};
+use protocol::{Cursor, Deleted, Refusal, Version};
 use rusqlite::Connection;
 
 use crate::{Error, random, read, replay};
@@ -23,14 +26,16 @@ impl History {
     pub fn read(database: &Connection, path: &str) -> Result<Self, Error> {
         // The last entry after which each of them was there.
         let mut last = BTreeMap::new();
-        let (tree, mut cursors) = replay(database, &mut |tree, entry| {
+        let (tree, mut cursors) = replay(database, |tree, seen, _| {
             if let Some(id) = find(tree, path) {
-                last.insert(id, entry);
+                last.insert(id, seen);
             }
         })?;
         let mut current = find(&tree, path);
+        if let Some(id) = current {
+            last.insert(id, i64::MAX);
+        }
 
-        let now = seconds();
         let mut versions = Vec::new();
         let mut entries = database.prepare_cached(
             "SELECT device, op, id, parent, name, content, entry, time FROM journal
@@ -49,8 +54,7 @@ impl History {
             let version = Version {
                 number,
                 device,
-                // Somebody may have set the clock back.
-                age: time.map(|time| now.saturating_sub(time).max(0).unsigned_abs()),
+                age: time.map(age),
                 is_current: current.take_if(|id| *id == op.id()).is_some(),
             };
             versions.push((version, content));
@@ -103,11 +107,55 @@ impl History {
     }
 }
 
+/// Every file that is gone, where it was last. If there is a file by now, the deleted one is among its
+/// versions, for example because it was restored.
+pub fn deleted(database: &Connection) -> Result<Vec<Deleted>, Error> {
+    // The entry with the last content of every file.
+    let mut versions = BTreeMap::new();
+    let mut deletions = BTreeMap::new();
+    let (tree, _) = replay(database, |tree, seen, (device, op)| {
+        let (id, entry) = (op.id(), seen + 1);
+        if op.content().is_some() {
+            versions.insert(id, entry);
+            // A conflict can bring a file back with its id.
+            deletions.remove(&id);
+        } else if matches!(op, Op::Delete { .. })
+            && let Some(version) = versions.remove(&id)
+        {
+            deletions.insert(id, (entry, version, *device, tree.names(id).join("/")));
+        }
+    })?;
+
+    let mut deletions: Vec<_> = deletions.into_values().collect();
+    deletions.sort_unstable_by(|a, b| b.cmp(a));
+    let mut time = database.prepare_cached("SELECT time FROM journal WHERE entry = ?1")?;
+    let mut paths = HashSet::new();
+    let mut deleted = Vec::new();
+    for (entry, version, device, path) in deletions {
+        if find(&tree, &path).is_some() || !paths.insert(path.clone()) {
+            continue;
+        }
+        let time: Option<i64> = time.query_row([entry], |row| row.get(0))?;
+        deleted.push(Deleted {
+            path,
+            version,
+            device,
+            age: time.map(age),
+        });
+    }
+    Ok(deleted)
+}
+
 /// The file at `path`, whose names are separated by `/`.
 fn find(tree: &Tree, path: &str) -> Option<FileId> {
     let mut names = path.split('/');
     let id = names.try_fold(FileId::ROOT, |parent, name| tree.at(parent, name))?;
     (tree.get(id)?.kind != Kind::Folder).then_some(id)
+}
+
+/// Of what happened at `time`. Somebody may have set the clock back since.
+fn age(time: i64) -> u64 {
+    seconds().saturating_sub(time).max(0).unsigned_abs()
 }
 
 /// Since 1970.

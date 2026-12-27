@@ -192,6 +192,19 @@ impl Computer {
             .collect()
     }
 
+    /// The path of each deleted file, its last version, and what is said about it.
+    fn deleted(&self) -> Vec<(String, String, String)> {
+        let output = self.command().arg("deleted").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let lines = String::from_utf8(output.stdout).unwrap();
+        let parts = lines.lines().map(|line| {
+            let (number, rest) = line.split_once(": \"").unwrap();
+            let (path, about) = rest.split_once("\", ").unwrap();
+            (path.into(), number.into(), about.into())
+        });
+        parts.collect()
+    }
+
     /// Returns why it was refused.
     fn restore(&self, path: &str, version: &str) -> Result<(), String> {
         let mut command = self.command();
@@ -909,4 +922,43 @@ fn a_deleted_file_and_every_earlier_version_can_be_restored() {
     laptop.restore("a", first).unwrap();
     let _on_laptop = laptop.sync();
     wait_for(both, &[("a", "1"), ("a (conflict)", "not sent yet")]);
+}
+
+/// The user only knows that something is missing, not what it was called or in which folder it was.
+#[test]
+fn a_file_from_a_deleted_folder_can_be_found_and_restored() {
+    let (folder, _process, address) = start("cli-deleted");
+    let url = format!("http://{address}");
+    let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
+    for computer in [&laptop, &desktop] {
+        assert!(computer.login(&url, PASSWORD).status.success());
+    }
+    let _running = [laptop.sync(), desktop.sync()];
+    let has = |computer: &Computer, path: &str, bytes: &str| {
+        fs::read_to_string(computer.path(path)).is_ok_and(|it| it == bytes)
+    };
+
+    fs::create_dir_all(laptop.path("trips/in 2019")).unwrap();
+    laptop.write("trips/in 2019/plän", "first");
+    laptop.write("kept", "kept");
+    let path = "trips/in 2019/plän";
+    wait_until("it does not arrive", || has(&desktop, path, "first"));
+    desktop.write(path, "last");
+    wait_until("the edit does not arrive", || has(&laptop, path, "last"));
+    assert_eq!(laptop.deleted(), []);
+    fs::remove_dir_all(desktop.path("trips")).unwrap();
+    wait_until("it is not deleted", || !laptop.path("trips").exists());
+
+    let deleted = laptop.deleted();
+    let [(found, version, about)] = &deleted[..] else {
+        panic!("{deleted:?}");
+    };
+    assert_eq!(found, path);
+    assert!(about.starts_with("deleted "), "{about}");
+    assert!(about.contains("s ago, from \"a computer\""), "{about}");
+    laptop.restore(found, version).unwrap();
+    for computer in [&laptop, &desktop] {
+        wait_until("it is not restored", || has(computer, path, "last"));
+    }
+    assert_eq!(desktop.deleted(), []);
 }

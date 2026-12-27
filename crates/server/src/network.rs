@@ -44,6 +44,7 @@ pub fn serve(accounts: Accounts, address: &str) -> Result<(), Error> {
         .route("/get", post(get))
         .route("/chunks", post(chunks))
         .route("/versions", post(versions))
+        .route("/deleted", post(deleted))
         .route("/restore", post(restore))
         .route("/devices", post(devices))
         .route("/revoke", post(revoke))
@@ -124,6 +125,10 @@ async fn versions(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Byte
         server.versions(&path)
     })
     .await
+}
+
+async fn deleted(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {
+    answer(body, move |()| accounts.enter(&token)?.1.deleted()).await
 }
 
 async fn restore(State(accounts): Shared, LoggedIn(token): LoggedIn, body: Bytes) -> Answer {

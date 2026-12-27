@@ -15,7 +15,7 @@ use std::{
 
 use blake3::Hash;
 use engine::{Content, Op};
-use protocol::{Batch, Cursor, Refusal, Token, Version, decode, encode};
+use protocol::{Batch, Cursor, Deleted, Refusal, Token, Version, decode, encode};
 use serde::{Serialize, de::DeserializeOwned};
 use ureq::Agent;
 
@@ -144,7 +144,12 @@ impl Remote {
         self.ask("versions", &path)
     }
 
-    /// Brings one of these versions back to `path` on the server. Every device gets it from there.
+    /// The files that are not there any more, the one that was deleted last first.
+    pub fn deleted(&self) -> Result<Vec<Deleted>, Error> {
+        self.ask("deleted", &())
+    }
+
+    /// Brings one of [`Remote::versions`] back to `path` on the server. Every device gets it from there.
     pub fn restore(&self, path: &str, version: i64) -> Result<(), Error> {
         self.ask("restore", &(path, version))
     }

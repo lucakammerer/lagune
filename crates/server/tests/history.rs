@@ -116,6 +116,12 @@ fn versions(server: &Server, path: &str) -> (Vec<i64>, Option<i64>) {
     (versions.iter().map(|it| it.number).collect(), only)
 }
 
+/// The path of every deleted file, and its last version.
+fn deleted(server: &Server) -> Vec<(String, i64)> {
+    let deleted = server.deleted().unwrap().into_iter();
+    deleted.map(|it| (it.path, it.version)).collect()
+}
+
 fn refusal(result: Result<(), Error>) -> Refusal {
     match result {
         Err(Error::Refused(refusal)) => refusal,
@@ -165,6 +171,60 @@ fn a_path_has_the_versions_of_every_file_until_it_left() {
     );
     let expected = (vec![12, 11, 6, 4, 2], Some(11));
     assert_eq!(versions(&server, "elsewhere"), expected);
+}
+
+/// Whoever looks for a file does not know where it was, so it has to be in the list, at a path from
+/// which it can be restored. What is still there would only be in the way.
+#[test]
+fn every_file_that_is_gone_is_listed_where_it_was_last() {
+    let server = Server::open(&empty_folder("deleted")).unwrap();
+    send(
+        &server,
+        &[
+            folder(D, FileId::ROOT, "d"),
+            file(A, D, "a", "1"),
+            file(B, D, "b", "2"),
+            edit(A, "3"),
+            rename(D, FileId::ROOT, "e"),
+            rename(A, D, "last"),
+        ],
+    );
+    assert_eq!(deleted(&server), []);
+    send(&server, &[delete(A), delete(B), delete(D)]);
+    let (a, b) = (("e/last".into(), 4), ("e/b".into(), 3));
+    assert_eq!(deleted(&server), [b, a.clone()]);
+    let only_a = [a];
+
+    // Another user had moved it, so it is not gone: the conflict brought it back with its id.
+    send(&server, &[file(B, FileId::ROOT, "moved", "2")]);
+    assert_eq!(deleted(&server), only_a);
+    // But a folder with its id is not the file, and is none when it goes.
+    send(&server, &[folder(A, FileId::ROOT, "x")]);
+    assert_eq!(deleted(&server), only_a);
+    send(&server, &[delete(A)]);
+    assert_eq!(deleted(&server), only_a);
+
+    server.restore(DEVICE, "e/last", 4).unwrap();
+    let last = [
+        ("e/last".into(), content("3")),
+        ("moved".into(), content("2")),
+    ];
+    assert_eq!(files(&server), last);
+    assert_eq!(deleted(&server), []);
+
+    // Of several files with the same path, the last one. The others are among its versions.
+    let other = FileId(5);
+    let twice = [
+        file(C, FileId::ROOT, "c", "5"),
+        delete(C),
+        file(other, FileId::ROOT, "c", "6"),
+    ];
+    let before = i64::try_from(journal(&server).len()).unwrap();
+    send(&server, &twice);
+    assert_eq!(deleted(&server), []);
+    send(&server, &[delete(other)]);
+    assert_eq!(deleted(&server), [("c".into(), before + 3)]);
+    assert_eq!(versions(&server, "c"), (vec![before + 3, before + 1], None));
 }
 
 #[test]

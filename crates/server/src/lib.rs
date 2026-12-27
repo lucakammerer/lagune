@@ -13,7 +13,7 @@ use std::{
 
 use blake3::{Hash, Hasher};
 use engine::{Content, FileId, Kind, Op, Tree};
-use protocol::{Batch, Cursor, RESTORED, Refusal, Version};
+use protocol::{Batch, Cursor, Deleted, RESTORED, Refusal, Version};
 use rusqlite::{Connection, OptionalExtension, Row, types::Type};
 use storage::Store;
 
@@ -117,7 +117,7 @@ impl Server {
         if database.prepare("SELECT time FROM journal").is_err() {
             database.execute_batch("ALTER TABLE journal ADD COLUMN time INTEGER")?;
         }
-        let current = Some(replay(&database, &mut |_, _| {})?);
+        let current = Some(replay(&database, |_, _, _| {})?);
         let journal = Mutex::new(Journal { database, current });
         Ok(Self {
             journal,
@@ -154,6 +154,11 @@ impl Server {
     pub fn versions(&self, path: &str) -> Result<Vec<Version>, Error> {
         let history = History::read(&lock(&self.journal).database, path)?;
         Ok(history.versions.into_iter().map(|(it, _)| it).collect())
+    }
+
+    /// Every file that is not there any more, the one that was deleted last first.
+    pub fn deleted(&self) -> Result<Vec<Deleted>, Error> {
+        history::deleted(&lock(&self.journal).database)
     }
 
     /// Brings one of [`Server::versions`] back to `path`. To the devices this is like a change by
@@ -248,7 +253,7 @@ impl Journal {
         } = *request;
         let (mut tree, mut cursors) = match self.current.take() {
             Some(current) => current,
-            None => replay(&self.database, &mut |_, _| {})?,
+            None => replay(&self.database, |_, _, _| {})?,
         };
         let known = usize::try_from(cursor.seen);
         if known.ok().and_then(|seen| cursors.get(seen)) != Some(&cursor) {
@@ -315,10 +320,10 @@ fn open_database(path: &Path, tables: &str) -> rusqlite::Result<Connection> {
 }
 
 /// What the whole journal leads to, and the cursor before the first entry and after every one. Calls
-/// `each` with the tree after every entry, and its number.
+/// `each` before every entry, with the tree and the number of entries until then.
 fn replay(
     database: &Connection,
-    each: &mut dyn FnMut(&Tree, i64),
+    mut each: impl FnMut(&Tree, i64, &(i64, Op)),
 ) -> Result<(Tree, Vec<Cursor>), Error> {
     let mut entries = database
         .prepare("SELECT device, op, id, parent, name, content FROM journal ORDER BY entry")?;
@@ -326,11 +331,11 @@ fn replay(
     let mut cursors = vec![cursor];
     for entry in entries.query_map((), read)? {
         let entry = entry?;
+        each(&tree, cursor.seen, &entry);
         let applied = tree.apply(&entry.1);
         applied.map_err(|error| io::Error::other(format!("the journal is damaged: {error:?}")))?;
         cursor = cursor.after(&entry);
         cursors.push(cursor);
-        each(&tree, cursor.seen);
     }
     Ok((tree, cursors))
 }

@@ -1,15 +1,33 @@
 // The format, against bytes from the real server.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { parseFolder, place, ROOT } from "../src/api.ts";
-import { bodyOf, find } from "./stand-in.ts";
+import { ascii, parseDeleted, parseFolder, parseVersions, ROOT, whyOf } from "../src/api.ts";
+
+interface Exchange {
+  /** For example `GET /web/folder/…`. */
+  ask: string;
+  headers: Record<string, string>;
+  answer: { text?: string };
+}
+
+/** crates/server/tests/web.rs checks that the server still gives these answers. */
+const recorded: Exchange[] = JSON.parse(
+  readFileSync(new URL("recorded.json", import.meta.url), "utf8"),
+);
+
+function find(ask: string, number = 0): Exchange {
+  const found = recorded.filter((exchange) => exchange.ask === ask)[number];
+  if (!found) throw new Error(`not recorded: ${ask}`);
+  return found;
+}
 
 const id = (number: number) => number.toString(16).padStart(32, "0");
 
 const folder = (id: string, number = 0) =>
   // The first answers are for somebody who is not logged in.
-  parseFolder(JSON.parse(bodyOf(find(`GET /web/folder/${id}`, number)).toString()));
+  parseFolder(JSON.parse(find(`GET /web/folder/${id}`, number).answer.text ?? ""));
 
 test("reads folders as the server writes them", () => {
   const root = folder(ROOT, 2);
@@ -31,14 +49,16 @@ test("reads folders as the server writes them", () => {
   const folders = root.entries.filter((entry) => entry.folder);
   assert.deepEqual(folders.map((entry) => entry.id).sort(), [id(1), id(2), id(10)]);
   assert.deepEqual(folder(id(1)), {
-    path: [{ id: id(1), name: "Documents", folder: true }],
-    entries: [{ id: id(3), name: "hello.txt", folder: false }],
+    // The server does not say more than that yet.
+    path: [{ id: id(1), name: "Documents", folder: true, size: null, changed: null }],
+    entries: [{ id: id(3), name: "hello.txt", folder: false, size: null, changed: null }],
+    seen: "",
   });
 });
 
 test("writes the place of an upload as the server reads it", () => {
   const name = `neu "ä" 😀.txt`;
-  const sent = place("01".repeat(16), id(1), name);
+  const sent = ascii({ id: "01".repeat(16), parent: id(1), name });
   assert.equal(sent, find("POST /web/upload").headers["cloud-file"]);
   assert.match(sent, /^[\x20-\x7e]*$/);
   const after = folder(id(1), 1).entries;
@@ -46,19 +66,60 @@ test("writes the place of an upload as the server reads it", () => {
 });
 
 test("refuses what is not a folder", () => {
-  const entry = { id: id(1), name: "a", folder: true };
-  assert.deepEqual(parseFolder({ path: [], entries: [entry] }).entries, [entry]);
+  const entry = { id: id(1), name: "a", folder: false, size: 5, changed: 1_766_000_000 };
+  const folder = { path: [], entries: [entry], seen: "7" };
+  assert.deepEqual(parseFolder(folder), folder);
   for (const wrong of [
     null,
     "<html></html>",
     {},
-    { path: [] },
-    { path: [], entries: [null] },
-    { path: [], entries: [{ ...entry, id: 1 }] },
-    { path: [], entries: [{ ...entry, id: "javascript:alert(1)" }] },
-    { path: [], entries: [{ ...entry, name: undefined }] },
-    { path: [], entries: [{ ...entry, folder: "yes" }] },
+    { ...folder, path: undefined },
+    { ...folder, seen: 7 },
+    { ...folder, entries: [null] },
+    { ...folder, entries: [{ ...entry, id: 1 }] },
+    { ...folder, entries: [{ ...entry, id: "javascript:alert(1)" }] },
+    { ...folder, entries: [{ ...entry, name: undefined }] },
+    { ...folder, entries: [{ ...entry, folder: "yes" }] },
+    { ...folder, entries: [{ ...entry, size: -1 }] },
+    { ...folder, entries: [{ ...entry, changed: "today" }] },
   ]) {
-    assert.throws(() => parseFolder(wrong));
+    assert.throws(() => parseFolder(wrong), { why: "server" });
+  }
+});
+
+test("refuses what is not a list of versions", () => {
+  const version = { version: 3, size: 5, changed: 1_766_000_000, device: "laptop" };
+  const versions = { path: "a/b", versions: [{ ...version, current: true }] };
+  assert.deepEqual(parseVersions(versions), versions);
+  const files = [{ ...version, path: "a/b" }, { path: "c", version: 1 }];
+  const nobody = { size: null, changed: null, device: null };
+  assert.deepEqual(parseDeleted({ files }), [files[0], { ...files[1], ...nobody }]);
+  for (const wrong of [{}, null, { path: "a" }, { path: 1, versions: [] }]) {
+    assert.throws(() => parseVersions(wrong), { why: "server" });
+    assert.throws(() => parseDeleted(wrong), { why: "server" });
+  }
+  for (const wrong of [{ version: "3" }, { version: 1.5 }, { device: 4 }, { current: 1 }]) {
+    const one = { ...version, current: true, path: "a", ...wrong };
+    assert.throws(() => parseVersions({ path: "a", versions: [one] }), { why: "server" });
+    if (!("current" in wrong)) assert.throws(() => parseDeleted({ files: [one] }), { why: "server" });
+  }
+});
+
+test("every refusal has a word", () => {
+  for (const [status, body, why] of [
+    [400, "", "name"],
+    [401, "", "signed out"],
+    [404, "", "gone"],
+    [409, `{"error":"taken"}`, "taken"],
+    [409, `{"error":"changed"}`, "changed"],
+    // As the server answers today.
+    [409, "", "taken"],
+    [429, "", "too often"],
+    [502, "<html>", "offline"],
+    [507, "", "full"],
+    [403, "", "server"],
+    [500, "", "server"],
+  ] as const) {
+    assert.equal(whyOf(status, body), why);
   }
 });

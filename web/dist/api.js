@@ -1,109 +1,260 @@
 // What the app and the server say to each other. The other side is crates/server/src/web.rs.
 /** The id of the folder that has everything in it. */
 export const ROOT = "0".repeat(32);
-/** The server answered, but did not do it. */
-export class Refused extends Error {
-    status;
-    constructor(status) {
-        super(`The server answered ${status}`);
-        this.status = status;
+export class Failed extends Error {
+    why;
+    constructor(why, cause) {
+        super(why, { cause });
+        this.why = why;
     }
-}
-/** The connection broke, and nobody knows on which side of the answer. */
-export class Unsure extends Error {
 }
 /** The cookie with the token comes with the answer. No script can read it, this one included. */
 export async function login(name, password) {
-    const headers = { "content-type": "application/json" };
     // Every login is a device of its own. With the time, its user knows which one to lock out.
     const now = new Date();
     const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString();
     const device = `Web browser, ${local.slice(0, 16).replace("T", " ")}`;
-    const body = JSON.stringify({ name, password, device });
-    await ask("/web/login", { method: "POST", headers, body });
+    await send("/web/login", { name, password, device });
 }
 export async function logout() {
     await ask("/web/logout", { method: "POST" });
 }
 export async function folder(id, signal) {
-    return parseFolder(await (await ask(`/web/folder/${id}`, { signal })).json());
+    return parseFolder(await read(`/web/folder/${id}`, signal));
 }
-export function fileUrl(id) {
-    return `/web/file/${id}`;
+/** All versions of a file that is there, newest first, and the path under which they are kept. */
+export async function versions(id, signal) {
+    return parseVersions(await read(`/web/versions/${id}`, signal));
 }
-/** The first bytes of a file, and whether that is all of it. */
-export async function start(id, limit, signal) {
-    const answer = await ask(fileUrl(id), { signal });
+/** What was deleted last comes first. */
+export async function deleted(signal) {
+    return parseDeleted(await read("/web/deleted", signal));
+}
+/** The files that were changed last, newest first. */
+export async function recent(signal) {
+    return list(Object(await read("/web/recent", signal)).files).map(parseFound);
+}
+export async function search(text, signal) {
+    const url = `/web/search?q=${encodeURIComponent(text)}`;
+    return list(Object(await read(url, signal)).found).map(parseFound);
+}
+export async function devices(signal) {
+    return list(Object(await read("/web/devices", signal)).devices).map((value) => {
+        const { name, seen, current = null } = Object(value);
+        if (typeof name !== "string" || (current !== null && typeof current !== "boolean")) {
+            throw unknown();
+        }
+        return { name, seen: count(seen), current };
+    });
+}
+export async function createFolder(place) {
+    await send("/web/create", place);
+}
+/** Gives a file or a folder another name, another folder, or both. */
+export async function move(place, seen) {
+    await send("/web/move", { ...place, seen });
+}
+/** A folder goes with all that is in it. */
+export async function remove(id, seen) {
+    await send("/web/delete", { id, seen });
+}
+export async function restore(path, version) {
+    await send("/web/restore", { path, version });
+}
+export function fileUrl(id, version) {
+    return `/web/file/${id}${version === undefined ? "" : `?version=${version}`}`;
+}
+/** With so many bytes, everybody can tell what kind of file it is. A PDF has the most time for that. */
+export const HEAD = 1024;
+/** The first bytes of a file, and whether that is all of it. The first few say how many. */
+export async function start(url, limitOf, signal) {
+    const answer = await ask(url, { signal });
     const parts = [];
     let length = 0;
+    let limit;
+    const join = async () => new Uint8Array(await new Blob(parts).arrayBuffer());
     const reader = answer.body?.getReader();
-    while (reader && length <= limit) {
-        const { done, value } = await reader.read();
-        if (done)
-            break;
-        parts.push(value);
-        length += value.length;
-    }
-    if (length > limit)
-        await reader?.cancel();
-    const bytes = new Uint8Array(await new Blob(parts).arrayBuffer());
-    return { bytes: bytes.subarray(0, limit), whole: length <= limit };
-}
-/** Never replaces anything: if the name is taken, the server refuses with 409. */
-export async function upload(parent, file, signal) {
-    const id = newId();
-    const headers = { "cloud-file": place(id, parent, file.name) };
     try {
-        await ask("/web/upload", { method: "POST", headers, body: file, signal });
+        while (reader && length <= (limit ?? HEAD)) {
+            const { done, value } = await reader.read();
+            if (done)
+                break;
+            parts.push(value);
+            length += value.length;
+            if (length >= HEAD)
+                limit ??= limitOf(await join());
+        }
     }
     catch (error) {
-        if (error instanceof Refused && error.status < 500)
-            throw error;
-        // Maybe only the answer was lost. The id is new, so nobody else has made a file with it.
-        if (await isThere(parent, id, signal))
-            return;
-        // 500 is from our server, but others may be from a proxy that did not want to wait for it.
-        throw error instanceof Refused && error.status === 500 ? error : new Unsure();
+        signal.throwIfAborted();
+        throw new Failed("offline", error);
     }
+    const bytes = await join();
+    limit ??= limitOf(bytes);
+    if (length > limit)
+        await reader?.cancel();
+    return { bytes: bytes.subarray(0, limit), whole: length <= limit };
 }
-async function isThere(parent, id, signal) {
-    try {
-        return (await folder(parent, signal)).entries.some((entry) => entry.id === id);
-    }
-    catch {
-        return false;
-    }
-}
-/** Where an uploaded file goes. A header can only have ASCII. */
-export function place(id, parent, name) {
-    return JSON.stringify({ id, parent, name }).replace(/[^\x20-\x7e]/g, (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`);
-}
-/** The app may be older than the server, if it has been open for long. */
-export function parseFolder(value) {
-    const { path, entries } = Object(value);
-    return { path: parseEntries(path), entries: parseEntries(entries) };
-}
-function parseEntries(value) {
-    if (!Array.isArray(value))
-        throw new Error("The server said something unknown");
-    return value.map((entry) => {
-        const { id, name, folder } = Object(entry);
-        if (!isId(id) || typeof name !== "string" || typeof folder !== "boolean") {
-            throw new Error("The server said something unknown");
-        }
-        return { id, name, folder };
+/**
+ * Never replaces anything that its user has not seen. With the same target it can be sent again, also
+ * if the first try has arrived. Only this old way tells how much was sent; `fetch` does not.
+ */
+export function upload(target, file, signal, progress) {
+    return new Promise((resolve, reject) => {
+        signal.throwIfAborted();
+        const url = new URL("/web/upload", location.href).href;
+        const request = new XMLHttpRequest();
+        const stop = () => request.abort();
+        request.open("POST", url);
+        request.setRequestHeader("cloud-file", ascii(target));
+        request.upload.onprogress = ({ loaded }) => progress?.(loaded);
+        request.onload = () => {
+            // Behind a redirect, something else has answered, and the file is nowhere.
+            if (request.responseURL !== url)
+                reject(new Failed("offline"));
+            else if (request.status === 200)
+                resolve();
+            else
+                reject(new Failed(whyOf(request.status, request.responseText)));
+        };
+        request.onerror = () => reject(new Failed("offline"));
+        request.onabort = () => reject(signal.reason);
+        request.onloadend = () => signal.removeEventListener("abort", stop);
+        signal.addEventListener("abort", stop);
+        request.send(file);
     });
+}
+/** A header can only have ASCII. */
+export function ascii(target) {
+    return JSON.stringify(target).replace(/[^\x20-\x7e]/g, (unit) => `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+/** The page may be older than the server, if it has been open for long. */
+export function parseFolder(value) {
+    const { path, entries, seen = "" } = Object(value);
+    if (typeof seen !== "string")
+        throw unknown();
+    return { path: list(path).map(parseEntry), entries: list(entries).map(parseEntry), seen };
+}
+function parseEntry(value) {
+    const { id, name, folder, size, changed, files } = Object(value);
+    if (!isId(id) || typeof name !== "string" || typeof folder !== "boolean")
+        throw unknown();
+    const entry = { id, name, folder, size: count(size), changed: count(changed) };
+    const inside = count(files);
+    return inside === null ? entry : { ...entry, files: inside };
+}
+function parseFound(value) {
+    const { parent, path } = Object(value);
+    if (!isId(parent) || typeof path !== "string")
+        throw unknown();
+    return { ...parseEntry(value), parent, path };
+}
+export function parseVersions(value) {
+    const { path, versions } = Object(value);
+    if (typeof path !== "string")
+        throw unknown();
+    return {
+        path,
+        versions: list(versions).map((value) => {
+            const { version, size, changed, device, current } = Object(value);
+            if (!Number.isSafeInteger(version) || typeof current !== "boolean")
+                throw unknown();
+            const known = { size: count(size), changed: count(changed), device: text(device) };
+            return { version, ...known, current };
+        }),
+    };
+}
+export function parseDeleted(value) {
+    return list(Object(value).files).map((value) => {
+        const { path, version, size, changed, device } = Object(value);
+        if (typeof path !== "string" || !Number.isSafeInteger(version))
+            throw unknown();
+        return { path, version, size: count(size), changed: count(changed), device: text(device) };
+    });
+}
+function list(value) {
+    if (!Array.isArray(value))
+        throw unknown();
+    return value;
+}
+function count(value) {
+    if (value === undefined || value === null)
+        return null;
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0)
+        throw unknown();
+    return value;
+}
+function text(value) {
+    if (value === undefined || value === null)
+        return null;
+    if (typeof value !== "string")
+        throw unknown();
+    return value;
+}
+function unknown() {
+    return new Failed("server");
 }
 export function isId(value) {
     return typeof value === "string" && /^[0-9a-f]{32}$/.test(value);
 }
-function newId() {
+export function newId() {
     const bytes = crypto.getRandomValues(new Uint8Array(16));
     return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
+async function send(url, body) {
+    const headers = { "content-type": "application/json" };
+    await ask(url, { method: "POST", headers, body: JSON.stringify(body) });
+}
+async function read(url, signal) {
+    const answer = await ask(url, signal ? { signal } : {});
+    let json;
+    try {
+        json = await answer.text();
+    }
+    catch (error) {
+        signal?.throwIfAborted();
+        throw new Failed("offline", error);
+    }
+    try {
+        return JSON.parse(json);
+    }
+    catch (error) {
+        throw new Failed("server", error);
+    }
+}
 async function ask(url, request) {
-    const answer = await fetch(url, { ...request, redirect: "error" });
+    let answer;
+    try {
+        answer = await fetch(url, { ...request, redirect: "error" });
+    }
+    catch (error) {
+        request.signal?.throwIfAborted();
+        throw new Failed("offline", error);
+    }
     if (!answer.ok)
-        throw new Refused(answer.status);
+        throw new Failed(whyOf(answer.status, await answer.text().catch(() => "")));
     return answer;
+}
+export function whyOf(status, body) {
+    switch (status) {
+        case 400:
+            return "name";
+        case 401:
+            return "signed out";
+        case 404:
+            return "gone";
+        case 409:
+            return /"changed"/.test(body) ? "changed" : "taken";
+        case 429:
+            return "too often";
+        // A proxy says that it has got no answer.
+        case 502:
+        case 503:
+        case 504:
+            return "offline";
+        case 507:
+            return "full";
+        default:
+            return "server";
+    }
 }

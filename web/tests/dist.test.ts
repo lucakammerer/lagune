@@ -20,3 +20,11 @@ test("dist is up to date, otherwise run `npm run build`", (t) => {
     assert.equal(readFileSync(join(dist, file), "utf8"), readFileSync(join(fresh, file), "utf8"));
   }
 });
+
+test("the name of the app stands in one place", () => {
+  const web = fileURLToPath(new URL("..", import.meta.url));
+  const name = readFileSync(join(web, "name.txt"), "utf8").trim();
+  const files = ["index.html", "style.css", ...["src", "tests"].flatMap((folder) =>
+    readdirSync(join(web, folder)).map((file) => join(folder, file)))];
+  assert.deepEqual(files.filter((file) => readFileSync(join(web, file), "utf8").includes(name)), []);
+});

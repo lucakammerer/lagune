@@ -130,7 +130,7 @@ test("every page has one heading, its landmarks, and links that lead somewhere",
     }
     const levels = await page.locator("h1, h2, h3").evaluateAll((all) => all.map(({ tagName }) => Number(tagName[1])));
     assert.ok(levels.every((level, at) => level <= (levels[at - 1] ?? 0) + 1), `${levels} in ${path}`);
-    for (const link of await page.locator("a, link, script").all()) {
+    for (const link of await page.locator("a, link, script[src]").all()) {
       const target = (await link.getAttribute("href")) ?? (await link.getAttribute("src")) ?? "";
       if (target.startsWith("#")) assert.equal(await page.locator(target).count(), 1, target);
       else if (target.startsWith("/")) {

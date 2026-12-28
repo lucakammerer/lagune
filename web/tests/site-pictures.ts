@@ -29,8 +29,8 @@ async function openApp(language: string, width: number, height: number) {
 }
 
 for (const { file, language, width, height, words } of PICTURES) {
-  // Wide enough for the side bar. What does not fit goes over the edge.
-  const app = await openApp(language, 1000, height);
+  // Larger than its place, so that no button is cut in the middle: what does not fit goes over the edge.
+  const app = await openApp(language, 1280, 900);
   await app.waitForTimeout(1000);
   const shot = (await app.screenshot()).toString("base64");
   const page = await browser.newPage({ viewport: { width, height } });
@@ -38,7 +38,7 @@ for (const { file, language, width, height, words } of PICTURES) {
       body { margin: 0; height: 100vh; overflow: hidden; background: ${back}; color: ${front};
              font: 34px/40px -apple-system, system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
       svg { position: absolute; left: 50px; top: 45px; width: 142px; }
-      div { position: absolute; left: 73px; bottom: 66px; letter-spacing: -0.01em; }
+      div { position: absolute; left: 73px; bottom: 66px; }
       b { display: block; margin-bottom: 16px; font-size: 60px; line-height: 64px; font-weight: 600; letter-spacing: -0.03em; }
       img { position: absolute; left: 500px; top: 72px; border-radius: 18px 0 0; }
     </style>${mark}<div><b>${name}</b>${words}</div><img alt="" src="data:image/png;base64,${shot}">`);

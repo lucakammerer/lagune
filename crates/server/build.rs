@@ -2,7 +2,6 @@
 
 use std::{
     env,
-    ffi::OsStr,
     fmt::Write,
     fs,
     path::{Path, PathBuf},
@@ -40,7 +39,7 @@ fn main() {
             Some("page") => continue,
             Some(page) => format!("/{page}"),
             // Browsers and search engines look for these there.
-            None if ["ico", "xml"].map(OsStr::new).map(Some).contains(&path.extension()) => {
+            None if matches!(kind(&path), Some(ICON | "application/xml")) => {
                 format!("/{}", name(&path))
             }
             None => format!("/site/{}", name(&path)),

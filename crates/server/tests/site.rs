@@ -394,8 +394,10 @@ fn the_demo_is_only_for_people_and_only_the_demo() {
     assert!(robots.contains(&line), "{robots}");
     let list = String::from_utf8(get("/sitemap.xml").body).unwrap();
     let places = list.split("<loc>").skip(1);
-    let places: Vec<_> = places.map(|it| it.split_once("</loc>").unwrap().0).collect();
-    assert_eq!(places, ["/", "/en", "/datenschutz"].map(|it| format!("{home}{it}")));
+    let places = places.filter_map(|it| it.split_once("</loc>"));
+    let places: Vec<_> = places.map(|(place, _)| place).collect();
+    let pages = ["/", "/en", "/datenschutz"];
+    assert_eq!(places, pages.map(|it| format!("{home}{it}")));
     for place in places {
         let answer = get(place.strip_prefix(home).unwrap());
         assert_eq!(answer.status, 200, "{place}");

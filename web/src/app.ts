@@ -1,1174 +1,848 @@
-// The frame of the app: signing in, the sidebar, the tabs, and the view of the address. Names and
-// files can be from somebody who wants to attack whoever looks at them. So they only ever become text,
-// or an image or a PDF that the browser shows by itself. The rules in crates/server/src/web.rs let the
-// browser refuse everything else, should there be a mistake here.
+// The app: who is signed in, where its user is, and what is on the screen there. Names and files can be
+// from somebody who wants to attack whoever looks at them. So they only ever become text, or an image or a
+// PDF that the browser shows by itself. The rules in crates/server/src/web.rs let the browser refuse
+// everything else, should there be a mistake here.
 
 import * as actions from "./actions.ts";
 import * as api from "./api.ts";
-import { downloadLink, fileColumn, fileIcon, type Handlers, look } from "./file.ts";
-import { crumbs, Current, failure, parseAddress, writeAddress } from "./folder.ts";
-import { applyTheme, search, settings } from "./find.ts";
-import { ago, type By, date, size, sorted } from "./names.ts";
+import { Bar, type Step } from "./bar.ts";
+import { letDrag, letDrop, letDropFiles } from "./drag.ts";
+import { type Address, Current, failure, parseAddress, placeOf, writeAddress } from "./folder.ts";
+import { hideLogin, isSigningIn, showLogin } from "./login.ts";
+import { downloadLink, type Item, Look } from "./look.ts";
+import { enter, leave, rise } from "./motion.ts";
+import { ago, type By, sorted } from "./names.ts";
 import {
   type Action,
   ask,
   button,
-  closeOutside,
   create,
   element,
   guardPresses,
   icon,
-  type Icon,
   iconButton,
-  keepFocus,
-  newName,
-  openDialog,
+  openBeside,
   openMenu,
   type Place,
+  refocus,
   say,
   shown,
+  shut,
+  takeBack,
   warn,
+  write,
 } from "./page.ts";
-import { type Tab, Tabs } from "./tabs.ts";
-import { endUploads, forgetLost, lose, onArrival, upload, uploading } from "./transfer.ts";
+import { List, type Mode, type Row, type Sorting } from "./rows.ts";
+import { folderOf, search } from "./search.ts";
+import { deviceLines, isNow, settings } from "./settings.ts";
+import { Side } from "./side.ts";
+import { followTheme } from "./theme.ts";
+import { forgetThumbs, recallThumbs, saveThumbs } from "./thumbs.ts";
+import { asking, endUploads, forgetLost, lose, onUploads, pendingIn, upload, uploaded, uploading } from "./transfer.ts";
 import { language, words } from "./words.ts";
 
-/** More rows at once are too slow for the browser. The next ones come when their user gets there. */
-const ROWS = 150;
-
 const NAME = document.documentElement.dataset["name"] ?? "";
-const HOME = writeAddress({ view: "folder", id: api.ROOT });
+const ROOT: Address = { view: "folder", id: api.ROOT };
+/** In milliseconds. What comes sooner does not have to say that it is on its way. */
+const PATIENCE = 300;
 
-const login = element("login", HTMLElement);
+const given = element("start", HTMLElement);
+const start = api.parseStart(given.textContent);
+// Names of one account do not stay in the page for the next one.
+given.remove();
+const { isDemo } = start;
+const isFramed = self !== top;
+
 const app = element("app", HTMLElement);
-const side = element("side", HTMLElement);
-const strip = element("tabs", HTMLElement);
-const view = element("view", HTMLElement);
-
+const stage = element("stage", HTMLElement);
 const current = new Current();
-let tabs = new Tabs(HOME);
-let pins: { id: string; name: string }[] = [];
+
+let address: Address = ROOT;
+let sorting: Sorting = { by: "name", direction: "up" };
+let mode: Mode = localStorage.getItem("view") === "tiles" ? "tiles" : "list";
 let devices: api.Device[] = [];
-let sorting: { by: By; direction: "up" | "down" } = { by: "name", direction: "up" };
-
-/** What is on the screen. The next address ends everything that still loads for it. */
+/** The other lists, as long as nothing has changed since they were loaded. */
+let recent: api.Found[] | undefined;
+let trash: api.Trash | undefined;
+/** A folder that has no name yet. */
+let draft: api.Entry | undefined;
+/** What is on the screen now, also what is further down than anybody has scrolled. */
+let rows: Row[] = [];
+let look: Look | undefined;
+/** The next address ends everything that still loads for this one. */
 let showing = new AbortController();
-/** The preview and the versions of the open file. */
-let reading = new AbortController();
-/** The list on the screen, if it is not a folder, to see whether another answer says something new. */
-let listed = "";
+/** One for each change, so that an old answer does not count as a new one. */
+let changes = 0;
 
-// What stays in this browser. The names of files go when somebody signs out, because the next one may
-// be somebody else. Pinned folders stay for the same account, but only as ids.
-
-const pinsOf = () => `pinned ${api.account}`;
-const tabsOf = () => `tabs ${api.account}`;
-
-/** Who is signed in in this browser, as the window knows it in which that happened last. */
-const signedIn = () => localStorage.getItem("account") ?? undefined;
-
-function remember(): void {
-  // Another window has forgotten it already.
-  if (signedIn() !== api.account) return;
-  localStorage.setItem(tabsOf(), String(tabs));
-  localStorage.setItem(pinsOf(), JSON.stringify(pins));
+interface View {
+  place: string;
+  element: HTMLElement;
+  inside: HTMLElement;
+  heading: HTMLElement;
+  /** Nothing while there is something else than files in it. */
+  list: List | undefined;
 }
-
-function savedPins(): typeof pins {
-  const found: typeof pins = [];
-  try {
-    const saved: unknown = JSON.parse(localStorage.getItem(pinsOf()) ?? "[]");
-    for (const { id, name } of Array.isArray(saved) ? saved.map(Object) : []) {
-      if (api.isId(id)) found.push({ id, name: typeof name === "string" ? name : "" });
-    }
-  } catch {
-    // Somebody has changed it by hand.
-  }
-  return found;
-}
-
-function recall(): void {
-  tabs = new Tabs(HOME, localStorage.getItem(tabsOf()));
-  pins = savedPins();
-  for (const pin of pins.filter(({ name }) => !name)) {
-    void failure(async () => {
-      pin.name = (await api.folder(pin.id)).path.at(-1)?.name ?? "";
-      showSide();
-    });
-  }
-}
-
-function forget(): void {
-  if (api.account === undefined) return;
-  localStorage.setItem(pinsOf(), JSON.stringify(savedPins().map(({ id }) => ({ id }))));
-  localStorage.removeItem(tabsOf());
-  if (signedIn() === api.account) localStorage.removeItem("account");
-}
-
-// Signing in and out
-
-/** Who has worked here last. */
-let last: string | undefined;
-
-/** Nothing of whoever has worked here stays, neither on the screen nor on its way to the server. */
-function leave(): void {
-  current.close();
-  // The next one to sign in here may be somebody else, who must not get the rest of the files.
-  endUploads();
-  showing.abort();
-  reading.abort();
-  forget();
-  last = api.account ?? last;
-  api.workAs(undefined);
-  for (const dialog of document.querySelectorAll("dialog")) dialog.close();
-  view.replaceChildren();
-  side.replaceChildren();
-  strip.replaceChildren();
-  devices = [];
-  say("");
-  document.title = NAME;
-  app.hidden = true;
-}
-
-/**
- * All windows of a browser are signed in as the same account. If another one has signed out or somebody
- * else in, this one follows. `isOut` if the server has said that it is not signed in as it was. False if
- * nothing has changed.
- */
-function follow(isOut = false): boolean {
-  const before = api.account;
-  const now = signedIn();
-  if (now === before && !isOut) return false;
-  // Whoever has just signed in here is told there why it did not last. What they typed stays.
-  if (isOut && !login.hidden) {
-    forget();
-    api.workAs(undefined);
-    return true;
-  }
-  const isFirst = app.hidden;
-  leave();
-  if (now === undefined || now === before) {
-    // Who only opens the page does not need to be told.
-    showLogin(isFirst ? "" : words.signedOut);
-  } else {
-    api.workAs(now);
-    history.replaceState(null, "", HOME);
-    void enter();
-    say(words.nowSignedIn(shown(now)));
-  }
-  return true;
-}
-
-function showLogin(message = ""): void {
-
-  const field = (label: string, type: string, autocomplete: AutoFill) => {
-    const input = create("input", { className: "input", id: newName(), type, autocomplete });
-    input.required = true;
-    input.autocapitalize = "none";
-    const text = create("span", { textContent: label });
-    return { input, label: create("label", { className: "field" }, text, input) };
-  };
-  const user = field(words.user, "text", "username");
-  const password = field(words.password, "password", "current-password");
-  const wrong = create("p", { className: "bad wrong", id: newName(), role: "alert" });
-  password.input.setAttribute("aria-describedby", wrong.id);
-  const submit = create("button", { className: "btn wide", textContent: words.signIn });
-  const form = create(
-    "form",
-    {},
-    create("h1", { textContent: words.signIn }),
-    user.label,
-    password.label,
-    wrong,
-    submit,
-  );
-  let isRunning = false;
-  form.addEventListener("submit", async (event) => {
-    event.preventDefault();
-    // Every login adds a device, so pressing Enter twice must not add two.
-    if (isRunning) return;
-    isRunning = true;
-    wrong.textContent = "";
-    password.input.ariaInvalid = null;
-    const name = user.input.value;
-    const why = await failure(() => api.login(name, password.input.value));
-    isRunning = false;
-    if (why) {
-      const isWrong = why === "signed out";
-      if (isWrong) password.input.ariaInvalid = "true";
-      const reason = why === "too often" ? words.why[why] : `${words.notSignedIn} ${words.why[why]}`;
-      wrong.textContent = isWrong ? words.wrongPassword : reason;
-      if (isWrong) {
-        password.input.focus();
-        password.input.select();
-      }
-      return;
-    }
-    localStorage.setItem("account", name);
-    say("");
-    forgetLost();
-    // Nobody is sent to a folder of somebody else.
-    if (last !== undefined && last !== name) history.replaceState(null, "", HOME);
-    await enter();
-    if (!login.hidden) wrong.textContent = words.notKept;
-  });
-  login.replaceChildren(create("div", { className: "login-in" }, brand(), form));
-  login.hidden = false;
-  document.title = `${words.signIn} · ${NAME}`;
-  wrong.textContent = message;
-  user.input.focus();
-}
-
-/** What is still on its way would be lost, as when the page is closed. */
-function wantSignOut(): void {
-  const number = uploading();
-  if (number === 0) return void signOut();
-  ask({
-    title: words.signOutTitle,
-    text: words.signOutText(number),
-    action: words.signOut,
-    isDangerous: true,
-    act: async () => void (await signOut()),
-  });
-}
-
-async function signOut(): Promise<void> {
-  const why = await failure(() => api.logout());
-  // Then `follow` has done the rest.
-  if (why === "signed out") return;
-  if (why) return warn(`${words.stillSignedIn} ${words.why[why]}`);
-  leave();
-  showLogin();
-  // The next one here must not be sent to a folder of somebody else.
-  history.replaceState(null, "", HOME);
-}
+let view: View | undefined;
+const scrolled = new Map<string, { top: number; most: number }>();
 
 // The frame
 
-function brand(): HTMLElement {
-  return create("div", { className: "brand" }, create("span", { className: "mark" }, icon("folder")), NAME);
-}
+const drop = (element: HTMLElement, folder: { id: string; name: string }) =>
+  letDrop(element, folder, (entry, into) => void actions.drop(place, entry, into));
 
-function navLink(image: Icon, text: string, address: string, isOn: boolean): HTMLAnchorElement {
-  const link = create("a", { className: isOn ? "nav on" : "nav", href: address });
-  link.append(icon(image), create("span", { className: "cut", textContent: text }));
-  if (isOn) link.ariaCurrent = "page";
-  return link;
-}
+let side: Side;
+let bar: Bar;
 
-function showSide(): void {
-  const address = parseAddress(tabs.on.address);
-  const isPinned = address.view === "folder" && pins.some(({ id }) => id === address.id);
-  const find = button("search", words.search, () => openSearch(), "search");
-  find.append(create("kbd", { textContent: /Mac|iPhone|iPad/.test(navigator.platform) ? "⌘K" : "Ctrl K" }));
-  find.setAttribute("aria-keyshortcuts", "Meta+K Control+K");
-  const label = (text: string) => create("h2", { className: "lab", textContent: text });
-  const main = [
-    navLink("folder", words.files, HOME, address.view === "folder" && !isPinned),
-    navLink("clock", words.recent, "#recent", address.view === "recent"),
-    navLink("trash", words.trash, "#deleted", address.view === "deleted"),
-  ];
-  const pinned = pins.map(({ id, name }) => {
-    const isOn = address.view === "folder" && address.id === id;
-    return navLink("folder", shown(name), writeAddress({ view: "folder", id }), isOn);
-  });
-  const known = devices.map(({ name, seen, current }) => {
-    const text = create("span", { className: "cut", textContent: shown(name) });
-    const row = create("li", { className: "nav still" }, icon("device"), text);
-    if (current) row.append(create("small", { textContent: words.current }));
-    else if (seen !== null) {
-      const said = isNow(seen) ? words.seenNow : words.seen(ago(seen, language));
-      // There is no room for this beside the name.
-      row.append(create("div", {}, text, create("small", { textContent: said })));
-    }
-    return row;
-  });
-  const nav = create("nav", { ariaLabel: words.menu, className: "side-nav" }, ...main);
-  if (pinned.length > 0) nav.append(label(words.pinned), ...pinned);
-  const parts: HTMLElement[] = [brand(), find, nav];
-  if (known.length > 0) {
-    parts.push(label(words.devices), create("ul", { className: "plain", role: "list" }, ...known));
+function brand(tag: "a" | "div"): HTMLElement {
+  const mark = create("span", { className: "mark" }, icon("mark"));
+  const made = create(tag, { className: "brand" }, mark, create("b", { textContent: NAME }));
+  if (made instanceof HTMLAnchorElement) {
+    made.href = writeAddress(ROOT);
+    made.addEventListener("click", (event) => {
+      if (event.metaKey || event.ctrlKey || event.shiftKey) return;
+      event.preventDefault();
+      go(ROOT);
+    });
   }
-  const open = button("nav", words.settings, () => settings(wantSignOut), "settings");
-  // The sidebar is made anew while its user may be in it.
-  const all = () => [...side.querySelectorAll<HTMLElement>("a, button")];
-  const at = all().findIndex((one) => one === document.activeElement);
-  side.replaceChildren(...parts, create("div", { className: "foot" }, open));
-  if (at >= 0) all()[at]?.focus();
+  return made;
 }
 
-/** `ago` has no good words for that. */
-const isNow = (seconds: number) => Date.now() / 1000 - seconds < 60;
+function makeFrame(): void {
+  const isWide = localStorage.getItem("side") === "hidden";
+  app.classList.toggle("wide", isWide);
+  side = new Side(
+    {
+      go: (address) => go(address),
+      expect,
+      search: openSearch,
+      settings: openSettings,
+      devices: openDevices,
+      letDrop: drop,
+    },
+    isDemo,
+    isFramed,
+    brand("a"),
+  );
+  bar = new Bar(
+    {
+      go: (address) => go(address),
+      toggleSide,
+      setMode,
+      newFolder,
+      upload: choose,
+      settings: openSettings,
+      letDrop: drop,
+    },
+    mode,
+    isWide,
+  );
+}
 
-/** On a phone, the sidebar comes from the left, and goes with whatever is chosen in it. */
-function openSide(): void {
-  const dialog = create("dialog", { className: "sheet", ariaLabel: words.menu }, side);
-  dialog.append(iconButton("sheet-close", words.close, "close", () => dialog.close()));
-  const choose = (event: Event) => {
-    if (event.target instanceof Element && event.target.closest("a, button")) dialog.close();
-  };
-  // Before the button opens a dialog of its own.
-  side.addEventListener("click", choose, { capture: true });
-  dialog.addEventListener("close", () => {
-    side.removeEventListener("click", choose, { capture: true });
-    element("skip", HTMLElement).after(side);
-  });
-  closeOutside(dialog);
-  openDialog(dialog);
+function toggleSide(): void {
+  const isWide = app.classList.toggle("wide");
+  localStorage.setItem("side", isWide ? "hidden" : "shown");
+}
+
+function showBar(): void {
+  const { hasBack, hasForward } = way();
+  bar.show(address, stepsTo(address), { hasBack, hasForward });
+  const title = titleOf(address);
+  document.title = title ? `${title} · ${NAME}` : NAME;
+}
+
+/** From the files to the list that is shown, itself included. */
+function stepsTo(address: Address): Step[] {
+  if (address.view === "recent") return [{ id: "", name: words.recent }];
+  if (address.view === "deleted") return [{ id: "", name: words.trash }];
+  const { id } = address;
+  const path = current.id === id ? current.folder?.path : undefined;
+  if (path || id === api.ROOT) return [{ id: api.ROOT, name: words.files }, ...(path ?? [])];
+  return [{ id: api.ROOT, name: words.files }, { id, name: side.nameOf(id) ?? "" }];
+}
+
+function titleOf(address: Address): string {
+  const last = stepsTo(address).at(-1);
+  return !last?.name ? "" : address.view === "folder" && last.id !== api.ROOT ? shown(last.name) : last.name;
+}
+
+/** What the server says about the devices, and nothing else. It never says that all is synced. */
+function showStatus(): void {
+  const number = uploading();
+  const open = asking();
+  if (number > open) return side.status(words.uploadingNow(number - open), "ring", uploaded());
+  if (open > 0) return side.status(words.uploadAsks(open), "up");
+  const late = devices.find(({ current, seen }) => current === false && seen !== null && !isNow(seen));
+  const text = late?.seen ? words.deviceSeen(shown(late.name), ago(late.seen, language)) : words.devices;
+  side.status(text, "device", 0, !isDemo);
+}
+
+async function loadDevices(): Promise<void> {
+  if (isDemo) return;
+  const { account } = api;
+  let found: api.Device[] = [];
+  const why = await failure(async () => (found = await api.devices()));
+  if (api.account !== account || why) return;
+  devices = found;
+  showStatus();
+}
+
+function openDevices(button: HTMLElement): void {
+  if (isDemo) return;
+  void loadDevices();
+  const lines = deviceLines(devices).map(([name, state]) =>
+    create(
+      "div",
+      { className: "dv", role: "listitem" },
+      create("span", { className: "cut", textContent: name }),
+      create("span", { className: "m", textContent: state }),
+    ),
+  );
+  const content =
+    lines.length > 0
+      ? create("div", { role: "list" }, ...lines)
+      : create("p", { className: "dv m", textContent: words.noDevices });
+  const dialog = create("dialog", { className: "menu", ariaLabel: words.devices, tabIndex: -1 }, content);
+  openBeside(dialog, button);
+}
+
+function openSettings(): void {
+  settings({ isDemo, devices, signOut: wantSignOut });
 }
 
 function openSearch(): void {
-  if (!app.hidden && !document.querySelector("dialog[open]")) {
-    search((address, isNew) => (isNew ? openTab(address) : go(address)));
-  }
+  if (app.hidden || document.querySelector("dialog[open]")) return;
+  const first = [
+    { text: words.upload, icon: "up" as const, where: "", act: () => inFolder(choose) },
+    { text: words.newFolder, icon: "plus" as const, where: "", act: () => inFolder(newFolder) },
+  ];
+  const last = (recent ?? []).slice(0, 5).map((file) => ({
+    text: shown(file.name),
+    icon: "file" as const,
+    where: folderOf(file.path),
+    act: () => openFound(file),
+  }));
+  search(first, last, openFound);
 }
 
-// The tabs
-
-const idOf = (tab: Tab) => `tab-${tab.key}`;
-const isInTabs = () => document.activeElement?.role === "tab";
-
-/** The row is one stop for the keyboard, and the focus stays in it while its keys are used. */
-function showTabs(focus = tabs.all.find((tab) => idOf(tab) === document.activeElement?.id)): void {
-  const rows = tabs.all.map((tab) => {
-    const isOn = tab === tabs.on;
-    const { view } = parseAddress(tab.address);
-    const image = view === "deleted" ? "trash" : view === "recent" ? "clock" : "folder";
-    const name = tab.name || words.files;
-    const select = button("", "", (event) => {
-      // Not every browser says it. A screen reader may say nothing, also on a phone.
-      const isMouse = "pointerType" in event ? event.pointerType === "mouse" : matchMedia("(pointer: fine)").matches;
-      if (tab !== tabs.on) {
-        // With a mouse, what comes next is in the view, for example scrolling it with the keyboard.
-        if (event.detail > 0) select.blur();
-        selectTab(tab);
-      // Without a mouse there is no other way to its menu.
-      } else if (!isMouse) tabMenu(tab, select);
-    }, image);
-    select.append(create("span", { className: "cut", textContent: name }));
-    select.id = idOf(tab);
-    select.role = "tab";
-    select.ariaSelected = String(isOn);
-    select.tabIndex = isOn ? 0 : -1;
-    select.setAttribute("aria-keyshortcuts", "Delete Shift+ArrowLeft Shift+ArrowRight");
-    const row = create("div", { className: isOn ? "tab on" : "tab", role: "presentation", draggable: true }, select);
-    if (canClose(tab)) {
-      const shut = iconButton("shut", words.closeTab(name), "close", () => closeTab(tab));
-      // Only for a mouse or a finger: nothing but tabs may be in a list of tabs, and Delete does the same.
-      shut.tabIndex = -1;
-      shut.ariaHidden = "true";
-      row.append(shut);
-    }
-    row.addEventListener("contextmenu", (event) => {
-      event.preventDefault();
-      tabMenu(tab, event);
-    });
-    row.addEventListener("keydown", (event) => {
-      if (event.ctrlKey || event.metaKey) return;
-      const by = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
-      if (by !== 0 && (event.shiftKey || event.altKey)) moveTab(tab, by);
-      else if (by !== 0) selectTab(tabs.all.at((tabs.all.indexOf(tab) + by) % tabs.all.length) ?? tab);
-      else if (event.key !== "Delete" && event.key !== "Backspace") return;
-      // Whoever holds it does not want to lose all of them.
-      else if (!event.repeat) closeTab(tab);
-      event.preventDefault();
-    });
-    letDragTab(row, tab);
-    // Closing with the mouse leaves the focus where it was. In this row, the next key would close one more.
-    row.addEventListener("mousedown", (event) => {
-      const isShut = event.target instanceof Element && event.target.closest(".shut");
-      if (event.button === 1 || isShut) event.preventDefault();
-    });
-    // The middle button, as in a browser.
-    row.addEventListener("auxclick", (event) => {
-      if (event.button === 1) closeTab(tab);
-    });
-    return row;
-  });
-  strip.replaceChildren(
-    iconButton("menu-open", words.openMenu, "menu", openSide),
-    create("div", { className: "tab-list", role: "tablist", ariaLabel: words.tabs }, ...rows),
-    iconButton("tab-new", words.newTab, "plus", () => openTab()),
-  );
-  rows[tabs.all.indexOf(tabs.on)]?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  if (focus) document.getElementById(idOf(focus))?.focus();
-}
-
-const DRAGGED_TAB = "text/x-tab";
-
-/** To the side of another one on which the pointer is, which has a line there meanwhile. */
-function letDragTab(row: HTMLElement, tab: Tab): void {
-  const isAfter = ({ clientX }: DragEvent) => {
-    const { left, width } = row.getBoundingClientRect();
-    return clientX > left + width / 2;
-  };
-  row.addEventListener("dragstart", (event) => event.dataTransfer?.setData(DRAGGED_TAB, String(tab.key)));
-  // Takes the line away, wherever it was dropped.
-  row.addEventListener("dragend", () => showTabs());
-  row.addEventListener("dragover", (event) => {
-    if (!event.dataTransfer?.types.includes(DRAGGED_TAB)) return;
-    event.preventDefault();
-    for (const other of strip.querySelectorAll(".tab")) other.classList.remove("before", "after");
-    row.classList.add(isAfter(event) ? "after" : "before");
-  });
-  row.addEventListener("drop", (event) => {
-    const key = Number(event.dataTransfer?.getData(DRAGGED_TAB));
-    const dragged = tabs.all.find((other) => other.key === key);
-    if (!dragged) return;
-    event.preventDefault();
-    if (dragged === tab) return;
-    const others = tabs.all.filter((other) => other !== dragged);
-    moveTab(dragged, others.indexOf(tab) + Number(isAfter(event)) - tabs.all.indexOf(dragged));
-  });
-}
-
-/** The last one that shows the start has nothing to give way to. */
-const canClose = (tab: Tab) => tabs.all.length > 1 || tab.address !== HOME;
-
-function tabMenu(tab: Tab, place: Place): void {
-  if (!canClose(tab)) return;
-  const at = tabs.all.indexOf(tab);
-  const closing: Action[] = [{ text: words.close, icon: "close", act: () => closeTab(tab) }];
-  if (tabs.all.length > 1) {
-    closing.push({
-      text: words.closeOthers,
-      icon: "close",
-      act: () => changeTabs(() => tabs.closeOthers(tab)),
-    });
-  }
-  const moves: Action[] = [];
-  if (at > 0) moves.push({ text: words.moveLeft, icon: "left", act: () => moveTab(tab, -1) });
-  if (at < tabs.all.length - 1) {
-    moves.push({ text: words.moveRight, icon: "right", act: () => moveTab(tab, 1) });
-  }
-  openMenu(place, tab.name || words.files, closing, moves);
-}
-
-function moveTab(tab: Tab, by: number): void {
-  tabs.move(tab, by);
-  remember();
-  showTabs(tab);
-}
-
-/** Shows what is there after `act`, which may be another tab. */
-function changeTabs(act: () => void): void {
-  const before = tabs.on;
-  const hadFocus = isInTabs();
+/** Somewhere else than in a folder, there is no place for something new. */
+function inFolder(act: () => void): void {
+  if (address.view !== "folder") go(ROOT);
   act();
-  const isSame = tabs.on === before;
-  // At once, because the next key belongs to the next tab.
-  showTabs(hadFocus ? tabs.on : undefined);
-  if (isSame) remember();
-  else go(tabs.on.address);
 }
 
-const selectTab = (tab: Tab) => changeTabs(() => (tabs.on = tab));
-
-function closeTab(tab: Tab): void {
-  if (canClose(tab)) changeTabs(() => tabs.close(tab));
-}
-
-function openTab(address?: string): void {
-  tabs.open(address);
-  go(tabs.on.address);
-}
-
-/** With Cmd, Ctrl or the middle button, a link gets a tab of its own behind this one, as in a browser. */
-function openBehind(event: MouseEvent): void {
-  if (event.button !== 1 && !event.metaKey && !event.ctrlKey) return;
-  if (!(event.target instanceof Element)) return;
-  const link = event.target.closest('a[href^="#"]:not(.skip)');
-  if (!link) return;
-  event.preventDefault();
-  // A file opens beside this list. Everything else has the name of its place.
-  const name = link.matches(".name") ? tabs.on.name : (link.querySelector("b, .cut") ?? link).textContent;
-  tabs.add(link.getAttribute("href") ?? HOME, name);
-  remember();
-  showTabs();
+function openFound(found: api.Found): void {
+  if (found.folder) return go({ view: "folder", id: found.id });
+  const list: Address = { view: "folder", id: found.parent };
+  go(list);
+  // Its own entry in the history, so that closing the file leads to the folder.
+  go({ ...list, file: found.id }, "over");
 }
 
 // Going somewhere
 
-/**
- * In the tab that is shown. In the history of the browser, it is the next entry, or it takes the place
- * of the one that is there. `over` is for a file that is opened from its list: the entry before is
- * that list.
- */
-function go(address: string, how: "next" | "over" | "instead" = "next"): void {
-  if (hasToWait(() => go(address, how))) return;
-  tabs.on.address = address;
-  const state = { tab: tabs.on.key, over: how === "over" };
-  if (how === "instead") history.replaceState({ ...state, over: isOver() }, "", address);
-  else history.pushState(state, "", address);
-  void show();
-}
+/** Where this page is in the history of the browser. `over` is a file that was opened from its list. */
+const stateNow = (): { at: number; over: boolean } => {
+  const { at, over } = Object(history.state);
+  return { at: typeof at === "number" ? at : 0, over: over === true };
+};
+let farthest = 0;
 
-const isOver = () => Object(history.state).over === true;
+function way(): { hasBack: boolean; hasForward: boolean } {
+  const { at } = stateNow();
+  return { hasBack: at > 0, hasForward: at < farthest };
+}
 
 /**
- * Whether the browser is still on its way back from what was just closed, which takes it a moment.
- * It would take back whatever is done to the history before that, so `act` is called afterwards.
+ * The browser needs a moment to go back from a file that was just closed, and would take back whatever is
+ * done to the history before that.
  */
-function hasToWait(act: () => void): boolean {
-  if (!Object(history.state).passing) return false;
-  addEventListener("popstate", act, { once: true });
-  return true;
+let isReturning = false;
+let afterReturning: (() => void)[] = [];
+
+function go(next: Address, how: "next" | "over" | "instead" = "next"): void {
+  if (isReturning) return void afterReturning.push(() => go(next, how));
+  const target = writeAddress(next);
+  if (target === writeAddress(address) && how === "next") return;
+  const { at, over } = stateNow();
+  if (how === "instead") history.replaceState({ at, over }, "", target);
+  else {
+    farthest = at + 1;
+    history.pushState({ at: at + 1, over: how === "over" }, "", target);
+  }
+  arrive(next);
 }
 
-/** Beside its list. Going back closes it, however many files were open there one after the other. */
-function openFile(address: string): void {
-  const { file } = { file: undefined, ...parseAddress(tabs.on.address) };
-  go(address, file ? "instead" : "over");
-}
-
-function closeFile(): void {
-  if (hasToWait(closeFile)) return;
-  const address = parseAddress(tabs.on.address);
-  if (address.view === "deleted" || !address.file) return;
-  const list = writeAddress(address.view === "recent" ? { view: "recent" } : { view: "folder", id: address.id });
-  if (!isOver()) return go(list, "instead");
-  // Otherwise going back would open it again.
-  tabs.on.address = list;
-  history.replaceState({ ...Object(history.state), passing: true }, "");
-  history.back();
-  void show();
-}
-
-/** For going back and forward, for links, and for what somebody types into the address. */
-function arrive(): void {
+/** For going back and forward, and for what somebody types into the address. */
+function onPop(): void {
+  isReturning = false;
   if (app.hidden) return;
-  const { tab: key, passing: isPassing } = Object(history.state);
-  const address = location.hash || HOME;
-  // Forward to what was closed.
-  if (isPassing) return history.back();
-  // Only the preview is gone, or `closeFile` has done the rest already.
-  if (key === tabs.on.key && address === tabs.on.address) {
-    document.querySelector<HTMLDialogElement>("dialog.view")?.close();
-    return;
+  if (typeof Object(history.state).at !== "number") {
+    farthest += 1;
+    history.replaceState({ at: farthest, over: false }, "");
   }
   // They are about what was there before.
-  for (const dialog of document.querySelectorAll("dialog")) dialog.close();
-  tabs.on = tabs.all.find((tab) => tab.key === key) ?? tabs.on;
-  tabs.on.address = address;
-  history.replaceState({ tab: tabs.on.key, over: isOver() }, "");
-  void show();
+  for (const dialog of document.querySelectorAll<HTMLDialogElement>("dialog[open]")) {
+    if (!dialog.querySelector(".ql")) shut(dialog);
+  }
+  const next = parseAddress(location.hash);
+  if (writeAddress(next) !== writeAddress(address)) arrive(next, true);
+  else showBar();
+  const waiting = afterReturning;
+  afterReturning = [];
+  for (const act of waiting) act();
 }
 
-/** Another window or another device may have changed something while this window was behind others. */
-function lookAgain(): void {
-  if (follow()) return;
-  const address = parseAddress(tabs.on.address);
-  const place = address.view === "folder" ? address.id : address.view;
-  if (app.hidden || document.hidden || view.dataset["place"] !== place) return;
-  if (!document.querySelector("dialog[open]")) void show(true, true);
+/** Whoever goes back or forward was there already, and finds it as it was. */
+function arrive(next: Address, wasThere = false): void {
+  const before = address;
+  address = next;
+  if (view && view.place === placeOf(next)) {
+    showBar();
+    const isHere = !isElsewhere();
+    showFile(true);
+    // It may be another one than the one that was opened first.
+    if (before.file && !next.file && isHere) refocus(before.file);
+    return;
+  }
+  if (view) scrolled.set(view.place, { top: view.element.scrollTop, most: view.list?.most ?? 0 });
+  // They are about what was there before.
+  say("");
+  draft = undefined;
+  look?.shut();
+  look = undefined;
+  const change = depthOf(next) - depthOf(before);
+  side.goTo(next, true, true);
+  void open(change > 0 ? "deeper" : change < 0 ? "higher" : "beside", before);
+  isFresh ||= wasThere;
 }
 
-/**
- * Loads what the address of the tab names. `isSame` is for what its user already looks at. `isQuiet`
- * if they have not asked for it: then nothing happens unless there is something new.
- */
-async function show(isSame = false, isQuiet = false): Promise<void> {
-  // What it says is about the last view.
-  if (!isSame) say("");
-  const placeBefore = view.dataset["place"];
-  const openBefore = view.querySelector<HTMLElement>(".insp")?.dataset["id"];
-  const before = parseAddress(tabs.on.address).view === "folder" ? current.folder?.seen : listed;
+const depthOf = (address: Address) => (address.view === "folder" ? side.depthOf(address.id) : 0);
+
+type How = "first" | "deeper" | "higher" | "beside";
+
+/** Shows the list of the address: at once if it is known, and in any case what the server says then. */
+async function open(how: How, before?: Address): Promise<void> {
   showing.abort();
   showing = new AbortController();
   const { signal } = showing;
-  const address = parseAddress(tabs.on.address);
-  let why: api.Why | undefined;
-  let render = () => {};
-  if (address.view === "folder") {
-    const { id, file } = address;
-    // Opening or closing a file changes nothing in the list.
-    const isHere = !isSame && current.folder && current.id === id && view.dataset["place"] === id;
-    if (!isHere) {
-      let isStill = true;
-      why = await failure(async () => (isStill = await current.open(id)));
-      if (!isStill) return;
-    }
-    render = () => showFolder(file, file ?? openBefore);
-  } else if (address.view === "recent") {
-    let files: api.Found[] = [];
-    why = await failure(async () => (files = await api.recent(signal))).catch(ended(signal));
-    listed = JSON.stringify(files);
-    render = () => showRecent(files, address.file);
-  } else {
-    let trash: api.Trash = { files: [], leftOut: 0, seen: "" };
-    why = await failure(async () => (trash = await api.deleted(signal))).catch(ended(signal));
-    listed = JSON.stringify({ ...trash, seen: "" });
-    render = () => showTrash(trash);
+  const from = before?.view === "folder" ? before.id : undefined;
+  if (isKnown(address)) {
+    put(how);
+    render(false, from);
+    showFile(how !== "first");
+    settle(how, from);
+    // The page has just brought it along.
+    if (how === "first" && address.view === "folder" && address.id === api.ROOT && start.root) return;
+    const why = await load(address);
+    if (signal.aborted || api.isOut(why)) return;
+    if (why === "gone") return showNothing(why);
+    if (why) return warn(words.why[why]);
+    render(true);
+    showFile(true);
+    return;
   }
-  if (signal.aborted || why === "signed out") return;
-  const now = address.view === "folder" ? current.folder?.seen : listed;
-  if (isQuiet && why !== "gone" && (why || now === before)) return void showDevices();
-  const isFirst = app.hidden;
-  login.hidden = true;
-  login.replaceChildren();
-  app.hidden = false;
-  if (why && isSame && !isQuiet) return warn(words.why[why]);
+  // A page without anything would be worse than one that says where its user is.
+  if (how === "first") put(how);
+  // Until the answer comes, what was there stays, but not for so long that nothing seems to happen.
+  const waiting = setTimeout(() => {
+    if (!isPut()) put(how);
+    view?.inside.append(create("p", { className: "none", role: "status", textContent: words.loading }));
+    showBar();
+  }, PATIENCE);
+  signal.addEventListener("abort", () => clearTimeout(waiting));
+  const why = await load(address);
+  clearTimeout(waiting);
+  if (signal.aborted || api.isOut(why)) return;
+  const wasPut = isPut();
+  if (!wasPut) put(how);
   if (why) showNothing(why);
-  else render();
-  tabs.on.name = why ? tabs.on.name : (view.querySelector("h1")?.textContent ?? "");
-  showFrame();
-  if ((!isSame || isFirst) && !isInTabs()) {
-    // A screen reader says where its user is now: in the open file, in its row if it was closed, or
-    // at the beginning.
-    const isHere = view.dataset["place"] === placeBefore;
-    const row = isHere && view.querySelector<HTMLElement>(`.in [data-id="${openBefore}"] a`);
-    const column = view.querySelector<HTMLElement>(".insp h3");
-    if (column) column.focus({ preventScroll: true });
-    else if (row) row.focus();
-    else document.getElementById("heading")?.focus({ preventScroll: true });
-  }
-  void showDevices();
+  else render(false, from);
+  if (wasPut && how !== "first" && view) rise(view.inside.querySelectorAll(".fh, .f, .none"));
+  showFile(how !== "first");
+  settle(how, from);
 }
 
-function showFrame(): void {
-  document.title = `${tabs.on.name || words.files} · ${NAME}`;
-  const address = parseAddress(tabs.on.address);
-  if (address.view === "folder") {
-    const pin = pins.find(({ id }) => id === address.id);
-    if (pin && current.id === pin.id) pin.name = current.folder?.path.at(-1)?.name ?? pin.name;
-  }
-  remember();
-  showSide();
-  showTabs();
+const isPut = () => view?.place === placeOf(address);
+
+/** A screen reader says where its user is now: at the beginning, or in the row they come from. */
+function settle(how: How, from: string | undefined): void {
+  if (look) return;
+  if (how === "higher" && from && view?.list?.elements.some((row) => row.dataset["id"] === from)) refocus(from);
+  else view?.heading.focus({ preventScroll: true });
 }
 
-/** An error is no news if nobody waits for the answer any more. */
-function ended(signal: AbortSignal): (error: unknown) => undefined {
-  return (error) => {
-    if (!signal.aborted) throw error;
-  };
+function isKnown(address: Address): boolean {
+  if (address.view === "folder") return current.recall(address.id);
+  return (address.view === "recent" ? recent : trash) !== undefined;
 }
 
-/** What the server says about the devices, and nothing else, is what the line below the heading says. */
-async function showDevices(): Promise<void> {
+/** Asks the server for the list of `address`, and says why there is none. */
+async function load(address: Address): Promise<api.Why | undefined> {
   const { signal } = showing;
-  const why = await failure(async () => (devices = await api.devices(signal))).catch(ended(signal));
-  if (signal.aborted) return;
-  if (why) devices = [];
-  showSide();
-  const line = document.getElementById("sync");
-  if (line) line.textContent = syncText();
+  return failure(async () => {
+    try {
+      if (address.view === "folder") {
+        if ((await current.open(address.id)) && current.folder) side.learn(address.id, current.folder);
+      } else if (address.view === "recent") recent = await api.recent(signal);
+      else trash = await api.deleted(signal);
+    } catch (error) {
+      // An error is no news if nobody waits for the answer any more.
+      if (!signal.aborted) throw error;
+    }
+  });
 }
 
-function syncText(): string {
-  const late = devices.find(({ current }) => current !== true);
-  if (devices.length === 0) return "";
-  if (!late) return words.allSynced;
-  // One that is there now is about to hear of the rest.
-  if (late.current === null || late.seen === null || isNow(late.seen)) return "";
-  return words.deviceSeen(shown(late.name), ago(late.seen, language));
+const expected = new Set<string>();
+
+/** Somebody is about to open it, so it can be there when they do. */
+function expect(id: string): void {
+  const isThere = id === "recent" ? recent : id === "deleted" ? trash : current.known.has(id) || !api.isId(id);
+  if (isThere || expected.has(id)) return;
+  expected.add(id);
+  const at = changes;
+  const { account } = api;
+  void failure(async () => {
+    const isStill = () => at === changes && account === api.account;
+    if (id === "recent") {
+      const found = await api.recent();
+      if (isStill()) recent ??= found;
+    } else if (id === "deleted") {
+      const found = await api.deleted();
+      if (isStill()) trash ??= found;
+    } else {
+      const found = await api.folder(id);
+      if (isStill() && !current.known.has(id)) current.learn(id, found);
+    }
+  }).finally(() => expected.delete(id));
 }
 
-// The views
-
-interface Head {
-  title: string;
-  way?: HTMLElement;
-  acts?: HTMLElement[];
-}
-
-/** The place is empty at first, so that nothing of the last view stays. */
-function page(place: string, { title, way, acts }: Head, ...content: HTMLElement[]): HTMLElement {
-  reading.abort();
-  const isSame = view.dataset["place"] === place;
-  const { scrollTop } = view;
-  const heading = create("h1", { id: "heading", tabIndex: -1, textContent: title });
-  // What is known already, so that nothing jumps when the answer comes.
-  const text = create("div", {}, heading, create("p", { id: "sync", textContent: syncText() }));
-  if (way) text.prepend(way);
-  const head = create("div", { className: "head" }, text);
-  if (acts) head.append(create("div", { className: "acts" }, ...acts));
-  const inside = create("div", { className: "in" }, head, ...content);
-  const note = create("div", { className: "note" }, inside);
-  const { activeElement } = document;
-  const isInside = view.contains(activeElement);
-  const again = keepFocus(isInside ? activeElement : null);
-  const pressed = isInside && activeElement?.closest(".acts, .empty") ? activeElement.textContent : "";
-  view.replaceChildren(note);
-  view.dataset["place"] = place;
-  view.scrollTop = isSame ? scrollTop : 0;
-  // Whoever was in it stays where they were, as soon as all of it is there. Who goes somewhere else
-  // gets another place from `show`.
-  if (isInside) {
-    queueMicrotask(() => {
-      if (view.contains(document.activeElement) || again()) return;
-      const buttons = [...view.querySelectorAll<HTMLElement>(".acts button, .empty button")];
-      const same = buttons.find(({ textContent }) => pressed && textContent === pressed);
-      (same ?? heading).focus({ preventScroll: true });
-    });
+/** A new view in the place of the one that is there, which goes. */
+function put(how: How): void {
+  const heading = create("h1", { tabIndex: -1 });
+  const order = iconButton("ib phone", words.viewAndOrder, "sort", () => orderMenu(order));
+  order.ariaHasPopup = "menu";
+  const head = create("div", { className: "hd" }, heading, order);
+  const inside = create("div", { className: "in" }, head);
+  const element = create("div", { className: "view" }, inside);
+  const old = [...stage.querySelectorAll<HTMLElement>(".view:not(.gone)")];
+  const away = how === "deeper" ? -36 : how === "higher" ? 36 : 0;
+  const isMoving = how === "deeper" || how === "higher";
+  for (const one of old) {
+    leave(one, { opacity: 0, transform: isMoving ? `translateX(${away}px)` : "none" }, 110);
   }
-  return note;
+  stage.append(element);
+  view = { place: placeOf(address), element, inside, heading, list: undefined };
+  rows = [];
+  element.addEventListener("scroll", () => showScrolled(element), { passive: true });
+  if (isMoving) {
+    const from = { opacity: 0, transform: `translateX(${how === "deeper" ? 44 : -44}px)` };
+    enter(element, from, { time: 480, easing: "sm" });
+  } else if (how === "beside") {
+    enter(element, { opacity: 0 }, { time: 200, easing: "ease-out" });
+    // As soon as the list is in it, still before anybody sees it.
+    queueMicrotask(() => rise(inside.querySelectorAll(".hd, .fh, .f, .none")));
+  }
+  isFresh = how !== "deeper";
+}
+/** The view has just been made, and is to begin where its user was the last time. */
+let isFresh = false;
+
+/** The title is only above as long as it is not in the view. */
+function showScrolled(element: HTMLElement): void {
+  if (element === view?.element) element.closest(".main")?.classList.toggle("sc", element.scrollTop > 64);
 }
 
-function empty(title: string, text: string | undefined, act?: HTMLElement): HTMLElement {
-  const box = create("div", { className: "empty" }, create("h2", { textContent: title }));
-  if (text) box.append(create("p", { textContent: text }));
-  if (act) box.append(act);
-  return box;
+/** Shows what is known now of the list of the address. `near` is a row that has to be there. */
+function render(isMoving: boolean, near?: string): void {
+  if (!view || !isPut()) return;
+  rows = rowsOf(address);
+  write(view.heading, titleOf(address));
+  showBar();
+  for (const old of view.inside.querySelectorAll(":scope > .none, :scope > .foot")) old.remove();
+  const isEmpty = rows.length === 0;
+  view.element.querySelector<HTMLElement>(".hd .phone")?.toggleAttribute("hidden", isEmpty || address.view === "deleted");
+  if (view.list && isEmpty) {
+    view.list.show([], isMoving);
+    view.list.element.remove();
+    view.list = undefined;
+  }
+  if (!isEmpty) {
+    const isNew = !view.list;
+    view.list ??= makeList();
+    if (isNew) view.inside.append(view.list.element);
+    if (isFresh) view.list.reach(scrolled.get(view.place)?.most ?? 0);
+    view.list.show(rows, isMoving && !isNew, near ?? address.file);
+  }
+  const { inside } = view;
+  if (isEmpty) {
+    const none = noneOf(address);
+    inside.append(none);
+    if (isMoving) enter(none, { opacity: 0, transform: "translateY(10px)" }, { time: 460, easing: "sm" });
+  }
+  if (address.view === "deleted" && trash && trash.leftOut > 0) {
+    inside.append(create("p", { className: "foot m s", textContent: words.leftOut(trash.leftOut) }));
+  }
+  if (isFresh) {
+    isFresh = false;
+    view.element.scrollTop = scrolled.get(view.place)?.top ?? 0;
+  }
+  showScrolled(view.element);
 }
 
-const toFiles = () => button("btn", words.toFiles, () => go(HOME), "folder");
+function noneOf({ view }: Address): HTMLElement {
+  const [title, text] = {
+    folder: [words.empty, words.emptyFolder],
+    recent: [words.empty, words.emptyRecent],
+    deleted: [words.emptyTrash, words.emptyTrashText],
+  }[view] as [string, string];
+  return create("div", { className: "none" }, create("h2", { textContent: title }), create("p", { textContent: text }));
+}
 
 /** Without the folder there is still a way to the others. */
 function showNothing(why: api.Why): void {
-  const again = why === "gone" ? toFiles() : button("btn", words.again, () => void show());
-  page("", { title: words.notShown }, empty(words.why[why], undefined, again));
+  if (!view) return;
+  view.list?.element.remove();
+  view.list = undefined;
+  for (const old of view.inside.querySelectorAll(":scope > .none, :scope > .foot")) old.remove();
+  rows = [];
+  view.heading.textContent = titleOf(address) || words.notShown;
+  view.element.querySelector(".hd .phone")?.setAttribute("hidden", "");
+  const act = why === "gone" ? button("btn", words.toFiles, () => go(ROOT)) : button("btn", words.again, again);
+  view.inside.append(create("div", { className: "none" }, create("h2", { textContent: words.why[why] }), act));
+  showBar();
 }
 
-function wayTo(path: api.Entry[]): HTMLElement | undefined {
-  if (path.length === 0) return undefined;
-  const above = [{ id: api.ROOT, name: words.files }, ...path.slice(0, -1)];
-  const { hidden, shown: near } = crumbs(above as api.Entry[], 3);
-  const nav = create("nav", { className: "crumbs", ariaLabel: words.path });
-  const name = (step: { id: string; name: string }) => (step.id === api.ROOT ? step.name : shown(step.name));
-  const address = ({ id }: { id: string }) => writeAddress({ view: "folder", id });
-  if (hidden.length > 0) {
-    const label = hidden.map(name).join(" / ");
-    const rest: HTMLButtonElement = button("crumb", "…", () => {
-      const steps = hidden.map((step): Action => {
-        return { text: name(step), icon: "folder", act: () => go(address(step)) };
-      });
-      openMenu(rest, words.path, steps);
-    });
-    rest.ariaLabel = label;
-    nav.append(rest);
-  }
-  for (const step of near) {
-    nav.append(create("a", { className: "crumb", href: address(step), textContent: name(step) }));
-  }
-  return nav;
+function again(): void {
+  if (!view) return;
+  for (const old of view.inside.querySelectorAll(":scope > .none")) old.remove();
+  void open("first");
 }
 
-/** Shows some of the rows, and the next ones when somebody gets to the end of them. */
-function inParts<T>(place: HTMLElement, items: T[], make: (item: T) => HTMLElement, atLeast = 0): HTMLElement[] {
-  let from = 0;
-  const add = (number: number) => {
-    place.append(...items.slice(from, from + number).map(make));
-    from += number;
-  };
-  add(Math.max(ROWS, atLeast + 1));
-  if (from >= items.length) return [];
-  const more = button("btn alt wide", words.showMore, () => {
-    const first = place.children.length;
-    const hadFocus = more === document.activeElement;
-    add(ROWS);
-    seen.disconnect();
-    // Somebody may be at the end again before the browser has looked. Then nothing changes for it, and
-    // it would never say so. When it begins anew, it always does.
-    if (from < items.length) seen.observe(more);
-    else more.remove();
-    if (hadFocus) place.children[first]?.querySelector("a")?.focus();
-  });
-  const seen = new IntersectionObserver(
-    (entries) => {
-      if (entries.some(({ isIntersecting }) => isIntersecting) && more !== document.activeElement) {
-        more.click();
-      }
-    },
-    { root: view, rootMargin: "1000px" },
-  );
-  seen.observe(more);
-  return [more];
-}
+// The list
 
-/** The right button of the mouse, or a finger that stays. */
-function menuOf(row: HTMLElement, more: HTMLElement, open: (place: Place) => void): void {
-  row.addEventListener("contextmenu", (event) => {
-    event.preventDefault();
-    // It gets the focus back when the menu is closed.
-    more.focus({ preventScroll: true });
-    open(event);
-  });
-}
-
-const DRAGGED = "text/x-entry";
-
-/** Only with a mouse. A finger that stays opens the menu. */
-function letDrag(row: HTMLElement, entry: api.Entry): void {
-  row.draggable = !matchMedia("(pointer: coarse)").matches;
-  row.addEventListener("dragstart", (event) => {
-    if (!event.dataTransfer) return;
-    event.dataTransfer.setData(DRAGGED, entry.id);
-    event.dataTransfer.effectAllowed = "move";
-    row.classList.add("drag");
-  });
-  row.addEventListener("dragend", () => row.classList.remove("drag"));
-}
-
-function letDrop(row: HTMLElement, folder: api.Entry): void {
-  row.addEventListener("dragover", (event) => {
-    if (!event.dataTransfer?.types.includes(DRAGGED) || row.classList.contains("drag")) return;
-    event.preventDefault();
-    row.classList.add("drop");
-  });
-  row.addEventListener("dragleave", (event) => {
-    if (!(event.relatedTarget instanceof Node && row.contains(event.relatedTarget))) row.classList.remove("drop");
-  });
-  row.addEventListener("drop", (event) => {
-    row.classList.remove("drop");
-    const id = event.dataTransfer?.getData(DRAGGED);
-    const entry = current.folder?.entries.find((one) => one.id === id);
-    if (!entry || entry.id === folder.id) return;
-    event.preventDefault();
-    void actions.moveInto(current, entry, folder, refresh);
-  });
-}
-
-/** The whole row can be pressed, not only the name. */
-function openByRow(row: HTMLElement): void {
-  row.addEventListener("click", (event) => {
-    if (event.target instanceof Element && event.target.closest("a, button")) return;
-    if (getSelection()?.isCollapsed !== false) row.querySelector("a")?.click();
-  });
-}
-
-function cell(text: string, className = ""): HTMLElement {
-  return create("td", { className, textContent: text });
-}
-
-const changedOf = ({ changed }: { changed: number | null }) =>
-  changed === null ? "" : date(changed, language);
-const sizeOf = ({ size: bytes }: { size: number | null }) =>
-  bytes === null ? "" : size(bytes, language);
-
-function table(heads: HTMLElement[], body: HTMLElement): HTMLElement {
-  const head = create("thead", {}, create("tr", {}, ...heads));
-  return create("table", { className: "table files" }, head, body);
-}
-
-function fileLink(entry: api.Entry, address: string, isOpen: boolean): HTMLElement {
-  const link = create("a", { className: "name", href: address }, fileIcon(entry.name));
-  link.append(create("span", { textContent: shown(entry.name) }));
-  if (isOpen) link.ariaCurrent = "true";
-  link.addEventListener("click", (event) => {
-    // It gets a tab or a window of its own.
-    if (event.metaKey || event.ctrlKey || event.shiftKey) return;
-    event.preventDefault();
-    openFile(address);
-  });
-  return link;
-}
-
-function moreButton(entry: api.Entry, act: (anchor: Element) => void): HTMLButtonElement {
-  const more = iconButton("more show", words.more(shown(entry.name)), "more", () => act(more));
-  more.ariaHasPopup = "menu";
-  return more;
-}
-
-/** The rows go at least to the file `near`. */
-function showFolder(open: string | undefined, near = open): void {
-  const { id, folder } = current;
-  if (!folder) return;
-  const isRoot = id === api.ROOT;
-  const title = isRoot ? words.files : shown(folder.path.at(-1)?.name ?? "");
-  const all = sorted(folder.entries, sorting.by, sorting.direction, language);
-  const folders = all.filter((entry) => entry.folder);
-  const files = all.filter((entry) => !entry.folder);
-  const chosen = files.find((file) => file.id === open);
-
-  const add = button("btn alt", words.folder, () => actions.newFolder(current, refresh), "plus");
-  add.ariaLabel = words.newFolder;
-  const send = button("btn", words.upload, choose, "up");
-  const content: HTMLElement[] = [];
-  if (folders.length > 0) {
-    const tiles = create("ul", { className: "g3 plain", role: "list" });
-    content.push(tiles, ...inParts(tiles, folders, (entry) => tile(entry)));
-  }
-  if (files.length > 0) {
-    const body = create("tbody");
-    const rows = inParts(
-      body,
-      files,
-      (entry) => fileRow(entry, entry === chosen),
-      files.findIndex((file) => file.id === near),
-    );
-    content.push(table([...sortHeads(), actionHead()], body), ...rows);
-  }
-  const way = wayTo(folder.path);
-  if (folder.entries.length === 0) content.push(empty(words.emptyFolder, words.emptyFolderText));
-  const head = { title, acts: [add, send], ...(way ? { way } : {}) };
-  const note = page(id, head, ...content);
-  if (chosen) {
-    openColumn(note, chosen, {
-      close: closeFile,
-      openMenu: (anchor) => fileMenu(chosen, anchor),
-      restore: async (path, version, seen) => {
-        const why = await current.restore(path, version, seen);
-        refresh(why);
-        if (why === "signed out") return;
-        if (why) warn(words.why[why]);
-        else say(words.restored(shown(chosen.name)));
+function makeList(): List {
+  const isTrash = address.view === "deleted";
+  const heads: { by: By; text: string }[] = [
+    { by: "name", text: words.name },
+    { by: "changed", text: isTrash ? words.deleted : words.changed },
+    { by: "size", text: words.size },
+  ];
+  const isFolder = address.view === "folder";
+  const list = new List(
+    titleOf(address),
+    heads,
+    {
+      open: (row) => openRow(row),
+      act: (row, place) => actOn(row, place),
+      expect: ({ entry }) => {
+        if (entry.folder) expect(entry.id);
       },
-    });
-  }
+      letDrag: (element, { entry }) => {
+        letDrag(element, entry);
+        if (entry.folder) drop(element, { id: entry.id, name: shown(entry.name) });
+      },
+    },
+    isFolder ? sortBy : undefined,
+  );
+  if (isFolder) list.mark(sorting);
+  // The trash is only a list: where something was says more there than its picture.
+  if (!isTrash) list.setMode(mode, false);
+  return list;
 }
 
-function openColumn(note: HTMLElement, file: api.Entry, handlers: Handlers): void {
-  reading = new AbortController();
-  note.classList.add("open");
-  note.append(fileColumn(file, handlers, reading.signal));
-  // On a phone, the file is there instead of the list, and begins at its beginning.
-  if (!note.querySelector(".in")?.checkVisibility()) view.scrollTop = 0;
+function sortBy(by: By): void {
+  // The newest and the largest are what people look for.
+  const first = by === "name" ? "up" : "down";
+  const other = sorting.direction === "up" ? "down" : "up";
+  sortAs({ by, direction: sorting.by === by ? other : first });
 }
 
-/** Shows what `current` has now, after a change of its own. */
-function refresh(why?: api.Why): void {
-  if (why === "signed out") return;
-  const address = parseAddress(tabs.on.address);
-  // What comes next shows it anyway, and the address is already the one of that.
-  if (address.view === "folder" && current.isLeaving) return;
-  if (address.view !== "folder" || !current.folder) {
-    if (address.view !== "folder") void show(true);
-    return;
-  }
-  const { id, folder } = current;
-  const { file } = address;
-  const isThere = id === address.id && folder.entries.some((entry) => entry.id === file);
-  // Its folder or the open file may be gone, or somewhere else.
-  if (id !== address.id || (file && !isThere)) {
-    tabs.on.address = writeAddress({ view: "folder", id });
-    history.replaceState({ tab: tabs.on.key }, "", tabs.on.address);
-  }
-  showFolder(isThere ? file : undefined);
-  tabs.on.name = view.querySelector("h1")?.textContent ?? "";
-  showFrame();
-  void showDevices();
+function sortAs(next: Sorting): void {
+  sorting = next;
+  view?.list?.mark(sorting);
+  view?.list?.forgetFar();
+  render(true);
 }
 
-function sortHeads(): HTMLElement[] {
-  const heads: [By, string][] = [
+function setMode(next: Mode): void {
+  if (mode === next) return;
+  mode = next;
+  localStorage.setItem("view", mode);
+  bar.setMode(mode);
+  view?.list?.setMode(mode, true);
+}
+
+/** On a phone, there is no room for the names of the columns. */
+function orderMenu(place: Place): void {
+  const modes: Action[] = [
+    { text: words.list, icon: "list", isOn: mode === "list", act: () => setMode("list") },
+    { text: words.tiles, icon: "grid", isOn: mode === "tiles", act: () => setMode("tiles") },
+  ];
+  const names: [By, string][] = [
     ["name", words.name],
     ["changed", words.changed],
     ["size", words.size],
   ];
-  return heads.map(([by, text]) => {
-    const isOn = sorting.by === by;
-    const sort = button("sort", text, () => {
-      // The newest and the largest are what people look for.
-      const first = by === "name" ? "up" : "down";
-      const other = sorting.direction === "up" ? "down" : "up";
-      sorting = { by, direction: isOn ? other : first };
-      const address = parseAddress(tabs.on.address);
-      showFolder(address.view === "folder" ? address.file : undefined);
-      view.querySelector<HTMLElement>(`th.${by} button`)?.focus();
-      void showDevices();
-    });
-    const head = create("th", { className: by, scope: "col" }, sort);
-    if (isOn) head.ariaSort = sorting.direction === "up" ? "ascending" : "descending";
-    return head;
+  const orders = names.map(([by, text]): Action => {
+    return { text, icon: "sort", isOn: sorting.by === by, act: () => sortBy(by) };
   });
+  openMenu(place, words.viewAndOrder, modes, address.view === "folder" ? orders : []);
 }
 
-function actionHead(): HTMLElement {
-  const text = create("span", { className: "sr", textContent: words.actions });
-  return create("th", { className: "act", scope: "col" }, text);
-}
-
-function tile(entry: api.Entry): HTMLElement {
-  const link = create("a", {
-    className: "tile",
-    href: writeAddress({ view: "folder", id: entry.id }),
-  });
-  link.append(icon("folder", "ic"), create("b", { textContent: shown(entry.name) }));
-  if (entry.files !== undefined) {
-    link.append(create("span", { className: "m", textContent: words.fileCount(entry.files) }));
+function rowsOf(address: Address): Row[] {
+  if (address.view === "recent") {
+    return (recent ?? []).map((entry) => ({
+      id: entry.id,
+      entry,
+      href: writeAddress({ view: "recent", file: entry.id }),
+      where: folderOf(entry.path),
+      act: { kind: "menu" },
+    }));
   }
-  const more = moreButton(entry, (at) => folderMenu(entry, at));
-  const row = create("li", { className: "with" }, link, more);
-  row.dataset["id"] = entry.id;
-  menuOf(row, more, (place) => folderMenu(entry, place));
-  letDrag(row, entry);
-  letDrop(row, entry);
-  return row;
-}
-
-function fileRow(entry: api.Entry, isOpen: boolean): HTMLElement {
-  const address = writeAddress({ view: "folder", id: current.id, file: entry.id });
-  const more = moreButton(entry, (at) => fileMenu(entry, at));
-  const row = create(
-    "tr",
-    { className: isOpen ? "go sel" : "go" },
-    create("td", {}, fileLink(entry, address, isOpen)),
-    cell(changedOf(entry), "changed"),
-    cell(sizeOf(entry), "size"),
-    create("td", { className: "act" }, more),
-  );
-  row.dataset["id"] = entry.id;
-  openByRow(row);
-  menuOf(row, more, (place) => fileMenu(entry, place));
-  letDrag(row, entry);
-  return row;
-}
-
-function changes(entry: api.Entry): Action[][] {
-  return [
-    [
-      { text: words.rename, icon: "rename", act: () => actions.rename(current, entry, refresh) },
-      { text: words.move, icon: "move", act: () => actions.move(current, entry, refresh) },
-    ],
-    [
-      {
-        text: words.remove,
-        icon: "trash",
-        isDangerous: true,
-        act: () => actions.remove(current, entry, refresh),
-      },
-    ],
-  ];
-}
-
-function fileMenu(entry: api.Entry, place: Place): void {
-  const open = writeAddress({ view: "folder", id: current.id, file: entry.id });
-  const [first = [], last = []] = changes(entry);
-  openMenu(
-    place,
-    words.more(shown(entry.name)),
-    [
-      { text: words.open, icon: "look", act: () => look(entry) },
-      { text: words.download, icon: "down", act: () => downloadLink(entry.id, entry.name).click() },
-      { text: words.older, icon: "clock", act: () => openFile(open) },
-    ],
-    first,
-    last,
-  );
-}
-
-function folderMenu(entry: api.Entry, place: Place): void {
-  const address = writeAddress({ view: "folder", id: entry.id });
-  const isPinned = pins.some(({ id }) => id === entry.id);
-  const pin = () => {
-    pins = pins.filter(({ id }) => id !== entry.id);
-    if (!isPinned) pins.push({ id: entry.id, name: entry.name });
-    remember();
-    showSide();
-  };
-  const [first = [], last = []] = changes(entry);
-  openMenu(
-    place,
-    words.more(shown(entry.name)),
-    [
-      { text: words.open, icon: "folder", act: () => go(address) },
-      { text: words.openInTab, icon: "plus", act: () => openTab(address) },
-      { text: isPinned ? words.unpin : words.pin, icon: "pin", act: pin },
-    ],
-    first,
-    last,
-  );
-}
-
-/** Where something is, without its own name. */
-function placeOf(path: string): string {
-  return path.split("/").slice(0, -1).map(shown).join(" / ") || words.files;
-}
-
-function plainHeads(...texts: [string, string][]): HTMLElement[] {
-  return texts.map(([className, textContent]) => create("th", { className, scope: "col", textContent }));
-}
-
-function showRecent(files: api.Found[], open: string | undefined): void {
-  if (files.length === 0) {
-    page("recent", { title: words.recent }, empty(words.emptyRecent, words.emptyRecentText, toFiles()));
-    return;
+  if (address.view === "deleted") {
+    return (trash?.files ?? []).map(({ path, version, size, changed }) => ({
+      id: String(version),
+      entry: { id: api.ROOT, name: path.split("/").at(-1) ?? "", folder: false, size, changed },
+      version,
+      href: writeAddress({ view: "deleted", file: String(version) }),
+      where: folderOf(path),
+      act: { kind: "put back" },
+    }));
   }
-  const chosen = files.find((file) => file.id === open);
-  const body = create("tbody");
-  for (const file of files) {
-    const address = writeAddress({ view: "recent", file: file.id });
-    const more = moreButton(file, (anchor) => foundMenu(file, anchor));
-    const row = create(
-      "tr",
-      { className: file === chosen ? "go sel" : "go" },
-      create("td", {}, fileLink(file, address, file === chosen), create("div", { className: "m fine place", textContent: placeOf(file.path) })),
-      cell(changedOf(file), "changed"),
-      cell(sizeOf(file), "size"),
-      create("td", { className: "act" }, more),
-    );
-    row.dataset["id"] = file.id;
-    openByRow(row);
-    menuOf(row, more, (place) => foundMenu(file, place));
-    body.append(row);
+  const { id, folder } = current;
+  if (!folder || id !== address.id) return [];
+  const known = new Map(folder.entries.map((entry) => [entry.id, entry]));
+  const sent = new Map<string, number | undefined>();
+  const coming: api.Entry[] = [];
+  for (const pending of pendingIn(id)) {
+    if (pending.id && known.has(pending.id)) {
+      view?.list?.rename(pending.key, pending.id);
+      if (pending.sent !== undefined) sent.set(pending.id, pending.sent);
+      continue;
+    }
+    sent.set(pending.key, pending.sent);
+    const { key, name, size } = pending;
+    coming.push({ id: key, name, folder: false, size, changed: Math.floor(Date.now() / 60_000) * 60 });
   }
-  const heads = plainHeads(["name", words.name], ["changed", words.changed], ["size", words.size]);
-  const note = page("recent", { title: words.recent }, table([...heads, actionHead()], body));
-  if (!chosen) return;
-  openColumn(note, chosen, {
-    close: closeFile,
-    openMenu: (anchor) => foundMenu(chosen, anchor),
-    restore: (path, version, seen) => restore(path, version, seen, chosen.name),
-  });
-}
-
-function foundMenu(file: api.Found, place: Place): void {
-  openMenu(place, words.more(shown(file.name)), [
-    { text: words.open, icon: "look", act: () => look(file) },
-    { text: words.download, icon: "down", act: () => downloadLink(file.id, file.name).click() },
-    {
-      text: words.openFolder,
-      icon: "folder",
-      act: () => go(writeAddress({ view: "folder", id: file.parent, file: file.id })),
-    },
-  ]);
-}
-
-/** From a list that is not a folder. */
-async function restore(path: string, version: number, seen: string, name: string): Promise<void> {
-  const why = await failure(() => api.restore(path, version, seen));
-  if (why === "signed out") return;
-  await show(true);
-  if (why) warn(words.why[why]);
-  else say(words.restored(shown(name)));
-}
-
-function showTrash({ files, leftOut, seen }: api.Trash): void {
-  const missing = leftOut > 0 ? [create("p", { className: "m missing", textContent: words.leftOut(leftOut) })] : [];
-  if (files.length === 0 && leftOut === 0) {
-    page("deleted", { title: words.trash }, empty(words.emptyTrash, undefined, toFiles()));
-    return;
-  }
-  const body = create("tbody");
-  const rows = inParts(body, files, (file) => {
-    const name = file.path.split("/").at(-1) ?? "";
-    const again = async () => {
-      const next = keepFocus(back);
-      back.disabled = true;
-      await restore(file.path, file.version, seen, name);
-      if (!next()) document.getElementById("heading")?.focus();
+  if (draft && !known.has(draft.id)) coming.push(draft);
+  const all = sorted([...folder.entries, ...coming], sorting.by, sorting.direction, language);
+  return all.map((entry): Row => {
+    const part = sent.get(entry.id);
+    const isHere = known.has(entry.id);
+    return {
+      id: entry.id,
+      entry,
+      href: writeAddress(entry.folder ? { view: "folder", id: entry.id } : { view: "folder", id, file: entry.id }),
+      act: { kind: part === undefined ? "menu" : "stop" },
+      ...(part === undefined ? {} : { sent: part }),
+      ...(isHere ? { isMovable: true } : {}),
     };
-    const back = button("btn alt again", words.restore, again);
-    back.ariaLabel = words.restoreThis(shown(name));
-    // The version alone says which file it is, because a deleted one has no id any more.
-    const { version, size, changed, device } = file;
-    const entry = { id: api.ROOT, name, folder: false, size, changed };
-    const time = changed === null ? words.unknownDate : date(changed, language, true);
-    const old = { version, size, changed, device, current: false };
-    const open = () => look(entry, { version: old, time, restore: again });
-    const text = button("name", "", open);
-    text.append(fileIcon(name), create("span", { textContent: shown(name) }));
-    const place = create("div", { className: "m fine place", textContent: placeOf(file.path) });
-    // On a phone, there is no room for a column.
-    if (file.changed !== null) place.append(create("span", { className: "when", textContent: ` · ${changedOf(file)}` }));
-    const row = create(
-      "tr",
-      {},
-      create("td", {}, text, place),
-      cell(changedOf(file), "changed"),
-      cell(sizeOf(file), "size"),
-      create("td", { className: "act wide" }, back),
-    );
-    row.dataset["id"] = String(version);
-    return row;
   });
-  const heads = plainHeads(["name", words.name], ["changed", words.deleted], ["size", words.size]);
-  const act = create("th", { className: "act wide", scope: "col" });
-  act.append(create("span", { className: "sr", textContent: words.restore }));
-  const all = table([...heads, act], body);
-  all.classList.add("deleted");
-  page("deleted", { title: words.trash }, ...(files.length > 0 ? [all] : []), ...rows, ...missing);
+}
+
+function openRow({ id, entry }: Row): void {
+  if (entry.folder) return go({ view: "folder", id: entry.id });
+  // It is not on the server yet, or only just.
+  if (address.view !== "deleted" && !api.isId(id)) return;
+  go({ ...address, file: id }, address.file ? "instead" : "over");
+}
+
+function actOn(row: Row, at: Place): unknown {
+  const { entry, act } = row;
+  if (act.kind === "stop") {
+    const pending = pendingIn(current.id).find(({ id, key }) => key === row.id || id === row.id);
+    return pending?.stop();
+  }
+  if (act.kind === "put back") return putBack(row.id);
+  if (!api.isId(row.id) || row.id === draft?.id) return undefined;
+  // The list below the menu can be another one before something in it is chosen.
+  const { asked, folder } = current;
+  const open: Action = { text: words.open, icon: entry.folder ? "folder" : "file", act: () => openRow(row) };
+  const load: Action = { text: words.download, icon: "down", act: () => downloadLink(entry.id, entry.name).click() };
+  const groups: Action[][] = [[open, ...(entry.folder ? [] : [load])]];
+  const found = address.view === "recent" ? recent?.find(({ id }) => id === row.id) : undefined;
+  if (found) {
+    groups[0]?.push({ text: words.openFolder, icon: "folder", act: () => go({ view: "folder", id: found.parent }) });
+  } else {
+    groups.push([
+      { text: words.rename, icon: "rename", act: () => view?.list && actions.rename(place, view.list, entry, asked) },
+      { text: words.move, icon: "move", act: () => actions.move(place, entry, asked) },
+    ]);
+  }
+  const text = entry.folder ? words.removeFolder : words.remove;
+  groups.push([{ text, icon: "trash", isDangerous: true, act: () => remove(row.id, folder) }]);
+  openMenu(at, words.more(shown(entry.name)), ...groups);
+  return undefined;
+}
+
+function remove(id: string, folder = current.folder): void {
+  const found = address.view === "recent" ? recent?.find((file) => file.id === id) : undefined;
+  if (found) return void actions.removeFound(place, found);
+  const entry = folder?.entries.find((one) => one.id === id);
+  if (folder && entry) void actions.remove(place, entry, current.id, folder);
+}
+
+function putBack(id: string): Promise<void> | undefined {
+  const file = trash?.files.find(({ version }) => String(version) === id);
+  return trash && file && actions.putBack(place, file, trash.seen);
+}
+
+function newFolder(): void {
+  const { folder } = current;
+  if (draft || !folder || address.view !== "folder" || current.id !== address.id || !isPut()) return;
+  draft = actions.draftFolder(folder);
+  const mine = draft;
+  render(true, mine.id);
+  if (!view?.list) return;
+  actions.newFolder(place, view.list, mine, () => {
+    if (draft === mine) draft = undefined;
+  });
+}
+
+/** What the actions need of all this. */
+const place: actions.Place = {
+  current,
+  refresh,
+  busy: (id, isBusy) => view?.list?.busy(id, isBusy),
+};
+
+/** Shows what is there now, after a change of its own. */
+function refresh(why?: api.Why): void {
+  if (api.isOut(why)) return;
+  changed();
+  void loadBranches();
+  if (address.view !== "folder") return void lookQuietly();
+  // What comes next shows it anyway.
+  if (current.isLeaving || !current.folder || !isPut()) return;
+  if (current.id !== address.id) {
+    // The folder itself is gone, and this is the next one above it.
+    const before = address;
+    address = { view: "folder", id: current.id };
+    history.replaceState({ ...stateNow(), over: false }, "", writeAddress(address));
+    look?.shut();
+    look = undefined;
+    side.goTo(address, true);
+    put("higher");
+    render(false);
+    settle("higher", before.id);
+    // Whatever was being typed in it is gone too, so nothing else says why.
+    return warn(words.why.gone);
+  }
+  side.learn(current.id, current.folder);
+  render(true);
+  showFile(true);
+}
+
+/** The other lists are not true any more. */
+function changed(): void {
+  changes += 1;
+  if (address.view !== "recent") recent = undefined;
+  if (address.view !== "deleted") trash = undefined;
+}
+
+/** What is on the screen, quietly: nothing happens unless there is something new. */
+async function lookQuietly(): Promise<void> {
+  const mine = address;
+  const { signal } = showing;
+  const why = await load(mine);
+  if (signal.aborted || api.isOut(why) || placeOf(mine) !== placeOf(address)) return;
+  if (why === "gone") return showNothing(why);
+  if (why) return;
+  render(true);
+  showFile(true);
+}
+
+let asked = 0;
+
+async function loadBranches(): Promise<void> {
+  const mine = (asked += 1);
+  let found: api.Branches | undefined;
+  await failure(async () => (found = await api.folders()));
+  // A newer answer is on its way.
+  if (!found || mine !== asked) return;
+  side.show(found, true);
+  side.goTo(address, true);
+  showBar();
+}
+
+// The open file
+
+/** The one that the address names, or none. */
+function showFile(isMoving: boolean): void {
+  const { file } = address;
+  if (!file) {
+    look?.shut();
+    look = undefined;
+    return;
+  }
+  const item = itemOf(rows.find(({ id, entry }) => id === file && !entry.folder));
+  if (!item) {
+    // It is still loading, or the server is not there.
+    if (!isPut() || rows.length === 0 && !view?.inside.querySelector(".none")) return;
+    closeFile();
+    return warn(words.why.gone);
+  }
+  view?.list?.scrollTo(file);
+  if (look?.isOpen) return look.show(item);
+  look = new Look(
+    item,
+    {
+      close: closeFile,
+      beside,
+      go: ({ id }) => go({ ...address, file: id }, "instead"),
+      remove: ({ id }) => {
+        closeFile();
+        remove(id);
+      },
+      putBack: ({ id }) => {
+        closeFile();
+        void putBack(id);
+      },
+      bringBack: (item, versions, version, time) => actions.bringBack(place, item.id, versions, version, time),
+      thumb: (id) => view?.list?.thumb(id),
+    },
+    isMoving,
+  );
+}
+
+function itemOf(row: Row | undefined): Item | undefined {
+  if (!row) return undefined;
+  const { id, entry, version } = row;
+  const { name, size, changed } = entry;
+  const device = trash?.files.find((file) => file.version === version)?.device ?? null;
+  return { id, name, size, changed, ...(version === undefined ? {} : { deleted: { version, device } }) };
+}
+
+function beside(item: Item, by: 1 | -1): Item | undefined {
+  const files = rows.filter(({ entry, sent, id }) => !entry.folder && sent === undefined && !id.startsWith("up-"));
+  const at = files.findIndex(({ id }) => id === item.id);
+  return at < 0 ? undefined : itemOf(files[at + by]);
+}
+
+const listOf = (address: Address): Address =>
+  address.view === "folder" ? { view: "folder", id: address.id } : { view: address.view };
+
+/** Going back closes it, however many files were open there one after the other. */
+/** The browser may have closed the window of a file, and its user may be somewhere else already. */
+function isElsewhere(): boolean {
+  const { activeElement } = document;
+  return activeElement !== document.body && !activeElement?.closest("dialog");
+}
+
+function closeFile(): void {
+  const { file } = address;
+  if (!file) return;
+  address = listOf(address);
+  const isHere = !isElsewhere();
+  look?.shut();
+  look = undefined;
+  if (isHere) refocus(file);
+  const { at, over } = stateNow();
+  if (over) {
+    isReturning = true;
+    history.back();
+  } else history.replaceState({ at, over: false }, "", writeAddress(address));
+  showBar();
 }
 
 // Uploading
@@ -1188,65 +862,270 @@ function choose(): void {
   chosen.click();
 }
 
-function canDrop(event: DragEvent): boolean {
-  const isFolder = view.dataset["place"] === current.id && current.folder !== undefined;
-  return isFolder && event.dataTransfer?.types.includes("Files") === true;
+const canUpload = () =>
+  !app.hidden && address.view === "folder" && isPut() && current.id === address.id && current.folder !== undefined &&
+  !document.querySelector("dialog[open]");
+
+function watchUploads(): void {
+  onUploads({
+    changed: () => {
+      if (app.hidden) return;
+      showStatus();
+      if (address.view === "folder" && !current.isLeaving) render(true);
+    },
+    progressed: () => {
+      if (app.hidden) return;
+      showStatus();
+      const known = new Set(current.folder?.entries.map(({ id }) => id));
+      for (const { id, key, sent } of pendingIn(current.id)) {
+        if (sent !== undefined) view?.list?.progress(id && known.has(id) ? id : key, sent);
+      }
+    },
+    arrived: async (parents) => {
+      current.forget();
+      changed();
+      const isHere = address.view === "folder" ? parents.has(address.id) : address.view === "recent";
+      if (isHere) await lookQuietly();
+    },
+    isSeen: (parent) => address.view === "folder" && address.id === parent && !document.hidden,
+  });
 }
 
-let leaving: ReturnType<typeof setTimeout> | undefined;
+// Signing in and out
+
+/** Who is signed in in this browser, as the window knows it in which that happened last. */
+const signedIn = () => localStorage.getItem("account") ?? undefined;
+
+/** Who has worked here last. */
+let last: string | undefined;
+
+/** Nothing of whoever has worked here stays, neither on the screen nor on its way to the server. */
+function quit(): void {
+  current.close();
+  // The next one to sign in here may be somebody else, who must not get the rest of the files.
+  endUploads();
+  showing.abort();
+  look = undefined;
+  if (signedIn() === api.account) localStorage.removeItem("account");
+  last = api.account ?? last;
+  api.workAs(undefined);
+  for (const dialog of document.querySelectorAll("dialog")) dialog.remove();
+  stage.replaceChildren();
+  element("side", HTMLElement).replaceChildren();
+  element("bar", HTMLElement).replaceChildren();
+  element("tabs", HTMLElement).replaceChildren();
+  view = undefined;
+  draft = recent = trash = undefined;
+  rows = [];
+  devices = [];
+  scrolled.clear();
+  forgetThumbs();
+  changes += 1;
+  asked += 1;
+  say("");
+  document.title = NAME;
+  app.hidden = true;
+}
+
+/**
+ * All windows of a browser are signed in as the same account. If another one has signed out or somebody
+ * else in, this one follows. `isOut` if the server has said that it is not signed in as it was. False if
+ * nothing has changed.
+ */
+function follow(isOut = false): boolean {
+  if (isDemo) return false;
+  const before = api.account;
+  const now = signedIn();
+  if (now === before && !isOut) return false;
+  // Whoever has just signed in here is told there why it did not last. What they typed stays.
+  if (isOut && isSigningIn()) {
+    if (now === before) localStorage.removeItem("account");
+    api.workAs(undefined);
+    return true;
+  }
+  quit();
+  if (now === undefined || now === before) signIn(words.signedOut);
+  else {
+    history.replaceState(null, "", writeAddress(ROOT));
+    void begin(now).then(() => say(words.nowSignedIn(shown(now))));
+  }
+  return true;
+}
+
+function signIn(message = ""): void {
+  document.title = `${words.signIn} · ${NAME}`;
+  showLogin(brand("div"), message, async (name) => {
+    localStorage.setItem("account", name);
+    say("");
+    forgetLost();
+    // Nobody is sent to a folder of somebody else.
+    if (last !== undefined && last !== name) history.replaceState(null, "", writeAddress(ROOT));
+    await begin(name, "signed in");
+    return !isSigningIn();
+  });
+}
+
+/** What is still on its way would be lost, as when the page is closed. */
+function wantSignOut(): void {
+  const number = uploading();
+  if (number === 0) return void signOut();
+  ask({
+    title: words.signOutTitle,
+    text: words.signOutText(number),
+    action: words.signOut,
+    isDangerous: true,
+    act: async () => void (await signOut()),
+  });
+}
+
+async function signOut(): Promise<void> {
+  const why = await failure(() => api.logout());
+  // Then `follow` has done the rest.
+  if (api.isOut(why)) return;
+  if (why) return warn(`${words.stillSignedIn} ${words.why[why]}`);
+  quit();
+  signIn();
+  // The next one here must not be sent to a folder of somebody else.
+  history.replaceState(null, "", writeAddress(ROOT));
+}
+
+/** The copy of this visitor is gone, and only a new page makes a new one. */
+function showOver(): void {
+  if (document.querySelector(".over")) return;
+  endUploads();
+  forgetLost();
+  sessionStorage.removeItem("demo");
+  const { dialog } = ask({
+    title: words.demoOver,
+    text: words.demoOverText,
+    action: words.startAnew,
+    act: async () => {
+      // Without the folder, which has another id in the next one.
+      location.replace(location.pathname);
+      return "";
+    },
+  });
+  dialog.classList.add("over");
+  dialog.dataset["stays"] = "true";
+  dialog.querySelector(".acts .q")?.remove();
+}
+
+// The first frame
+
+/** What the next page of the demo can show at once: the website has one in it, which then fills the window. */
+function saveDemo(): void {
+  if (api.account === undefined || document.querySelector(".over")) return;
+  const folders = [...current.known].slice(-20);
+  try {
+    sessionStorage.setItem("demo", JSON.stringify({ folders, recent, thumbs: saveThumbs(8) }));
+  } catch {
+    // It has no room, and then the next page asks.
+  }
+}
+
+function recallDemo(): void {
+  try {
+    const saved = Object(JSON.parse(sessionStorage.getItem("demo") ?? "{}"));
+    for (const [id, folder] of Array.isArray(saved.folders) ? saved.folders : []) {
+      if (api.isId(id)) current.learn(id, api.parseFolder(folder));
+    }
+    recallThumbs(saved.thumbs);
+  } catch {
+    // It is of another version of the app.
+  }
+}
+
+/** Shows the app to `name`. With what the page has brought along, that is done before the first frame. */
+async function begin(name: string, how?: "at once" | "signed in"): Promise<void> {
+  const isFirst = how === "at once";
+  api.workAs(name);
+  address = parseAddress(location.hash);
+  const { at, over } = stateNow();
+  farthest = Math.max(farthest, at);
+  history.replaceState({ at, over: over && address.file !== undefined }, "", location.hash || writeAddress(address));
+  let { root, branches } = isFirst ? start : { root: undefined, branches: undefined };
+  if (!root || !branches) {
+    const why = await failure(async () => {
+      [root, branches] = await Promise.all([api.folder(api.ROOT), api.folders()]);
+    });
+    if (api.isOut(why) || api.account !== name) return;
+  }
+  // The address may still be that of a folder of somebody else, if this page has never heard of them.
+  if (how === "signed in" && address.view === "folder" && branches && !branches.cut) {
+    const { id } = address;
+    if (id !== api.ROOT && !branches.folders.some((folder) => folder.id === id)) {
+      address = ROOT;
+      history.replaceState({ at, over: false }, "", writeAddress(ROOT));
+    }
+  }
+  makeFrame();
+  side.recall();
+  if (isDemo) recallDemo();
+  if (root) current.learn(api.ROOT, root);
+  hideLogin();
+  app.hidden = false;
+  if (branches) side.show(branches, false);
+  showStatus();
+  side.goTo(address, false);
+  const opened = open("first");
+  (window.requestIdleCallback ?? setTimeout)(() => {
+    if (api.account !== name) return;
+    void loadDevices();
+    expect("recent");
+    if (current.folder?.path.length) expect(current.folder.path.at(-2)?.id ?? api.ROOT);
+  });
+  await (isFirst ? undefined : opened);
+}
+
+/** Another window or another device may have changed something while this window was behind others. */
+function lookAgain(): void {
+  if (follow() || app.hidden || document.hidden || document.querySelector("dialog[open]")) return;
+  if (view?.list?.editing || !isPut()) return;
+  void lookQuietly();
+  void loadBranches();
+  void loadDevices();
+}
+
+/** Nothing moves in the first frame: what is there does not come from anywhere. */
+function beStill(): void {
+  const { classList } = document.documentElement;
+  classList.add("first");
+  requestAnimationFrame(() => requestAnimationFrame(() => classList.remove("first")));
+}
 
 function setUp(): void {
+  beStill();
   document.documentElement.lang = language;
-  applyTheme();
+  followTheme();
   guardPresses();
-  strip.ariaLabel = words.tabs;
-  side.ariaLabel = words.menu;
+  element("side", HTMLElement).ariaLabel = words.menu;
+  element("uploads", HTMLElement).ariaLabel = words.uploads;
   const skip = element("skip", HTMLAnchorElement);
   skip.textContent = words.skip;
+  element("notes", HTMLElement).ariaLabel = words.notes;
   skip.addEventListener("click", (event) => {
     // The address is for the folder.
     event.preventDefault();
-    document.getElementById("heading")?.focus();
+    view?.heading.focus();
   });
-  view.dataset["drop"] = words.drop;
-  // Without this, the browser would open a file that misses its place, and the app would be gone.
-  document.addEventListener("dragover", (event) => {
-    if (!event.dataTransfer?.types.includes("Files")) return;
-    event.preventDefault();
-    const isPossible = canDrop(event) && !document.querySelector("dialog[open]");
-    event.dataTransfer.dropEffect = isPossible ? "copy" : "none";
-    view.classList.toggle("dropping", isPossible);
-    // There is no event for all the ways in which it can end.
-    clearTimeout(leaving);
-    leaving = setTimeout(() => view.classList.remove("dropping"), 300);
+  letDropFiles(canUpload, (files) => {
+    if (current.folder) upload(files, current.id, current.folder);
   });
-  document.addEventListener("drop", (event) => {
-    if (!event.dataTransfer?.types.includes("Files")) return;
-    event.preventDefault();
-    view.classList.remove("dropping");
-    if (canDrop(event) && current.folder) upload([...event.dataTransfer.files], current.id, current.folder);
-  });
-  // The name of a file gets the focus so that a screen reader says it. The frame around it is only for
-  // whoever uses the keyboard. The browser also shows it after a reload, when it cannot know yet.
-  const useKeys = (isOn: boolean) => document.documentElement.classList.toggle("by-keys", isOn);
-  document.addEventListener("pointerdown", () => useKeys(false), { capture: true });
-  document.addEventListener("keydown", ({ key, target }) => {
-    // That of a phone types too.
-    if (key === "Tab" || !(target instanceof HTMLInputElement)) useKeys(true);
-  }, { capture: true });
+  watchUploads();
   document.addEventListener("keydown", (event) => {
-    // One at a time: what lies above the file goes first.
-    if (event.key === "Escape" && !event.repeat && !event.defaultPrevented) {
-      if (!document.querySelector("dialog[open]")) closeFile();
-      return;
-    }
-    if (event.key.toLowerCase() !== "k" || !(event.metaKey || event.ctrlKey) || event.altKey) return;
+    if (!(event.metaKey || event.ctrlKey) || event.altKey || app.hidden) return;
+    const key = event.key.toLowerCase();
+    if (key === "k") openSearch();
+    else if (key === "." && !document.querySelector("dialog[open]")) document.getElementById("toggle")?.click();
+    else if (key === "z" && !event.shiftKey) {
+      // In a field, it is about what was typed there.
+      if (event.target instanceof HTMLInputElement || !takeBack()) return;
+    } else return;
     event.preventDefault();
-    openSearch();
   });
-  for (const type of ["click", "auxclick"] as const) document.addEventListener(type, openBehind);
-  addEventListener("popstate", arrive);
+  addEventListener("popstate", onPop);
   addEventListener("focus", lookAgain);
+  document.addEventListener("visibilitychange", lookAgain);
   // Going back from another page can bring this one back as it was.
   addEventListener("pageshow", ({ persisted }) => {
     if (persisted) lookAgain();
@@ -1255,34 +1134,19 @@ function setUp(): void {
   addEventListener("storage", ({ key }) => {
     if (key === "account" || key === null) follow();
   });
-  api.onSignedOut(() => follow(true));
-  document.addEventListener("visibilitychange", lookAgain);
+  api.onSignedOut((why) => (why === "over" ? showOver() : void follow(true)));
   addEventListener("beforeunload", (event) => {
     if (uploading() > 0) event.preventDefault();
   });
-  onArrival((parents) => {
-    const address = parseAddress(tabs.on.address);
-    if (address.view === "recent" || (address.view === "folder" && parents.has(address.id))) {
-      void show(true);
-    }
-  });
-}
-
-/** With the tabs that were there, and in the place that the address of the page names. */
-async function enter(): Promise<void> {
-  recall();
-  const wanted = location.hash;
-  if (wanted && !localStorage.getItem("tabs")) tabs.on.address = wanted;
-  else if (wanted && wanted !== tabs.on.address) {
-    tabs.on = tabs.all.find(({ address }) => address === wanted) ?? tabs.open(wanted);
-  }
-  // The tabs have new numbers now. If this one has kept its own, so has the entry before.
-  const over = isOver() && Object(history.state).tab === tabs.on.key;
-  history.replaceState({ tab: tabs.on.key, over }, "", tabs.on.address);
-  await show();
+  if (isDemo) addEventListener("pagehide", saveDemo);
 }
 
 setUp();
-api.workAs(signedIn());
-if (api.account === undefined) showLogin();
-else await enter();
+const known = signedIn();
+if (start.account !== undefined) {
+  if (!isDemo) localStorage.setItem("account", start.account);
+  void begin(start.account, "at once");
+} else if (known !== undefined) {
+  // Whoever comes by a link on another site is not known to the server until this page asks itself.
+  void begin(known);
+} else signIn();

@@ -90,7 +90,18 @@ export async function open(t: TestContext, options: BrowserContextOptions = {}, 
   t.after(() => server.close());
   const ids = fill(server);
   const { page, errors } = await visit(t, options);
-  await page.goto(`${server.url}/app${hash && `#${ids[hash]}`}`);
+  await page.goto(`${server.url}/${hash && `#${ids[hash]}`}`);
+  return { page, server, ids, errors };
+}
+
+/** The demo as a visitor has it, who has never been there. */
+export async function openDemo(t: TestContext, options: BrowserContextOptions = {}): Promise<App> {
+  const server = await start({ isDemo: true });
+  t.after(() => server.close());
+  const ids = fill(server);
+  const { page, errors } = await visit(t, options);
+  await page.goto(`${server.url}/demo/`);
+  await heading(page, "Dateien").waitFor();
   return { page, server, ids, errors };
 }
 
@@ -98,12 +109,12 @@ export async function signIn(page: Page, name = "ada"): Promise<void> {
   await page.getByLabel("Name").fill(name);
   await page.getByLabel(/Passwor[dt]/).fill(PASSWORD);
   await page.getByRole("button", { name: /Anmelden|Sign in/ }).click();
-  await page.locator("#heading").waitFor();
+  await page.locator(`${VIEW} h1`).waitFor();
 }
 
 export async function signOut(page: Page): Promise<void> {
-  await page.getByRole("button", { name: "Einstellungen" }).click();
-  await page.getByRole("button", { name: "Abmelden" }).click();
+  await openSettings(page);
+  await dialogs(page).getByRole("button", { name: "Abmelden", exact: true }).click();
   await page.getByRole("heading", { name: "Anmelden" }).waitFor();
 }
 
@@ -114,16 +125,44 @@ export async function openIn(t: TestContext, path = "", options: BrowserContextO
   return app;
 }
 
-export const heading = (page: Page, name: string) => page.getByRole("heading", { level: 1, name, exact: true });
-export const row = (page: Page, name: string) => page.locator("tr, .g3 > li").filter({ hasText: name });
+/** For a finger. */
+export const PHONE = { viewport: { width: 390, height: 844 }, hasTouch: true, isMobile: true };
+
+/** Without those that are just leaving. */
+export const VIEW = "#stage > .view:not(.gone)";
+
+/** At the side, or above on a phone. */
+export const openSettings = (page: Page) =>
+  page.getByRole("button", { name: "Einstellungen" }).filter({ visible: true }).click();
+
+export const heading = (page: Page, name: string) =>
+  page.locator(`${VIEW} h1, #login h1`).and(page.getByRole("heading", { level: 1, name, exact: true }));
+export const row = (page: Page, name: string) => page.locator(`${VIEW} .fs .f`).filter({ hasText: name });
 export const file = (page: Page, name: string | RegExp) =>
-  page.locator("#view").getByRole("link", { name, exact: true });
+  page.locator(VIEW).getByRole("link", { name, exact: true });
+export const menuOf = (page: Page, name: string) => row(page, name).getByRole("button", { name: /^(Mehr zu|More about)/ });
 
 /** Opens the menu of a row, and presses what stands in it. */
 export async function choose(page: Page, name: string, action: string): Promise<void> {
-  await row(page, name).getByRole("button", { name: /^Aktionen/ }).click();
-  await page.getByRole("menuitem", { name: action, exact: true }).click();
+  await menuOf(page, name).click();
+  await item(page, action).click();
 }
+
+/** What is open above the rest. The one before it may still be seen to leave. */
+export const dialogs = (page: Page) => page.locator("dialog[open]");
+export const item = (page: Page, name: string) =>
+  dialogs(page).getByRole("menuitem", { name, exact: true });
+
+/** A file in its window. */
+export const look = (page: Page, name: string) => dialogs(page).and(page.getByRole("dialog", { name, exact: true }));
+/** The line that takes back what was done. */
+export const undo = (page: Page) => page.locator(".toast:not(.gone)").getByRole("button", { name: "Rückgängig" });
+/** The place where a name is typed, in the list itself. */
+export const field = (page: Page) => page.locator(VIEW).getByRole("textbox", { name: "Name" });
+
+/** Until nothing moves any more. */
+export const still = (page: Page) =>
+  page.waitForFunction(() => document.getAnimations().every(({ playState }) => playState !== "running"));
 
 /** Names are isolated from the text around them by characters that nobody sees. */
 export const said = (page: Page, text: string) =>
@@ -149,10 +188,17 @@ export const focused = (page: Page) =>
 
 /** Presses Tab until something with this role and name has the focus, and it can be seen there. */
 export async function tabTo(page: Page, role: "button" | "link" | "textbox", name: string | RegExp): Promise<void> {
-  const target = page.getByRole(role, { name, exact: true }).first();
-  for (let presses = 0; presses < 60; presses += 1) {
-    if (await target.evaluate((element) => element === document.activeElement).catch(() => false)) {
-      const outline = await target.evaluate((element) => getComputedStyle(element).outlineStyle);
+  // Behind a window that is open, nothing can have it.
+  const all = page.getByRole(role, { name, exact: true }).filter({ visible: true });
+  await all.first().waitFor();
+  const isThere = (elements: Element[]) => elements.some((element) => element === document.activeElement);
+  for (let presses = 0; presses < 80; presses += 1) {
+    if (await all.evaluateAll(isThere)) {
+      const outline = await page.evaluate(() => {
+        // The whole row of a file is marked, and not only its name.
+        const at = document.activeElement?.closest(".f:has(.go:focus)") ?? document.activeElement;
+        return at && getComputedStyle(at).outlineStyle;
+      });
       assert.equal(outline, "solid", `nobody sees that ${name} has the focus`);
       return;
     }

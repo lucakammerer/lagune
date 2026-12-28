@@ -122,9 +122,9 @@ test("sizes and dates in both languages", () => {
   const now = new Date(2026, 11, 27, 0, 5);
   for (const [seconds, german, english, exact] of [
     [at(2026, 11, 27, 0, 1), "Heute, 00:01", "Today, 12:01 AM", "Heute, 00:01"],
-    [at(2026, 11, 26, 23, 59), "Gestern", "Yesterday", "Gestern, 23:59"],
-    [at(2026, 11, 23, 9, 5), "23. Dez.", "Dec 23", "23. Dez., 09:05"],
-    [at(2025, 11, 31, 9, 5), "31. Dez. 2025", "Dec 31, 2025", "31. Dez. 2025, 09:05"],
+    [at(2026, 11, 26, 23, 59), "Gestern, 23:59", "Yesterday, 11:59 PM", "Gestern, 23:59"],
+    [at(2026, 11, 23, 9, 5), "23. Dezember", "December 23", "23. Dezember, 09:05"],
+    [at(2025, 11, 31, 9, 5), "31. Dezember 2025", "December 31, 2025", "31. Dezember 2025, 09:05"],
   ] as const) {
     assert.equal(date(seconds, "de", false, now), german);
     assert.equal(plain(date(seconds, "en", false, now)), english);

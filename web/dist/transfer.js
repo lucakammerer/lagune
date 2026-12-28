@@ -1,26 +1,30 @@
-// The small window with the files that are on their way, and the question if a name is taken.
+// The files that are on their way: what the rows of a folder say about them, the small window for those
+// that need an answer or longer than a moment, and the question if a name is taken.
+import { enter } from "./motion.js";
 import { date, size } from "./names.js";
-import { button, create, element, newName, openDialog, say, settle, shown } from "./page.js";
+import { button, create, element, newName, openDialog, refocus, say, settle, shown, shut, tell, topOf, windowOf } from "./page.js";
 import { Queue } from "./upload.js";
 import { language, words } from "./words.js";
 /** More rows at once help nobody. The number above counts all of them. */
 const MOST = 50;
+/** In milliseconds. What is done sooner does not need a window. */
+const SOON = 1000;
 const place = element("uploads", HTMLElement);
-const title = create("h2", { id: newName() });
+const title = create("h2", { id: newName(), tabIndex: -1 });
 const bar = create("progress", { ariaLabel: words.uploads });
-const stopAll = button("btn alt", words.stopAll, () => queue.stopAll());
-const close = button("btn alt", words.close, () => {
+const stopAll = button("link", words.stopAll, () => queue.stopAll());
+const close = button("link", words.close, () => {
     forgetLost();
     queue.clear();
     // The button is gone with the window.
-    (document.getElementById("heading") ?? document.querySelector("input"))?.focus();
+    refocus();
 });
-const list = create("ul", { className: "plain", role: "list" });
+const list = create("ul", { role: "list" });
 /** Of an account that is not here any more. Only how many, because somebody else may read it. */
 const lost = { missing: 0, unsure: 0 };
-const lostText = create("p", { className: "m fine", role: "status" });
+const lostText = create("p", { className: "m s", role: "status" });
 place.setAttribute("aria-labelledby", title.id);
-place.append(create("div", { className: "uploads-head" }, title, stopAll, close), bar, lostText, list);
+place.append(create("div", { className: "uh" }, title, stopAll, close), bar, lostText, list);
 // After any dialog, there is room for the next question.
 document.addEventListener("close", () => setTimeout(askNext), true);
 /** Its user has closed the question about these. The button in the row opens it again. */
@@ -29,7 +33,21 @@ const rows = new Map();
 let isPlanned = false;
 /** Those that have arrived and were said to have. */
 const told = new WeakSet();
-let arrived = () => { };
+/** Those that the list of their folder has itself now. */
+const settled = new WeakSet();
+const keys = new WeakMap();
+let made = 0;
+let since;
+let said = "";
+/** What the rest of the app does about them. */
+let listener = {
+    /** Others are on their way than before, or one has another name. */
+    changed: () => { },
+    progressed: (_row, _part) => { },
+    /** Something came into these folders. When that is done, the lists have it. */
+    arrived: async (_parents) => { },
+    isSeen: (_parent) => false,
+};
 const queue = new Queue(() => {
     // Many files are done in a second, but the screen shows only so many of them.
     if (isPlanned)
@@ -37,15 +55,34 @@ const queue = new Queue(() => {
     isPlanned = true;
     setTimeout(update, 50);
 });
-/** `callback` hears into which folders something came, each time nothing more is on its way. */
-export function onArrival(callback) {
-    arrived = callback;
+export function onUploads(callbacks) {
+    listener = callbacks;
 }
 export function upload(files, parent, folder) {
     queue.add(files, parent, folder);
+    update();
 }
+export function pendingIn(parent) {
+    return queue.items.flatMap((item) => {
+        if (item.parent !== parent || settled.has(item) || !(isMoving(item) || item.state === "done"))
+            return [];
+        const { name, target, file } = item;
+        const sent = item.state === "done" ? undefined : partOf(item);
+        return [{ key: keyOf(item), name, size: file.size, sent, id: target?.id, stop: () => queue.stop(item) }];
+    });
+}
+function keyOf(item) {
+    const key = keys.get(item) ?? `up-${(made += 1)}`;
+    keys.set(item, key);
+    return key;
+}
+const partOf = ({ sent, file }) => (file.size === 0 ? 0 : sent / file.size);
+/** How much of all of them has arrived, from 0 to 1. */
+export const uploaded = () => queue.progress.sent / Math.max(1, queue.progress.all);
 /** How many are on their way or wait for an answer. */
 export const uploading = () => queue.items.filter(({ state }) => isMoving({ state }) || state === "asking").length;
+/** How many of these are not on their way, because nobody has decided yet. */
+export const asking = () => queue.items.filter(({ state }) => state === "asking").length;
 /** Nothing of them stays, except how many have not arrived, until somebody has read that. */
 export function endUploads() {
     const { missing, unsure } = queue.end();
@@ -68,14 +105,18 @@ function update() {
     const open = items.filter(({ state }) => state !== "done" && state !== "left out");
     const isBusy = items.some(isMoving);
     const news = done.filter((item) => !told.has(item));
-    if (!isBusy && news.length > 0) {
-        for (const item of news)
-            told.add(item);
-        arrived(new Set(news.map(({ parent }) => parent)));
-        say(words.uploaded(news.length));
-    }
-    // Nothing is left to say.
-    if (!isBusy && open.length === 0 && items.length > 0) {
+    const now = items.map((item) => [keyOf(item), item.state, item.name, item.target?.id].join()).join("\n");
+    if (now !== said)
+        listener.changed();
+    said = now;
+    for (const item of items)
+        if (item.state === "sending")
+            listener.progressed(keyOf(item), partOf(item));
+    if (!isBusy && news.length > 0)
+        void arrive(news);
+    // Nothing is left to say, and the lists have all of them.
+    if (!isBusy && open.length === 0 && items.length > 0 && done.every((item) => settled.has(item))) {
+        since = undefined;
         queue.clear();
         return;
     }
@@ -83,7 +124,16 @@ function update() {
     lostText.textContent = [missing > 0 && words.uploadsLost(missing), unsure > 0 && words.uploadsUnsure(unsure)]
         .filter((text) => text)
         .join(" ");
-    place.hidden = items.length === 0 && missing + unsure === 0;
+    const isQuiet = open.every(isMoving);
+    if (isBusy)
+        since ??= performance.now();
+    const isLong = isBusy && performance.now() - (since ?? 0) >= SOON;
+    if (isBusy && isQuiet && !isLong)
+        setTimeout(update, SOON);
+    const wasHidden = place.hidden;
+    place.hidden = missing + unsure === 0 && (isQuiet ? !isLong : false);
+    if (wasHidden && !place.hidden)
+        enter(place, { opacity: 0, transform: "translateY(24px) scale(.97)" });
     const { sent, all } = queue.progress;
     const isUndecided = open.every(({ state }) => state === "asking");
     const text = isBusy
@@ -91,7 +141,7 @@ function update() {
         : isUndecided
             ? words.uploadAsks(open.length)
             : words.uploadOpen(open.length);
-    title.textContent = items.length === 0 ? words.uploads : text;
+    title.textContent = open.length === 0 ? words.uploads : text;
     bar.hidden = !isBusy;
     bar.max = Math.max(1, all);
     bar.value = sent;
@@ -102,9 +152,28 @@ function update() {
     const { activeElement } = document;
     if (hadFocus && !(place.contains(activeElement) && activeElement?.checkVisibility())) {
         const next = place.hidden ? null : place.querySelector("button:not([hidden])");
-        (next ?? document.getElementById("heading"))?.focus();
+        if (next)
+            next.focus();
+        else
+            refocus();
     }
     askNext();
+}
+async function arrive(news) {
+    for (const item of news)
+        told.add(item);
+    const parents = new Set(news.map(({ parent }) => parent));
+    const text = words.uploaded(news.length);
+    // Whoever sees them in their list does not have to be told that they are there.
+    if ([...parents].every((parent) => listener.isSeen(parent)))
+        tell(text);
+    else
+        say(text);
+    await listener.arrived(parents);
+    for (const item of news)
+        settled.add(item);
+    listener.changed();
+    update();
 }
 /** Only touches a row if something in it changes, so that the focus stays where it is. */
 function showRows(items) {
@@ -119,7 +188,7 @@ function showRows(items) {
         const old = rows.get(item);
         if (old?.state === state)
             continue;
-        const row = old?.row ?? create("li", { className: "row" });
+        const row = old?.row ?? create("li", { className: "ur" });
         const hadFocus = row.contains(document.activeElement);
         fill(row, item);
         if (!old)
@@ -146,20 +215,22 @@ function fill(row, item) {
                     ? words.waiting
                     : words.sending;
     const act = state === "asking"
-        ? button("btn alt", words.decide, () => decide(item))
+        ? button("link", words.decide, () => decide(item))
         : isMoving(item)
-            ? button("link m", words.stop, () => queue.stop(item))
-            : why === "signed out" || why === "name"
+            ? button("link", words.stop, () => queue.stop(item))
+            : why === "signed out" || why === "over" || why === "name"
                 ? undefined
-                : button("link m", words.again, () => queue.retry(item));
+                : button("link", words.again, () => queue.retry(item));
     if (act)
         act.setAttribute("aria-label", `${act.textContent}: ${name}`);
-    const text = create("div", {}, create("div", { className: "cut", textContent: name, title: name }), create("div", { className: state === "failed" ? "bad fine" : "m fine", textContent: said }));
+    const text = create("div", {}, create("div", { className: "cut", textContent: name, title: name }), create("div", { className: state === "failed" ? "bad s" : "m s", textContent: said }));
     row.replaceChildren(text, ...(act ? [act] : []));
 }
 /** The next question, but never on top of something else that is open. */
 function askNext() {
     if (document.querySelector("dialog[open]"))
+        return;
+    if (document.querySelector(".edit"))
         return;
     const next = queue.items.find((item) => item.state === "asking" && !postponed.has(item));
     if (next)
@@ -172,32 +243,38 @@ function decide(item) {
     const others = queue.items.filter((other) => other !== item && other.state === "asking");
     // With `tabIndex`, it gets the focus and not an answer, so that nobody gives one who only wanted to
     // finish the last question.
-    const heading = create("h2", { id: newName(), tabIndex: -1, textContent: words.takenTitle(shown(item.file.name)) });
+    const { top, title: heading } = topOf(words.takenTitle(shown(item.file.name)), () => later());
+    heading.tabIndex = -1;
     const facts = (label, bytes, seconds) => {
         const known = [
             bytes === null ? there.folder && words.folder : size(bytes, language),
             seconds !== null && date(seconds, language, true),
         ];
         const text = known.filter((fact) => fact).join(", ");
-        return create("div", { className: "row" }, create("span", { textContent: label }), create("span", { className: "m", textContent: text }));
+        return create("div", { className: "sr-row" }, create("span", { textContent: label }), create("span", { className: "m", textContent: text }));
     };
     const all = create("input", { type: "checkbox", id: newName() });
     const forAll = create("label", { className: "check" }, all, words.forAll(others.length));
     const choose = (choice) => {
         const chosen = all.checked ? [item, ...others] : [item];
-        dialog.close();
+        shut(dialog);
         for (const one of chosen) {
             if (choice !== "new version" || !one.there?.folder)
                 queue.decide(one, choice);
         }
     };
     const isChanged = item.why === "changed";
-    const acts = create("div", { className: "acts stack" }, button("btn alt", words.leaveOut, () => choose("leave out")), button(there.folder ? "btn" : "btn alt", words.keepBoth, () => choose("keep both")));
+    const acts = create("div", { className: "acts" }, button("btn q", words.leaveOut, () => choose("leave out")), button(there.folder ? "btn" : "btn q", words.keepBoth, () => choose("keep both")));
     if (!there.folder)
         acts.append(button("btn", words.newVersion, () => choose("new version")));
-    const dialog = create("dialog", { className: "dialog big" }, heading, create("p", { textContent: isChanged ? words.changedText : words.takenText }), create("div", { className: "facts" }, facts(words.there, there.size, there.changed), facts(words.yours, item.file.size, item.file.lastModified / 1000)), ...(others.length > 0 ? [forAll] : []), acts);
+    const later = () => {
+        postponed.add(item);
+        shut(dialog);
+    };
+    const dialog = windowOf("win set ask", top, create("p", { textContent: isChanged ? words.changedText : words.takenText }), create("div", {}, facts(words.there, there.size, there.changed), facts(words.yours, item.file.size, item.file.lastModified / 1000)), ...(others.length > 0 ? [forAll] : []), acts);
     dialog.setAttribute("aria-labelledby", heading.id);
     dialog.addEventListener("cancel", () => postponed.add(item));
     openDialog(dialog);
+    heading.focus();
     settle(dialog);
 }

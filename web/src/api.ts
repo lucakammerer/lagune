@@ -1,4 +1,5 @@
-// What the app and the server say to each other. The other side is crates/server/src/web.rs.
+// What the app and the server say to each other. The other side is crates/server/src/web.rs. All
+// addresses are relative to the page, because it may live anywhere.
 
 /** The id of the folder that has everything in it. */
 export const ROOT = "0".repeat(32);
@@ -70,6 +71,40 @@ export interface Deleted {
   device: string | null;
 }
 
+/** A folder as the sidebar needs it. */
+export interface Branch {
+  id: string;
+  parent: string;
+  name: string;
+}
+
+export interface Branches {
+  folders: Branch[];
+  /** There are more of them, further from the root. */
+  cut: boolean;
+}
+
+/** One that is signed in as the same account. */
+export interface Browser {
+  id: string;
+  name: string;
+  /** In seconds since 1970. */
+  seen: number | null;
+  /** The one that asks. */
+  current: boolean;
+}
+
+/** What the page has in it already, so that its first frame needs no request. */
+export interface Start {
+  isDemo: boolean;
+  /** Nobody is signed in without it. */
+  account: string | undefined;
+  root: Folder | undefined;
+  branches: Branches | undefined;
+  /** When this copy of the demo ends, in seconds since 1970. */
+  until: number | null;
+}
+
 /** A new file or folder, or a new place for one. */
 export interface Place {
   id: string;
@@ -85,9 +120,15 @@ export type Target = Place | { id: string; seen: string };
  * - `taken`: something else has this name.
  * - `changed`: another device was faster. Nothing was done, because nobody has seen that here.
  * - `gone`: it is not there any more.
- * - `too often`: the server does not try any more passwords from here for ten minutes.
+ * - `over`: the copy of the demo is gone, and the page has to make a new one.
+ * - `password`: the old one is wrong.
+ * - `short`: the new password is.
+ * - `too often`: the server does not try any more passwords from here for ten minutes, or the demo has
+ *   got too many requests.
  * - `busy`: so many files are being loaded that the server begins with no other one.
+ * - `crowded`: the demo has no place for another visitor now.
  * - `full`: the disk of the server.
+ * - `demo full`: one visitor of the demo may not have more.
  * - `offline`: no answer came. What was asked for may have been done all the same.
  * - `outdated`: this page is older than the server, which asks for more than it knows.
  * - `server`: it could not do it, or it said something that nobody understands.
@@ -98,9 +139,14 @@ export type Why =
   | "changed"
   | "gone"
   | "signed out"
+  | "over"
+  | "password"
+  | "short"
   | "too often"
   | "busy"
+  | "crowded"
   | "full"
+  | "demo full"
   | "offline"
   | "outdated"
   | "server";
@@ -121,15 +167,18 @@ export class Failed extends Error {
 export let account: string | undefined;
 /** Another one for everybody who signs in here. */
 let session = 0;
-let signedOut = () => {};
+let signedOut = (_why: Why) => {};
+
+/** Nothing can be asked for any more until somebody is let in again. */
+export const isOut = (why: Why | undefined) => why === "signed out" || why === "over";
 
 export function workAs(name: string | undefined): void {
   account = name;
   session += 1;
 }
 
-/** `callback` hears that this window is not signed in any more, whatever has asked the server. */
-export function onSignedOut(callback: () => void): void {
+/** `callback` hears that this window is not let in any more, whatever has asked the server. */
+export function onSignedOut(callback: (why: Why) => void): void {
   signedOut = callback;
 }
 
@@ -138,41 +187,63 @@ export async function login(name: string, password: string): Promise<void> {
   // Every login is a device of its own. With the time, its user knows which one to lock out.
   const now = new Date();
   const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString();
-  const device = `Web browser, ${local.slice(0, 16).replace("T", " ")}`;
-  await send("/web/login", { name, password, device });
+  const device = ["Web browser", browserName(navigator.userAgent), local.slice(0, 16).replace("T", " ")];
+  await send("web/login", { name, password, device: device.filter((part) => part).join(", ") });
   workAs(name);
 }
 
+/** `Chrome, macOS`, or less if it is not one of the known ones. Only so that its user knows it again. */
+export function browserName(agent: string): string {
+  const first = (names: [RegExp, string][]) => names.find(([pattern]) => pattern.test(agent))?.[1];
+  // Most of them say that they are Safari and Chrome too.
+  const browser = first([
+    [/Edg/, "Edge"],
+    [/OPR\//, "Opera"],
+    [/Firefox|FxiOS/, "Firefox"],
+    [/Chrome|CriOS/, "Chrome"],
+    [/Safari/, "Safari"],
+  ]);
+  const system = first([
+    [/iPhone/, "iPhone"],
+    [/iPad/, "iPad"],
+    [/Android/, "Android"],
+    [/Mac OS X/, "macOS"],
+    [/Windows/, "Windows"],
+    [/Linux/, "Linux"],
+  ]);
+  return [browser, system].filter((part) => part).join(", ");
+}
+
 export async function logout(): Promise<void> {
-  await ask("/web/logout", { method: "POST" });
+  await ask("web/logout", { method: "POST" });
 }
 
 export async function folder(id: string, signal?: AbortSignal): Promise<Folder> {
-  return parseFolder(await read(`/web/folder/${id}`, signal));
+  return parseFolder(await read(`web/folder/${id}`, signal));
 }
 
 /** All versions of a file that is there, newest first, and the path under which they are kept. */
 export async function versions(id: string, signal?: AbortSignal): Promise<Versions> {
-  return parseVersions(await read(`/web/versions/${id}`, signal));
+  return parseVersions(await read(`web/versions/${id}`, signal));
 }
 
 /** What was deleted last comes first. */
 export async function deleted(signal?: AbortSignal): Promise<Trash> {
-  return parseDeleted(await read("/web/deleted", signal));
+  return parseDeleted(await read("web/deleted", signal));
 }
 
 /** The files that were changed last, newest first. */
 export async function recent(signal?: AbortSignal): Promise<Found[]> {
-  return list(Object(await read("/web/recent", signal)).files).map(parseFound);
+  return list(Object(await read("web/recent", signal)).files).map(parseFound);
 }
 
 export async function search(text: string, signal?: AbortSignal): Promise<Found[]> {
-  const url = `/web/search?q=${encodeURIComponent(text)}`;
+  const url = `web/search?q=${encodeURIComponent(text)}`;
   return list(Object(await read(url, signal)).found).map(parseFound);
 }
 
 export async function devices(signal?: AbortSignal): Promise<Device[]> {
-  return list(Object(await read("/web/devices", signal)).devices).map((value) => {
+  return list(Object(await read("web/devices", signal)).devices).map((value) => {
     const { name, seen, current = null } = Object(value);
     if (typeof name !== "string" || (current !== null && typeof current !== "boolean")) {
       throw unknown();
@@ -181,27 +252,49 @@ export async function devices(signal?: AbortSignal): Promise<Device[]> {
   });
 }
 
+export async function folders(signal?: AbortSignal): Promise<Branches> {
+  return parseBranches(await read("web/folders", signal));
+}
+
+export async function browsers(signal?: AbortSignal): Promise<Browser[]> {
+  return list(Object(await read("web/browsers", signal)).browsers).map((value) => {
+    const { id, name, seen, current } = Object(value);
+    if (typeof id !== "string" || typeof name !== "string" || typeof current !== "boolean") throw unknown();
+    return { id, name, seen: count(seen), current };
+  });
+}
+
+/** Their sessions are worth nothing at once. */
+export async function signOutBrowser(which: { id: string } | { others: true }): Promise<void> {
+  await send("web/browsers/out", which);
+}
+
+/** All other browsers are signed out by that, and devices that sync are not. */
+export async function changePassword(old: string, fresh: string): Promise<void> {
+  await send("web/password", { old, new: fresh });
+}
+
 export async function createFolder(place: Place): Promise<void> {
-  await send("/web/create", place);
+  await send("web/create", place);
 }
 
 /** Gives a file or a folder another name, another folder, or both. */
 export async function move(place: Place, seen: string): Promise<void> {
-  await send("/web/move", { ...place, seen });
+  await send("web/move", { ...place, seen });
 }
 
 /** A folder goes with all that is in it. */
 export async function remove(id: string, seen: string): Promise<void> {
-  await send("/web/delete", { id, seen });
+  await send("web/delete", { id, seen });
 }
 
 /** Also replaces what is at `path` now, as its newest version. */
 export async function restore(path: string, version: number, seen: string): Promise<void> {
-  await send("/web/restore", { path, version, seen });
+  await send("web/restore", { path, version, seen });
 }
 
 export function fileUrl(id: string, version?: number): string {
-  return `/web/file/${id}${version === undefined ? "" : `?version=${version}`}`;
+  return `web/file/${id}${version === undefined ? "" : `?version=${version}`}`;
 }
 
 /** With so many bytes, everybody can tell what kind of file it is. A PDF has the most time for that. */
@@ -249,7 +342,7 @@ export function upload(
 ): Promise<void> {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
-    const url = new URL("/web/upload", location.href).href;
+    const url = new URL("web/upload", location.href).href;
     const request = new XMLHttpRequest();
     const stop = () => request.abort();
     request.open("POST", url);
@@ -286,6 +379,35 @@ export function ascii(target: Target): string {
 export function parseFolder(value: unknown): Folder {
   const { path, entries } = Object(value);
   return { path: list(path).map(parseEntry), entries: list(entries).map(parseEntry), seen: seenOf(value) };
+}
+
+export function parseBranches(value: unknown): Branches {
+  const { folders, cut = false } = Object(value);
+  const parsed = list(folders).map((value) => {
+    const { id, parent, name } = Object(value);
+    if (!isId(id) || !isId(parent) || typeof name !== "string") throw unknown();
+    return { id, parent, name };
+  });
+  return { folders: parsed, cut: cut === true };
+}
+
+/** Whatever is missing or strange in it is asked for later, or the sign-in comes. */
+export function parseStart(json: string): Start {
+  const part = <T>(value: unknown, parse: (value: unknown) => T): T | undefined => {
+    try {
+      return value === null || value === undefined ? undefined : parse(value);
+    } catch {
+      return undefined;
+    }
+  };
+  const { demo, account, root, folders, until } = Object(part(json, (text) => JSON.parse(String(text))));
+  return {
+    isDemo: demo === true,
+    account: typeof account === "string" ? account : demo === true ? "demo" : undefined,
+    root: part(root, parseFolder),
+    branches: part(folders, parseBranches),
+    until: part(until, count) ?? null,
+  };
 }
 
 function seenOf(value: unknown): string {
@@ -420,7 +542,7 @@ async function stillIn(from: number): Promise<void> {
 function refusal(status: number, body: string): Failed {
   const why = whyOf(status, body);
   // Without an account it is only a wrong password.
-  if (why === "signed out" && account !== undefined) signedOut();
+  if (isOut(why) && account !== undefined) signedOut(why);
   return new Failed(why);
 }
 
@@ -428,10 +550,13 @@ export function whyOf(status: number, body: string): Why {
   switch (status) {
     case 400:
       // The app does not offer that, so another device has just moved one of the two.
+      if (/"short"/.test(body)) return "short";
       return /"itself"/.test(body) ? "changed" : "name";
-    // Nobody is, or somebody else.
+    // Nobody is signed in, or somebody else.
     case 401:
-      return "signed out";
+      return /"demo_over"/.test(body) ? "over" : "signed out";
+    case 403:
+      return /"password"/.test(body) ? "password" : "server";
     case 404:
       return "gone";
     case 409:
@@ -441,13 +566,14 @@ export function whyOf(status: number, body: string): Why {
     case 429:
       return "too often";
     case 503:
+      if (/"demo_busy"/.test(body)) return "crowded";
       return /"busy"/.test(body) ? "busy" : "offline";
     // A proxy says that it has got no answer, with the one above too.
     case 502:
     case 504:
       return "offline";
     case 507:
-      return "full";
+      return /"demo_full"/.test(body) ? "demo full" : "full";
     default:
       return "server";
   }

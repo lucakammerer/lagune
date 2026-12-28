@@ -1545,18 +1545,18 @@ fn of_two_uploads_that_do_not_fit_together_one_arrives() {
 #[test]
 fn one_line_cannot_use_up_the_changes_of_everybody() {
     let limits = Limits {
-        changes: 20,
+        changes: 100,
         all_changes: 600,
         ..Limits::default()
     };
     let (address, _) = start("site-one-line", limits, Space::default());
     let other = Visitor::new(&address, "203.0.113.8");
     assert_eq!(other.folder(1), done());
-    // 200 copies are for all, and one line gets 40 of them.
+    // One line gets 40 of the 200 copies for all, and needs only some of them.
     let mut changes = 0;
-    for network in 0..40 {
+    for network in 0..7 {
         let visitor = Visitor::new(&address, &format!("2001:db8:1:{network}::1"));
-        changes += (1..=20)
+        changes += (1..=100)
             .take_while(|id| visitor.folder(*id) == done())
             .count();
     }

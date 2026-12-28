@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [lint, crates, server, sim, real]
+        part: [lint, crates, server, kills, network, sim, seeds, real]
     name: ${{ matrix.part }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25

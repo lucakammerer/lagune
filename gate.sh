@@ -7,12 +7,26 @@ lint() {
   cargo fmt --all --check
   cargo clippy --workspace --all-targets --locked -- -D warnings
 }
-# All tests are in one of these three. A new crate is in the last one without a word here.
-server() { cargo test -p server --locked; }
-sim() {
-  cargo test -p sim --locked
-  cargo run --release --locked -p sim -- --seconds 60
+# All tests are in one of these. A new crate is in `crates` and a new file of the server in `server` without a word here.
+kills="device_kills hostile kills"
+network="network review_web_app"
+kills() { only $kills; }
+network() { only $network; }
+only() {
+  for test; do set -- "$@" --test "$test"; shift; done
+  cargo test -p server --locked "$@"
 }
+server() {
+  set --
+  for file in crates/server/tests/*.rs; do
+    test=$(basename "$file" .rs)
+    case " $kills $network " in *" $test "*) ;; *) set -- "$@" --test "$test" ;; esac
+  done
+  cargo test -p server --locked --lib --bins "$@"
+  cargo test -p server --locked --doc
+}
+sim() { cargo test -p sim --locked; }
+seeds() { cargo run --release --locked -p sim -- --seconds 60; }
 crates() { cargo test --workspace --exclude server --exclude sim --locked; }
 # What works on macOS too. All of it is also in `crates`. The Git of Apple, because Homebrew's is too new.
 mac() { PATH=/usr/bin:$PATH cargo test --locked -p engine -p protocol -p storage; }
@@ -39,7 +53,7 @@ real() {
 }
 
 case ${1:-all} in
-  all) lint; crates; server; sim; web; real ;;
-  lint | crates | server | sim | web | real | mac) "$1" ;;
-  *) echo "usage: ./gate.sh [lint | crates | server | sim | web | real | mac]" >&2; exit 1 ;;
+  all) lint; crates; server; kills; network; sim; seeds; web; real ;;
+  lint | crates | server | kills | network | sim | seeds | web | real | mac) "$1" ;;
+  *) echo "usage: ./gate.sh [lint | crates | server | kills | network | sim | seeds | web | real | mac]" >&2; exit 1 ;;
 esac

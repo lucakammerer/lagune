@@ -311,13 +311,21 @@ impl World {
         };
     }
 
-    /// Any entry, and most of them are no deletion or cannot come back.
+    /// Any deletion, and many of them cannot come back.
     fn undelete(&mut self) {
-        let cursors = {
+        let deletions: Vec<_> = {
             let journal = lock(&self.server().journal);
-            journal.current.as_ref().unwrap().1.clone()
+            let deletions = "SELECT entry FROM journal WHERE op = 'delete'";
+            let mut deletions = journal.database.prepare(deletions).unwrap();
+            let entries = deletions.query_map((), |row| row.get::<_, i64>(0)).unwrap();
+            let (_, cursors) = journal.current.as_ref().unwrap();
+            let at = |entry: i64| cursors[usize::try_from(entry).unwrap()];
+            entries.map(|entry| at(entry.unwrap())).collect()
         };
-        let deletion = cursors[self.pick(cursors.len())];
+        if deletions.is_empty() {
+            return;
+        }
+        let deletion = deletions[self.pick(deletions.len())];
         match self.server().undelete(99, deletion, None, None) {
             Ok(_) => self.came_back += 1,
             Err(Error::Taken(_) | Error::Gone(_)) => {}

@@ -1921,7 +1921,8 @@ fn thousands_of_files_come_back_at_once() {
     let start = Instant::now();
     let (status, back) = browser.ask("undelete", &json!({ "deletion": deletion }));
     let took = start.elapsed();
-    println!("{FILES} files came back in {took:?}");
+    // Not with `println`, which is only shown if the test fails.
+    writeln!(io::stdout(), "{FILES} files came back in {took:?}").unwrap();
     assert_eq!((status, &back["files"]), (200, &json!(FILES)));
     assert!(took < Duration::from_secs(2), "{took:?}");
     assert_eq!(paths(&laptop.tree()), before);

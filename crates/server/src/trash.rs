@@ -40,6 +40,13 @@ struct Removed {
     is_part: bool,
 }
 
+impl Removed {
+    /// In [`Trash::last`].
+    fn key(&self) -> (FileId, bool) {
+        (self.id, self.kind == Kind::Folder)
+    }
+}
+
 /// What a device has deleted without a pause.
 #[derive(Default)]
 struct Run {
@@ -54,8 +61,9 @@ struct Trash {
     cursors: Vec<Cursor>,
     /// The first one that was deleted comes first.
     all: Vec<Removed>,
-    /// The last deletion of everything that is not there now, in `all`.
-    last: HashMap<FileId, usize>,
+    /// The last deletion of everything that is not there now, in `all`. A folder with the id of a file is
+    /// not that file.
+    last: HashMap<(FileId, bool), usize>,
 }
 
 impl Trash {
@@ -76,9 +84,9 @@ impl Trash {
             if op.content().is_some() {
                 versions.insert(id, entry);
             }
-            if matches!(op, Op::Create { .. }) {
+            if let Op::Create { kind, .. } = op {
                 // A conflict can bring something back with its id.
-                last.remove(&id);
+                last.remove(&(id, *kind == Kind::Folder));
             }
             let (Op::Delete { .. }, Some(node)) = (op, tree.get(id)) else {
                 return;
@@ -98,13 +106,13 @@ impl Trash {
             parts.reverse();
             parts.retain(|&part| {
                 let removed = &all[part];
-                last.get(&removed.id) == Some(&part) && names.insert(removed.name.clone())
+                last.get(&removed.key()) == Some(&part) && names.insert(removed.name.clone())
             });
             for &part in &parts {
                 all[part].is_part = true;
             }
             run.parts.entry(node.parent).or_default().push(all.len());
-            last.insert(id, all.len());
+            last.insert((id, node.kind == Kind::Folder), all.len());
             let (path, is_whole) = path(tree, id, longest);
             all.push(Removed {
                 entry,
@@ -151,8 +159,9 @@ impl Trash {
     /// `None` if something was deleted since this was read.
     fn place(&self, tree: &Tree, index: usize) -> Option<(FileId, Vec<&str>)> {
         let (mut folder, mut names) = (self.all[index].parent, Vec::new());
-        while folder != FileId::ROOT && tree.get(folder).is_none() {
-            let removed = &self.all[*self.last.get(&folder)?];
+        let is_there = |id| tree.get(id).is_some_and(|it| it.kind == Kind::Folder);
+        while folder != FileId::ROOT && !is_there(folder) {
+            let removed = &self.all[*self.last.get(&(folder, true))?];
             names.push(&*removed.name);
             folder = removed.parent;
         }
@@ -257,7 +266,7 @@ pub fn deletions(database: &Connection, longest: usize) -> Result<Deletions, Err
             count.size = count.size.zip(size.flatten()).map(|(all, one)| all + one);
             count.is_whole &= size.is_some();
         }
-        if size.is_none() || trash.last.get(&removed.id) != Some(&index) {
+        if size.is_none() || trash.last.get(&removed.key()) != Some(&index) {
             continue;
         }
         if let Some(path) = &removed.path {

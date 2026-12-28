@@ -1,6 +1,7 @@
 #![cfg(target_os = "macos")]
 
 use std::{
+    env,
     ffi::OsString,
     fs::{self, File},
     io::Write,
@@ -14,7 +15,10 @@ use std::{
 use fsevents::{Event, Kind, Stream, database, now};
 
 fn folder(name: &str) -> PathBuf {
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    empty(Path::new(env!("CARGO_TARGET_TMPDIR")).join(name))
+}
+
+fn empty(path: PathBuf) -> PathBuf {
     let _ = fs::remove_dir_all(&path);
     fs::create_dir(&path).unwrap();
     path
@@ -200,7 +204,9 @@ impl Drop for Volume {
 
 #[test]
 fn a_volume_is_mounted_in_the_folder() {
-    let path = folder("mount");
+    // Only the owner of a folder can mount something there, and the volume of the other tests on GitHub
+    // knows no owners.
+    let path = empty(env::temp_dir().join("lagune-fsevents-mount"));
     let (image, place) = (path.join("image.dmg"), path.join("volume"));
     fs::create_dir(&place).unwrap();
     hdiutil(&["create", "-size", "10m", "-fs", "APFS"], &image);
@@ -214,4 +220,5 @@ fn a_volume_is_mounted_in_the_folder() {
     assert_ne!(database(&volume.0).unwrap(), own);
     drop(volume);
     wait_for(&stream, Kind::Mount, &["volume"]);
+    fs::remove_dir_all(&path).unwrap();
 }

@@ -393,4 +393,31 @@ mod tests {
         let events = stream.wait(Duration::ZERO);
         assert!(events.iter().any(|event| event.path == Path::new("later")));
     }
+
+    /// The system does this only when it has too much to do, so no test can wait for it.
+    #[test]
+    fn lost_events_say_what_has_to_be_read() {
+        let shared = Shared {
+            root: "/root".into(),
+            marker: "marker".into(),
+            limit: LIMIT,
+            state: Mutex::default(),
+            arrived: Condvar::new(),
+        };
+        let kernel_dropped = sys::MUST_SCAN | 0x04;
+        for (path, flags, expected) in [
+            ("/root/a", sys::MUST_SCAN, ("a", Kind::Rescan)),
+            ("/root/a", kernel_dropped, ("", Kind::Rescan)),
+            ("/", kernel_dropped, ("", Kind::Rescan)),
+            ("/ROOT/a", sys::ITEM, ("", Kind::Rescan)),
+            ("/root/a", sys::ITEM, ("a", Kind::Changed)),
+        ] {
+            let mut state = shared.state();
+            shared.add(&mut state, path.as_bytes(), flags, 1);
+            let events = mem::take(&mut state.events);
+            assert_eq!(events.len(), 1, "{path}");
+            assert_eq!(events[0].path, Path::new(expected.0), "{path}");
+            assert_eq!(events[0].kind, expected.1, "{path}");
+        }
+    }
 }

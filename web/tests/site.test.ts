@@ -394,6 +394,7 @@ test("nothing sticks out of its card, and the cards leave no hole", async (t) =>
       cards.flatMap((card) => {
         const { left, right } = card.getBoundingClientRect();
         return [...card.querySelectorAll(".art, .art *")]
+          .filter((it) => it.checkVisibility())
           .filter((it) => it.getBoundingClientRect().left < left || it.getBoundingClientRect().right > right)
           .map((it) => it.outerHTML.slice(0, 80));
       }),

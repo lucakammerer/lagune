@@ -1,7 +1,7 @@
 //! `start`, which makes its first account itself, as in the image.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
     net::TcpStream,
@@ -349,6 +349,43 @@ fn the_networks_of_one_line_may_try_forty_times_together() {
     assert_eq!(answers.filter(|status| status == "400").count(), 40);
     assert_eq!(ask_from("2001:db8:2::1"), "400");
     assert_eq!(ask_from("203.0.113.7"), "400");
+}
+
+/// Whoever is told to come back later has not used up a try, but does not get another one for it either.
+#[test]
+fn a_try_counts_if_somebody_looks_at_the_password() {
+    let folder = empty_folder("sign-ins-in-line");
+    let process = Process::spawn(start(&folder, PASSWORD));
+    let body = protocol::encode(&("ada", "wrong", "stranger"));
+    // All tries of ten addresses at once are more than can wait.
+    let tries = (0..100).map(|number| {
+        let from = format!("203.0.113.{}", number % 10);
+        let head = format!(
+            "POST /login HTTP/1.1\r\nhost: x\r\nconnection: close\r\nx-forwarded-for: {from}\r\n\
+             content-length: {}\r\n\r\n",
+            body.len()
+        );
+        let mut stream = TcpStream::connect(&process.address).unwrap();
+        let request = [head.as_bytes(), &body].concat();
+        stream.write_all(&request).unwrap();
+        (from, stream)
+    });
+    let tries: Vec<_> = tries.collect();
+    let mut left = BTreeMap::new();
+    for (from, mut stream) in tries {
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).unwrap();
+        let is_busy = answer.starts_with(b"HTTP/1.1 503");
+        assert!(is_busy || answer.starts_with(b"HTTP/1.1 200"));
+        *left.entry(from).or_insert(0) += usize::from(is_busy);
+    }
+    assert!(left.values().any(|left| *left > 0));
+    for (from, left) in left {
+        let from = format!("x-forwarded-for: {from}");
+        let answers = (0..20).map(|_| ask(&process.address, &from));
+        let tries = answers.filter(|status| status == "400").count();
+        assert_eq!(tries, left, "{from}");
+    }
 }
 
 /// With two proxies, the last entry is the address of the first one.

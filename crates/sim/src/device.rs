@@ -64,8 +64,11 @@ pub struct Device {
     /// Deleted folders that come back because of what is new in them. The reason may be gone before
     /// they do.
     pub returning: Vec<FileId>,
-    /// Folders that its user deleted, but that come back because of what others did in them.
+    /// What its user deleted, but that comes back because others moved a folder that it was in, or because of
+    /// what they did in it.
     pub overruled: Vec<FileId>,
+    /// The same if others deleted it, because of what its user did.
+    pub revived: Vec<FileId>,
     /// What others have just created with an id that something else here may have. That one gets a new id
     /// before the next plan. Stored together with `remote`.
     others: BTreeSet<FileId>,
@@ -130,6 +133,7 @@ impl Device {
             new_ids: Vec::new(),
             returning: Vec::new(),
             overruled: Vec::new(),
+            revived: Vec::new(),
             others: BTreeSet::new(),
             next_id: 0,
             asides: VecDeque::new(),
@@ -660,18 +664,48 @@ impl Device {
         self.returning.extend(returning);
 
         // The engine forgets these deletions as soon as it merges.
-        let is_here = |id| self.local.get(id).is_some() && !self.ignored.contains(&id);
-        let changed_there = self.remote.iter().filter(|&(id, new)| {
-            let old = self.synced.get(id);
-            // What its user has moved out of there needs no folder any more.
-            old.is_none_or(|old| place(old) != place(new) || old != new && !is_here(id))
+        let here = |id| self.local.get(id).filter(|_| !self.ignored.contains(&id));
+        let there = |id| self.remote.get(id);
+        let overruled = self.kept(&self.remote, &there, &here);
+        let revived = self.kept(&self.local, &here, &there);
+        self.overruled.extend(overruled);
+        self.revived.extend(revived);
+    }
+
+    /// What only the `other` side has deleted, but that comes back because of this `side`: folders in which it has
+    /// changed something, and everything in a folder that it has moved. All of it is in `tree`.
+    fn kept<'a>(
+        &self,
+        tree: &Tree,
+        side: &dyn Fn(FileId) -> Option<&'a Node>,
+        other: &dyn Fn(FileId) -> Option<&'a Node>,
+    ) -> Vec<FileId> {
+        let is_moved = |id: FileId, new: &Node| {
+            let is_new = |old: &Node| {
+                let is_on_detour = old.parent == new.parent && new.name.starts_with(DETOUR);
+                place(old) != place(new) && !is_on_detour
+            };
+            self.synced.get(id).is_some_and(is_new)
+        };
+        let is_changed = |id: FileId, new: &Node| {
+            // What the other side has moved out of there needs no folder any more.
+            let is_edited = |old: &Node| old.kind != new.kind && other(id).is_none();
+            is_moved(id, new) || self.synced.get(id).is_none_or(is_edited)
+        };
+        let is_deleted = |id: &FileId| self.synced.get(*id).is_some() && other(*id).is_none();
+        // The deleted folders around it, from the inner to the outer one.
+        let around = |node: &Node| {
+            let above = |id: &FileId| Some(side(*id)?.parent);
+            iter::successors(Some(node.parent), above).take_while(is_deleted)
+        };
+        let nodes = || tree.iter().filter_map(|(id, _)| Some((id, side(id)?)));
+        let changed = nodes().filter(|(id, new)| is_changed(*id, new));
+        let folders = changed.flat_map(|(_, new)| around(new));
+        let inside = nodes().filter(|(id, node)| {
+            let is_in_moved = |id| side(id).is_some_and(|folder| is_moved(id, folder));
+            is_deleted(id) && around(node).any(is_in_moved)
         });
-        let above = |id: &FileId| Some(self.remote.get(*id)?.parent);
-        let folders = changed_there.flat_map(|(_, new)| {
-            let folders = iter::successors(Some(new.parent), above);
-            folders.take_while(|&id| was_synced(id) && !is_here(id))
-        });
-        self.overruled.extend(folders);
+        folders.chain(inside.map(|(id, _)| id)).collect()
     }
 
     /// Asks the server what changed.

@@ -197,10 +197,23 @@ fn what_is_ignored_may_make_room_for_what_is_about_to_be_deleted() {
 }
 
 /// A user deletes a folder in two steps, first what is in it. Another user has put a file in there, which
-/// brings it back, and then deletes that file, but not the folder. The simulator wanted it to be gone.
+/// brings it back, and then deletes that file, but not the folder. The simulator wanted it to be gone. In the
+/// second history, the server knew of the deletion first.
 #[test]
 fn a_folder_may_stay_when_the_file_that_brought_it_back_is_gone() {
-    assert_eq!(check(14713725217634718765, Engine::default()), Ok(()));
+    for seed in [14713725217634718765, 10679491064075186240] {
+        assert_eq!(check(seed, Engine::default()), Ok(()));
+    }
+}
+
+/// A user moves a file out of a folder and deletes both, one after the other. Another user has given the folder
+/// a new name, so it stays with everything in it, and then gives it the old name again. The simulator only
+/// looked for a new name after the pause.
+#[test]
+fn what_was_in_a_moved_folder_may_stay_when_the_folder_is_moved_back() {
+    for seed in [15149904787467700777, 1603553156647046993] {
+        assert_eq!(check(seed, Engine::default()), Ok(()));
+    }
 }
 
 /// Those in which the server is restored from backups.

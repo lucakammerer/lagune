@@ -276,18 +276,18 @@ impl Users {
         true
     }
 
-    /// The user of `device` has deleted `folder`, but something in it that this device has just learned about
-    /// brings it back. That deletion is forgotten, so it does not count any more if the reason goes away. One
-    /// by another user does, and so does a later one.
-    pub fn overrule(&mut self, device: usize, folder: FileId) {
-        if let Some(users) = self.deletions.get_mut(&folder) {
+    /// The user of `device` has deleted `id`, but what another one did in or around it brings it back. That
+    /// deletion is forgotten as soon as a device knows both, so it does not count any more if the reason goes
+    /// away. One by another user does, and so does a later one.
+    pub fn overrule(&mut self, device: usize, id: FileId) {
+        if let Some(users) = self.deletions.get_mut(&id) {
             users.remove(&device);
         }
     }
 
-    /// Whether everybody who deleted this has lost to something in it.
-    pub fn is_overruled(&self, folder: FileId) -> bool {
-        let users = self.deletions.get(&folder);
+    /// Whether everybody who deleted this has lost to what others did in or around it.
+    pub fn is_overruled(&self, id: FileId) -> bool {
+        let users = self.deletions.get(&id);
         users.is_some_and(BTreeSet::is_empty)
     }
 

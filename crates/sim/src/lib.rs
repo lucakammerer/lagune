@@ -541,8 +541,13 @@ impl World {
         }
         let returning = std::mem::take(&mut self.devices[device].returning);
         self.users.returned.extend(returning);
-        for folder in std::mem::take(&mut self.devices[device].overruled) {
-            self.users.overrule(device, folder);
+        for id in std::mem::take(&mut self.devices[device].overruled) {
+            self.users.overrule(device, id);
+        }
+        for id in std::mem::take(&mut self.devices[device].revived) {
+            if let Some(other) = self.server.deleted_by(id) {
+                self.users.overrule(other, id);
+            }
         }
         Ok(())
     }
@@ -936,8 +941,8 @@ mod tests {
     }
 
     /// One user does something in `a/b`. Before that arrives, the other one deletes `a/b`, and then `a`. So
-    /// both come back. But then the first one deletes `a/b` too. Nobody knows that `a` was only there because
-    /// of that, so it stays, unless one of them deletes it after that.
+    /// both come back, no matter who syncs first. But then the first one deletes `a/b` too. Nobody knows that
+    /// `a` was only there because of that, so it stays, unless one of them deletes it after that.
     #[test]
     fn a_folder_that_came_back_may_stay_without_the_reason() {
         type Change = fn(&mut Disk, &mut Rand64);
@@ -956,7 +961,10 @@ mod tests {
             },
             |disk, _| disk.relocate("y", "a/b/y"),
         ];
-        for reason in reasons {
+        // The second device is the one that brings them back.
+        let users = [(0, 1), (1, 0)];
+        for (reason, (user, other)) in reasons.iter().flat_map(|it| users.map(|users| (it, users)))
+        {
             for (deleted_again_by, comes_back) in [
                 (None, false),
                 (Some(0), false),
@@ -974,15 +982,15 @@ mod tests {
                 });
                 world.settle().unwrap();
                 let outer = world.disks[0].get("a").cloned().unwrap();
-                change_on(&mut world, 0, reason);
+                change_on(&mut world, user, reason);
+                change_on(&mut world, other, delete_inner);
+                change_on(&mut world, other, delete_outer);
                 world.catch_up(0).unwrap();
-                change_on(&mut world, 1, delete_inner);
-                change_on(&mut world, 1, delete_outer);
                 world.devices[1].scan(&world.disks[1]).unwrap();
                 world.pull(1, None).unwrap();
                 world.devices[1].prepare(&mut world.disks[1]).unwrap();
                 world.change_ids(1).unwrap();
-                change_on(&mut world, 0, delete_inner);
+                change_on(&mut world, user, delete_inner);
                 if let Some(device) = deleted_again_by {
                     for device in [0, 1, 0] {
                         world.catch_up(device).unwrap();
@@ -992,8 +1000,8 @@ mod tests {
                         // As a wrong engine could do it.
                         world.catch_up(device).unwrap();
                         world.disks[device].put("a".into(), outer.clone());
-                        let result = world.settle();
-                        assert!(result.is_err_and(|violation| violation.contains("came back")));
+                        let violation = world.settle().unwrap_err();
+                        assert!(violation.contains("came back"), "{violation}");
                         continue;
                     }
                 }
@@ -1001,6 +1009,54 @@ mod tests {
                 let stays = world.disks[0].get("a") == Some(&outer);
                 assert_eq!(stays, deleted_again_by.is_none());
             }
+        }
+    }
+
+    /// One user gives `a` another name. Before that arrives, the other one moves `a/x` out of `a` and deletes
+    /// `a`, and then `x`. So `a` stays with everything in it, even if it has its old name again by then, unless
+    /// one of them deletes `a/x` after that.
+    #[test]
+    fn what_was_in_a_moved_folder_stays_if_the_folder_is_moved_back() {
+        for (deleted_again_by, comes_back) in [
+            (None, false),
+            (Some(0), false),
+            (Some(0), true),
+            (Some(1), false),
+            (Some(1), true),
+        ] {
+            let mut world = World::new(Engine::default(), 2, Rand64::new(0));
+            world.users.may_contradict = true;
+            change_on(&mut world, 0, |disk, rng| {
+                disk.create("a".into(), None, rng);
+                disk.create("a/x".into(), Some(b"1".into()), rng);
+            });
+            world.settle().unwrap();
+            let file = world.disks[0].get("a/x").cloned().unwrap();
+            change_on(&mut world, 0, |disk, _| disk.relocate("a", "b"));
+            world.catch_up(0).unwrap();
+            change_on(&mut world, 1, |disk, _| disk.relocate("a/x", "x"));
+            change_on(&mut world, 1, |disk, _| drop(disk.remove("a")));
+            change_on(&mut world, 0, |disk, _| disk.relocate("b", "a"));
+            change_on(&mut world, 1, |disk, _| drop(disk.remove("x")));
+            if let Some(device) = deleted_again_by {
+                for device in [1, 0, 1] {
+                    world.catch_up(device).unwrap();
+                }
+                change_on(&mut world, device, |disk, _| drop(disk.remove("a/x")));
+                if comes_back {
+                    // As a wrong engine could do it.
+                    world.catch_up(device).unwrap();
+                    world.disks[device].put("a/x".into(), file);
+                    let violation = world.settle().unwrap_err();
+                    assert!(violation.contains("came back"), "{violation}");
+                    continue;
+                }
+            }
+            // The second device is the first one to sync.
+            world.catch_up(1).unwrap();
+            world.settle().unwrap();
+            let stays = world.disks[0].get("a/x") == Some(&file);
+            assert_eq!(stays, deleted_again_by.is_none());
         }
     }
 

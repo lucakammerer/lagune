@@ -107,8 +107,8 @@ const TABLES: &str = "
         device INTEGER PRIMARY KEY,
         latest INTEGER NOT NULL
     ) STRICT;
-    -- The chunks that no content needed in the last collection, and the time of the first one that found
-    -- that, in seconds since 1970.
+    -- The chunks that no content needed in the last collection, nor got since, and the time of the first
+    -- one that found that, in seconds since 1970.
     CREATE TABLE IF NOT EXISTS garbage (
         chunk BLOB PRIMARY KEY,
         since INTEGER NOT NULL
@@ -292,6 +292,12 @@ impl Journal {
                     return Err(Refusal::Op(engine::Error::InvalidName).into());
                 }
                 if let Some(Content(content)) = op.content() {
+                    // If they are garbage again before the next collection, their time begins anew.
+                    let mut note =
+                        transaction.prepare_cached("DELETE FROM garbage WHERE chunk = ?1")?;
+                    for chunk in chunks {
+                        note.execute([chunk.as_bytes()])?;
+                    }
                     let chunks: Vec<u8> = chunks.iter().flat_map(Hash::as_bytes).copied().collect();
                     transaction
                         .prepare_cached("INSERT OR REPLACE INTO contents VALUES (?1, ?2)")?

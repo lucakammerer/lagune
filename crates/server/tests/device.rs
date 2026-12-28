@@ -454,7 +454,8 @@ fn a_device_with_a_damaged_state_deletes_nothing() {
         if on_server == Ok(200) {
             continue;
         }
-        hidden += 1;
+        // Those that SQLite notices would not show that the device does.
+        hidden += usize::from(on_server.is_ok());
         if let Ok(mut device) = first.open() {
             let result = device.sync();
             let len = first.files().len();

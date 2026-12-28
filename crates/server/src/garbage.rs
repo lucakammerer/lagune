@@ -125,7 +125,8 @@ impl Server {
         for content in gone {
             for note in [
                 "DELETE FROM contents WHERE content = ?1",
-                "INSERT INTO gone VALUES (?1)",
+                // Already there if somebody made it again on an older server, which has no such table.
+                "INSERT INTO gone VALUES (?1) ON CONFLICT DO NOTHING",
             ] {
                 transaction.prepare_cached(note)?.execute([content])?;
             }

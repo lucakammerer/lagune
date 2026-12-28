@@ -1270,6 +1270,7 @@ dependencies = [
  "protocol",
  "rcgen",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "storage",

@@ -129,9 +129,15 @@ impl State {
             storage::sync_folder(folder.parent().expect("it is a file"))?;
         }
         state.check()?;
+        let loaded = state.loaded()?;
+        Ok((state, loaded))
+    }
+
+    /// What is stored now, without the changes that were not committed.
+    pub fn loaded(&self) -> io::Result<Loaded> {
         // Of each part, only one entry at a time is in memory as it is stored.
         let mut nodes = BTreeMap::<_, Vec<_>>::new();
-        state.read(Part::Remote, |key, value| {
+        self.read(Part::Remote, |key, value| {
             let node: Node = decode(value)?;
             let siblings = nodes.entry(node.parent).or_default();
             siblings.push((id(key)?, node));
@@ -139,32 +145,31 @@ impl State {
         })?;
         let remote = tree(nodes)?;
         let mut synced = Synced::default();
-        state.read(Part::Synced, |key, value| {
+        self.read(Part::Synced, |key, value| {
             synced.load(id(key)?, decode(value)?);
             Ok(())
         })?;
         synced.share(&remote);
         let mut keys = Keys::default();
-        state.read(Part::Key, |key, value| {
+        self.read(Part::Key, |key, value| {
             let (id_part, key) = key.split_at_checked(16).ok_or_else(damaged)?;
             keys.load(id(id_part)?, key.into(), decode(value)?);
             Ok(())
         })?;
-        let seen: i64 = state.single(SEEN)?.unwrap_or_default();
-        let check = state.value(Part::Check, &seen.to_be_bytes())?;
-        let loaded = Loaded {
+        let seen: i64 = self.single(SEEN)?.unwrap_or_default();
+        let check = self.value(Part::Check, &seen.to_be_bytes())?;
+        Ok(Loaded {
             synced,
             remote,
             cursor: Cursor {
                 seen,
                 check: check.unwrap_or(Cursor::START.check),
             },
-            sent: state.single(SENT)?.unwrap_or_default(),
-            pending: state.single(PENDING)?.unwrap_or_default(),
-            mark: state.single(MARK)?,
+            sent: self.single(SENT)?.unwrap_or_default(),
+            pending: self.single(PENDING)?.unwrap_or_default(),
+            mark: self.single(MARK)?,
             keys,
-        };
-        Ok((state, loaded))
+        })
     }
 
     /// Fails if SQLite did not switch to the WAL, which it does not say.

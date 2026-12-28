@@ -46,6 +46,11 @@ impl Display for Error {
                 "the server denies access: the account or the password is wrong, or this device was \
                  revoked"
             ),
+            Self::Refused(Refusal::Full) => write!(
+                f,
+                "the disk of the server is almost full, so it takes nothing new. It stays here and is \
+                 sent as soon as there is space again"
+            ),
             Self::Refused(refusal) => write!(f, "the server refused: {refusal:?}"),
             Self::Failed(error) => write!(f, "no valid answer from the server: {error}"),
             Self::Disk(error) => write!(f, "{error}"),

@@ -2,10 +2,12 @@
 
 mod accounts;
 mod changes;
+mod demo;
 mod garbage;
 mod history;
 mod network;
 mod sign_ins;
+mod space;
 mod web;
 
 use std::{
@@ -23,11 +25,16 @@ use storage::Store;
 use tokio::sync::Semaphore;
 
 use changes::Now;
+use demo::Quota;
 use garbage::Uses;
 use history::{History, seconds};
+use space::Reserved;
 
-pub use accounts::Accounts;
-pub use network::{serve, serve_the_internet};
+pub use accounts::{Accounts, SHORTEST_PASSWORD};
+pub use demo::{Limit, Limits};
+pub use network::{serve, serve_site, serve_the_internet};
+pub use sign_ins::believe;
+pub use space::Space;
 
 /// Asks what happened since the device had seen the journal up to `cursor`.
 pub struct Request {
@@ -49,6 +56,8 @@ pub enum Error {
     Database(rusqlite::Error),
     /// Another device has changed what a browser was about to undo, and its user did not see that.
     Changed,
+    /// Only for visitors of the demo.
+    Demo(Limit),
 }
 
 impl From<Refusal> for Error {
@@ -84,10 +93,15 @@ pub struct Server {
     /// See [`web`].
     uploads: Arc<Semaphore>,
     downloads: Arc<Semaphore>,
+    space: Arc<Space>,
+    /// Only for a visitor of the demo.
+    quota: Option<Arc<Quota>>,
 }
 
 struct Journal {
     database: Connection,
+    /// As in [`Server`].
+    quota: Option<Arc<Quota>>,
     /// What the whole journal leads to, see [`replay`]. `None` if a request failed halfway, because
     /// then only the database knows what is true.
     current: Option<(Tree, Vec<Cursor>)>,
@@ -137,6 +151,14 @@ const TABLES: &str = "
 impl Server {
     /// The folder has to exist. The chunks are in it too, and their lock is also that of the journal.
     pub fn open(folder: &Path) -> Result<Self, Error> {
+        Self::open_with(folder, Arc::default(), None)
+    }
+
+    fn open_with(
+        folder: &Path,
+        space: Arc<Space>,
+        quota: Option<Arc<Quota>>,
+    ) -> Result<Self, Error> {
         let store = Store::open(folder)?;
         let database = open_database(folder, "journal.sqlite", TABLES)?;
         if database.prepare("SELECT time FROM journal").is_err() {
@@ -146,7 +168,13 @@ impl Server {
             database.execute_batch("ALTER TABLE contents ADD COLUMN size INTEGER")?;
         }
         let current = Some(replay(&database, |_, _, _| {})?);
-        let journal = Mutex::new(Journal { database, current });
+        // A visitor of the demo sends one file after the other.
+        let uploads = quota.as_ref().map_or(web::UPLOADS_OF_ONE, |_| 1);
+        let journal = Mutex::new(Journal {
+            database,
+            quota: quota.clone(),
+            current,
+        });
         Ok(Self {
             history: Mutex::new(open_to_read(folder)?),
             details: Mutex::new(open_to_read(folder)?),
@@ -154,9 +182,60 @@ impl Server {
             uses: Mutex::default(),
             store,
             places: Arc::new(Semaphore::new(network::PLACES)),
-            uploads: Arc::new(Semaphore::new(web::UPLOADS_OF_ONE)),
+            uploads: Arc::new(Semaphore::new(uploads)),
             downloads: Arc::new(Semaphore::new(web::DOWNLOADS_OF_ONE)),
+            space,
+            quota,
         })
+    }
+
+    /// For a small journal beside hundreds of others: less in memory, and a shorter WAL on the disk.
+    fn save_memory(&self) -> Result<(), Error> {
+        let journal = lock(&self.journal);
+        let others = [&self.history, &self.details].map(lock);
+        for database in others.iter().map(|it| &**it).chain([&journal.database]) {
+            // In KB if it is negative.
+            database.pragma_update(None, "cache_size", -100)?;
+        }
+        // In pages. This one answers with the new number.
+        let shorter = "PRAGMA wal_autocheckpoint = 64";
+        Ok(journal.database.query_row(shorter, (), |_| Ok(()))?)
+    }
+
+    /// Keeps a chunk like [`Store::put`], but not if too little space would be left for others.
+    fn put(&self, bytes: &[u8]) -> Result<Hash, Error> {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        let _reserved = self.space.reserve(len)?;
+        if let Some(quota) = &self.quota
+            && self.store.get(&blake3::hash(bytes)).is_err()
+        {
+            // A small file needs a whole block too.
+            quota.take(len.next_multiple_of(4096))?;
+        }
+        self.store.put(bytes).map_err(|error| {
+            let error = Error::from(error);
+            match space::is_full(&error) {
+                true => Refusal::Full.into(),
+                false => error,
+            }
+        })
+    }
+
+    /// Fails if a file of `len` bytes would be refused by [`Self::put`] sooner or later.
+    fn check_space(&self, len: u64) -> Result<(), Error> {
+        self.space.check(len)?;
+        self.quota.as_ref().map_or(Ok(()), |it| it.check(len))
+    }
+
+    /// Space for what the journal says about new contents. Everything else is small, and whoever deletes
+    /// or renames something may be about to tidy up.
+    fn reserve(&self, batch: &Batch) -> Result<Option<Reserved<'_>>, Error> {
+        let contents = batch.iter().filter(|(op, _)| op.content().is_some());
+        let bytes: usize = contents
+            .map(|(_, chunks)| 1024 + chunks.len() * blake3::OUT_LEN)
+            .sum();
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        (bytes > 0).then(|| self.space.reserve(bytes)).transpose()
     }
 
     /// Everything that happened after the cursor of the request, and which device did it.
@@ -170,7 +249,10 @@ impl Server {
         // This can take minutes, so others must not wait for it.
         let verified = self.verify(&request.batch, request.device, request.number);
         let mut journal = lock(&self.journal);
-        let result = verified.and_then(|sizes| journal.answer(request, &sizes));
+        let result = verified.and_then(|sizes| {
+            let _reserved = self.reserve(&request.batch)?;
+            journal.answer(request, &sizes)
+        });
         if result.is_err() {
             // What failed took the number back with it.
             is_latest(&journal.database, request.device, request.number)?;
@@ -356,6 +438,11 @@ impl Journal {
             cursor,
             ref batch,
         } = *request;
+        if let Some(quota) = &self.quota
+            && !batch.is_empty()
+        {
+            quota.add(cursor.seen, batch.len())?;
+        }
         let (mut tree, mut cursors) = match self.current.take() {
             Some(current) => current,
             None => replay(&self.database, |_, _, _| {})?,

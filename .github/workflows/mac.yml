@@ -1,0 +1,50 @@
+# The server for a Mac with an Apple processor, to try it there. Only Linux has the program that syncs.
+name: mac
+
+on:
+  push:
+    branches: [main, "work/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mac-${{ github.ref_name }}
+  cancel-in-progress: true
+
+jobs:
+  mac:
+    if: github.event.repository.private == false
+    runs-on: macos-15
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug
+            target/release
+          key: mac-${{ hashFiles('.github/workflows/mac.yml', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
+          restore-keys: mac-${{ hashFiles('.github/workflows/mac.yml', 'rust-toolchain.toml') }}-
+      - run: cargo build --release --locked -p server
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lagune-server-mac
+          path: target/release/lagune-server
+          retention-days: 5
+      # Git takes a and A in its rules for the same where the file system does, and the engine never does.
+      - name: Keep the files of the tests where a and A are two names
+        run: |
+          hdiutil create -quiet -type SPARSE -fs 'Case-sensitive APFS' -size 2g -volname tests "$RUNNER_TEMP/tests"
+          mkdir -p target/tmp
+          hdiutil attach -quiet -nobrowse -mountpoint target/tmp "$RUNNER_TEMP/tests.sparseimage"
+      - run: ./gate.sh mac
+      - run: cargo clean --workspace && cargo clean --workspace --release

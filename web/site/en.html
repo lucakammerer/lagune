@@ -1,0 +1,168 @@
+<!doctype html>
+<!-- From page.html, see make.ts. Change it there. -->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Lagune: files on your own server</title>
+    <meta
+      name="description"
+      content="Lagune keeps a folder the same on your Linux computers and keeps older versions. Open source, on your own server."
+    />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="canonical" href="https://lagune.lucakammerer.de/en" />
+    <link rel="alternate" hreflang="de" href="https://lagune.lucakammerer.de/" />
+    <link rel="alternate" hreflang="en" href="https://lagune.lucakammerer.de/en" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://lagune.lucakammerer.de/en" />
+    <meta property="og:title" content="Lagune" />
+    <meta property="og:description" content="Files on your own server" />
+    <meta property="og:image" content="https://lagune.lucakammerer.de/site/social.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="The mark of Lagune, an open ring" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="/site/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/site/icon-180.png" />
+    <link rel="stylesheet" href="/site/site.css" />
+    <script src="/site/theme.js"></script>
+    <link rel="expect" href="#end" blocking="render" />
+  </head>
+  <body>
+    <a class="skip" href="#main">Skip to content</a>
+    <header class="w top">
+      <a class="name" href="/en">
+        <span class="mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 5.6A8.5 8.5 0 1020 9.7" /></svg></span>
+        Lagune
+      </a>
+      <nav aria-label="Main menu">
+        <a class="wide" href="#install">Install</a>
+        <a href="https://github.com/lucakammerer/lagune">GitHub</a>
+        <a data-open href="/demo/">Demo</a>
+      </nav>
+    </header>
+    <main id="main" tabindex="-1">
+      <section class="w lead">
+        <h1>Files on your own server</h1>
+        <div>
+          <p>
+            Lagune keeps a folder the same on your Linux computers, even if they were offline in between, and keeps older versions. Everywhere else you open it in the browser.
+          </p>
+          <div class="go">
+            <a class="btn big" data-open href="/demo/">Open the demo</a>
+            <a class="btn big quiet" href="#install">Host it yourself</a>
+          </div>
+        </div>
+      </section>
+      <section class="stage" aria-label="Demo">
+        <div class="hold">
+          <div class="window" id="window">
+            <iframe title="Lagune, a demo to try"></iframe>
+            <a class="cover" data-open href="/demo/" tabindex="-1" aria-hidden="true"></a>
+          </div>
+          <div class="cap">
+            <span class="mouse">This is the real app with sample files. Click into it.</span>
+            <span class="touch">This is the real app with sample files. A tap opens it.</span>
+            <a data-open href="/demo/">Open full screen</a>
+          </div>
+        </div>
+      </section>
+      <div class="w">
+        <section class="row">
+          <div>
+            <h2>Older versions stay</h2>
+            <p>
+              Overwritten or deleted? You choose the version from before and bring it back. The newer one is still kept.
+            </p>
+          </div>
+          <div class="box tall">
+            <div class="sheet" id="versions" data-now="Just now" data-current="Current">
+              <div class="path">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h8.5l4 4v13H6z" /></svg>
+                Studium / Zusammenfassung.pdf
+                <button class="again script" type="button" hidden>Start over</button>
+              </div>
+              <ol class="versions" aria-live="polite">
+                <li><b>Today</b><span>Chapters 1 to 5</span><em>Current</em></li>
+                <li><b>Yesterday</b><span>Chapters 1 to 4</span><button class="script" type="button">Bring back</button></li>
+                <li><b>6 days ago</b><span>Chapters 1 and 2</span><button class="script" type="button">Bring back</button></li>
+              </ol>
+            </div>
+          </div>
+        </section>
+        <section class="row">
+          <div>
+            <h2>Two changes, two files</h2>
+            <p>
+              You change the same file on two devices before they could sync. Lagune overwrites neither of them and puts the second one beside the first.
+            </p>
+          </div>
+          <div class="box" id="conflict" data-again="Start over">
+            <div class="two" aria-live="polite">
+              <div class="device">
+                <h3>PC</h3>
+                <ul>
+                  <li><i></i><span>Mitschrift Woche 8.md<small>with an example</small></span></li>
+                  <li class="late"><i></i><span>Mitschrift Woche 8 (conflict).md<small>with an explanation</small></span></li>
+                </ul>
+              </div>
+              <div class="device">
+                <h3>Laptop</h3>
+                <ul>
+                  <li class="late"><i></i><span>Mitschrift Woche 8.md<small>with an example</small></span></li>
+                  <li><i></i><span><span data-before="Mitschrift Woche 8.md">Mitschrift Woche 8 (conflict).md</span><small>with an explanation</small></span></li>
+                </ul>
+              </div>
+            </div>
+            <button class="btn quiet script" type="button">Sync</button>
+          </div>
+        </section>
+        <section class="row">
+          <div>
+            <h2>What there is already</h2>
+            <p>
+              Lagune is young. The server, the web app and the program for the command line work. The apps for the other systems are planned.
+            </p>
+          </div>
+          <table>
+            <tbody>
+              <tr><th scope="row">Server</th><td>ready</td></tr>
+              <tr><th scope="row">Web app</th><td>ready</td></tr>
+              <tr><th scope="row">Command line for Linux</th><td>ready</td></tr>
+              <tr><th scope="row">Share links</th><td>planned</td></tr>
+              <tr><th scope="row">macOS, Windows</th><td>planned</td></tr>
+              <tr><th scope="row">iPhone, Android</th><td>planned</td></tr>
+            </tbody>
+          </table>
+        </section>
+        <section class="install" id="install">
+          <h2>Start it on your own server</h2>
+          <p>
+            You need Docker. Put in your name and a password of your own with at least 12 characters. Lagune then runs at
+            <code>localhost:8000</code>.
+          </p>
+          <div class="command">
+            <button class="script" type="button" data-copy="Copied" data-failed="Please select it">Copy</button>
+            <pre tabindex="0" aria-label="Command to install">docker run -d --name lagune -p 127.0.0.1:8000:8000 \
+  -v lagune:/data \
+  -e LAGUNE_ACCOUNT=du \
+  -e LAGUNE_PASSWORD=dein-passwort \
+  ghcr.io/lucakammerer/lagune</pre>
+          </div>
+        </section>
+      </div>
+    </main>
+    <footer>
+      <div class="w">
+        <span>Lagune is open source and free.</span>
+        <a href="https://github.com/lucakammerer/lagune">GitHub</a>
+        <a href="https://lucakammerer.de">Luca Kammerer</a>
+        <a href="https://lucakammerer.de/impressum" hreflang="de">Legal notice (German)</a>
+        <a href="/datenschutz" hreflang="de">Privacy (German)</a>
+        <a href="/" hreflang="de" lang="de">Deutsch</a>
+      </div>
+    </footer>
+    <script src="/site/site.js"></script>
+    <i id="end" hidden></i>
+  </body>
+</html>

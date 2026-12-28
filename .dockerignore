@@ -1,8 +1,12 @@
 *
 !Cargo.toml
 !Cargo.lock
+!LICENSE
+!THIRD_PARTY.txt
 !crates
 !demo
 !web
+web/shots
+web/tests
 **/.DS_Store
 **/node_modules

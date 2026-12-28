@@ -1,27 +1,45 @@
-// The website in the Google Chrome of this computer, served with the policy of the real server.
+// The website in the Google Chrome of this computer, with the policy of the server. A small page stands
+// in for the app: here only the way to it matters.
 
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { createServer, type Server } from "node:http";
+import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import { extname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { after, before, test, type TestContext } from "node:test";
-import { chromium, type Browser, type Page } from "playwright-core";
+import { type Browser, type BrowserContextOptions, chromium, type Page } from "playwright-core";
+import { pages } from "../site/make.ts";
 
-const WEB = fileURLToPath(new URL("..", import.meta.url));
-/** Not that of today, to see that the page has it from the server. */
-const NAME = "Testname";
-const POLICY =
-  "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; " +
-  "base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
-const TYPES: Record<string, string> = {
-  ".html": "text/html; charset=utf-8",
-  ".css": "text/css",
-  ".svg": "image/svg+xml",
-  ".webp": "image/webp",
-  ".woff2": "font/woff2",
+const SITE = fileURLToPath(new URL("../site/", import.meta.url));
+const SAMPLES = fileURLToPath(new URL("../../demo/", import.meta.url));
+const SHOTS = fileURLToPath(new URL("../shots/", import.meta.url));
+const AXE = readFileSync(createRequire(import.meta.url).resolve("axe-core/axe.min.js"), "utf8");
+
+const HOME = "https://lagune.lucakammerer.de";
+const ADDRESSES: Record<string, string> = {
+  "/": "index.html",
+  "/en": "en.html",
+  "/datenschutz": "datenschutz.html",
 };
+const POLICY =
+  "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; frame-src 'self'; " +
+  "base-uri 'none'; form-action 'none'; frame-ancestors 'none'; " +
+  "require-trusted-types-for 'script'; trusted-types 'none'";
+const TYPES: Record<string, string> = {
+  ".html": "text/html",
+  ".css": "text/css",
+  ".js": "text/javascript",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+};
+/** The app, as far as the website knows it: its name in the transition, and a way back. */
+const APP = `<!doctype html><title>Demo</title><meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" href="/site/icon.svg"><link rel="stylesheet" href="/demo/app.css">
+  <div id="app"><a id="leave" href="/" target="_top">Demo beenden</a></div>`;
+const APP_STYLE = `@view-transition { navigation: auto; } body { margin: 0; }
+  #app { position: fixed; inset: 0; background: #eceeee; view-transition-name: window; }`;
 
 let browser: Browser;
 let server: Server;
@@ -30,19 +48,29 @@ let address: string;
 before(async () => {
   browser = await chromium.launch({ channel: "chrome", headless: true });
   server = createServer((request, response) => {
-    const path = request.url === "/" ? "/site/index.html" : (request.url ?? "");
-    const file = WEB + path.replace(/^\/shared\//, "/");
-    if (!/^\/(site|shared)\/[\w/.-]+$/.test(path) || path.includes("..") || !existsSync(file)) {
-      response.writeHead(404).end();
-      return;
-    }
-    const type = TYPES[extname(file)] ?? "application/octet-stream";
-    response.writeHead(200, { "content-type": type, "content-security-policy": POLICY });
-    const bytes = readFileSync(file);
-    response.end(path.endsWith(".html") ? String(bytes).replaceAll("{{name}}", NAME) : bytes);
+    const path = new URL(request.url ?? "", "http://x").pathname;
+    const send = (type: string, body: string | Buffer, policy: string) => {
+      response.writeHead(200, {
+        "content-type": type,
+        "content-security-policy": policy,
+        "cross-origin-opener-policy": "same-origin",
+        // Of the app the website learns by this what was on the screen, and nobody else anything.
+        "referrer-policy": path === "/demo/" ? "same-origin" : "no-referrer",
+      });
+      response.end(body);
+    };
+    const own = "default-src 'self'; frame-ancestors 'self'";
+    if (path === "/demo/") return send("text/html", APP, own);
+    if (path === "/demo/app.css") return send("text/css", APP_STYLE, own);
+    const name = ADDRESSES[path] ?? /^\/site\/([\w-]+\.\w+)$/.exec(path)?.[1];
+    // As on the server: a page has only its own address, and what has no type is not there.
+    const type = TYPES[extname(name ?? "")];
+    const isHidden = path.startsWith("/site/") && name?.endsWith(".html");
+    if (!name || !type || isHidden || !existsSync(SITE + name)) return response.writeHead(404).end();
+    send(type, readFileSync(SITE + name), POLICY);
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
-  address = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+  address = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
 });
 
 after(async () => {
@@ -50,17 +78,18 @@ after(async () => {
   server.close();
 });
 
-/** Without scripts. Fails at the end if anything was refused, missing or asked of another server. */
-async function open(
-  t: TestContext,
-  width: number,
-  colorScheme: "light" | "dark" = "light",
-): Promise<Page> {
-  const viewport = { width, height: width < 800 ? 844 : 900 };
-  const context = await browser.newContext({ viewport, colorScheme, javaScriptEnabled: false });
+const WIDE = { width: 1440, height: 900 };
+const PHONE = { width: 390, height: 844 };
+const finger = { viewport: PHONE, hasTouch: true, isMobile: true };
+
+/** Fails at the end if anything was refused, missing, broken or asked of another server. */
+async function open(t: TestContext, path = "/", options: BrowserContextOptions = {}): Promise<Page> {
+  const context = await browser.newContext({ viewport: WIDE, ...options });
   const page = await context.newPage();
+  page.setDefaultTimeout(5000);
   const problems: string[] = [];
   page.on("console", (message) => problems.push(message.text()));
+  page.on("pageerror", (error) => problems.push(String(error)));
   page.on("requestfailed", (request) => problems.push(`failed: ${request.url()}`));
   page.on("response", (response) => {
     if (response.status() !== 200) problems.push(`${response.status()}: ${response.url()}`);
@@ -72,159 +101,293 @@ async function open(
     await context.close();
     assert.deepEqual(problems, []);
   });
-  await page.goto(address, { waitUntil: "networkidle" });
+  await page.goto(address + path, { waitUntil: "networkidle" });
   return page;
 }
 
-test("the page says what it is and leads to the app", async (t) => {
-  const page = await open(t, 1440);
-  assert.equal(await page.title(), `${NAME}: Deine Dateien. Dein Server.`);
-  assert.equal(await page.locator("html").getAttribute("lang"), "de");
-  assert.equal(await page.locator("h1").count(), 1);
-  for (const landmark of ["banner", "navigation", "main", "contentinfo"] as const) {
-    assert.equal(await page.getByRole(landmark).count(), 1, landmark);
+test("both languages come from page.html, and none is left in it", () => {
+  for (const [name, content] of pages()) {
+    assert.equal(readFileSync(SITE + name, "utf8"), content, `run node web/site/make.ts for ${name}`);
+    assert.doesNotMatch(content, /\[\[|\]\]|\|\|/);
   }
-  assert.ok((await page.getByRole("banner").innerText()).includes(NAME));
-  const links = await page
-    .getByRole("link")
-    .evaluateAll((all) => all.map((link) => `${link.textContent} ${link.getAttribute("href")}`));
-  assert.deepEqual(links, [
-    "Zum Inhalt #inhalt",
-    "Funktionen #funktionen",
-    "App öffnen /app",
-    "App öffnen /app",
-    "App öffnen /app",
-    "Impressum https://lucakammerer.de/impressum",
-    "Datenschutz https://lucakammerer.de/datenschutz",
-  ]);
-  const fonts = await page.evaluate(() =>
-    [...document.fonts].filter((font) => font.status === "loaded").map((font) => font.family),
-  );
-  assert.deepEqual([...new Set(fonts)].sort(), ["Inter", "Newsreader"]);
 });
 
-test("the keyboard reaches every link, and skips the menu if asked to", async (t) => {
-  const page = await open(t, 1440);
-  const focused = () =>
-    page.evaluate(() => {
+test("every page has one heading, its landmarks, and links that lead somewhere", async (t) => {
+  const elsewhere = new Set<string>();
+  for (const path of Object.keys(ADDRESSES)) {
+    const page = await open(t, path);
+    assert.equal(await page.locator("html").getAttribute("lang"), path === "/en" ? "en" : "de");
+    assert.equal(await page.locator("link[rel=canonical]").getAttribute("href"), HOME + path);
+    assert.equal(await page.locator("h1").count(), 1);
+    for (const landmark of ["banner", "main", "contentinfo"] as const) {
+      assert.equal(await page.getByRole(landmark).count(), 1, `${landmark} in ${path}`);
+    }
+    const levels = await page.locator("h1, h2, h3").evaluateAll((all) => all.map(({ tagName }) => Number(tagName[1])));
+    assert.ok(levels.every((level, at) => level <= (levels[at - 1] ?? 0) + 1), `${levels} in ${path}`);
+    for (const link of await page.locator("a, link, script").all()) {
+      const target = (await link.getAttribute("href")) ?? (await link.getAttribute("src")) ?? "";
+      if (target.startsWith("#")) assert.equal(await page.locator(target).count(), 1, target);
+      else if (target.startsWith("/")) {
+        const { status } = await fetch(address + target);
+        assert.equal(status, 200, target);
+      } else if (!target.startsWith(HOME)) elsewhere.add(target);
+    }
+  }
+  assert.deepEqual([...elsewhere].sort(), [
+    "https://github.com/lucakammerer/lagune",
+    "https://lucakammerer.de",
+    "https://lucakammerer.de/impressum",
+    "https://www.baden-wuerttemberg.datenschutz.de/",
+    "https://www.cloudflare.com/de-de/privacypolicy/",
+    "mailto:kontakt@lucakammerer.de",
+  ]);
+});
+
+test("every page leads to the imprint and to the privacy page", async (t) => {
+  for (const path of Object.keys(ADDRESSES)) {
+    const footer = (await open(t, path)).getByRole("contentinfo");
+    await footer.locator('a[href="https://lucakammerer.de/impressum"]').waitFor();
+    await footer.locator('a[href="/datenschutz"]').waitFor();
+  }
+});
+
+test("the social picture has the size that the pages say", () => {
+  const picture = readFileSync(`${SITE}social.png`);
+  for (const [, page] of pages()) {
+    assert.ok(page.includes(`"og:image:width" content="${picture.readUInt32BE(16)}"`));
+    assert.ok(page.includes(`"og:image:height" content="${picture.readUInt32BE(20)}"`));
+  }
+});
+
+test("the command to install is the one in the README, and can be copied", async (t) => {
+  /** Without the line breaks, which are only for the eye. */
+  const plain = (command: string | undefined) => command?.replace(/\\\n/g, " ").replace(/\s+/g, " ").trim();
+  const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
+  const expected = plain(/docker run(?:.*\\\n)*.*/.exec(readme)?.[0]);
+  assert.ok(expected, "the README has no command");
+  for (const path of ["/", "/en"]) {
+    const page = await open(t, path);
+    assert.equal(plain((await page.locator("pre").textContent()) ?? ""), expected);
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    const button = page.locator("[data-copy]");
+    await button.click();
+    await page.getByRole("button", { name: /^(Kopiert|Copied)$/ }).waitFor();
+    assert.equal(plain(await page.evaluate(() => navigator.clipboard.readText())), expected);
+  }
+});
+
+test("what the page tells about files is so in the sample files", async (t) => {
+  const page = await open(t);
+  const devices = readdirSync(SAMPLES, { withFileTypes: true }).filter((entry) => entry.isDirectory());
+  const paths = devices.flatMap(({ name }) =>
+    readdirSync(SAMPLES + name, { recursive: true, encoding: "utf8" })
+      .filter((path) => statSync(`${SAMPLES}${name}/${path}`).isFile())
+      .map((path) => ({ path: path.normalize("NFC"), bytes: readFileSync(`${SAMPLES}${name}/${path}`) })),
+  );
+  const path = (await page.locator("#versions .path").evaluate((it) => it.childNodes[2]?.textContent ?? "")).trim();
+  const versions = paths.filter((file) => file.path === path.replaceAll(" / ", "/")).map(({ bytes }) => String(bytes));
+  assert.equal(new Set(versions).size, await page.locator(".versions li").count());
+
+  await page.getByRole("button", { name: "Abgleichen" }).click();
+  const names = await page.locator(".device li > span").evaluateAll((all) =>
+    all.map((it) => it.firstChild?.textContent ?? ""),
+  );
+  assert.equal(new Set(names).size, 2);
+  for (const name of names) assert.ok(paths.some((file) => file.path.endsWith(`/${name}`)), name);
+
+  const size = paths.reduce((sum, { bytes }) => sum + bytes.length, 0);
+  assert.ok(size < 3_000_000, `every visitor gets ${size} bytes`);
+});
+
+test("a version that comes back becomes a new one, and all the others stay", async (t) => {
+  const page = await open(t);
+  const rows = () => page.locator(".versions li").evaluateAll((all) =>
+    all.map((row) => [...row.children].slice(0, 2).map((it) => it.textContent).join(": ")),
+  );
+  const before = await rows();
+  const height = await page.evaluate(() => document.body.scrollHeight);
+  await page.locator(".versions li").nth(2).getByRole("button").click();
+  assert.deepEqual(await rows(), ["Gerade eben: Kapitel 1 und 2", ...before]);
+  assert.equal(await page.evaluate(() => document.body.scrollHeight), height);
+  await page.keyboard.press("Enter");
+  assert.deepEqual(await rows(), before);
+});
+
+test("two changes become two files on both devices", async (t) => {
+  const page = await open(t);
+  const names = () => page.locator(".device").evaluateAll((all) =>
+    all.map((device) =>
+      [...device.querySelectorAll("li")].filter((row) => row.checkVisibility()).map((row) => row.innerText.split("\n")[0]),
+    ),
+  );
+  const one = ["Mitschrift Woche 8.md"];
+  assert.deepEqual(await names(), [one, one]);
+  await page.getByRole("button", { name: "Abgleichen" }).click();
+  // The name is that of `conflict_name` in the engine.
+  const two = [...one, "Mitschrift Woche 8 (conflict).md"];
+  assert.deepEqual(await names(), [two, two]);
+  await page.getByRole("button", { name: "Nochmal von vorn" }).click();
+  assert.deepEqual(await names(), [one, one]);
+});
+
+test("the window has the shape of the browser, and grows to the app at the same address", async (t) => {
+  for (const options of [{ viewport: WIDE }, finger]) {
+    const page = await open(t, "/", options);
+    const { width, height } = options.viewport;
+    const box = await page.locator(".window").boundingBox();
+    assert.ok(box && Math.abs(box.width / box.height - width / height) < 0.01, JSON.stringify(box));
+    const inner = await page.frames()[1]?.evaluate(() => [innerWidth, innerHeight]);
+    assert.deepEqual(inner, [width, height]);
+
+    await page.context().addInitScript(() => {
+      if (self !== top) return;
+      addEventListener("pagereveal", (event) => {
+        document.documentElement.dataset["grows"] = String(!!(event as PageRevealEvent).viewTransition);
+      });
+    });
+    await page.frames()[1]?.evaluate(() => (location.hash = "somewhere"));
+    if (options === finger) await page.touchscreen.tap(box.x + box.width / 2, box.y + 60);
+    else await page.getByRole("link", { name: "Demo öffnen" }).click();
+    await page.waitForURL(`${address}/demo/#somewhere`);
+    await page.locator("[data-grows=true]").waitFor({ state: "attached" });
+
+    await page.locator("#leave").click();
+    await page.waitForURL(`${address}/`);
+    await page.locator("[data-grows=true]").waitFor({ state: "attached" });
+    // Not the first page of the app, but what was on the screen until now.
+    await page.waitForFunction(() => document.querySelector("iframe")?.contentWindow?.location.hash === "#somewhere");
+  }
+});
+
+test("on a phone the finger scrolls past the window, and the keyboard does not get lost in it", async (t) => {
+  const page = await open(t, "/", finger);
+  assert.ok(await page.locator("iframe").evaluate((it) => (it as HTMLElement).inert));
+  await page.getByText("Tippen öffnet sie").waitFor();
+  const wide = await open(t);
+  assert.ok(!(await wide.locator("iframe").evaluate((it) => (it as HTMLElement).inert)));
+  await wide.getByText("Klick hinein").waitFor();
+});
+
+test("whoever wants less motion gets none", async (t) => {
+  const page = await open(t, "/", { reducedMotion: "reduce" });
+  const name = await page.locator(".window").evaluate((it) => getComputedStyle(it).viewTransitionName);
+  assert.equal(name, "none");
+  await page.getByRole("button", { name: "Abgleichen" }).click();
+  const frames = await page.evaluate(() =>
+    document.getAnimations().flatMap((it) => (it.effect as KeyframeEffect).getKeyframes()).map((it) => it["transform"]),
+  );
+  assert.ok(frames.every((transform) => transform === undefined), String(frames));
+});
+
+test("light or dark is what the visitor has chosen in the app, otherwise what the system says", async (t) => {
+  const page = await open(t, "/", { colorScheme: "dark" });
+  const isDark = () => page.evaluate(() => getComputedStyle(document.body).backgroundColor !== "rgb(255, 255, 255)");
+  assert.ok(await isDark());
+  const choose = (theme: string) => page.frames()[1]?.evaluate((it) => localStorage.setItem("theme", it), theme);
+  // At once, without loading the page again.
+  await choose("light");
+  await page.locator("html[data-theme=light]").waitFor();
+  assert.ok(!(await isDark()));
+  await page.goto(`${address}/datenschutz`);
+  assert.ok(!(await isDark()));
+  await page.goto(`${address}/`);
+  await choose("system");
+  await page.locator("html:not([data-theme])").waitFor();
+  assert.ok(await isDark());
+});
+
+test("nothing moves while the page loads", async (t) => {
+  for (const viewport of [WIDE, PHONE]) {
+    const page = await open(t, "/", { viewport });
+    const shift = await page.evaluate(
+      () =>
+        new Promise<number>((done) => {
+          let sum = 0;
+          new PerformanceObserver((list) => {
+            for (const entry of list.getEntries()) sum += (entry as PerformanceEntry & { value: number }).value;
+          }).observe({ type: "layout-shift", buffered: true });
+          setTimeout(() => done(sum), 300);
+        }),
+    );
+    assert.equal(shift, 0);
+  }
+});
+
+test("nothing scrolls sideways", async (t) => {
+  for (const path of Object.keys(ADDRESSES)) {
+    const page = await open(t, path);
+    for (const width of [320, 390, 821, 1440]) {
+      await page.setViewportSize({ width, height: 800 });
+      const inner = await page.evaluate(() => document.documentElement.scrollWidth);
+      assert.ok(inner <= width, `${inner} px at ${width} px in ${path}`);
+    }
+  }
+});
+
+test("the keyboard reaches everything, and it can be seen where it is", async (t) => {
+  const page = await open(t);
+  const all = await page
+    .locator("a, button, pre, iframe")
+    .evaluateAll((all) => all.filter((it) => it.checkVisibility() && (it as HTMLElement).tabIndex >= 0).length);
+  const seen = new Set<string>();
+  for (let presses = 0; presses < all + 3; presses += 1) {
+    await page.keyboard.press("Tab");
+    const now = await page.evaluate(() => {
       const element = document.activeElement as HTMLElement;
       const { outlineStyle, clipPath } = getComputedStyle(element);
-      return { text: element.innerText.trim(), isSeen: outlineStyle === "solid" && clipPath === "none" };
+      const isSeen = element.localName === "iframe" || (outlineStyle === "solid" && clipPath === "none");
+      const at = [...document.querySelectorAll("*")].indexOf(element);
+      return { id: `${at} ${element.localName}`, isSeen, text: element.innerText };
     });
-  const seen: string[] = [];
-  for (let presses = 0; presses < 7; presses += 1) {
-    await page.keyboard.press("Tab");
-    const { text, isSeen } = await focused();
-    assert.ok(isSeen, `nobody sees that ${text} has the focus`);
-    seen.push(text);
+    if (now.id.endsWith("body")) continue;
+    assert.ok(now.isSeen, `nobody sees that ${now.text} has the focus`);
+    seen.add(now.id);
   }
-  assert.deepEqual(seen, await page.getByRole("link").allInnerTexts());
+  assert.equal(seen.size, all);
 
   await page.goto(address);
   await page.keyboard.press("Tab");
   await page.keyboard.press("Enter");
   await page.keyboard.press("Tab");
-  const isInMain = await page.evaluate(() => !!document.activeElement?.closest("main"));
-  assert.ok(isInMain, "the link to the content leads somewhere else");
+  assert.ok(await page.evaluate(() => !!document.activeElement?.closest("main")));
 });
 
-test("every picture of the app has the size that the page keeps free for it", async (t) => {
-  for (const [width, scheme] of [[1440, "light"], [1440, "dark"], [390, "light"], [390, "dark"]] as const) {
-    const page = await open(t, width, scheme);
-    const pictures = await page.locator("picture").evaluateAll((all) =>
-      all.map((picture) => {
-        const image = picture.querySelector("img");
-        const name = image?.currentSrc ?? "";
-        const used = [...picture.querySelectorAll("source, img")].find((element) =>
-          name.endsWith(element.getAttribute("srcset") ?? element.getAttribute("src") ?? "none"),
-        );
-        const kept = `${used?.getAttribute("width")} ${used?.getAttribute("height")}`;
-        return { name, kept, alt: image?.alt, real: `${image?.naturalWidth} ${image?.naturalHeight}` };
-      }),
-    );
-    assert.equal(pictures.length, 4);
-    for (const { name, kept, real, alt } of pictures) {
-      assert.ok(name.endsWith(`-${scheme}.webp`), `${name} is not ${scheme}`);
-      assert.equal(kept, real, name);
-      assert.ok(alt, name);
-    }
+test("without scripts everything can be read, and nothing is there that does nothing", async (t) => {
+  for (const path of ["/", "/en"]) {
+    const page = await open(t, path, { javaScriptEnabled: false });
+    assert.equal(await page.locator("button:visible, iframe:visible").count(), 0);
+    assert.equal(await page.locator("h2:visible").count(), 4);
+    assert.equal(await page.locator(".device li:visible").count(), 4);
+    assert.ok(await page.locator("pre").isVisible());
   }
 });
 
-test("nothing scrolls sideways", async (t) => {
-  for (const width of [320, 390, 820, 1440]) {
-    const page = await open(t, width);
-    const inner = await page.evaluate(() => document.documentElement.scrollWidth);
-    assert.ok(inner <= width, `${inner} px at ${width} px`);
-  }
-});
-
-/** The lowest contrast of white with any pixel of these pictures. */
-async function lowestContrast(pictures: string[]): Promise<number> {
-  const page = await browser.newPage();
-  const lowest = await page.evaluate(async (all) => {
-    let brightest = 0;
-    for (const picture of all) {
-      const blob = await (await fetch(`data:image/png;base64,${picture}`)).blob();
-      const bitmap = await createImageBitmap(blob);
-      const canvas = new OffscreenCanvas(bitmap.width, bitmap.height);
-      const context = canvas.getContext("2d");
-      if (!context) throw new Error("no canvas");
-      context.drawImage(bitmap, 0, 0);
-      const { data } = context.getImageData(0, 0, bitmap.width, bitmap.height);
-      for (let at = 0; at < data.length; at += 4) {
-        const [r = 0, g = 0, b = 0] = [...data.subarray(at, at + 3)].map((value) => {
-          const part = value / 255;
-          return part <= 0.04045 ? part / 12.92 : ((part + 0.055) / 1.055) ** 2.4;
+for (const [name, viewport] of [["1440", WIDE], ["390", PHONE]] as const) {
+  for (const colorScheme of ["light", "dark"] as const) {
+    test(`axe finds nothing at ${name} px, ${colorScheme}`, async (t) => {
+      mkdirSync(SHOTS, { recursive: true });
+      for (const path of Object.keys(ADDRESSES)) {
+        const page = await open(t, path, { viewport, colorScheme });
+        const look = async () => {
+          await page.waitForFunction(() => document.getAnimations().length === 0);
+          await page.evaluate(AXE);
+          return page.evaluate(async () => {
+            const { axe } = window as unknown as { axe: typeof import("axe-core") };
+            const { violations, incomplete } = await axe.run({ exclude: ["iframe"] });
+            const unsure = incomplete.filter(({ id }) => id === "color-contrast");
+            return [...violations, ...unsure].flatMap(({ id, nodes }) => nodes.map((it) => `${id}: ${it.html}`));
+          });
+        };
+        assert.deepEqual(await look(), [], path);
+        await page.screenshot({
+          path: `${SHOTS}site-${ADDRESSES[path]?.replace(".html", "")}-${name}-${colorScheme}.png`,
+          fullPage: true,
         });
-        brightest = Math.max(brightest, 0.2126 * r + 0.7152 * g + 0.0722 * b);
+        if (path === "/datenschutz") continue;
+        await page.locator(".versions button").first().click();
+        await page.locator("#conflict button").click();
+        assert.deepEqual(await look(), [], `${path}, after pressing everything`);
       }
-    }
-    return 1.05 / (brightest + 0.05);
-  }, pictures);
-  await page.close();
-  return lowest;
+    });
+  }
 }
-
-test("the text on the picture is readable", async (t) => {
-  const tooLittle: string[] = [];
-  const look = async (width: number) => {
-    const page = await open(t, width);
-    for (const selector of [".brand", ".to-features", ".lead h1", ".lead p"]) {
-      const text = page.locator(selector);
-      if (!(await text.isVisible())) continue;
-      // Each line for itself, because the picture beside a short line does not matter.
-      const lines = await text.evaluate((element) => {
-        const { color } = getComputedStyle(element);
-        if (color !== "rgb(255, 255, 255)") throw new Error(`the text is ${color}`);
-        (element as HTMLElement).style.color = "transparent";
-        const range = document.createRange();
-        const texts = [...element.childNodes].filter((node) => node.nodeType === Node.TEXT_NODE);
-        return texts.flatMap((node) => {
-          range.selectNode(node);
-          return [...range.getClientRects()].map((line) => line.toJSON());
-        });
-      });
-      const pictures: string[] = [];
-      for (const clip of lines.filter((line) => line.width > 1)) {
-        pictures.push((await page.screenshot({ clip })).toString("base64"));
-      }
-      assert.ok(pictures.length > 0);
-      const contrast = await lowestContrast(pictures);
-      if (contrast < 4.5) tooLittle.push(`${selector} at ${width} px: ${contrast.toFixed(2)}`);
-    }
-  };
-  await Promise.all([320, 390, 600, 820, 1024, 1440, 1920, 2560].map(look));
-  assert.deepEqual(tooLittle, []);
-});
-
-test("pictures of the page, for people to look at", async (t) => {
-  mkdirSync(`${WEB}shots`, { recursive: true });
-  for (const width of [390, 1440]) {
-    for (const scheme of ["light", "dark"] as const) {
-      const page = await open(t, width, scheme);
-      const path = `${WEB}shots/site-${width}-${scheme}.png`;
-      await page.screenshot({ path, fullPage: true });
-    }
-  }
-});

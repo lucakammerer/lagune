@@ -1,162 +1,168 @@
 <!doctype html>
-<html lang="de" data-app="folder">
+<!-- From page.html, see make.ts. Change it there. -->
+<html lang="de">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>{{name}}: Deine Dateien. Dein Server.</title>
+    <title>Lagune: Dateien auf dem eigenen Server</title>
     <meta
       name="description"
-      content="{{name}} hält einen Ordner auf all deinen Linux-Rechnern gleich und hebt ältere Versionen auf."
+      content="Lagune hält einen Ordner auf deinen Linux-Rechnern gleich und hebt ältere Versionen auf. Quelloffen, auf deinem eigenen Server."
     />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="canonical" href="https://lagune.lucakammerer.de/" />
+    <link rel="alternate" hreflang="de" href="https://lagune.lucakammerer.de/" />
+    <link rel="alternate" hreflang="en" href="https://lagune.lucakammerer.de/en" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://lagune.lucakammerer.de/" />
+    <meta property="og:title" content="Lagune" />
+    <meta property="og:description" content="Dateien auf dem eigenen Server" />
+    <meta property="og:image" content="https://lagune.lucakammerer.de/site/social.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="Das Zeichen von Lagune, ein offener Ring" />
+    <meta name="twitter:card" content="summary_large_image" />
     <link rel="icon" href="/site/icon.svg" type="image/svg+xml" />
-    <link rel="stylesheet" href="/shared/design.css" />
+    <link rel="apple-touch-icon" href="/site/icon-180.png" />
     <link rel="stylesheet" href="/site/site.css" />
+    <script src="/site/theme.js"></script>
+    <link rel="expect" href="#end" blocking="render" />
   </head>
   <body>
-    <a class="skip" href="#inhalt">Zum Inhalt</a>
-    <header class="sn">
-      <span class="brand">
-        <span class="mark">
-          <svg
-            viewBox="0 0 24 24"
-            fill="none"
-            stroke="currentColor"
-            stroke-linecap="round"
-            stroke-linejoin="round"
-            aria-hidden="true"
-          >
-            <path d="M3 6h6l2 2h10v11H3z" />
-          </svg>
-        </span>
-        {{name}}
-      </span>
+    <a class="skip" href="#main">Zum Inhalt</a>
+    <header class="w top">
+      <a class="name" href="/">
+        <span class="mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 5.6A8.5 8.5 0 1020 9.7" /></svg></span>
+        Lagune
+      </a>
       <nav aria-label="Hauptmenü">
-        <a class="to-features" href="#funktionen">Funktionen</a>
-        <a class="btn" href="/app">App öffnen</a>
+        <a class="wide" href="#installieren">Installieren</a>
+        <a href="https://github.com/lucakammerer/lagune">GitHub</a>
+        <a data-open href="/demo/">Demo</a>
       </nav>
     </header>
-    <main id="inhalt" tabindex="-1">
-      <div class="top">
-        <div class="lead">
-          <h1>Deine Dateien.<br />Dein Server.</h1>
+    <main id="main" tabindex="-1">
+      <section class="w lead">
+        <h1>Dateien auf dem eigenen Server</h1>
+        <div>
           <p>
-            {{name}} hält einen Ordner auf all deinen Linux&#8209;Rechnern gleich und hebt ältere
-            Versionen auf.
+            Lagune hält einen Ordner auf deinen Linux-Rechnern gleich, auch wenn sie zwischendurch offline waren, und hebt ältere Versionen auf. Überall sonst öffnest du ihn im Browser.
           </p>
-          <a class="btn" href="/app">App öffnen</a>
-        </div>
-        <picture class="shot">
-          <source
-            media="(max-width: 520px) and (prefers-color-scheme: dark)"
-            srcset="/site/app-phone-dark.webp"
-            width="1170"
-            height="1260"
-          />
-          <source
-            media="(max-width: 520px)"
-            srcset="/site/app-phone-light.webp"
-            width="1170"
-            height="1260"
-          />
-          <source
-            media="(prefers-color-scheme: dark)"
-            srcset="/site/app-dark.webp"
-            width="2720"
-            height="1360"
-          />
-          <img
-            src="/site/app-light.webp"
-            width="2720"
-            height="1360"
-            alt="Die App im Browser: Ordner als Kacheln, darunter eine Liste mit Dateien."
-          />
-        </picture>
-      </div>
-      <section id="funktionen" aria-label="Funktionen">
-        <div class="fe">
-          <div>
-            <h2>Ein ganz normaler Ordner</h2>
-            <p>
-              Du arbeitest wie immer, auch ohne Internet. Abgeglichen wird, sobald du wieder online
-              bist.
-            </p>
-          </div>
-          <div class="demo">
-            <picture class="detail">
-              <source
-                media="(prefers-color-scheme: dark)"
-                srcset="/site/folder-dark.webp"
-                width="1098"
-                height="684"
-              />
-              <img
-                src="/site/folder-light.webp"
-                width="1098"
-                height="684"
-                loading="lazy"
-                alt="Eine Liste mit drei Dateien, dahinter, wann sie geändert wurden."
-              />
-            </picture>
-          </div>
-        </div>
-        <div class="fe">
-          <div>
-            <h2>Zurück zu gestern</h2>
-            <p>
-              Zu jeder Datei siehst du ältere Versionen und holst sie mit einem Klick zurück.
-            </p>
-          </div>
-          <div class="demo">
-            <picture class="detail">
-              <source
-                media="(prefers-color-scheme: dark)"
-                srcset="/site/versions-dark.webp"
-                width="1098"
-                height="765"
-              />
-              <img
-                src="/site/versions-light.webp"
-                width="1098"
-                height="765"
-                loading="lazy"
-                alt="Drei Versionen einer Datei, neben den älteren steht „Wiederherstellen“."
-              />
-            </picture>
-          </div>
-        </div>
-        <div class="fe">
-          <div>
-            <h2>Im Zweifel beide</h2>
-            <p>Ändern zwei Geräte dieselbe Datei, bleiben beide Fassungen erhalten.</p>
-          </div>
-          <div class="demo">
-            <picture class="detail">
-              <source
-                media="(prefers-color-scheme: dark)"
-                srcset="/site/both-dark.webp"
-                width="1098"
-                height="744"
-              />
-              <img
-                src="/site/both-light.webp"
-                width="1098"
-                height="744"
-                loading="lazy"
-                alt="Eine Liste mit „Linsensuppe.md“ und daneben „Linsensuppe (conflict).md“."
-              />
-            </picture>
+          <div class="go">
+            <a class="btn big" data-open href="/demo/">Demo öffnen</a>
+            <a class="btn big quiet" href="#installieren">Selbst hosten</a>
           </div>
         </div>
       </section>
-      <div class="end">
-        <h2>Deine Dateien, bei dir</h2>
-        <a class="btn" href="/app">App öffnen</a>
+      <section class="stage" aria-label="Demo">
+        <div class="hold">
+          <div class="window" id="window">
+            <iframe title="Lagune, Demo zum Ausprobieren"></iframe>
+            <a class="cover" data-open href="/demo/" tabindex="-1" aria-hidden="true"></a>
+          </div>
+          <div class="cap">
+            <span class="mouse">Das ist die echte App mit Beispieldaten. Klick hinein.</span>
+            <span class="touch">Das ist die echte App mit Beispieldaten. Tippen öffnet sie.</span>
+            <a data-open href="/demo/">Im Vollbild öffnen</a>
+          </div>
+        </div>
+      </section>
+      <div class="w">
+        <section class="row">
+          <div>
+            <h2>Ältere Versionen bleiben</h2>
+            <p>
+              Überschrieben oder gelöscht? Du wählst die Version von vorhin und holst sie zurück. Die neuere bleibt trotzdem erhalten.
+            </p>
+          </div>
+          <div class="box tall">
+            <div class="sheet" id="versions" data-now="Gerade eben" data-current="Aktuell">
+              <div class="path">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h8.5l4 4v13H6z" /></svg>
+                Studium / Zusammenfassung.pdf
+                <button class="again script" type="button" hidden>Von vorn</button>
+              </div>
+              <ol class="versions" aria-live="polite">
+                <li><b>Heute</b><span>Kapitel 1 bis 5</span><em>Aktuell</em></li>
+                <li><b>Gestern</b><span>Kapitel 1 bis 4</span><button class="script" type="button">Zurückholen</button></li>
+                <li><b>Vor 6 Tagen</b><span>Kapitel 1 und 2</span><button class="script" type="button">Zurückholen</button></li>
+              </ol>
+            </div>
+          </div>
+        </section>
+        <section class="row">
+          <div>
+            <h2>Zwei Änderungen, zwei Dateien</h2>
+            <p>
+              Du änderst dieselbe Datei auf zwei Geräten, bevor sie sich abgleichen konnten. Lagune überschreibt keine der beiden und legt die zweite daneben.
+            </p>
+          </div>
+          <div class="box" id="conflict" data-again="Nochmal von vorn">
+            <div class="two" aria-live="polite">
+              <div class="device">
+                <h3>PC</h3>
+                <ul>
+                  <li><i></i><span>Mitschrift Woche 8.md<small>mit Beispiel</small></span></li>
+                  <li class="late"><i></i><span>Mitschrift Woche 8 (conflict).md<small>mit Erklärung</small></span></li>
+                </ul>
+              </div>
+              <div class="device">
+                <h3>Laptop</h3>
+                <ul>
+                  <li class="late"><i></i><span>Mitschrift Woche 8.md<small>mit Beispiel</small></span></li>
+                  <li><i></i><span><span data-before="Mitschrift Woche 8.md">Mitschrift Woche 8 (conflict).md</span><small>mit Erklärung</small></span></li>
+                </ul>
+              </div>
+            </div>
+            <button class="btn quiet script" type="button">Abgleichen</button>
+          </div>
+        </section>
+        <section class="row">
+          <div>
+            <h2>Was es schon gibt</h2>
+            <p>
+              Lagune ist jung. Der Server, die Web-App und das Programm für die Kommandozeile laufen. Die Apps für die einzelnen Systeme sind geplant.
+            </p>
+          </div>
+          <table>
+            <tbody>
+              <tr><th scope="row">Server</th><td>fertig</td></tr>
+              <tr><th scope="row">Web-App</th><td>fertig</td></tr>
+              <tr><th scope="row">Kommandozeile für Linux</th><td>fertig</td></tr>
+              <tr><th scope="row">Freigabelinks</th><td>geplant</td></tr>
+              <tr><th scope="row">macOS, Windows</th><td>geplant</td></tr>
+              <tr><th scope="row">iPhone, Android</th><td>geplant</td></tr>
+            </tbody>
+          </table>
+        </section>
+        <section class="install" id="installieren">
+          <h2>Auf dem eigenen Server starten</h2>
+          <p>
+            Du brauchst Docker. Setz deinen Namen und ein eigenes Passwort mit mindestens 12 Zeichen ein. Danach läuft Lagune unter
+            <code>localhost:8000</code>.
+          </p>
+          <div class="command">
+            <button class="script" type="button" data-copy="Kopiert" data-failed="Bitte markieren">Kopieren</button>
+            <pre tabindex="0" aria-label="Befehl zum Installieren">docker run -d --name lagune -p 127.0.0.1:8000:8000 \
+  -v lagune:/data \
+  -e LAGUNE_ACCOUNT=du \
+  -e LAGUNE_PASSWORD=dein-passwort \
+  ghcr.io/lucakammerer/lagune</pre>
+          </div>
+        </section>
       </div>
     </main>
-    <footer class="fo">
-      <span>{{name}}</span>
-      <a href="https://lucakammerer.de/impressum">Impressum</a>
-      <a href="https://lucakammerer.de/datenschutz">Datenschutz</a>
+    <footer>
+      <div class="w">
+        <span>Lagune ist quelloffen und kostenlos.</span>
+        <a href="https://github.com/lucakammerer/lagune">GitHub</a>
+        <a href="https://lucakammerer.de">Luca Kammerer</a>
+        <a href="https://lucakammerer.de/impressum">Impressum</a>
+        <a href="/datenschutz">Datenschutz</a>
+        <a href="/en" hreflang="en" lang="en">English</a>
+      </div>
     </footer>
+    <script src="/site/site.js"></script>
+    <i id="end" hidden></i>
   </body>
 </html>

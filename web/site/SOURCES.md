@@ -1,4 +1,4 @@
 # Pictures
 
-- `top.webp`, `top-phone.webp`: parts of a photo by Zach Kessinger (@wonderwallphotos) on Unsplash, Unsplash License, https://unsplash.com/photos/2YRxfyCbqxc
-- `app-*.webp`, `folder-*.webp`, `versions-*.webp`, `both-*.webp`: the app with the made-up files from `demo`, taken with `web/tests/site-pictures.ts`
+`icon.svg` was drawn for Lagune and has its licence. `icon-180.png` and `social.png` are made from it by
+`web/tests/site-pictures.ts`. There is no other picture and no font in the website.

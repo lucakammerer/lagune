@@ -19,7 +19,7 @@ use engine::{Content, FileId, Kind, Op};
 use oorandom::Rand64;
 use protocol::{Batch, Cursor, RESTORED, Refusal};
 
-use super::{Held, KEPT, Sending};
+use super::{Held, KEPT, Sending, Uses};
 use crate::{Error, Request, Server, Space, history, lock};
 #[path = "../../tests/common/lock.rs"]
 mod opening;
@@ -92,7 +92,6 @@ enum Next {
     Answer(Held, Result<(), Error>, Sending, Batch),
     /// The upload has failed, and these are the steps of `Server::give_up`.
     Fail(Sending),
-    Mark(Vec<(Hash, u64)>),
     Spare(Vec<(Hash, u64)>),
     Remove(Vec<(Hash, u64)>),
 }
@@ -275,15 +274,13 @@ impl World {
                     Err(error) => panic!("{error:?}"),
                 }
             }
-            Next::Fail(Sending { held, new, .. }) => {
-                drop(held);
-                Next::Mark(new)
-            }
-            Next::Mark(new) => Next::Spare(self.server().mark(new)),
+            Next::Fail(sending) => Next::Spare(self.server().mark(sending)),
             Next::Spare(marked) => Next::Remove(self.server().spare(marked).unwrap()),
             Next::Remove(mut chunks) => match chunks.pop() {
                 Some((chunk, _)) => {
-                    let removed = self.server().remove(&chunk, |uses| &mut uses.given_up);
+                    let removed = self
+                        .server()
+                        .remove(&chunk, |uses| uses.given_up.remove(&chunk).is_some());
                     self.given_up += usize::from(removed.unwrap());
                     Next::Remove(chunks)
                 }
@@ -302,7 +299,9 @@ impl World {
             }
             Collection::Condemned(mut chunks) => match chunks.pop() {
                 Some(chunk) => {
-                    let removed = self.server().remove(&chunk, |uses| &mut uses.doomed);
+                    let removed = self
+                        .server()
+                        .remove(&chunk, |uses| uses.doomed.remove(&chunk));
                     self.removed += usize::from(removed.unwrap());
                     Collection::Condemned(chunks)
                 }
@@ -548,7 +547,11 @@ fn a_deletion_comes_back_with_all_chunks_or_not_at_all() {
     ));
     assert!(server.bring_back(1, found, None, None).unwrap().is_some());
     for chunk in doomed {
-        assert!(!server.remove(&chunk, |uses| &mut uses.doomed).unwrap());
+        assert!(
+            !server
+                .remove(&chunk, |uses| uses.doomed.remove(&chunk))
+                .unwrap()
+        );
     }
     server.collect(later + 4 * KEPT, Some(1)).unwrap();
     assert!(is_there(&server, b"some ") && is_there(&server, b"bytes"));
@@ -561,7 +564,11 @@ fn a_deletion_comes_back_with_all_chunks_or_not_at_all() {
     let found = server.find_deletion(deletion).unwrap();
     let listed = server.store.list().unwrap();
     server.condemn(listed, later + 2 * KEPT, Some(1)).unwrap();
-    assert!(server.remove(&chunks[0], |uses| &mut uses.doomed).unwrap());
+    assert!(
+        server
+            .remove(&chunks[0], |uses| uses.doomed.remove(&chunks[0]))
+            .unwrap()
+    );
     let (_, end) = server.look().unwrap();
     let result = server.bring_back(1, found, None, None);
     assert!(matches!(result, Err(Error::Gone(1))));
@@ -655,11 +662,37 @@ fn an_upload_that_fails_takes_only_its_own_chunks_with_it() {
     world.server().give_up(&mut second).unwrap();
     assert!(!is_there(world.server(), b"d"));
 
+    // The same if the second one finds it there, whenever that is, but not if that one arrives.
+    for (steps, arrives) in [(0, false), (1, false), (2, false), (2, true)] {
+        let begin = || {
+            let mut sending = world.server().begin(None).unwrap();
+            world.server().put(b"d", &mut sending).unwrap();
+            sending
+        };
+        let first = begin();
+        let second = (steps == 0).then(begin);
+        let mut marked = world.server().mark(first);
+        assert_eq!(marked.len(), usize::from(steps > 0));
+        if steps == 2 {
+            marked = world.server().spare(marked).unwrap();
+        }
+        let mut second = second.unwrap_or_else(begin);
+        assert!(second.new.is_empty());
+        for (chunk, _) in marked {
+            let given_up = |uses: &mut Uses| uses.given_up.remove(&chunk).is_some();
+            assert!(!world.server().remove(&chunk, given_up).unwrap());
+        }
+        if arrives {
+            world.send(edit(b"d"), b"d");
+        }
+        world.server().give_up(&mut second).unwrap();
+        assert_eq!(is_there(world.server(), b"d"), arrives, "{steps}");
+    }
+
     // Somebody needs it between two of the steps.
     for steps in 1..3 {
         let sending = fail(&world, b"e");
-        drop(sending.held);
-        let mut marked = world.server().mark(sending.new);
+        let mut marked = world.server().mark(sending);
         if steps == 2 {
             marked = world.server().spare(marked).unwrap();
         }
@@ -670,7 +703,9 @@ fn an_upload_that_fails_takes_only_its_own_chunks_with_it() {
             marked = world.server().spare(marked).unwrap();
         }
         for (chunk, _) in marked {
-            let removed = world.server().remove(&chunk, |uses| &mut uses.given_up);
+            let removed = world
+                .server()
+                .remove(&chunk, |uses| uses.given_up.remove(&chunk).is_some());
             assert!(!removed.unwrap());
         }
         assert!(is_there(world.server(), b"e"));
@@ -686,9 +721,14 @@ fn an_upload_that_fails_takes_only_its_own_chunks_with_it() {
     let doomed = world.server().condemn(chunks, KEPT, None).unwrap();
     assert_eq!(doomed, [blake3::hash(b"f")]);
     world.send(edit(b"f"), b"f");
-    let marked = world.server().mark(vec![(blake3::hash(b"f"), 4096)]);
+    let marked = world.server().mark(Sending {
+        new: vec![(blake3::hash(b"f"), 4096)],
+        ..Sending::default()
+    });
     assert_eq!(marked.len(), 1);
-    let removed = world.server().remove(&doomed[0], |uses| &mut uses.doomed);
+    let removed = world
+        .server()
+        .remove(&doomed[0], |uses| uses.doomed.remove(&doomed[0]));
     assert!(!removed.unwrap());
     assert!(world.server().spare(marked).unwrap().is_empty());
     assert!(is_there(world.server(), b"f"));

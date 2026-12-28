@@ -227,7 +227,7 @@ impl World {
             Next::Nothing => Next::Hold(Sending::default(), self.change()),
             Next::Put(mut missing, mut sending, batch) => match missing.pop() {
                 // The disk is full, or the browser is gone.
-                Some(_) if self.pick(4) == 0 => Next::Fail(sending),
+                Some(_) if self.pick(2) == 0 => Next::Fail(sending),
                 // A device gives up, and what it has sent is garbage.
                 Some(_) if sending.held.is_none() && self.pick(8) == 0 => Next::Nothing,
                 Some(hash) => {
@@ -506,7 +506,7 @@ fn simulate(folder: &Path, days: Option<u32>) {
         let account = folder.join(seed.to_string());
         fs::create_dir(&account).unwrap();
         let mut world = World::new(&account, seed, days);
-        for step in 0..500 {
+        for step in 0..600 {
             world.step();
             let sent = world.devices.iter().flat_map(Next::sent);
             for chunk in world.reachable().into_iter().chain(sent) {

@@ -115,7 +115,9 @@ fn a_folder_without_accounts_gets_one() {
         "LAGUNE_PASSWORD is missing or has less than 12 characters\n"
     );
     let process = Process::spawn(start(&folder, PASSWORD));
-    client::login(&process.url(), "ada", PASSWORD, "laptop").unwrap();
+    let (_, laptop) = client::login(&process.url(), "ada", PASSWORD, "laptop").unwrap();
+    let laptop = client::Remote::new(&process.url(), &laptop);
+    laptop.put(b"bytes").unwrap();
     drop(process);
 
     // If there are files, somebody misses them.

@@ -28,7 +28,7 @@ use rustix::{
     io::Errno,
 };
 
-use super::{Event, Stamp, Time, mounted_key};
+use super::{Event, Found, Stamp, Time, mounted_key};
 use crate::keys::Key;
 
 /// `a` and `A` are two names.
@@ -36,6 +36,9 @@ pub(super) const TAKES_SIMILAR_NAMES: bool = false;
 
 /// There is no Finder, so these are names like any other.
 pub(super) const FINDER_FILES: &[&str] = &[];
+
+/// There is an event as soon as a program writes to a file.
+pub(super) const PAUSE_PER_FILE: Option<Duration> = None;
 
 /// The file system that the synced folder is on, and where that is mounted.
 pub(super) struct Disk {
@@ -115,7 +118,7 @@ impl Events {
 
     /// Returns when something has happened, or after `timeout`. Says whether something may have
     /// happened.
-    pub fn wait(&self, timeout: Duration) -> bool {
+    pub fn wait(&self, timeout: Duration, _: &Found) -> bool {
         let Some(inotify) = &self.inotify else {
             thread::sleep(timeout);
             return false;
@@ -130,7 +133,7 @@ impl Events {
 
     /// Makes the system say from now on what happens in `folder`. False if it does not, for example
     /// because it does that only for a limited number of folders.
-    pub fn watch(&mut self, folder: &OwnedFd, id: FileId) -> bool {
+    pub fn watch(&mut self, folder: &OwnedFd, id: FileId, _: bool) -> bool {
         let flags = WatchFlags::CREATE | WatchFlags::DELETE | WatchFlags::MOVE;
         let flags = flags | WatchFlags::MODIFY | WatchFlags::ATTRIB;
         // By its name, it could be another one by now.
@@ -156,7 +159,7 @@ impl Events {
     }
 
     /// The next few. Empty if there is none for now.
-    pub fn read(&self) -> io::Result<Vec<Event>> {
+    pub fn read(&self, _: &Found) -> io::Result<Vec<Event>> {
         let mut read = Vec::new();
         let Some(inotify) = &self.inotify else {
             return Ok(read);
@@ -185,13 +188,13 @@ impl Events {
             }
         }
     }
-}
 
-/// Something in `folder` is gone, but maybe the system does not say so yet. It holds a lock from the
-/// change until the event is there, and whoever reads the folder has to wait for that.
-pub(super) fn wait_for_event(folder: &OwnedFd) {
-    if let Ok(mut entries) = Dir::read_from(folder) {
-        entries.next();
+    /// Something in `folder` is gone, but maybe the system does not say so yet. It holds a lock from the
+    /// change until the event is there, and whoever reads the folder has to wait for that.
+    pub fn wait_for_news(&self, folder: &OwnedFd) {
+        if let Ok(mut entries) = Dir::read_from(folder) {
+            entries.next();
+        }
     }
 }
 

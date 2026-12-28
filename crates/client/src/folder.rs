@@ -18,7 +18,7 @@ use std::{
         unix::ffi::OsStrExt,
     },
     path::{Path, PathBuf},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use engine::{
@@ -42,7 +42,7 @@ use crate::{
 use linux as system;
 #[cfg(target_os = "macos")]
 use macos as system;
-use system::{Disk, Events, key_of, mark_of, wait_for_event};
+use system::{Disk, Events, key_of, mark_of};
 
 /// What this program is still making, in [`UNFINISHED`]. Its user has never seen it.
 const PARTIAL: &str = "partial";
@@ -50,6 +50,9 @@ const PARTIAL: &str = "partial";
 const COMPLETE: &str = "complete";
 /// Where the user finds what nobody can assign after the process was killed.
 const RECOVERED: &str = "recovered";
+
+/// The least time between two scans that look at everything, see [`Folder::look_for_open_files`].
+const LOOKS: Duration = Duration::from_secs(10);
 
 /// How the key of everything starts that is mounted in the synced folder.
 const MOUNTED: &[u8] = b"other disk";
@@ -201,6 +204,8 @@ pub struct Folder {
     has_news: bool,
     /// And that this was about a file with rules.
     has_new_rules: bool,
+    /// When everything was looked at, see [`Folder::look_for_open_files`].
+    looked: Instant,
 }
 
 /// What the system said about the folders.
@@ -286,6 +291,7 @@ impl Folder {
             events: Events::new(),
             has_news: false,
             has_new_rules: false,
+            looked: Instant::now(),
         })
     }
 
@@ -549,9 +555,9 @@ impl Folder {
 
     /// Returns when something has happened since the last scan, or after `timeout`. Says whether
     /// something may have happened.
-    pub(crate) fn wait(&self, timeout: Duration) -> bool {
+    pub(crate) fn wait(&mut self, timeout: Duration) -> bool {
         // The system says it only once, and the device also asks during a sync.
-        self.has_news || self.events.wait(timeout)
+        self.has_news || self.events.wait(timeout, &self.found)
     }
 
     /// Finds what changed since the last scan. Reads the folders in which something happened, and in
@@ -570,6 +576,7 @@ impl Folder {
         self.recover(synced, remote)?;
         self.receive(&BTreeSet::new())?;
         (self.has_news, self.has_new_rules) = (false, false);
+        self.look_for_open_files();
         let mut before = self.found.clone();
         if self.local().iter().next().is_none() && self.keys.iter().next().is_some() {
             // The first scan after a restart finds more or less what the server has, so it compares the
@@ -618,6 +625,20 @@ impl Folder {
         }
         self.kept.clear();
         Ok(())
+    }
+
+    /// Makes this scan look at everything if the last time was long ago and the system says nothing about
+    /// what a program writes until it closes the file.
+    fn look_for_open_files(&mut self) {
+        let Some(pause) = system::PAUSE_PER_FILE else {
+            return;
+        };
+        let since = self.looked.elapsed();
+        let files = || u32::try_from(self.local().iter().count()).unwrap_or(u32::MAX);
+        if since >= LOOKS && since >= pause * files() {
+            self.found.distrust_all();
+            self.looked = Instant::now();
+        }
     }
 
     /// Remembers what a scan that `failed` has read.
@@ -803,7 +824,7 @@ impl Folder {
     fn receive(&mut self, missing: &BTreeSet<FileId>) -> io::Result<(bool, bool)> {
         let (mut has_come, mut is_dropped) = (false, false);
         loop {
-            let events = self.events.read()?;
+            let events = self.events.read(&self.found)?;
             if events.is_empty() {
                 return Ok((has_come, is_dropped));
             }
@@ -847,7 +868,7 @@ impl Folder {
             return Ok(true); // It was moved after that.
         };
         let Some((key, stat)) = self.look(&folder, name)? else {
-            wait_for_event(&folder); // It says where it is now.
+            self.events.wait_for_news(&folder); // It says where it is now.
             return Ok(false);
         };
         let mut ids = self.keys.ids(&key);
@@ -930,7 +951,8 @@ impl Folder {
                     return Ok(None); // It was moved or deleted a moment ago.
                 };
                 // Whatever happens after this and is not seen here causes an event.
-                let is_watched = !was_settled && self.events.watch(&folder, parent);
+                let is_watched =
+                    !was_settled && self.events.watch(&folder, parent, self.only_looks);
                 let rules = read_rules(&folder, above, node)?;
                 if was_settled {
                     return Ok(Some((rules, None)));
@@ -997,7 +1019,7 @@ impl Folder {
                     io::Error::new(error.kind(), format!("cannot look at {name:?}: {error}"))
                 };
                 let Some(stat) = look(&folder, &name).map_err(failed)? else {
-                    wait_for_event(&folder);
+                    self.events.wait_for_news(&folder);
                     continue;
                 };
                 let before = gone.get(&*name).copied();
@@ -1012,7 +1034,7 @@ impl Folder {
                     continue;
                 }
                 let Some(key) = self.disk.key(&folder, &name, &stat).map_err(failed)? else {
-                    wait_for_event(&folder);
+                    self.events.wait_for_news(&folder);
                     continue;
                 };
                 if before.is_some_and(|id| self.keys.get(id) == Some(&key)) {
@@ -1063,7 +1085,7 @@ impl Folder {
                         };
                         if let Ok(None) = content {
                             lost.extend(now.take_at(parent, &shown));
-                            wait_for_event(&folder);
+                            self.events.wait_for_news(&folder);
                             continue;
                         }
                         // Whatever changes it from now on also changes its stamp then. What could not be

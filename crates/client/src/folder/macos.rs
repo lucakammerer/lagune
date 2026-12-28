@@ -2,24 +2,34 @@
 //! may read a file.
 
 use std::{
+    cell::Cell,
+    collections::BTreeSet,
     ffi::OsStr,
     fs::{self, File},
     io::{self, ErrorKind},
-    os::fd::{AsFd, OwnedFd},
+    mem,
+    os::{
+        fd::{AsFd, OwnedFd},
+        unix::ffi::OsStrExt,
+    },
     path::{Path, PathBuf},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use engine::FileId;
+use engine::{FileId, UNFINISHED};
 use exacl::AclEntry;
+use fsevents::Stream;
 use rustix::{
-    fs::{AtFlags, Dir, Stat, fcntl_fullfsync, fstat, fstatfs, fsync, getxattr, statat},
+    fs::{
+        AtFlags, Dir, Stat, fcntl_fullfsync, fstat, fstatfs, fsync, getpath, getxattr, statat,
+        unlinkat,
+    },
     io::Errno,
     time::{ClockId, clock_gettime},
 };
 
-use super::{Event, Reason, Time, mounted_key};
+use super::{Event, Found, Reason, Time, entries, mounted_key, open_folder};
 use crate::keys::Key;
 
 /// The disk takes `a` and `A` for the same name, or at least the two ways to write an `ä`.
@@ -31,6 +41,17 @@ pub(super) const FINDER_FILES: &[&str] = &[".DS_Store", "Icon\r"];
 /// Set for a file or folder whose content is elsewhere (`SF_DATALESS`). Whoever reads it waits until the
 /// program that has it has brought it back.
 const DATALESS: u32 = 0x4000_0000;
+
+/// The files that a flush of the events creates in [`UNFINISHED`], with a number behind this.
+const MARKER: &str = "flush-";
+
+/// So often in a row the events are flushed because something has moved on. Then a program does that all the
+/// time, and the scan has to look without them.
+const FLUSHES: usize = 10;
+
+/// There is no event as long as a program that writes to a file has it open. So all are looked at now and
+/// then. That takes some microseconds for each, and never more than about a hundredth of a processor.
+pub(super) const PAUSE_PER_FILE: Option<Duration> = Some(Duration::from_millis(1));
 
 /// How long the clock for the times of files may stand still.
 const TICK: Time = 20_000_000;
@@ -160,34 +181,163 @@ fn check_is_here(stat: &Stat) -> io::Result<()> {
     Ok(())
 }
 
-/// Where the system says what happens in the folders. It does not yet, so every scan looks at everything.
-pub(super) struct Events;
+/// Where the system says what happens in the folders.
+pub(super) struct Events {
+    /// `None` if it does not.
+    stream: Option<Stream>,
+    /// What it said, but nobody has read yet.
+    waiting: Vec<Event>,
+    /// Something may have happened that the stream does not have yet.
+    is_behind: Cell<bool>,
+    /// How often the stream was flushed since there was nothing to read.
+    flushes: usize,
+}
 
 impl Events {
     pub fn new() -> Self {
-        Self
+        Self {
+            stream: None,
+            waiting: Vec::new(),
+            is_behind: Cell::new(true),
+            flushes: 0,
+        }
     }
 
     /// Returns when something has happened, or after `timeout`. Says whether something may have
-    /// happened.
-    pub fn wait(&self, timeout: Duration) -> bool {
-        thread::sleep(timeout);
-        false
+    /// happened. What is ignored does not count.
+    pub fn wait(&mut self, timeout: Duration, found: &Found) -> bool {
+        let start = Instant::now();
+        while self.waiting.is_empty() {
+            let left = timeout.saturating_sub(start.elapsed());
+            let Some(stream) = &self.stream else {
+                thread::sleep(left);
+                return false;
+            };
+            let heard = stream.wait(left);
+            self.note(&heard, found);
+            if left.is_zero() {
+                break;
+            }
+        }
+        !self.waiting.is_empty()
     }
 
-    pub fn watch(&mut self, _: &OwnedFd, _: FileId) -> bool {
-        false
+    /// Makes the system say from now on what happens in `folder`. One stream is enough for all of them,
+    /// and it starts with the synced folder itself. False if there is none.
+    pub fn watch(&mut self, folder: &OwnedFd, id: FileId, only_looks: bool) -> bool {
+        // A flush creates a file.
+        if id == FileId::ROOT && self.stream.is_none() && !only_looks {
+            self.stream = start(folder).ok();
+        }
+        self.stream.is_some()
     }
 
     pub fn retain(&mut self, _: impl Fn(FileId) -> bool) {}
 
-    pub fn read(&self) -> io::Result<Vec<Event>> {
-        Ok(Vec::new())
+    /// What happened until now, or nothing.
+    pub fn read(&mut self, found: &Found) -> io::Result<Vec<Event>> {
+        if let Some(stream) = &self.stream {
+            let mut is_lost = false;
+            if self.is_behind.replace(false) {
+                is_lost = self.flushes == FLUSHES || stream.flush().is_err();
+                self.flushes += 1;
+            }
+            let heard = stream.wait(Duration::ZERO);
+            self.note(&heard, found);
+            if is_lost {
+                self.lose();
+            }
+        }
+        let read = mem::take(&mut self.waiting);
+        if read.is_empty() {
+            (self.is_behind, self.flushes) = (Cell::new(true), 0);
+        }
+        Ok(read)
+    }
+
+    /// Something in the folder is gone, but maybe the system does not say so yet.
+    pub fn wait_for_news(&self, _: &OwnedFd) {
+        self.is_behind.set(true);
+    }
+
+    /// Everything has to be read, and the stream starts again with that.
+    fn lose(&mut self) {
+        self.stream = None;
+        self.waiting.push(Event::Dropped);
+    }
+
+    fn note(&mut self, heard: &[fsevents::Event], found: &Found) {
+        let mut moved = BTreeSet::new();
+        for event in heard {
+            match event.kind {
+                fsevents::Kind::HistoryDone => {}
+                fsevents::Kind::Changed => {
+                    let Some((id, name)) = place_of(&event.path, found) else {
+                        continue;
+                    };
+                    let shown = name.and_then(OsStr::to_str);
+                    let there = shown.and_then(|name| found.local.at(id, name));
+                    // There is one event if a folder moves, and none about what is in it. Those from before
+                    // have its old place. So nobody knows what happened in it.
+                    let mut below = Vec::from_iter(if name.is_some() { there } else { Some(id) });
+                    while let Some(id) = below.pop() {
+                        if found.is_open(id) && moved.insert(id) {
+                            below.extend(found.local.children(id).map(|(id, _)| id));
+                        }
+                    }
+                    self.waiting.push(Event::In {
+                        id,
+                        name: name.map(OsStr::to_owned),
+                        is_new: true,
+                    });
+                }
+                _ => return self.lose(),
+            }
+        }
+        self.waiting.extend(moved.into_iter().map(|id| Event::In {
+            id,
+            name: None,
+            is_new: false,
+        }));
     }
 }
 
-/// Something in `folder` is gone, but maybe the system does not say so yet.
-pub(super) fn wait_for_event(_: &OwnedFd) {}
+/// The folder in which `path` is, and its name there. If a scan does not know one of the folders on the way,
+/// it has to find that one first. `None` if it is in something that is not synced.
+fn place_of<'a>(path: &'a Path, found: &Found) -> Option<(FileId, Option<&'a OsStr>)> {
+    let mut names = path.iter();
+    let mut id = FileId::ROOT;
+    let Some(mut name) = names.next() else {
+        return Some((id, None));
+    };
+    if name == UNFINISHED {
+        return None;
+    }
+    for next in names {
+        let Some(folder) = name.to_str().and_then(|name| found.local.at(id, name)) else {
+            break;
+        };
+        if !found.is_open(folder) {
+            return None;
+        }
+        (id, name) = (folder, next);
+    }
+    Some((id, Some(name)))
+}
+
+fn start(root: &OwnedFd) -> io::Result<Stream> {
+    // A process that was killed may have left some.
+    if let Ok(unfinished) = open_folder(root, UNFINISHED) {
+        for name in entries(&unfinished)? {
+            if name.as_bytes().starts_with(MARKER.as_bytes()) {
+                unlinkat(&unfinished, &*name, AtFlags::empty())?;
+            }
+        }
+    }
+    let path = getpath(root)?;
+    let path = Path::new(OsStr::from_bytes(path.as_bytes()));
+    Stream::start(path, &Path::new(UNFINISHED).join(MARKER), fsevents::now())
+}
 
 /// What time it is for the file system. A later change can get this time too, but never an earlier one.
 pub(super) fn time(_: &OwnedFd) -> Option<Time> {

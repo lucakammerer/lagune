@@ -71,7 +71,9 @@ fn connect(addresses: &[SocketAddr]) -> io::Result<TcpStream> {
     stream.set_nodelay(true)?;
     let socket = SockRef::from(&stream);
     // The first is for what was sent and never arrived. If nothing is on the way, the system asks
-    // the other one from time to time whether it is still there.
+    // the other one from time to time whether it is still there. macOS decides itself how long it tries to
+    // send something, because no safe function can say that there.
+    #[cfg(target_os = "linux")]
     socket.set_tcp_user_timeout(Some(SILENCE))?;
     let interval = SILENCE / 3;
     let keepalive = TcpKeepalive::new().with_time(interval);

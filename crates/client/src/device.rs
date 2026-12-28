@@ -13,11 +13,11 @@ use std::{
 
 use blake3::{Hash, Hasher};
 use engine::{Aside, Content, FileId, Held, Kind, Node, Op, RULE_FILES, Synced, Tree};
-use protocol::{Batch, Cursor, Refusal};
+use protocol::{Batch, Cursor, Piece, Refusal};
 use rustix::time::{ClockId, clock_gettime};
 
 use crate::{
-    Error, Folder, Piece, Plan, Remote,
+    Error, Folder, Plan, Remote,
     state::{Loaded, State},
 };
 
@@ -407,7 +407,7 @@ impl Device {
 
     /// Returns when something has happened in the folder or on the server, or if it was away, when it
     /// is back. In any case after `longest`, but not before `interval`. True if it was only that.
-    fn rest(&self, interval: Duration, longest: Duration, is_away: bool) -> bool {
+    fn rest(&mut self, interval: Duration, longest: Duration, is_away: bool) -> bool {
         let start = Instant::now();
         loop {
             if self.folder.wait(interval) {

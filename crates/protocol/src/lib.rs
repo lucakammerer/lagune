@@ -94,9 +94,11 @@ pub fn encode(value: &impl Serialize) -> Vec<u8> {
     postcard::to_stdvec(value).expect("there is no limit to a vector")
 }
 
-/// The entries of a journal from an answer to `sync`, and whether these are all. If only the first of its
-/// bytes are here, they are not.
-pub fn decode_entries(bytes: &[u8]) -> io::Result<Result<(Vec<(i64, Op)>, bool), Refusal>> {
+/// Entries of a journal, and whether there is nothing after them.
+pub type Piece = (Vec<(i64, Op)>, bool);
+
+/// The first entries from an answer to `sync`, of which only the first bytes may be here.
+pub fn decode_entries(bytes: &[u8]) -> io::Result<Result<Piece, Refusal>> {
     let failed = || io::Error::new(ErrorKind::InvalidData, "not understood");
     let start = postcard::take_from_bytes::<Result<usize, Refusal>>(bytes);
     let (len, mut rest) = start.map_err(|_| failed())?;

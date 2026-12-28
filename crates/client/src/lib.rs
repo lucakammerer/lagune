@@ -17,7 +17,7 @@ use std::{
 use blake3::Hash;
 use engine::{Content, Op};
 use protocol::{
-    Batch, Cursor, Deleted, LIMIT, Refusal, Token, Version, decode, decode_entries, encode,
+    Batch, Cursor, Deleted, LIMIT, Piece, Refusal, Token, Version, decode, decode_entries, encode,
 };
 use serde::{Serialize, de::DeserializeOwned};
 use ureq::{Agent, Body, http::Response};
@@ -35,9 +35,6 @@ const PIECE: u64 = 64 * 1024 * 1024;
 /// How long the list of the chunks of a file can be. That is enough for 4 TB, or for 1 TB if all of them are
 /// as small as possible.
 const CHUNKS: u64 = 128 * 1024 * 1024;
-
-/// Entries of a journal, and whether there is nothing after them.
-pub(crate) type Piece = (Vec<(i64, Op)>, bool);
 
 #[derive(Debug)]
 pub enum Error {

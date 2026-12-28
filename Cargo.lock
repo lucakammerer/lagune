@@ -260,6 +260,7 @@ dependencies = [
  "blake3",
  "engine",
  "exacl",
+ "fsevents",
  "getrandom 0.4.4",
  "name-to-handle-at",
  "protocol",

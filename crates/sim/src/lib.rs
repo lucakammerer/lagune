@@ -21,7 +21,7 @@ use std::{
 
 use device::Device;
 use disk::{CHOSEN_DETOUR, Disk, Item, Items, NAMES, NAMES_WITH_ALL_RULES, NAMES_WITH_RULES};
-use engine::{Aside, FileId, Held, Op, Rules, Scan, Synced, Tree};
+use engine::{Aside, FileId, Held, Op, Rules, Said, Scan, Synced, Tree};
 use oorandom::Rand64;
 use real::Real;
 use server::{Data, Fault, Server};
@@ -34,6 +34,8 @@ pub type Merge = fn(&mut Synced, &Tree, &Tree, &Ids, &Held) -> Result<Tree, Vec<
 /// Whether the scan leaves out something with this id, parent and name, which may be a folder. The
 /// tree is the remote one.
 pub type IsIgnored = fn(&Scan, &Tree, &Rules, FileId, FileId, &str, bool) -> bool;
+/// Notes what stays ignored although others change the rules. The trees are the remote and the local one.
+pub type KeepIgnored = fn(&mut Synced, &Tree, &Tree, &BTreeMap<FileId, Option<Said>>, &Held);
 /// The second tree together with what is ignored in the third one.
 pub type WithIgnored = fn(&Synced, &Tree, &Tree, &Ids) -> Tree;
 /// Whether an operation must not be sent yet. The trees are the remote and the local one.
@@ -52,6 +54,7 @@ pub type Plan = fn(&Tree, &Tree) -> Vec<Op>;
 pub struct Engine {
     pub is_ignored: IsIgnored,
     pub merge: Merge,
+    pub keep_ignored: KeepIgnored,
     pub with_ignored: WithIgnored,
     pub waits_for_rules: WaitsForRules,
     pub is_another: IsAnother,
@@ -66,6 +69,7 @@ impl Default for Engine {
                 scan.is_ignored(rules, id, parent, name, is_folder)
             },
             merge: engine::merge,
+            keep_ignored: Synced::keep_ignored,
             with_ignored: engine::with_ignored,
             waits_for_rules: Synced::waits_for_rules,
             is_another: Synced::is_another,

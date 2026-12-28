@@ -2404,7 +2404,9 @@ fn a_new_password_signs_out_all_other_browsers() {
 #[test]
 fn a_password_may_be_tried_ten_times() {
     let folder = empty_folder("password-tries");
-    create_account(&folder, "ada");
+    let accounts = folder.join("lagune");
+    fs::create_dir(&accounts).unwrap();
+    create_account(&accounts, "ada");
     let mut command = Command::new(env!("CARGO_BIN_EXE_lagune-server"));
     command.arg("start").arg(&folder).arg("127.0.0.1:0");
     let process = Process::spawn(command);

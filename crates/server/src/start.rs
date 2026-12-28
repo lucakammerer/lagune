@@ -20,7 +20,7 @@ const OLD: [&str; 2] = [".demo-lock", ".demo-unfinished"];
 /// The accounts in `folder`. If there are none yet, one with this name and password. Otherwise both do
 /// not matter, so a password that was changed stays. Fails if there is anything else in the folder.
 pub fn open(folder: &Path, name: &str, password: &str) -> Result<Accounts, Error> {
-    if let Some(accounts) = find(folder)? {
+    if let Some(accounts) = find_inside(folder)? {
         return Accounts::open(&accounts);
     }
     if name.is_empty() {
@@ -58,11 +58,15 @@ pub fn open(folder: &Path, name: &str, password: &str) -> Result<Accounts, Error
     Accounts::open(&accounts)
 }
 
-/// The accounts in `folder`, or `folder` itself if they are right there.
+/// The accounts in `folder`, or `folder` itself if `create` has put them right there.
 pub fn find(folder: &Path) -> io::Result<Option<PathBuf>> {
     if folder.join("accounts.sqlite").try_exists()? {
         return Ok(Some(folder.into()));
     }
+    find_inside(folder)
+}
+
+fn find_inside(folder: &Path) -> io::Result<Option<PathBuf>> {
     for name in ACCOUNTS {
         let accounts = folder.join(name);
         if accounts.try_exists()? {

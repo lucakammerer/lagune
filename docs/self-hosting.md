@@ -35,7 +35,7 @@ The proxy runs on the same computer and passes everything on to `127.0.0.1:8000`
 
 Lagune expects from the proxy:
 
-- the address of the visitor as the last entry of `X-Forwarded-For`. There are ten tries to sign in for each address within ten minutes.
+- the address of the visitor as the last entry of `X-Forwarded-For`. There are ten tries to sign in for each address within ten minutes, with IPv6 for each /64.
 - `X-Forwarded-Proto` and `Host` as the visitor used them.
 - no limit for the size of a request, and none for how long it takes. A file is one request in the browser, and the server may verify a large file for minutes.
 
@@ -138,7 +138,7 @@ docker rm -f lagune
 
 ## New password
 
-In the app, or here if you do not know the old one. The command reads the new one from its input, at least 12 characters, and signs out all browsers. Computers that sync stay signed in.
+In the app, or here if you do not know the old one. The command reads the new one from its input, at least 12 characters, and signs out all browsers. Computers that sync stay signed in, and there is no command yet to sign one out.
 
 ```sh
 docker exec -i lagune /lagune-server password /data du

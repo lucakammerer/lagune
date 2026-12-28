@@ -44,7 +44,7 @@ lagune sync ~/Lagune
 
 `lagune status` says what is not synced, and why. `lagune` alone lists all commands.
 
-Inside of Git repositories, what `.gitignore` names is not synced. A file `.laguneignore` works the same way everywhere and decides before it. `.git` folders are never synced.
+What a `.gitignore` names is not synced, unless Git tracks it. A `.laguneignore` works the same way and decides before it. `.git` folders are never synced.
 
 ## State
 
@@ -53,9 +53,10 @@ This is an early version. Keep a backup of everything you put in it.
 | | |
 |---|---|
 | Sync on Linux, also after working offline | there |
-| Web app: upload, download, preview, move, search | there |
+| Web app: upload, download, preview, move, search, undo | there |
 | Earlier versions and deleted files | there |
 | If two computers change the same file, both versions stay | there |
+| Signing out a computer that syncs, for example a stolen one | planned |
 | Share links | planned |
 | Programs for macOS and Windows | planned |
 | Apps for phones | planned |
@@ -74,4 +75,4 @@ Rust for the server and the program, TypeScript without a framework for the web 
 
 ## Licence
 
-[MIT](LICENSE). The pictures have their own licences: [website](web/site/SOURCES.md) and [sample files](demo/SOURCES.md). The licences of the libraries are in every release and in the image under `/licenses`.
+[MIT](LICENSE). Photos and fonts in the sample files of the demo have [their own](demo/SOURCES.md). The licences of the libraries are in every release and in the image under `/licenses`.

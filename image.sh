@@ -21,7 +21,7 @@ done
 work=$(mktemp -d)
 others=()
 clean() {
-  docker rm -f lagune lagune-site "${others[@]}" > /dev/null 2>&1 || true
+  docker rm -fv lagune lagune-site "${others[@]}" > /dev/null 2>&1 || true
   docker volume rm -f lagune lagune-site > /dev/null 2>&1 || true
 }
 # shellcheck disable=SC2154
@@ -81,6 +81,20 @@ for file in web/site/index.html web/site/en.html docs/self-hosting.md README.md;
 done
 is "the page is the app" "$(ask $url/ | grep -oP 'id="start">\K[^<]*' | jq -c '[.demo, .account]')" "[false,\"$account\"]"
 is "a new account is empty" "$(names)" ""
+
+head -c 20000000 /dev/urandom > "$work/file"
+upload / "$work/file" big.bin
+file=$id
+is "uploads 20 MB" "$code" 200
+is_there() { ask "$url/web/file/$file" | cmp - "$work/file" || fail "$1"; echo "ok: $1"; }
+is_there "downloads it"
+update=$(block docs/self-hosting.md 'docker pull')
+# Without `published` there is nothing newer yet, or it is not from here.
+[ "${1:-}" = published ] || update=$(grep -v '^docker pull' <<< "$update")
+bash -ec "$update" > /dev/null
+bash -ec "$command" > /dev/null
+healthy lagune
+is_there "the same after an update, with the same session"
 [ "${1:-}" != published ] || exit 0
 
 echo "--- start"
@@ -114,12 +128,6 @@ is "and stays signed in" "$(curl -s -o /dev/null -w '%{http_code}' -H "cookie: $
 answer=$(safari 'origin: http://evil.example' 'host: evil.example')
 is "not under another name" "$(head -1 <<< "$answer" | cut -d' ' -f2)" 403
 
-head -c 20000000 /dev/urandom > "$work/file"
-upload / "$work/file" big.bin
-file=$id
-is "uploads 20 MB" "$code" 200
-is_there() { ask "$url/web/file/$file" | cmp - "$work/file" || fail "$1"; echo "ok: $1"; }
-is_there "downloads it"
 before=$SECONDS
 docker restart lagune > /dev/null
 [ $((SECONDS - before)) -lt 8 ] || fail "it does not stop"
@@ -170,6 +178,26 @@ password="a new password, long enough"
 { docker logs lagune; docker top lagune; docker history --no-trunc $image; } > "$work/seen" 2>&1
 ! grep -qE "dein-passwort|$password" "$work/seen" || fail "a password can be read"
 echo "ok: no password is in a log, the process list or a layer"
+
+echo "--- what docs/self-hosting.md says about variables and days"
+days=$(grep -oE 'start /data 0\.0\.0\.0:8000 [0-9]+' docs/self-hosting.md)
+others+=(lagune-days)
+# shellcheck disable=SC2086
+docker run -d --name lagune-days -p 127.0.0.1:8001:8000 -e LAGUNE_ACCOUNT="$account" -e LAGUNE_PASSWORD="$password" \
+  -e LAGUNE_KEEP_FREE_MB=1000000000 -e LAGUNE_ADDRESS_HEADER=cf-connecting-ip $image $days > /dev/null
+healthy lagune-days
+echo "ok: starts with $days"
+(
+  url=http://localhost:8001 jar=$work/days
+  is "signs in" "$(sign_in "$password" -H 'cf-connecting-ip: 198.51.100.1')" 200
+  upload / "$work/file" big.bin
+  is "LAGUNE_KEEP_FREE_MB" "$code" 507
+  for _ in $(seq 10); do code=$(sign_in wrong -H 'cf-connecting-ip: 198.51.100.2'); done
+  is "ten tries for the address in LAGUNE_ADDRESS_HEADER" "$code" 401
+  is "not eleven" "$(sign_in wrong -H 'cf-connecting-ip: 198.51.100.2')" 429
+  is "another address" "$(sign_in wrong -H 'cf-connecting-ip: 198.51.100.3')" 401
+)
+docker rm -fv lagune-days > /dev/null
 
 echo "--- site"
 code=0
@@ -256,6 +284,21 @@ http:
   services:
     lagune: { loadBalancer: { servers: [{ url: "http://127.0.0.1:8000" }] } }
 YAML
+# On a computer that has nothing but its certificates, among them the one that Caddy has made for itself.
+program_in_alpine() {
+  docker cp proxy-caddy:/data/caddy/pki/authorities/local/root.crt "$work/root.crt" > /dev/null
+  local run=(docker run --rm -i --network host --add-host "$name:127.0.0.1" -v "$work/bin/lagune:/usr/local/bin/lagune:ro")
+  local login="lagune login https://$name $account alpine"
+  if "${run[@]}" alpine:3.24 $login <<< "$password" > /dev/null 2>&1; then fail "it trusts any certificate"; fi
+  # In a volume, because the files of a container itself have no number that stays, and `lagune` refuses such a disk.
+  "${run[@]}" -v /synced -v "$work/root.crt:/etc/ssl/certs/ca-certificates.crt:ro" -v "$work/file:/file:ro" \
+    alpine:3.24 sh -ec "
+    $login
+    timeout 60 lagune sync /synced &
+    for _ in \$(seq 50); do ! cmp -s /file /synced/caddy.bin || exit 0; sleep 1; done
+    exit 1" <<< "$password" > "$work/said" 2>&1 || { cat "$work/said"; fail "the program does not sync through TLS"; }
+  echo "ok: the program signs in and syncs through TLS in an empty Alpine, and refuses a wrong certificate"
+}
 proxy() { docker run -d --name "proxy-$1" --network host "${@:2}" > /dev/null; others+=("proxy-$1"); }
 through() {
   # A server that starts anew has forgotten the tries.
@@ -269,6 +312,13 @@ through() {
   file=$id
   is_there "$1: downloads it"
   ask -D - -o /dev/null $url/ | grep -qi '^strict-transport-security' || fail "$1: the server does not know of TLS"
+  if [ "$1" = caddy ]; then
+    program_in_alpine
+    # That one has signed in too, so the tries are counted anew, with one that succeeds as above.
+    docker restart lagune > /dev/null
+    healthy lagune
+    is "$1: signs in again" "$(sign_in "$password")" 200
+  fi
   # The visitor claims another address each time.
   tries=1
   while code=$(sign_in "wrong $tries" -H "x-forwarded-for: 198.51.100.$tries"); [ "$code" = 401 ]; do

@@ -9,6 +9,8 @@ services:
       LAGUNE_ACCOUNT: ${LAGUNE_ACCOUNT:?}
       LAGUNE_PASSWORD: ${LAGUNE_PASSWORD:?}
       LAGUNE_KEEP_FREE_MB: ${LAGUNE_KEEP_FREE_MB:-1024}
+      # Empty is the last entry of X-Forwarded-For.
+      LAGUNE_ADDRESS_HEADER: ${LAGUNE_ADDRESS_HEADER:-}
     # Only for this computer. With another address anybody could reach the server without TLS and without
     # the proxy, and claim any address when signing in.
     ports:

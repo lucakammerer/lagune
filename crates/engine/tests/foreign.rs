@@ -3,8 +3,8 @@
 use std::{collections::BTreeSet, slice};
 
 use engine::{
-    Content, FileId, Held, IgnoreFiles, Kind, Op, Rules, Scan, Synced, Tree, is_never_synced,
-    merge, plan, with_ignored,
+    Content, FileId, Held, IgnoreFiles, Kind, Op, Repositories, Rules, Scan, Synced, Tree,
+    is_never_synced, merge, plan, with_ignored,
 };
 
 const NONE: BTreeSet<FileId> = BTreeSet::new();
@@ -124,4 +124,64 @@ fn a_name_by_which_a_disk_opens_git_is_never_synced() {
     let is_never = |name: &&str| is_never_synced(FileId(1), name);
     assert_eq!(never.into_iter().find(|name| !is_never(name)), None);
     assert_eq!(fine.into_iter().find(|name| is_never(name)), None);
+}
+
+/// The folder `a` has the first of these names here, and others have the rest in it. Then nothing that
+/// they do in it may get here, whatever it is.
+#[test]
+fn others_make_no_folder_a_repository() {
+    let start = [
+        create(1, 0, "a", Kind::Folder),
+        create(2, 0, "b", Kind::Folder),
+        create(3, 2, "x", file(3)),
+    ];
+    let start = changed(&Tree::default(), &start);
+    let cases: [(&[&str], bool); 6] = [
+        (&["HEAD", "objects", "refs"], true),
+        (&["head", "Objects", "refs. "], true),
+        (&["HEAD", "commondir"], true),
+        (&["HEAD", "objects"], false),
+        (&["objects", "refs", "commondir"], false),
+        (&["HEAD.md", "objects", "refs"], false),
+    ];
+    for (names, is_repository) in cases {
+        for here in 0..=names.len() {
+            let parts = names.iter().zip(4..).enumerate();
+            let parts = parts.map(|(at, (name, id))| (at < here, create(id, 1, name, file(4))));
+            let (own, others): (Vec<_>, Vec<_>) = parts.partition(|(is_here, _)| *is_here);
+            let [own, others] = [own, others].map(|parts| parts.into_iter().map(|(_, op)| op));
+            let local = changed(&start, &own.collect::<Vec<_>>());
+            let mut remote = changed(&local, &others.collect::<Vec<_>>());
+            let repositories = Repositories::new(&remote, &local);
+            let move_to = |id, parent, name: &str| Op::Move {
+                id: FileId(id),
+                parent: FileId(parent),
+                name: name.into(),
+            };
+            let edit = Op::Edit {
+                id: FileId(4),
+                content: Content([5; 32]),
+            };
+            let changes = [
+                create(9, 1, "config", file(9)),
+                move_to(3, 1, "config"),
+                move_to(4, 2, "HEAD"),
+                edit,
+                Op::Delete { id: FileId(4) },
+                Op::Delete { id: FileId(1) },
+            ];
+            for op in changes {
+                let found = repositories.changed_by(&op, &remote, &local);
+                assert_eq!(found, is_repository.then_some(FileId(1)), "{names:?}, {op:?}");
+            }
+            // Also deep in it. But the folder as a whole can move, and what is beside it can change.
+            remote = changed(&remote, &[create(10, 1, "info", Kind::Folder)]);
+            let deep = create(11, 10, "exclude", file(9));
+            let found = repositories.changed_by(&deep, &remote, &local);
+            assert_eq!(found, is_repository.then_some(FileId(1)), "{names:?}");
+            for op in [move_to(1, 2, "c"), create(12, 2, "config", file(9))] {
+                assert_eq!(repositories.changed_by(&op, &remote, &local), None);
+            }
+        }
+    }
 }

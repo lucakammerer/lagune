@@ -641,24 +641,33 @@ impl Device {
     /// Many programs save by replacing a file with a new one. As soon as the old one is deleted,
     /// nothing else knows its place. The same goes for what is in a folder that was made again.
     fn exempt_replacements(&mut self) {
-        let places = self.shared.iter();
-        let places = places.filter_map(|(id, place)| Some((place.clone()?, *id)));
-        let places: BTreeMap<_, _> = places.collect();
-        // What was in the place of `id` before.
-        let replaced = |id: FileId| {
+        // Several can have the same one: where one went away, the next one came, and neither side has
+        // heard of both yet.
+        let mut places: BTreeMap<Place, Vec<FileId>> = BTreeMap::new();
+        for (id, place) in &self.shared {
+            if let Some(place) = place {
+                places.entry(place.clone()).or_default().push(*id);
+            }
+        }
+        // Whether something was in the place of `id` before.
+        let has_replaced = |id: FileId| {
             let mut above = id;
             let mut names = Vec::new();
             while above != FileId::ROOT && !self.shared.contains_key(&above) {
-                let node = self.local.get(above)?;
+                let Some(node) = self.local.get(above) else {
+                    return false;
+                };
                 names.push(node.name.clone());
                 above = node.parent;
             }
-            let mut names = names.into_iter().rev();
-            names.try_fold(above, |folder, name| {
+            let mut old = vec![above];
+            for name in names.into_iter().rev() {
                 // A deleted folder has no place any more.
-                let is_there = folder == above || self.remote.get(folder).is_some();
-                places.get(&(folder, name)).copied().filter(|_| is_there)
-            })
+                old.retain(|&id| id == above || self.remote.get(id).is_some());
+                let there = old.iter().filter_map(|&id| places.get(&(id, name.clone())));
+                old = there.flatten().copied().collect();
+            }
+            !old.is_empty()
         };
         let new = self.local.iter().filter(|(id, _)| {
             let is_shared = self.shared.contains_key(id);
@@ -666,7 +675,7 @@ impl Device {
         });
         let new = new.map(|(id, node)| (id, place(node)));
         let is_replacement =
-            |(id, place): &(FileId, Place)| places.contains_key(place) || replaced(*id).is_some();
+            |(id, place): &(FileId, Place)| places.contains_key(place) || has_replaced(*id);
         let new: Vec<_> = new.filter(is_replacement).collect();
         for (id, place) in new {
             self.exempt.entry(id).or_default().push(place);

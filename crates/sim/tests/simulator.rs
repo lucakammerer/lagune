@@ -202,6 +202,7 @@ fn rare_histories_with_ignored_files_pass() {
         5712871,
         14165850325344825170,
         4797799956056020802,
+        2203825021751,
     ] {
         assert_eq!(check_also_hasty(seed), Ok(()));
     }

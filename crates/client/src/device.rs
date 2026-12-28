@@ -826,16 +826,23 @@ impl Device {
             }
             batch.push((op, hashes));
         }
-        let mut missing: HashSet<_> = match self.send(&batch) {
-            Err(Error::Refused(Refusal::Missing(missing))) => missing.into_iter().collect(),
-            result => return result,
+        let first = batch.first().map(|(op, _)| op.id());
+        let mut missing: HashSet<_> = match (self.send(&batch), first) {
+            (Err(Error::Refused(Refusal::Missing(missing))), _) => missing.into_iter().collect(),
+            // The others may be smaller, or make space.
+            (Err(error @ Error::Refused(Refusal::Full)), Some(id)) => {
+                return Ok(self.leave_out(id, error));
+            }
+            (result, _) => return result,
         };
         for (id, file) in &mut files {
             let result = file.rewind().map_err(Error::Disk);
             // A file can have the same one many times.
             let result = result.and_then(|()| put(&self.server, file, |hash| missing.remove(hash)));
             match result {
-                Err(error @ Error::Disk(_)) => return Ok(self.leave_out(*id, error)),
+                Err(error @ (Error::Disk(_) | Error::Refused(Refusal::Full))) => {
+                    return Ok(self.leave_out(*id, error));
+                }
                 result => result?,
             }
         }
@@ -847,6 +854,9 @@ impl Device {
         match (self.send(&batch), files.first()) {
             // Changed after it was cut.
             (Err(Error::Refused(Refusal::Missing(_))), Some((id, _))) => self.scan_again(*id),
+            (Err(error @ Error::Refused(Refusal::Full)), Some((id, _))) => {
+                Ok(self.leave_out(*id, error))
+            }
             (result, _) => result,
         }
     }

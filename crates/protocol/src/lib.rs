@@ -86,6 +86,8 @@ pub enum Refusal {
     /// The name, the password or the token is wrong, or the token was revoked. If that happened during
     /// a `sync`, its batch may have been accepted just before.
     Denied,
+    /// The disk of the server has too little space left for new files. Everything else still works.
+    Full,
 }
 
 pub fn encode(value: &impl Serialize) -> Vec<u8> {

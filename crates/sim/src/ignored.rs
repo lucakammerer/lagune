@@ -1566,6 +1566,47 @@ fn what_just_made_room_stays_ignored_when_it_is_saved_as_a_new_file() {
     }
 }
 
+/// `x` is synced against a rule. Another user moves it, and the device does that too. Its user moves it back
+/// and then saves a new `x` with a backup. The device moved the old one, so the new one follows the rule. But if
+/// it was killed before it recorded that, and `x` is back before it starts again, it looks as if it had been
+/// there all the time. Then the new one is a new version of it, and is sent.
+#[test]
+fn what_is_back_in_its_place_after_a_kill_has_never_left_it() {
+    for (is_killed, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &["x=0", "web/"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".gitignore=x"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].relocate("x", "web/y");
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        let World {
+            rng,
+            server,
+            devices,
+            disks,
+            kept,
+            ..
+        } = &mut world;
+        let (device, disk) = (&mut devices[1], &mut disks[1]);
+        let fault = is_killed.then_some(Fault::Killed);
+        device.sync_one(disk, server, kept, rng, fault).unwrap();
+        assert!(disk.get("web/y").is_some());
+        disk.relocate("web/y", "x");
+        if is_killed {
+            device.restart(disk).unwrap();
+        }
+        disk.relocate("x", "web/backup");
+        add(&mut world, 1, &["x=new"]);
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        let is_sent = on_server(&world).contains("x=new");
+        assert_eq!(is_sent, is_killed, "seed {seed}");
+    }
+}
+
 /// The same if its user gives the old one its name back before the device looks again, or before it starts again
 /// after a kill. Then nothing shows that the new one is in its place, but what was sent cannot be taken back.
 /// If it is killed before `.env` makes room, that looks the same to the device. So the new one stays ignored

@@ -96,6 +96,9 @@ pub struct Device {
     waiting: Vec<Op>,
     /// What it created on the disk just before it was killed.
     pub not_recorded: Option<FileId>,
+    /// What it had just moved then, and from where. If its user moves it back before the device starts again,
+    /// that looks as if it had never been moved.
+    moved_from: Option<(FileId, Place)>,
     /// The same disk as a real folder, if there is one.
     pub real: Option<Real>,
     /// There is no space on the disk until this changes.
@@ -159,6 +162,7 @@ impl Device {
             not_sent: false,
             waiting: Vec::new(),
             not_recorded: None,
+            moved_from: None,
             real: None,
             is_full: false,
         }
@@ -527,6 +531,11 @@ impl Device {
         self.is_restored = false;
         self.scan(disk)?;
         self.synced.restarted(&self.remote, &self.local);
+        if let Some((id, old)) = self.moved_from.take()
+            && self.local.get(id).map(place).as_ref() == Some(&old)
+        {
+            self.shared.insert(id, Some(old));
+        }
         self.plan(disk)
     }
 
@@ -1272,6 +1281,10 @@ impl Device {
             }
             Op::Edit { .. } => disk.put(new_path, Entry { id, bytes }),
             Op::Move { parent, name, .. } => {
+                if fault == Some(Fault::Killed) {
+                    let place = self.shared.get(&id).cloned().flatten();
+                    self.moved_from = place.map(|place| (id, place));
+                }
                 self.move_shared(id, *parent, name);
                 disk.relocate(&old_path, &new_path);
                 self.moved.insert(id);

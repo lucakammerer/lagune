@@ -126,6 +126,26 @@ test("a deleted folder comes back with everything that was in it, and nothing el
   await file(page, "Leer und tief").waitFor();
 });
 
+test("a deleted folder that cannot come back whole says what is missing", async (t) => {
+  const { page, server, ids } = await openIn(t);
+  // As many as before, and those are of something else.
+  server.leftOut = 1;
+  await choose(page, "Studium", "Löschen");
+  await said(page, "Studium ist gelöscht.");
+  server.leftOut = 3;
+  await undo(page).click();
+  await said(page, "Studium liegt wieder am alten Platz, aber 2 Dateien darin fehlen, weil ihr Pfad zu lang ist.");
+  // The side bar gets no more than 1,000 folders.
+  for (let index = 0; index < 1001; index += 1) {
+    server.ada.put("Server", { id: newId(), parent: ids["Fotos"] ?? "", name: `Ordner ${index}`, bytes: undefined });
+  }
+  await page.reload();
+  await choose(page, "Leer", "Löschen");
+  await said(page, "Leer ist gelöscht.");
+  await undo(page).click();
+  await said(page, "Leer liegt wieder am alten Platz. Leere Ordner darin können fehlen.");
+});
+
 test("the keyboard takes the last change back, but not what is typed in a field", async (t) => {
   const { page, server, ids } = await openIn(t, "Studium");
   await choose(page, "Noten.csv", "In den Papierkorb");

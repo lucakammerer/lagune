@@ -105,10 +105,16 @@ export async function remove(place: Place, entry: api.Entry, id: string, folder:
   place.refresh(why);
   if (why) return warn(words.why[why]);
   const undo = async () => {
-    const why = await current.all(() => (before ? bringBackFolder(entry, id, path, before) : bringBackFile(path)));
+    let missing = 0;
+    const why = await current.all(async () => {
+      if (before) missing = await bringBackFolder(entry, id, path, before);
+      else await bringBackFile(path);
+    });
     if (api.isOut(why)) return;
     place.refresh(why);
     if (why) warn(words.why[why]);
+    else if (missing > 0) warn(words.restoredPartly(name, missing));
+    else if (before?.isCut) tell(words.restoredFiles(name));
     else tell(words.restored(name));
   };
   say(entry.folder ? words.removedFolder(name) : words.removed(name), { text: words.undo, act: undo });
@@ -131,12 +137,15 @@ export async function removeFound(place: Place, file: api.Found): Promise<void> 
 /** What was there before a folder is deleted. The trash only has files, and also those of long ago. */
 interface Before {
   branches: api.Branch[];
+  /** There are more folders than these. */
+  isCut: boolean;
   versions: Set<number>;
+  leftOut: number;
 }
 
 async function stateOf(): Promise<Before> {
-  const [{ folders }, { files }] = await Promise.all([api.folders(), api.deleted()]);
-  return { branches: folders, versions: new Set(files.map(({ version }) => version)) };
+  const [{ folders, cut }, { files, leftOut }] = await Promise.all([api.folders(), api.deleted()]);
+  return { branches: folders, isCut: cut, versions: new Set(files.map(({ version }) => version)), leftOut };
 }
 
 async function bringBackFile(path: string): Promise<void> {
@@ -146,9 +155,12 @@ async function bringBackFile(path: string): Promise<void> {
   await api.restore(path, last.version, seen);
 }
 
-/** First all of its folders, also the empty ones, and then the files that went with it. */
-async function bringBackFolder(entry: api.Entry, parent: string, path: string, before: Before): Promise<void> {
-  const { files, seen } = await api.deleted();
+/**
+ * First all of its folders, also the empty ones, and then the files that went with it. Says how many of them
+ * it cannot bring back, because their path is too long for the list.
+ */
+async function bringBackFolder(entry: api.Entry, parent: string, path: string, before: Before): Promise<number> {
+  const { files, leftOut, seen } = await api.deleted();
   let level = [{ id: entry.id, name: entry.name, into: parent }];
   while (level.length > 0) {
     // The old ids are gone for good.
@@ -160,6 +172,7 @@ async function bringBackFolder(entry: api.Entry, parent: string, path: string, b
   }
   const its = files.filter((file) => file.path.startsWith(`${path}/`) && !before.versions.has(file.version));
   await each(its, (file) => api.restore(file.path, file.version, seen));
+  return Math.max(0, leftOut - before.leftOut);
 }
 
 async function each<T>(items: readonly T[], act: (item: T) => Promise<unknown>): Promise<void> {

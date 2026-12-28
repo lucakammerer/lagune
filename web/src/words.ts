@@ -103,6 +103,11 @@ const de = {
   removed: (text: string) => `${name(text)} liegt im Papierkorb.`,
   removedFolder: (text: string) => `${name(text)} ist gelöscht.`,
   restored: (text: string) => `${name(text)} liegt wieder am alten Platz.`,
+  restoredFiles: (text: string) => `${name(text)} liegt wieder am alten Platz. Leere Ordner darin können fehlen.`,
+  restoredPartly: (text: string, missing: number) =>
+    missing === 1
+      ? `${name(text)} liegt wieder am alten Platz, aber 1 Datei darin fehlt, weil ihr Pfad zu lang ist.`
+      : `${name(text)} liegt wieder am alten Platz, aber ${count(missing)} Dateien darin fehlen, weil ihr Pfad zu lang ist.`,
   moveTitle: (text: string) => `${name(text)} verschieben`,
   moveHere: "Hierher verschieben",
   takenIn: (folder: string) => `In ${name(folder)} gibt es schon etwas mit diesem Namen.`,
@@ -336,6 +341,11 @@ const en: Words = {
   removed: (text) => `${name(text)} is in the trash.`,
   removedFolder: (text) => `${name(text)} is deleted.`,
   restored: (text) => `${name(text)} is back in its old place.`,
+  restoredFiles: (text) => `${name(text)} is back in its old place. Empty folders in it may be missing.`,
+  restoredPartly: (text, missing) =>
+    missing === 1
+      ? `${name(text)} is back in its old place, but 1 file in it is missing, because its path is too long.`
+      : `${name(text)} is back in its old place, but ${count(missing)} files in it are missing, because their paths are too long.`,
   moveTitle: (text) => `Move ${name(text)}`,
   moveHere: "Move here",
   takenIn: (folder) => `There is something with this name in ${name(folder)} already.`,

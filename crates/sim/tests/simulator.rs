@@ -126,6 +126,13 @@ fn a_copy_belongs_to_the_file_that_was_edited() {
     assert_eq!(check(324477, Engine::default()), Ok(()));
 }
 
+/// Two users edit the second one of two copies of the same version. The simulator took the conflict copy for
+/// one of the first, because its id is almost the same.
+#[test]
+fn a_copy_belongs_to_the_copy_that_was_edited() {
+    assert_eq!(check(4415701858331609705, Engine::default()), Ok(()));
+}
+
 /// This engine deletes what got a new id after a computer went back, as soon as the server has it. The same
 /// bytes are often still in another file, so only its user would notice. The simulator does before anything is
 /// sent. For what gets lost without a deletion, see `catches_the_loss_of_what_got_a_new_id` in `lib.rs`.

@@ -10,6 +10,7 @@ mod network;
 mod places;
 mod sign_ins;
 mod space;
+mod trash;
 mod web;
 
 use std::{
@@ -60,6 +61,10 @@ pub enum Error {
     Database(rusqlite::Error),
     /// Another device has changed what a browser was about to undo, and its user did not see that.
     Changed,
+    /// Something else has the place by now. This is where.
+    Taken(String),
+    /// The server has let the contents of so many files go.
+    Gone(usize),
     /// Only for visitors of the demo.
     Demo(Limit),
     /// So much is on its way to others that there is no memory for one more answer.
@@ -156,6 +161,10 @@ const TABLES: &str = "
         chunk BLOB PRIMARY KEY,
         since INTEGER NOT NULL
     ) STRICT, WITHOUT ROWID;
+    -- The first entry of everything that a browser has deleted at once. The others are right after it.
+    CREATE TABLE IF NOT EXISTS deletions (
+        first INTEGER PRIMARY KEY
+    ) STRICT;
     COMMIT;
 ";
 
@@ -391,8 +400,8 @@ impl Server {
 
     /// Every file that is not there any more but can be restored, the one that was deleted last first.
     pub fn deleted(&self) -> Result<Vec<Deleted>, Error> {
-        let (deleted, _) = self.read_history(|database| history::deleted(database, usize::MAX))?;
-        Ok(deleted)
+        let deletions = self.read_history(|database| trash::deletions(database, usize::MAX))?;
+        Ok(deletions.files.into_iter().map(|(file, _)| file).collect())
     }
 
     /// Brings one of [`Server::versions`] back to `path`. To the devices this is like a change by
@@ -500,7 +509,7 @@ impl Server {
     /// of times.
     ///
     /// Returns how large the files are, in the order of the batch.
-    fn verify(&self, batch: &Batch, device: i64, number: i64) -> Result<Vec<u64>, Error> {
+    fn verify(&self, batch: &Batch, device: i64, number: i64) -> Result<Vec<Option<u64>>, Error> {
         let mut missing = Vec::new();
         let mut sizes = Vec::new();
         for (op, chunks) in batch {
@@ -523,7 +532,7 @@ impl Server {
             if missing.is_empty() && hasher.finalize() != content {
                 return Err(Refusal::WrongContent.into());
             }
-            sizes.push(hasher.count());
+            sizes.push(Some(hasher.count()));
         }
         if missing.is_empty() {
             Ok(sizes)
@@ -549,18 +558,38 @@ impl Journal {
     }
 
     /// `sizes` is from [`Server::verify`].
-    fn answer(&mut self, request: &Request, sizes: &[u64]) -> Result<Vec<(i64, Op)>, Error> {
+    fn answer(
+        &mut self,
+        request: &Request,
+        sizes: &[Option<u64>],
+    ) -> Result<Vec<(i64, Op)>, Error> {
+        self.check_quota(request)?;
+        self.apply(request, sizes, false)
+    }
+
+    /// Whether a visitor of the demo may do that.
+    fn check_quota(&self, request: &Request) -> Result<(), Error> {
+        match &self.quota {
+            Some(quota) if !request.batch.is_empty() => {
+                quota.check_entries(request.cursor.seen, request.batch.len())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Notes where it begins if a browser deletes something with all that is in it.
+    fn apply(
+        &mut self,
+        request: &Request,
+        sizes: &[Option<u64>],
+        is_deletion: bool,
+    ) -> Result<Vec<(i64, Op)>, Error> {
         let Request {
             device,
             number,
             cursor,
             ref batch,
         } = *request;
-        if let Some(quota) = &self.quota
-            && !batch.is_empty()
-        {
-            quota.check_entries(cursor.seen, batch.len())?;
-        }
         let (mut tree, mut cursors) = match self.current.take() {
             Some(current) => current,
             None => replay(&self.database, |_, _, _| {})?,
@@ -576,7 +605,12 @@ impl Journal {
         let is_latest = device == RESTORED || is_latest(&transaction, device, number)?;
         if is_latest && cursors.last() == Some(&cursor) {
             let mut end = cursor;
-            let mut sizes = sizes.iter();
+            let mut sizes = sizes.iter().copied();
+            if is_deletion {
+                transaction
+                    .prepare_cached("INSERT OR IGNORE INTO deletions VALUES (?1)")?
+                    .execute([cursor.seen + 1])?;
+            }
             for (op, chunks) in batch {
                 tree.apply(op).map_err(Refusal::Op)?;
                 refuse_foreign(op)?;
@@ -588,9 +622,10 @@ impl Journal {
                         note.execute([chunk.as_bytes()])?;
                     }
                     let chunks: Vec<u8> = chunks.iter().flat_map(Hash::as_bytes).copied().collect();
+                    let size = sizes.next().flatten().map(u64::cast_signed);
                     transaction
                         .prepare_cached("INSERT OR REPLACE INTO contents VALUES (?1, ?2, ?3)")?
-                        .execute((content, chunks, sizes.next().map(|size| size.cast_signed())))?;
+                        .execute((content, chunks, size))?;
                     transaction
                         .prepare_cached("DELETE FROM gone WHERE content = ?1")?
                         .execute([content])?;

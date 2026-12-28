@@ -48,16 +48,20 @@ impl Now<'_> {
         Ok(())
     }
 
-    /// Whether this device deleted it. Then the answer to a first try was lost.
-    fn has_deleted(&self, id: FileId, device: i64) -> rusqlite::Result<bool> {
-        let last: Option<(i64, String)> = self
+    /// Where the journal was after this device deleted it. Then the answer to a first try was lost.
+    fn deletion(&self, id: FileId, device: i64) -> rusqlite::Result<Option<Cursor>> {
+        let last: Option<(i64, String, i64)> = self
             .database
             .prepare_cached(
-                "SELECT device, op FROM journal WHERE id = ?1 ORDER BY entry DESC LIMIT 1",
+                "SELECT device, op, entry FROM journal WHERE id = ?1 ORDER BY entry DESC LIMIT 1",
             )?
-            .query_row([id.0.to_be_bytes()], |row| Ok((row.get(0)?, row.get(1)?)))
+            .query_row([id.0.to_be_bytes()], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })
             .optional()?;
-        Ok(last.is_some_and(|(other, op)| other == device && op == "delete"))
+        let ours = last.filter(|(other, op, _)| *other == device && op == "delete");
+        let entry = ours.and_then(|(.., entry)| usize::try_from(entry).ok());
+        Ok(entry.and_then(|entry| self.cursors.get(entry).copied()))
     }
 }
 
@@ -72,7 +76,8 @@ impl Server {
             }
             now.check(&batch[0].0)?;
             Ok(batch)
-        })
+        })?;
+        Ok(())
     }
 
     /// Gives a file a new version. Nothing if that is the current one already.
@@ -93,7 +98,8 @@ impl Server {
             }
             now.is_seen(&[id], seen, device)?;
             Ok(batch)
-        })
+        })?;
+        Ok(())
     }
 
     /// Moves, renames or both. Nothing if it is there already.
@@ -117,16 +123,19 @@ impl Server {
             let op = Op::Move { id, parent, name };
             now.check(&op)?;
             Ok(vec![(op, Vec::new())])
-        })
+        })?;
+        Ok(())
     }
 
-    /// Deletes a file or a folder with everything in it.
-    pub(crate) fn delete(&self, device: i64, id: FileId, seen: Cursor) -> Result<(), Error> {
-        self.change(device, Batch::new(), |_, now| {
+    /// Deletes a file or a folder with everything in it. The result is for [`Server::undelete`].
+    pub(crate) fn delete(&self, device: i64, id: FileId, seen: Cursor) -> Result<Cursor, Error> {
+        let mut before = None;
+        let end = self.change(device, Batch::new(), |_, now| {
             if now.tree.get(id).is_none() {
-                return match now.has_deleted(id, device)? {
-                    true => Ok(Batch::new()),
-                    false => Err(Refusal::Op(engine::Error::NotFound).into()),
+                before = now.deletion(id, device)?;
+                return match before {
+                    Some(_) => Ok(Batch::new()),
+                    None => Err(Refusal::Op(engine::Error::NotFound).into()),
                 };
             }
             // Every folder is before what is in it.
@@ -139,17 +148,18 @@ impl Server {
             now.is_seen(&ids, seen, device)?;
             let deletions = ids.into_iter().rev().map(|id| Op::Delete { id });
             Ok(deletions.map(|op| (op, Vec::new())).collect())
-        })
+        })?;
+        Ok(before.unwrap_or(end))
     }
 
     /// `plan` says what to do in the end, all of it or nothing, and has checked that this is possible. It
-    /// gets `batch`, whose files are there then.
+    /// gets `batch`, whose files are there then. Returns the end of the journal after that.
     fn change(
         &self,
         device: i64,
         batch: Batch,
         plan: impl FnOnce(Batch, &Now) -> Result<Batch, Error>,
-    ) -> Result<(), Error> {
+    ) -> Result<Cursor, Error> {
         // As in `handle`. Only a revocation stops it.
         let _held = self.hold(&batch);
         let sizes = self.verify(&batch, device, i64::MAX)?;
@@ -160,7 +170,7 @@ impl Server {
         let now = journal.now()?;
         let batch = plan(batch, &now)?;
         if batch.is_empty() {
-            return Ok(());
+            return Ok(now.end());
         }
         let request = Request {
             device,
@@ -169,8 +179,10 @@ impl Server {
             batch,
         };
         let _reserved = self.reserve(&request.batch)?;
-        journal.answer(&request, &sizes)?;
-        Ok(())
+        journal.check_quota(&request)?;
+        let is_deletion = matches!(request.batch.last(), Some((Op::Delete { .. }, _)));
+        journal.apply(&request, &sizes, is_deletion)?;
+        Ok(journal.now()?.end())
     }
 }
 

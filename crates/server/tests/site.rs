@@ -571,6 +571,47 @@ fn a_visitor_has_only_so_many_changes() {
     assert_eq!(visitor.json(&format!("folder/{ROOT}")), root);
 }
 
+/// Whoever has deleted something by mistake has often no change left.
+#[test]
+fn a_visitor_can_always_bring_back_what_they_deleted() {
+    let limits = Limits {
+        changes: 6,
+        all_changes: 6,
+        ..Limits::default()
+    };
+    let (address, _) = start("site-undelete", limits, Space::default());
+    let visitor = Visitor::new(&address, "203.0.113.7");
+    let names = visitor.names();
+    assert_eq!(visitor.folder(1), done());
+    for id in [2, 3] {
+        let mut place = at(id, &format!("inside {id}"));
+        place["parent"] = format!("{:032x}", 1).into();
+        assert_eq!(visitor.post("create", &place), done());
+    }
+    let ask = |path: &str, body: &Value| {
+        let headers = [("content-type", "application/json")];
+        let what = format!("POST /demo/web/{path}");
+        let answer = visitor.ask(&what, &headers, body.to_string().as_bytes());
+        assert_eq!(answer.status, 200);
+        answer.json()
+    };
+    let seen = visitor.json(&format!("folder/{ROOT}"))["seen"].clone();
+    let deleted = ask(
+        "delete",
+        &json!({ "id": format!("{:032x}", 1), "seen": seen }),
+    );
+    assert_eq!(visitor.names(), names);
+    let full = refused(507, "demo_full");
+    assert_eq!(visitor.folder(4), full);
+    // Once for each deletion, so nobody can go on like this for ever.
+    for _ in 0..2 {
+        let back = ask("undelete", &json!({ "deletion": deleted["deletion"] }));
+        let inside = visitor.json(&format!("folder/{}", back["id"].as_str().unwrap()));
+        assert_eq!(inside["entries"].as_array().unwrap().len(), 2);
+    }
+    assert_eq!(visitor.folder(4), full);
+}
+
 #[test]
 fn all_visitors_together_have_only_so_much() {
     let limits = Limits {

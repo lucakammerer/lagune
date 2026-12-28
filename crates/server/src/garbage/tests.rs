@@ -138,6 +138,8 @@ struct World {
     /// arrived.
     removed: usize,
     given_up: usize,
+    /// Deletions that were undone.
+    came_back: usize,
     accepted: usize,
 }
 
@@ -155,6 +157,7 @@ impl World {
             collection: Collection::default(),
             removed: 0,
             given_up: 0,
+            came_back: 0,
             accepted: 0,
         }
     }
@@ -308,6 +311,21 @@ impl World {
         };
     }
 
+    /// Any entry, and most of them are no deletion or cannot come back.
+    fn undelete(&mut self) {
+        let cursors = {
+            let journal = lock(&self.server().journal);
+            journal.current.as_ref().unwrap().1.clone()
+        };
+        let deletion = cursors[self.pick(cursors.len())];
+        match self.server().undelete(99, deletion, None, None) {
+            Ok(_) => self.came_back += 1,
+            Err(Error::Taken(_) | Error::Gone(_)) => {}
+            Err(Error::Refused(Refusal::Op(engine::Error::NotFound))) => {}
+            Err(error) => panic!("{error:?}"),
+        }
+    }
+
     fn restore(&mut self) {
         let path = NAMES[self.pick(NAMES.len())];
         let versions = self.server().versions(path).unwrap();
@@ -329,8 +347,9 @@ impl World {
     fn step(&mut self) {
         match self.pick(64) {
             0 => self.restart(),
-            1..4 => self.restore(),
-            4..24 => self.step_of_collection(),
+            1..3 => self.restore(),
+            3..5 => self.undelete(),
+            5..24 => self.step_of_collection(),
             _ => {
                 let device = self.pick(DEVICES);
                 self.step_of_device(device);
@@ -491,6 +510,58 @@ fn what_a_change_under_way_needs_is_not_removed() {
     fs::remove_dir_all(folder).unwrap();
 }
 
+/// The files are not read, so nothing but the steps themselves says when a version is gone.
+#[test]
+fn a_deletion_comes_back_with_all_chunks_or_not_at_all() {
+    let folder = empty_folder("undelete");
+    let server = open(&folder);
+    let chunks = [b"some ", b"bytes"].map(|bytes| server.store.put(bytes).unwrap());
+    let delete = || {
+        let (tree, seen) = server.look().unwrap();
+        let id = tree.at(FileId::ROOT, "x").unwrap();
+        server.delete(1, id, seen).unwrap()
+    };
+    let later = history::seconds() + 2 * DAY;
+    server
+        .create(1, create(b"some bytes"), chunks.to_vec())
+        .unwrap();
+    let deletion = delete();
+    // The version is old enough now, and its chunks are garbage.
+    server.collect(later, Some(1)).unwrap();
+
+    // It comes back in the middle of the next collection.
+    let found = server.find_deletion(deletion).unwrap();
+    let listed = server.store.list().unwrap();
+    let doomed = server.condemn(listed, later + 2 * KEPT, Some(1)).unwrap();
+    assert_eq!(doomed.len(), 2);
+    assert!(matches!(
+        server.find_deletion(deletion),
+        Err(Error::Gone(1))
+    ));
+    assert!(server.bring_back(1, found, None, None).unwrap().is_some());
+    for chunk in doomed {
+        assert!(!server.remove(&chunk, |uses| &mut uses.doomed).unwrap());
+    }
+    server.collect(later + 4 * KEPT, Some(1)).unwrap();
+    assert!(is_there(&server, b"some ") && is_there(&server, b"bytes"));
+    let content = Content(blake3::hash(b"some bytes").into());
+    assert_eq!(server.chunks(content).unwrap().unwrap(), chunks);
+
+    // This time the collection has removed one of them.
+    let deletion = delete();
+    server.collect(later, Some(1)).unwrap();
+    let found = server.find_deletion(deletion).unwrap();
+    let listed = server.store.list().unwrap();
+    server.condemn(listed, later + 2 * KEPT, Some(1)).unwrap();
+    assert!(server.remove(&chunks[0], |uses| &mut uses.doomed).unwrap());
+    let (_, end) = server.look().unwrap();
+    let result = server.bring_back(1, found, None, None);
+    assert!(matches!(result, Err(Error::Gone(1))));
+    assert_eq!(server.look().unwrap().1, end);
+    drop(server);
+    fs::remove_dir_all(folder).unwrap();
+}
+
 #[test]
 fn collection_never_removes_a_reachable_chunk() {
     let folder = empty_folder("simulation");
@@ -501,7 +572,7 @@ fn collection_never_removes_a_reachable_chunk() {
 }
 
 fn simulate(folder: &Path, days: Option<u32>) {
-    let (mut removed, mut given_up, mut accepted) = (0, 0, 0);
+    let (mut removed, mut given_up, mut accepted, mut came_back) = (0, 0, 0, 0);
     for seed in 0..60 {
         let account = folder.join(seed.to_string());
         fs::create_dir(&account).unwrap();
@@ -525,12 +596,14 @@ fn simulate(folder: &Path, days: Option<u32>) {
         assert_eq!(left, world.reachable(), "seed {seed}");
         removed += world.removed;
         given_up += world.given_up;
+        came_back += world.came_back;
         accepted += world.accepted;
         fs::remove_dir_all(account).unwrap();
     }
     // Otherwise the histories show nothing.
     assert!(removed > 100, "{removed} chunks were removed");
     assert!(given_up > 100, "{given_up} chunks went with their upload");
+    assert!(came_back > 100, "{came_back} deletions were undone");
     assert!(accepted > 1000, "{accepted} changes were accepted");
 }
 

@@ -13,6 +13,7 @@ use axum::{
     middleware::{Next, from_fn},
     response::{IntoResponse, Response},
     routing::{get as when_get, post},
+    serve::ListenerExt,
 };
 use blake3::Hash;
 use protocol::{LIMIT, Refusal, Token, decode, encode};
@@ -99,7 +100,7 @@ pub fn serve_site(
         .merge(web::site())
         .merge(web::routes("/demo/", &accounts))
         .with_state(accounts);
-    run(router, address, ready)
+    run(router, address, Some(limits.patience), ready)
 }
 
 fn listen(
@@ -135,12 +136,18 @@ fn listen(
         .route("/health", when_get(health))
         .merge(web::routes("/", &accounts))
         .with_state(accounts);
-    run(protect(router), address, |address| {
+    run(protect(router), address, None, |address| {
         println!("listening on {address}");
     })
 }
 
-fn run(router: Router, address: &str, ready: impl FnOnce(SocketAddr)) -> Result<(), Error> {
+/// Hangs up if somebody reads nothing for as long as `patience`.
+fn run(
+    router: Router,
+    address: &str,
+    patience: Option<Duration>,
+    ready: impl FnOnce(SocketAddr),
+) -> Result<(), Error> {
     // Each connection and each file of a journal needs one. Many systems give a process only 1,024 unless
     // it asks for more. If they refuse, that is enough for most.
     let most = getrlimit(Resource::Nofile).maximum;
@@ -154,6 +161,15 @@ fn run(router: Router, address: &str, ready: impl FnOnce(SocketAddr)) -> Result<
     Runtime::new()?.block_on(async {
         let listener = TcpListener::bind(address).await?;
         ready(listener.local_addr()?);
+        let listener = listener.tap_io(move |stream| {
+            // Only Linux has this. Elsewhere nobody runs a demo for strangers.
+            #[cfg(target_os = "linux")]
+            if let Some(patience) = patience.and_then(|it| it.as_millis().try_into().ok()) {
+                let _ = rustix::net::sockopt::set_tcp_user_timeout(&*stream, patience);
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = (&stream, patience);
+        });
         Ok(axum::serve(listener, router).await?)
     })
 }

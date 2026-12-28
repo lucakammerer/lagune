@@ -38,6 +38,8 @@ pub struct Limits {
     pub copies_of_one: usize,
     /// In [`WHILE`].
     pub requests_of_one: u32,
+    /// How long somebody may read nothing of what they have asked for. A file keeps its place until then.
+    pub patience: Duration,
 }
 
 impl Default for Limits {
@@ -50,6 +52,7 @@ impl Default for Limits {
             copies: 200,
             copies_of_one: 10,
             requests_of_one: 3_000,
+            patience: Duration::from_secs(60),
         }
     }
 }

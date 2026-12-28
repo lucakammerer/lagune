@@ -14,7 +14,7 @@ kills() { only $kills; }
 network() { only $network; }
 only() {
   for test; do set -- "$@" --test "$test"; shift; done
-  cargo test -p server --locked "$@"
+  cargo test -p server --locked --no-fail-fast "$@"
 }
 server() {
   set --
@@ -22,7 +22,7 @@ server() {
     test=$(basename "$file" .rs)
     case " $kills $network " in *" $test "*) ;; *) set -- "$@" --test "$test" ;; esac
   done
-  cargo test -p server --locked --lib --bins "$@"
+  cargo test -p server --locked --no-fail-fast --lib --bins "$@"
   cargo test -p server --locked --doc
 }
 sim() { cargo test -p sim --locked; }

@@ -730,6 +730,48 @@ fn slow_uploads_keep_nobody_waiting_for_ever() {
     assert!(start.elapsed() < Duration::from_secs(100));
 }
 
+/// Whoever stops to read would keep all places for downloads, for as long as they like.
+#[test]
+fn a_download_that_nobody_reads_ends() {
+    let limits = Limits {
+        patience: Duration::from_secs(3),
+        ..Limits::default()
+    };
+    let (address, _) = start("site-stalled", limits, Space::default());
+    let from = |number: usize| format!("203.0.113.{number}");
+    // Much more than the system keeps for a connection.
+    let bytes = vec![7; 15_000_000];
+    let visitors: Vec<_> = (0..3)
+        .map(|number| Visitor::new(&address, &from(number)))
+        .collect();
+    let mut open = Vec::new();
+    for visitor in &visitors {
+        assert_eq!(visitor.upload(1, "large", &bytes), done());
+        for _ in 0..8 {
+            let mut stream = TcpStream::connect(&address).unwrap();
+            let head = format!(
+                "GET /demo/web/file/{:032x} HTTP/1.1\r\nHost: lagune.example\r\n\
+                 X-Forwarded-For: {}\r\nSec-Fetch-Site: same-origin\r\nCookie: {}\r\n\r\n",
+                1, visitor.from, visitor.cookie
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.set_read_timeout(Some(LONG)).unwrap();
+            assert_eq!(status(&mut stream), "HTTP/1.1 200");
+            open.push(stream);
+        }
+    }
+    // It waits for a place, and there is one before it has waited too long.
+    let start = Instant::now();
+    let other = Visitor::new(&address, "203.0.113.99");
+    let sample = other.json("recent")["files"][0]["id"].clone();
+    let sample = other.get(&format!("file/{}", sample.as_str().unwrap()));
+    assert_eq!(sample.status, 200);
+    println!("a place after {:?}", start.elapsed());
+    // Whoever goes on reading gets all of it.
+    let whole = visitors[0].get(&format!("file/{:032x}", 1));
+    assert!(whole.body == bytes);
+}
+
 /// The disk is that of the accounts too, or of whatever else the computer does.
 #[test]
 fn an_almost_full_disk_gets_no_copies() {

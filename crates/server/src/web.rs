@@ -478,8 +478,9 @@ async fn upload(
     let (device, server) = aside(move || same.enter(&token)).await?;
     let len = headers.get(header::CONTENT_LENGTH);
     let len = len.and_then(|len| len.to_str().ok()?.parse().ok());
-    let same = server.clone();
-    let foreseen = aside(move || foresee(&same, &place, len).map(|()| place));
+    // This waits for the journal, so it needs a place as any other question.
+    let work = move |_, server: &Server| foresee(server, &place, len).map(|()| place);
+    let foreseen = with_files(accounts.clone(), token, None, work);
     let place = match foreseen.await {
         Ok(place) => place,
         Err(error) => {

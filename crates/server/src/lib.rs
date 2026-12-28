@@ -10,6 +10,7 @@ mod web;
 
 use std::{
     io::{self, ErrorKind},
+    iter,
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -211,7 +212,8 @@ impl Server {
     }
 
     /// The same, but [`Error::Changed`] if there is a file at `path` that another device has changed since
-    /// `seen`. Where nothing is any more, nothing is replaced.
+    /// `seen`, or that got there with one of the folders above it. Where nothing is any more, nothing is
+    /// replaced.
     pub(crate) fn restore_unless_changed(
         &self,
         device: i64,
@@ -245,10 +247,14 @@ impl Server {
             }
             let ops: Vec<_> = batch.iter().map(|(op, _)| op.clone()).collect();
             if let Some(seen) = seen {
-                let replaced = ops.iter().filter(|op| matches!(op, Op::Edit { .. }));
-                let replaced: Vec<_> = replaced.map(Op::id).collect();
                 // If this is not what `history` was read from, `answer` does nothing.
-                journal.now()?.is_seen(&replaced, seen, device)?;
+                let now = journal.now()?;
+                let replaced = ops.iter().filter(|op| matches!(op, Op::Edit { .. }));
+                // A path is not an id: with another name of a folder, another file is there.
+                let parent = |id: &FileId| now.tree.get(*id).map(|node| node.parent);
+                let with_folders = |op: &Op| iter::successors(Some(op.id()), parent);
+                let ids: Vec<_> = replaced.flat_map(with_folders).collect();
+                now.is_seen(&ids, seen, device)?;
             }
             let request = Request {
                 device: RESTORED,

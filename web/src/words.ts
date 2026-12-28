@@ -58,6 +58,10 @@ const de = {
   emptyRecent: "Noch keine Dateien",
   emptyRecentText: "Lade unter „Dateien“ etwas hoch.",
   emptyTrash: "Der Papierkorb ist leer",
+  leftOut: (number: number) =>
+    number === 1
+      ? "1 weitere Datei fehlt in der Liste, weil ihr Pfad zu lang ist."
+      : `${count(number)} weitere Dateien fehlen in der Liste, weil ihr Pfad zu lang ist.`,
   toFiles: "Zu den Dateien",
   notShown: "Das lässt sich nicht anzeigen",
   again: "Nochmal versuchen",
@@ -163,6 +167,7 @@ const de = {
     gone: "Das gibt es nicht mehr.",
     "signed out": "Du wurdest abgemeldet.",
     "too often": "Zu viele Versuche. Versuch es in 10 Minuten noch einmal.",
+    busy: "Gerade werden zu viele Dateien geladen. Versuch es gleich noch einmal.",
     full: "Der Speicher des Servers ist voll.",
     offline: "Keine Verbindung zum Server.",
     server: "Der Server hat ein Problem.",
@@ -226,6 +231,10 @@ const en: Words = {
   emptyRecent: "No files yet",
   emptyRecentText: "Upload something in “Files”.",
   emptyTrash: "The trash is empty",
+  leftOut: (number) =>
+    number === 1
+      ? "1 more file is missing in the list, because its path is too long."
+      : `${count(number)} more files are missing in the list, because their paths are too long.`,
   toFiles: "Go to files",
   notShown: "This cannot be shown",
   again: "Try again",
@@ -325,6 +334,7 @@ const en: Words = {
     gone: "This does not exist any more.",
     "signed out": "You were signed out.",
     "too often": "Too many tries. Try again in 10 minutes.",
+    busy: "Too many files are being loaded right now. Try again in a moment.",
     full: "The storage of the server is full.",
     offline: "No connection to the server.",
     server: "The server has a problem.",

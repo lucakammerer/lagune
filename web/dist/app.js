@@ -447,9 +447,9 @@ async function show(isSame = false, isQuiet = false) {
         render = () => showRecent(files, address.file);
     }
     else {
-        let trash = { files: [], seen: "" };
+        let trash = { files: [], leftOut: 0, seen: "" };
         why = await failure(async () => (trash = await api.deleted(signal))).catch(ended(signal));
-        listed = JSON.stringify(trash.files);
+        listed = JSON.stringify({ ...trash, seen: "" });
         render = () => showTrash(trash);
     }
     if (signal.aborted || isSignedOut(why))
@@ -940,8 +940,9 @@ async function restore(path, version, seen, name) {
     await show(true);
     say(why ? words.why[why] : words.restored(shown(name)));
 }
-function showTrash({ files, seen }) {
-    if (files.length === 0) {
+function showTrash({ files, leftOut, seen }) {
+    const missing = leftOut > 0 ? [create("p", { className: "m missing", textContent: words.leftOut(leftOut) })] : [];
+    if (files.length === 0 && leftOut === 0) {
         page("deleted", { title: words.trash }, empty(words.emptyTrash, undefined, toFiles()));
         return;
     }
@@ -978,7 +979,7 @@ function showTrash({ files, seen }) {
     act.append(create("span", { className: "sr", textContent: words.restore }));
     const all = table([...heads, act], body);
     all.classList.add("deleted");
-    page("deleted", { title: words.trash }, all, ...rows);
+    page("deleted", { title: words.trash }, ...(files.length > 0 ? [all] : []), ...rows, ...missing);
 }
 // Uploading
 /** Into the folder that is shown now, also if its user goes elsewhere while they choose. */

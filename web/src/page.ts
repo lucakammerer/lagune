@@ -142,16 +142,15 @@ export function keepFocus(from: Element | null): () => boolean {
   };
 }
 
-/** Gives the focus back afterwards, also if the list has been made anew meanwhile. */
+/** The browser gives the focus back afterwards. This does it if the list has been made anew meanwhile. */
 export function openDialog(dialog: HTMLDialogElement): void {
   const before = document.activeElement;
   const again = keepFocus(before);
   dialog.addEventListener("close", () => {
     dialog.remove();
     if (document.querySelector("dialog[open]")) return;
-    const isThere = before instanceof HTMLElement && before.isConnected && before !== document.body;
-    if (isThere) before.focus();
-    if (isThere && document.activeElement === before) return;
+    // Somebody may be somewhere else already, and must not be taken back.
+    if (document.activeElement !== document.body) return;
     if (!again()) document.getElementById("heading")?.focus();
   });
   document.body.append(dialog);

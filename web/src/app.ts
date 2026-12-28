@@ -464,9 +464,9 @@ async function show(isSame = false, isQuiet = false): Promise<void> {
     listed = JSON.stringify(files);
     render = () => showRecent(files, address.file);
   } else {
-    let trash: api.Trash = { files: [], seen: "" };
+    let trash: api.Trash = { files: [], leftOut: 0, seen: "" };
     why = await failure(async () => (trash = await api.deleted(signal))).catch(ended(signal));
-    listed = JSON.stringify(trash.files);
+    listed = JSON.stringify({ ...trash, seen: "" });
     render = () => showTrash(trash);
   }
   if (signal.aborted || isSignedOut(why)) return;
@@ -995,8 +995,9 @@ async function restore(path: string, version: number, seen: string, name: string
   say(why ? words.why[why] : words.restored(shown(name)));
 }
 
-function showTrash({ files, seen }: api.Trash): void {
-  if (files.length === 0) {
+function showTrash({ files, leftOut, seen }: api.Trash): void {
+  const missing = leftOut > 0 ? [create("p", { className: "m missing", textContent: words.leftOut(leftOut) })] : [];
+  if (files.length === 0 && leftOut === 0) {
     page("deleted", { title: words.trash }, empty(words.emptyTrash, undefined, toFiles()));
     return;
   }
@@ -1038,7 +1039,7 @@ function showTrash({ files, seen }: api.Trash): void {
   act.append(create("span", { className: "sr", textContent: words.restore }));
   const all = table([...heads, act], body);
   all.classList.add("deleted");
-  page("deleted", { title: words.trash }, all, ...rows);
+  page("deleted", { title: words.trash }, ...(files.length > 0 ? [all] : []), ...rows, ...missing);
 }
 
 // Uploading

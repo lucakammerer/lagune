@@ -76,6 +76,7 @@ h1:focus, .panel:focus, :root:not(.keys) .insp h3:focus { outline: none; }
 .sort span { margin-left: 5px; }
 .table + .btn { margin-top: 14px; }
 .when { display: none; }
+.missing { margin-top: 14px; }
 .empty h2 { font-size: 24px; }
 
 /* A file that is held over the list */
@@ -193,6 +194,8 @@ h1:focus, .panel:focus, :root:not(.keys) .insp h3:focus { outline: none; }
   .crumbs { align-items: center; }
   .insp .btn, .uploads .btn, .files button.name { min-height: 44px; }
   .insp-head h3 { margin: 12px 0; }
+  /* The date above it is higher than it looks. */
+  .versions .row > .m:last-child:not(.link) { margin-top: -10px; }
   .insp-head .more { margin-right: -8px; }
   .tab:has(.shut) > :first-child { padding-right: 12px; }
   .tab.on:not(:has(.shut)) { padding-right: 0; }

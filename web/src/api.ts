@@ -56,6 +56,8 @@ export interface Versions {
 
 export interface Trash {
   files: Deleted[];
+  /** So many more are missing, because their path is too long for the list. */
+  leftOut: number;
   seen: string;
 }
 
@@ -84,6 +86,7 @@ export type Target = Place | { id: string; seen: string };
  * - `changed`: another device was faster. Nothing was done, because nobody has seen that here.
  * - `gone`: it is not there any more.
  * - `too often`: the server does not try any more passwords from here for ten minutes.
+ * - `busy`: so many files are being loaded that the server begins with no other one.
  * - `full`: the disk of the server.
  * - `offline`: no answer came. What was asked for may have been done all the same.
  * - `server`: it could not do it, or it said something that nobody understands.
@@ -95,6 +98,7 @@ export type Why =
   | "gone"
   | "signed out"
   | "too often"
+  | "busy"
   | "full"
   | "offline"
   | "server";
@@ -298,7 +302,7 @@ export function parseDeleted(value: unknown): Trash {
     if (typeof path !== "string" || !Number.isSafeInteger(version)) throw unknown();
     return { path, version, size: count(size), changed: count(changed), device: text(device) };
   });
-  return { files, seen: seenOf(value) };
+  return { files, leftOut: count(Object(value).left_out) ?? 0, seen: seenOf(value) };
 }
 
 function list(value: unknown): unknown[] {
@@ -377,9 +381,10 @@ export function whyOf(status: number, body: string): Why {
       return /"changed"/.test(body) ? "changed" : "taken";
     case 429:
       return "too often";
-    // A proxy says that it has got no answer.
-    case 502:
     case 503:
+      return /"busy"/.test(body) ? "busy" : "offline";
+    // A proxy says that it has got no answer, with the one above too.
+    case 502:
     case 504:
       return "offline";
     case 507:

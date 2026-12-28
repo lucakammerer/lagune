@@ -188,7 +188,7 @@ test("older versions and deleted files come back", async () => {
   const deleted = async () => parseDeleted(await (await here("/web/deleted")).json());
   const { files: [last], seen: then } = await deleted();
   assert.partialDeepStrictEqual(last, { path, size: 3 });
-  assert.equal(await post(here, "restore", { path, version: last?.version }), "400");
+  assert.equal(await post(here, "restore", { path, version: last?.version }), "422");
   assert.equal(await post(here, "restore", { path, version: last?.version, seen: then }), "200");
   assert.ok(!(await deleted()).files.some((file) => file.path === path));
   const again = (await look(ROOT)).entries.find((entry) => entry.name === name);

@@ -177,7 +177,7 @@ export function parseDeleted(value) {
             throw unknown();
         return { path, version, size: count(size), changed: count(changed), device: text(device) };
     });
-    return { files, seen: seenOf(value) };
+    return { files, leftOut: count(Object(value).left_out) ?? 0, seen: seenOf(value) };
 }
 function list(value) {
     if (!Array.isArray(value))
@@ -255,9 +255,10 @@ export function whyOf(status, body) {
             return /"changed"/.test(body) ? "changed" : "taken";
         case 429:
             return "too often";
-        // A proxy says that it has got no answer.
-        case 502:
         case 503:
+            return /"busy"/.test(body) ? "busy" : "offline";
+        // A proxy says that it has got no answer, with the one above too.
+        case 502:
         case 504:
             return "offline";
         case 507:

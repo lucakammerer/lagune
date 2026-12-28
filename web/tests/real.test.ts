@@ -60,6 +60,16 @@ test("the app works with the real server", { skip: !url }, async (t) => {
   await column.getByText("eins").waitFor();
   await page.screenshot({ path: `${SHOTS}real-file.png` });
 
+  // The server refuses it before it has all of it, and the app has to hear why.
+  const ask = await browse(url ?? "", "ada", "MacBook Pro");
+  const [, parent = ""] = /#([0-9a-f]{32})/.exec(page.url()) ?? [];
+  const late = { id: newId(), parent, name: "spät.bin" };
+  const answer = await ask("/web/upload", { method: "POST", headers: { "cloud-file": ascii(late) }, body: "late" });
+  assert.equal(answer.status, 200);
+  await send({ name: "spät.bin", mimeType: "application/octet-stream", buffer: Buffer.alloc(20_000_000, 8) });
+  await dialog.getByRole("heading", { name: /spät\.bin.? gibt es hier schon/ }).waitFor({ timeout: 20_000 });
+  await dialog.getByRole("button", { name: "Weglassen" }).click();
+
   await choose(page, "ä.txt", "Umbenennen");
   await dialog.getByLabel("Neuer Name").fill("ö.txt");
   await page.keyboard.press("Enter");

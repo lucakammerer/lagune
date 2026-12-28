@@ -119,7 +119,8 @@ export class Files {
 
   /** Refuses if somebody else has changed one of `ids` after `seen`. */
   unchanged(device: string, seen: unknown, ids: Set<string>, folder?: string): void {
-    if (typeof seen !== "string" || !/^\d+$/.test(seen)) throw new Refusal(400);
+    if (typeof seen !== "string") throw new Refusal(422);
+    if (!/^\d+$/.test(seen)) throw new Refusal(409, "changed");
     const isSame = this.journal.slice(Number(seen)).every((entry) => {
       const isIn = ids.has(entry.id) || (folder && entry.now?.parent === folder);
       return entry.device === device || !isIn;
@@ -180,7 +181,7 @@ export class Files {
   }
 
   restore(device: string, path: string, number: number, seen: unknown): string {
-    if (typeof seen !== "string") throw new Refusal(400);
+    if (typeof seen !== "string") throw new Refusal(422);
     const version = this.versions(path).find((entry) => entry.number === number);
     if (!version?.now.bytes) throw new Refusal(404);
     const { bytes } = version.now;
@@ -217,6 +218,10 @@ export interface Server {
   lose: string;
   /** Before the disk is full, or everything breaks. */
   answer: number | undefined;
+  /** Too many downloads are open. */
+  isBusy: boolean;
+  /** So many deleted files are missing in the list. */
+  leftOut: number;
   devices: { name: string; seen: number | null; current: boolean | null }[];
   /** Of the page `/bare`. */
   policy: string;
@@ -306,7 +311,10 @@ export async function start(): Promise<Server> {
       const entries = [...files.tree.values()].filter((node) => node.parent === id);
       return { path: files.way(id).map(entry), entries: entries.map(entry), seen };
     }
-    if (what === "deleted") return { files: files.deleted(), seen };
+    if (what === "deleted") {
+      return { files: files.deleted(), seen, ...(server.leftOut > 0 ? { left_out: server.leftOut } : {}) };
+    }
+    if (what === "file" && server.isBusy) throw new Refusal(503, "busy");
     const found = (node: Node) => ({ ...entry(node), parent: node.parent, path: files.path(node.id) });
     if (what === "recent") {
       const all = [...files.tree.values()].filter(({ bytes }) => bytes);
@@ -432,6 +440,8 @@ export async function start(): Promise<Server> {
     log: [],
     lose: "",
     answer: undefined,
+    isBusy: false,
+    leftOut: 0,
     devices: [],
     policy: PAGE_POLICY,
     hold: undefined,

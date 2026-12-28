@@ -92,7 +92,8 @@ test("refuses what is not a list of versions", () => {
   assert.deepEqual(parseVersions(versions), versions);
   const files = [{ ...version, path: "a/b" }, { path: "c", version: 1 }];
   const nobody = { size: null, changed: null, device: null };
-  assert.deepEqual(parseDeleted({ files, seen: "7" }), { files: [files[0], { ...files[1], ...nobody }], seen: "7" });
+  assert.deepEqual(parseDeleted({ files, seen: "7" }), { files: [files[0], { ...files[1], ...nobody }], leftOut: 0, seen: "7" });
+  assert.equal(parseDeleted({ files, left_out: 3 }).leftOut, 3);
   for (const wrong of [{}, null, { path: "a" }, { path: 1, versions: [] }, { path: "a", versions: [], files: [], seen: 7 }]) {
     assert.throws(() => parseVersions(wrong), { why: "server" });
     assert.throws(() => parseDeleted(wrong), { why: "server" });

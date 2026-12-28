@@ -170,7 +170,16 @@ async function show(
   try {
     preview = await load(file, signal, !isSmall && navigator.pdfViewerEnabled);
   } catch (error) {
-    if (!signal.aborted) note(words.why[error instanceof api.Failed ? error.why : "server"]);
+    if (signal.aborted) return;
+    const why = error instanceof api.Failed ? error.why : "server";
+    note(words.why[why]);
+    if (isSmall || why === "gone" || why === "signed out") return;
+    const again = button("btn alt", words.again, () => {
+      // This button goes, and the focus must not go with it.
+      box.closest("dialog")?.querySelector<HTMLElement>("button.btn:not(.alt)")?.focus();
+      void show(box, file, signal, isSmall);
+    });
+    box.append(again);
     return;
   }
   if (signal.aborted) return;

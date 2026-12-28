@@ -95,6 +95,36 @@ test("a browser without a viewer for PDFs says so", async (t) => {
   assert.equal(await page.locator("iframe").count(), 0);
 });
 
+test("what the server cannot give is said, and can be tried again", async (t) => {
+  const { page, server } = await openIn(t, "Studium");
+  server.isBusy = true;
+  await choose(page, "Noten.csv", "Öffnen");
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("Gerade werden zu viele Dateien geladen.").waitFor();
+  await page.screenshot({ path: `${SHOTS}busy.png` });
+  server.isBusy = false;
+  await dialog.getByRole("button", { name: "Nochmal versuchen" }).press("Enter");
+  await dialog.getByText("Analysis").waitFor();
+  assert.equal(await focused(page), "Schließen", "the focus stays in the window");
+  await page.keyboard.press("Escape");
+  server.leftOut = 3;
+  await page.getByRole("link", { name: "Papierkorb" }).click();
+  await page.getByText("3 weitere Dateien fehlen in der Liste, weil ihr Pfad zu lang ist.").waitFor();
+  await page.screenshot({ path: `${SHOTS}trash-missing.png` });
+});
+
+test("whoever is faster than a window that closes is not taken back", async (t) => {
+  const { page } = await openIn(t, "Studium");
+  await choose(page, "Noten.csv", "Öffnen");
+  // Between the two, the browser has not yet said that it is closed.
+  await page.evaluate(() => {
+    document.querySelector<HTMLDialogElement>("dialog[open]")?.close();
+    document.querySelector<HTMLElement>("#side .search")?.focus();
+  });
+  await page.locator("dialog").waitFor({ state: "detached" });
+  assert.equal(await page.evaluate(() => document.activeElement?.className), "search");
+});
+
 test("files are uploaded with the button and by dropping them", async (t) => {
   const { page, server, ids } = await openIn(t, "Leer");
   await page.getByText("Hier ist noch nichts").waitFor();

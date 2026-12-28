@@ -181,13 +181,18 @@ test("whoever leaves the demo is where they were on the website", async (t) => {
   for (const options of [{}, PHONE]) {
     const { page, server } = await openDemo(t, options);
     await page.goto(`${server.url}/`);
-    await page.evaluate(() => scrollTo(0, 420));
+    await page.evaluate(() => {
+      scrollTo(0, 420);
+      // With other fonts the link can be out of sight, and then the page is scrolled before the click.
+      addEventListener("click", () => sessionStorage.setItem("clicked at", String(scrollY)), { capture: true });
+    });
     await page.locator("[data-open]").filter({ hasText: "Im Vollbild" }).click();
     await heading(page, "Dateien").waitFor();
     if (options === PHONE) await openSettings(page);
     await page.getByRole("link", { name: "Demo beenden" }).click();
     await page.waitForURL(`${server.url}/`);
-    assert.ok(Math.abs((await page.evaluate(() => scrollY)) - 420) < 2);
+    const [before, now] = await page.evaluate(() => [Number(sessionStorage.getItem("clicked at")), scrollY]);
+    assert.ok(before && now && before > 100 && Math.abs(now - before) < 2, `${before} became ${now}`);
     // Only once: another visit begins at the top.
     await page.goto(`${server.url}/datenschutz`);
     await page.goto(`${server.url}/`);

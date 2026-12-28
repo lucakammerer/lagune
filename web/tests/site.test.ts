@@ -293,9 +293,10 @@ test("light or dark is what the visitor has chosen in the app, otherwise what th
   await choose("light");
   await page.locator("html[data-theme=light]").waitFor();
   assert.ok(!(await isDark()));
-  await page.goto(`${address}/datenschutz`);
+  // Its icon comes last, and must not be on its way when the page is left.
+  await page.goto(`${address}/datenschutz`, { waitUntil: "networkidle" });
   assert.ok(!(await isDark()));
-  await page.goto(`${address}/`);
+  await page.goto(`${address}/`, { waitUntil: "networkidle" });
   await choose("system");
   await page.locator("html:not([data-theme])").waitFor();
   assert.ok(await isDark());

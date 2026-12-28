@@ -81,6 +81,14 @@ impl Space {
         })
     }
 
+    /// As if so much time had passed.
+    #[cfg(test)]
+    pub(crate) fn pass(&self, time: Duration) {
+        for (_, end) in lock(&self.reserved).known.values_mut() {
+            *end = end.map(|end| end - time);
+        }
+    }
+
     /// The same for a file of so many bytes. Each of its chunks needs a little more, and so does the
     /// journal in the end.
     pub(crate) fn reserve_file(self: &Arc<Self>, bytes: u64) -> Result<Reserved, Error> {

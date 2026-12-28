@@ -20,7 +20,7 @@ use oorandom::Rand64;
 use protocol::{Batch, Cursor, RESTORED, Refusal};
 
 use super::{Held, KEPT, Sending, Uses};
-use crate::{Error, Request, Server, Space, history, lock};
+use crate::{Error, ROOM, Request, Server, Space, history, lock};
 #[path = "../../tests/common/lock.rs"]
 mod opening;
 
@@ -454,9 +454,20 @@ fn a_chunk_has_its_space_while_it_is_written() {
 fn a_device_gets_the_space_that_it_asked_for() {
     let folder = empty_folder("room");
     let space = Arc::new(Space::measured(1, || Ok(1_000_001)));
-    let server = open_with(&folder, space);
+    let server = open_with(&folder, space.clone());
     let full = |result: Result<(), Error>| matches!(result, Err(Error::Refused(Refusal::Full)));
     assert!(full(server.make_room(1, 2_000_000)));
+    // It can be gone for ever, and each chunk says that it is not.
+    let almost = ROOM - Duration::from_secs(5);
+    server.make_room(1, 700_000).unwrap();
+    space.pass(almost);
+    assert!(full(server.make_room(2, 500_000)));
+    server.put_one(1, &[4; 1000]).unwrap();
+    space.pass(almost);
+    assert!(full(server.make_room(2, 500_000)));
+    space.pass(ROOM - almost);
+    server.make_room(2, 500_000).unwrap();
+    space.pass(ROOM);
     server.put_one(1, &[1; 1000]).unwrap();
     server.make_room(1, 700_000).unwrap();
     assert!(full(server.put_one(2, &[2; 500_000]).map(|_| ())));

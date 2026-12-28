@@ -2,19 +2,23 @@
 
 mod accounts;
 mod changes;
+mod connection;
 mod demo;
 mod garbage;
 mod history;
 mod network;
+mod places;
 mod sign_ins;
 mod space;
 mod web;
 
 use std::{
+    collections::HashMap,
     io::{self, ErrorKind},
-    iter,
+    iter, mem,
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
+    time::Duration,
 };
 
 use blake3::{Hash, Hasher};
@@ -26,7 +30,7 @@ use tokio::sync::Semaphore;
 
 use changes::Now;
 use demo::Quota;
-use garbage::Uses;
+use garbage::{Sending, Uses};
 use history::{History, seconds};
 use space::Reserved;
 
@@ -58,6 +62,10 @@ pub enum Error {
     Changed,
     /// Only for visitors of the demo.
     Demo(Limit),
+    /// So much is on its way to others that there is no memory for one more answer.
+    Busy,
+    /// Whoever asks says something that no version of the program has ever said.
+    NotUnderstood,
 }
 
 impl From<Refusal> for Error {
@@ -93,6 +101,9 @@ pub struct Server {
     /// See [`web`].
     uploads: Arc<Semaphore>,
     downloads: Arc<Semaphore>,
+    answers: Arc<Semaphore>,
+    /// What each device is sending.
+    sent: Mutex<HashMap<i64, Arc<Mutex<Sending>>>>,
     space: Arc<Space>,
     /// Only for a visitor of the demo.
     quota: Option<Arc<Quota>>,
@@ -148,6 +159,9 @@ const TABLES: &str = "
     COMMIT;
 ";
 
+/// For how long after its last word a device keeps the space for the rest of a file.
+const ROOM: Duration = Duration::from_secs(15 * 60);
+
 impl Server {
     /// The folder has to exist. The chunks are in it too, and their lock is also that of the journal.
     pub fn open(folder: &Path) -> Result<Self, Error> {
@@ -168,8 +182,6 @@ impl Server {
             database.execute_batch("ALTER TABLE contents ADD COLUMN size INTEGER")?;
         }
         let current = Some(replay(&database, |_, _, _| {})?);
-        // A visitor of the demo sends one file after the other.
-        let uploads = quota.as_ref().map_or(web::UPLOADS_OF_ONE, |_| 1);
         let journal = Mutex::new(Journal {
             database,
             quota: quota.clone(),
@@ -182,8 +194,10 @@ impl Server {
             uses: Mutex::default(),
             store,
             places: Arc::new(Semaphore::new(network::PLACES)),
-            uploads: Arc::new(Semaphore::new(uploads)),
+            uploads: Arc::new(Semaphore::new(web::UPLOADS_OF_ONE)),
             downloads: Arc::new(Semaphore::new(web::DOWNLOADS_OF_ONE)),
+            answers: places::memory(network::ANSWERS_OF_ONE),
+            sent: Mutex::default(),
             space,
             quota,
         })
@@ -202,36 +216,116 @@ impl Server {
         Ok(journal.database.query_row(shorter, (), |_| Ok(()))?)
     }
 
-    /// Keeps a chunk like [`Store::put`], but not if too little space would be left for others.
-    fn put(&self, bytes: &[u8]) -> Result<Hash, Error> {
-        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
-        let _reserved = self.space.reserve(len)?;
-        if let Some(quota) = &self.quota
-            && self.store.get(&blake3::hash(bytes)).is_err()
-        {
-            // A small file needs a whole block too.
-            quota.take(len.next_multiple_of(4096))?;
+    /// For a file of `len` bytes that comes with one request, if somebody knows that. Nobody else gets its
+    /// space meanwhile.
+    fn begin(&self, len: Option<u64>) -> Result<Sending, Error> {
+        if let (Some(quota), Some(len)) = (&self.quota, len) {
+            quota.check(len)?;
         }
-        self.store.put(bytes).map_err(|error| {
-            let error = Error::from(error);
-            match space::is_full(&error) {
-                true => Refusal::Full.into(),
-                false => error,
-            }
+        Ok(Sending {
+            held: Some(self.hold(&Batch::new())),
+            reserved: len.map(|len| self.space.reserve_file(len)).transpose()?,
+            new: Vec::new(),
         })
     }
 
-    /// Fails if a file of `len` bytes would be refused by [`Self::put`] sooner or later.
-    fn check_space(&self, len: u64) -> Result<(), Error> {
-        self.space.check(len)?;
-        self.quota.as_ref().map_or(Ok(()), |it| it.check(len))
+    /// Keeps a chunk like [`Store::put`], but not if too little space would be left for others. One that is
+    /// there already needs none.
+    fn put(&self, bytes: &[u8], sending: &mut Sending) -> Result<Hash, Error> {
+        let hash = blake3::hash(bytes);
+        if let Some(held) = &sending.held {
+            self.hold_too(held, iter::once(&hash));
+        }
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        match self.store.secure(&hash) {
+            Ok(_) => {
+                if let Some(reserved) = &sending.reserved {
+                    reserved.use_up(len);
+                }
+                return Ok(hash);
+            }
+            Err(error) if is_missing(&error) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let reserved = sending.reserved.as_ref().filter(|it| it.has(len));
+        let _reserved = match reserved {
+            Some(_) => None,
+            None => Some(self.space.reserve(len)?),
+        };
+        // A small file needs a whole block too.
+        let blocks = len.next_multiple_of(space::BLOCK);
+        if let Some(quota) = &self.quota {
+            quota.take(blocks)?;
+        }
+        if let Err(error) = self.store.put(bytes) {
+            if let Some(quota) = &self.quota {
+                quota.give_back(blocks);
+            }
+            let error = Error::from(error);
+            return Err(match space::is_full(&error) {
+                true => Refusal::Full.into(),
+                false => error,
+            });
+        }
+        sending.new.push((hash, blocks));
+        if let Some(reserved) = reserved {
+            reserved.use_up(len);
+        }
+        Ok(hash)
+    }
+
+    fn sent(&self, device: i64) -> Arc<Mutex<Sending>> {
+        lock(&self.sent).entry(device).or_default().clone()
+    }
+
+    /// Keeps space for the chunks that the device is about to send, `len` bytes together.
+    fn make_room(&self, device: i64, len: u64) -> Result<(), Error> {
+        let result = {
+            let sent = self.sent(device);
+            let mut sent = lock(&sent);
+            // What it has asked for before.
+            sent.reserved = None;
+            self.space.reserve_file(len).map(|reserved| {
+                reserved.end_after(ROOM);
+                sent.reserved = Some(reserved);
+            })
+        };
+        self.unless_full(device, result)
+    }
+
+    /// [`Self::put`] for a device.
+    fn put_one(&self, device: i64, bytes: &[u8]) -> Result<Hash, Error> {
+        let result = {
+            let sent = self.sent(device);
+            let mut sent = lock(&sent);
+            let result = self.put(bytes, &mut sent);
+            if let Some(reserved) = &sent.reserved {
+                reserved.end_after(ROOM);
+            }
+            result
+        };
+        self.unless_full(device, result)
+    }
+
+    /// If there is no space for a file, the device goes on with others. They need what is there of it.
+    fn unless_full<T>(&self, device: i64, result: Result<T, Error>) -> Result<T, Error> {
+        if let Err(error @ Error::Refused(Refusal::Full)) = &result {
+            let sent = self.sent(device);
+            let mut sent = mem::take(&mut *lock(&sent));
+            self.give_up_after(error, &mut sent);
+        }
+        result
     }
 
     /// Space for what the journal says about new contents. Everything else is small, and whoever deletes
     /// or renames something may be about to tidy up.
-    fn reserve(&self, batch: &Batch) -> Result<Option<Reserved<'_>>, Error> {
-        let contents = batch.iter().filter(|(op, _)| op.content().is_some());
-        let bytes: usize = contents
+    fn reserve(&self, batch: &Batch) -> Result<Option<Reserved>, Error> {
+        // Nobody has to be able to tidy up in the demo.
+        let is_demo = self.quota.is_some();
+        let large = batch
+            .iter()
+            .filter(|(op, _)| is_demo || op.content().is_some());
+        let bytes: usize = large
             .map(|(_, chunks)| 1024 + chunks.len() * blake3::OUT_LEN)
             .sum();
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
@@ -245,9 +339,23 @@ impl Server {
     /// device gave up on this one, and its user may have taken the change back.
     pub fn handle(&self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
         // Until the journal names them, only this keeps the chunks from being collected.
-        let _held = self.hold(&request.batch);
+        let held = self.hold(&request.batch);
+        let result = self.verify_and_answer(request);
+        drop(held);
+        if result.is_ok() && !request.batch.is_empty() {
+            // It has sent all of it. The next one is another file.
+            lock(&self.sent).remove(&request.device);
+        }
+        self.unless_full(request.device, result)
+    }
+
+    fn verify_and_answer(&self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
         // This can take minutes, so others must not wait for it.
         let verified = self.verify(&request.batch, request.device, request.number);
+        if verified.is_ok() && !request.batch.is_empty() {
+            // All of it is there, and what is left of its space is for the journal.
+            lock(&self.sent(request.device)).reserved = None;
+        }
         let mut journal = lock(&self.journal);
         let result = verified.and_then(|sizes| {
             let _reserved = self.reserve(&request.batch)?;
@@ -354,6 +462,7 @@ impl Server {
 
     /// From now on this device changes nothing, not even with a request that is under way.
     fn retire(&self, device: i64) -> rusqlite::Result<bool> {
+        lock(&self.sent).remove(&device);
         is_latest(&lock(&self.journal).database, device, i64::MAX)
     }
 
@@ -365,6 +474,15 @@ impl Server {
             .query_row([content.0], |row| row.get(0))
             .optional()?;
         Ok(chunks.map(|chunks| hashes(&chunks).collect()))
+    }
+
+    /// How long it is in bytes, unless it is from before that was noted.
+    fn size(&self, content: Content) -> Result<Option<u64>, Error> {
+        let size: Option<Option<i64>> = lock(&self.details)
+            .prepare_cached("SELECT size FROM contents WHERE content = ?1")?
+            .query_row([content.0], |row| row.get(0))
+            .optional()?;
+        Ok(size.flatten().map(i64::unsigned_abs))
     }
 
     /// How everything is now, and the end of the journal. The copy costs nothing, and nobody waits while
@@ -441,7 +559,7 @@ impl Journal {
         if let Some(quota) = &self.quota
             && !batch.is_empty()
         {
-            quota.add(cursor.seen, batch.len())?;
+            quota.check_entries(cursor.seen, batch.len())?;
         }
         let (mut tree, mut cursors) = match self.current.take() {
             Some(current) => current,
@@ -483,6 +601,9 @@ impl Journal {
             }
         }
         transaction.commit()?;
+        if let Some(quota) = &self.quota {
+            quota.measure(cursors.last().map_or(0, |end| end.seen));
+        }
         self.current = Some((tree, cursors));
 
         let mut entries = self.database.prepare_cached(

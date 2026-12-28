@@ -20,6 +20,8 @@ blake3 = { version = "1.8.9", default-features = false, features = ["pure"] }
 engine = { path = "../engine" }
 futures-util = { version = "0.3.34", default-features = false }
 getrandom = { version = "0.4.4", features = ["std"] }
+hyper = { version = "1.13.1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1.22", default-features = false, features = ["service", "tokio"] }
 percent-encoding = { version = "2.3.2", default-features = false }
 protocol = { path = "../protocol" }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }

@@ -20,10 +20,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use tokio::sync::Semaphore;
 
 use crate::{
-    Error, Server, Space,
-    demo::{self, Demo},
-    history::seconds,
-    lock, open_database, random, web,
+    Error, Server, Space, demo::Demo, history::seconds, lock, network, open_database, places,
+    random, web,
 };
 
 /// In characters, for everybody who chooses one in the app or for the first start.
@@ -46,6 +44,7 @@ pub struct Accounts {
     /// Each keeps a few megabytes until its last byte is sent, for as long as the browser does not read
     /// them.
     pub(crate) downloads: Arc<Semaphore>,
+    pub(crate) answers: Arc<Semaphore>,
 }
 
 /// From the last `sync` of a device, or the last request of a browser.
@@ -137,8 +136,7 @@ impl Accounts {
         {
             close_to_others(&folder.join(id?))?;
         }
-        let places = [web::UPLOADS, web::DOWNLOADS];
-        Ok(Self::new(folder, database, Arc::default(), None, places))
+        Ok(Self::new(folder, database, None))
     }
 
     /// Leaves some of the disk free from now on.
@@ -150,28 +148,20 @@ impl Accounts {
     /// For the visitors of a demo and for nobody else.
     pub(crate) fn for_visitors(folder: &Path, demo: Demo) -> Result<Self, Error> {
         let database = Connection::open_in_memory()?;
-        let places = [demo::UPLOADS, demo::DOWNLOADS];
-        let space = Arc::default();
-        Ok(Self::new(folder, database, space, Some(demo), places))
+        Ok(Self::new(folder, database, Some(demo)))
     }
 
-    fn new(
-        folder: &Path,
-        database: Connection,
-        space: Arc<Space>,
-        demo: Option<Demo>,
-        places: [usize; 2],
-    ) -> Self {
-        let [uploads, downloads] = places.map(|len| Arc::new(Semaphore::new(len)));
+    fn new(folder: &Path, database: Connection, demo: Option<Demo>) -> Self {
         Self {
             folder: folder.into(),
             database: database.into(),
             servers: Mutex::default(),
             heard: Mutex::default(),
-            space,
+            space: Arc::default(),
             demo,
-            uploads,
-            downloads,
+            uploads: Arc::new(Semaphore::new(web::UPLOADS)),
+            downloads: Arc::new(Semaphore::new(web::DOWNLOADS)),
+            answers: places::memory(network::ANSWERS),
         }
     }
 
@@ -184,6 +174,12 @@ impl Accounts {
         let path = self.folder.join("accounts.sqlite");
         let database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         Ok(database.query_row("SELECT count(*) FROM accounts", (), |_| Ok(()))?)
+    }
+
+    /// Whether nobody could sign in, because there is no account yet.
+    pub fn is_empty(&self) -> Result<bool, Error> {
+        let any = "SELECT 1 FROM accounts";
+        Ok(!lock(&self.database).prepare(any)?.exists(())?)
     }
 
     /// Fails if there is an account with this name.

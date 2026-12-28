@@ -17,25 +17,28 @@ const LOCK: &str = ".lagune-lock";
 const UNFINISHED: &str = ".lagune-unfinished";
 const OLD: [&str; 2] = [".demo-lock", ".demo-unfinished"];
 
+/// Linux makes this at the top of a new disk.
+const LOST: &str = "lost+found";
+
 /// The accounts in `folder`. If there are none yet, one with this name and password. Otherwise both do
 /// not matter, so a password that was changed stays. Fails if there is anything else in the folder.
 pub fn open(folder: &Path, name: &str, password: &str) -> Result<Accounts, Error> {
-    if let Some(accounts) = find_inside(folder)? {
-        return Accounts::open(&accounts);
+    if let Some(found) = find_inside(folder)? {
+        let accounts = Accounts::open(&found)?;
+        // Somebody made the folder by hand, or a copy of it broke off.
+        if accounts.is_empty()? {
+            refuse_lost_files(&found)?;
+            check(name, password)?;
+            accounts.create(name, password)?;
+        }
+        return Ok(accounts);
     }
-    if name.is_empty() {
-        return Err(io::Error::other("LAGUNE_ACCOUNT is missing: the name of the account").into());
-    }
-    if password.chars().count() < SHORTEST_PASSWORD {
-        let message =
-            format!("LAGUNE_PASSWORD is missing or has less than {SHORTEST_PASSWORD} characters");
-        return Err(io::Error::other(message).into());
-    }
+    check(name, password)?;
     let accounts = folder.join(ACCOUNTS[0]);
     for entry in fs::read_dir(folder)? {
         let entry = entry?;
         // Another start can be at it, and have finished by now.
-        let mut ours = [LOCK, UNFINISHED, ACCOUNTS[0]].into_iter().chain(OLD);
+        let mut ours = [LOCK, UNFINISHED, ACCOUNTS[0], LOST].into_iter().chain(OLD);
         if !ours.any(|name| entry.file_name() == name) {
             let message = format!("{} is not from this program", entry.path().display());
             return Err(io::Error::other(message).into());
@@ -56,6 +59,36 @@ pub fn open(folder: &Path, name: &str, password: &str) -> Result<Accounts, Error
         storage::sync_folder(folder)?;
     }
     Accounts::open(&accounts)
+}
+
+fn check(name: &str, password: &str) -> io::Result<()> {
+    if name.is_empty() {
+        return Err(io::Error::other(
+            "LAGUNE_ACCOUNT is missing: the name of the account",
+        ));
+    }
+    if password.chars().count() < SHORTEST_PASSWORD {
+        let message =
+            format!("LAGUNE_PASSWORD is missing or has less than {SHORTEST_PASSWORD} characters");
+        return Err(io::Error::other(message));
+    }
+    Ok(())
+}
+
+/// Files whose account is not known any more. A new one would hide that they are not all there.
+fn refuse_lost_files(accounts: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(accounts)? {
+        let folder = entry?.path();
+        if folder.is_dir() && folder.join("journal.sqlite").try_exists()? {
+            let message = format!(
+                "{} has files, but {} does not know whose. Was it restored only in part?",
+                folder.display(),
+                accounts.join("accounts.sqlite").display()
+            );
+            return Err(io::Error::other(message));
+        }
+    }
+    Ok(())
 }
 
 /// The accounts in `folder`, or `folder` itself if `create` has put them right there.

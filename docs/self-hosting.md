@@ -116,7 +116,7 @@ docker run --rm -v lagune:/data -v "$PWD":/backup alpine:3.24 sh -c '
 docker start lagune
 ```
 
-If the container does not start again, nothing was restored or not all of it. Computers that sync notice that the server is older and send again what it lacks.
+If the container does not start again, not all of it was restored. If you can only sign in with the password from the start and there are no files, nothing was. Computers that sync notice that the server is older and send again what it lacks.
 
 ## Update
 

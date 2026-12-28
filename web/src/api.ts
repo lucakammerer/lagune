@@ -66,6 +66,8 @@ export interface Trash {
 }
 
 export interface Deleted {
+  /** Says which one, for `undelete`. */
+  deletion: string;
   path: string;
   /** The one that was there last. */
   version: number;
@@ -510,9 +512,9 @@ export function parseDeleted(value: unknown): Trash {
     return { deletion, path, files: count(files) ?? 0, changed: count(changed), device: text(device) };
   });
   const files = list(Object(value).files).map((value) => {
-    const { path, version, size, changed, device, folder } = Object(value);
-    if (typeof path !== "string" || !Number.isSafeInteger(version)) throw unknown();
-    const file = { path, version, size: count(size), changed: count(changed), device: text(device) };
+    const { deletion, path, version, size, changed, device, folder } = Object(value);
+    if (typeof deletion !== "string" || typeof path !== "string" || !Number.isSafeInteger(version)) throw unknown();
+    const file = { deletion, path, version, size: count(size), changed: count(changed), device: text(device) };
     if (folder === undefined) return file;
     // Otherwise nobody would find it.
     if (typeof folder !== "number" || !folders[folder]) throw unknown();

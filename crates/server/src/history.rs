@@ -23,7 +23,7 @@ pub struct History {
 
 impl History {
     /// Every version of every file that was ever at `path`, until it left. So a file that got there by
-    /// a move or a renaming brings its earlier versions along.
+    /// a move or a renaming brings its earlier versions along, and so does one whose deletion was undone.
     pub fn read(database: &Connection, path: &str) -> Result<Self, Error> {
         // The last entry after which each of them was there.
         let mut last = BTreeMap::new();
@@ -35,6 +35,21 @@ impl History {
         let mut current = find(&tree, path);
         if let Some(id) = current {
             last.insert(id, i64::MAX);
+        }
+        let mut before = database.prepare_cached(
+            "SELECT origin.id, origin.entry FROM journal JOIN undone USING (entry)
+             JOIN journal AS origin ON origin.entry = undone.origin WHERE journal.id = ?1",
+        )?;
+        let mut ids: Vec<_> = last.keys().copied().collect();
+        while let Some(id) = ids.pop() {
+            let row = |row: &Row| Ok((FileId(u128::from_be_bytes(row.get(0)?)), row.get(1)?));
+            if let Some((id, entry)) = before.query_row([id.0.to_be_bytes()], row).optional()? {
+                let last = last.entry(id).or_insert(0);
+                if *last < entry {
+                    *last = entry;
+                    ids.push(id);
+                }
+            }
         }
 
         let mut versions = Vec::new();
@@ -156,23 +171,31 @@ pub fn path(tree: &Tree, id: FileId, longest: usize) -> (String, bool) {
     (names.join("/"), above.is_none())
 }
 
-/// What users want to know about an entry of the journal. Nothing decides by it.
+/// What users want to know about an entry of the journal. Nothing decides by it. If it undoes a deletion, all
+/// is as in the entry that it brings back.
 #[derive(Default)]
 pub struct Detail {
     /// Of the file, in bytes. `None` for a folder, and for what is older than these numbers.
     pub size: Option<i64>,
     /// In seconds since 1970. `None` if it is older than the dates in the journal.
     pub time: Option<i64>,
+    pub device: i64,
+    pub entry: i64,
 }
+
+/// For [`detail`]. The entry itself is in `journal`.
+const DETAIL: &str = "SELECT size, origin.time, origin.device, origin.entry
+    FROM journal LEFT JOIN contents USING (content) LEFT JOIN undone ON undone.entry = journal.entry
+    JOIN journal AS origin ON origin.entry = coalesce(undone.origin, journal.entry)";
 
 /// About the last content that `id` had when the journal had `seen` entries. A folder has none, so
 /// there it is the last entry of its own.
 pub fn last_change(database: &Connection, id: FileId, seen: i64) -> rusqlite::Result<Detail> {
     let entry = database
-        .prepare_cached(
-            "SELECT size, time FROM journal LEFT JOIN contents USING (content)
-             WHERE id = ?1 AND entry <= ?2 ORDER BY journal.content IS NULL, entry DESC LIMIT 1",
-        )?
+        .prepare_cached(&format!(
+            "{DETAIL} WHERE journal.id = ?1 AND journal.entry <= ?2
+             ORDER BY journal.content IS NULL, journal.entry DESC LIMIT 1"
+        ))?
         .query_row((id.0.to_be_bytes(), seen), detail)
         .optional()?;
     Ok(entry.unwrap_or_default())
@@ -180,9 +203,7 @@ pub fn last_change(database: &Connection, id: FileId, seen: i64) -> rusqlite::Re
 
 pub fn of_entry(database: &Connection, entry: i64) -> rusqlite::Result<Detail> {
     database
-        .prepare_cached(
-            "SELECT size, time FROM journal LEFT JOIN contents USING (content) WHERE entry = ?1",
-        )?
+        .prepare_cached(&format!("{DETAIL} WHERE journal.entry = ?1"))?
         .query_row([entry], detail)
 }
 
@@ -190,11 +211,13 @@ fn detail(row: &Row) -> rusqlite::Result<Detail> {
     Ok(Detail {
         size: row.get(0)?,
         time: row.get(1)?,
+        device: row.get(2)?,
+        entry: row.get(3)?,
     })
 }
 
 /// The files whose content changed last, the newest first, but at most `len`. Only those in `tree`, which
-/// is how everything was when the journal had `seen` entries.
+/// is how everything was when the journal had `seen` entries. What came back is no change.
 pub fn recent(
     database: &Connection,
     tree: &Tree,
@@ -202,7 +225,12 @@ pub fn recent(
     len: usize,
 ) -> rusqlite::Result<Vec<FileId>> {
     let mut entries = database.prepare_cached(
-        "SELECT id FROM journal WHERE content IS NOT NULL AND entry <= ?1 ORDER BY entry DESC",
+        "SELECT id, entry AS changed FROM journal WHERE content IS NOT NULL AND entry <= ?1
+             AND NOT EXISTS (SELECT 1 FROM undone WHERE undone.entry = journal.entry)
+         UNION ALL
+         SELECT id, origin FROM undone JOIN journal USING (entry)
+             WHERE content IS NOT NULL AND entry <= ?1
+         ORDER BY changed DESC",
     )?;
     let mut rows = entries.query([seen])?;
     let (mut known, mut files) = (HashSet::new(), Vec::new());

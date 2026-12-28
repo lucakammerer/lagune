@@ -76,19 +76,17 @@ interface Entry {
   time: number;
 }
 
-/** All that went at once, and where it was. The first one is what somebody has deleted. */
+/** All that went at once. The first one is what somebody has deleted. */
 interface Deletion {
   deletion: string;
   device: string | null;
   nodes: Node[];
+  /** Each of them has a deletion of its own too, by its id. */
+  own: Map<string, string>;
   /** The number of the last version of each file. */
   versions: Map<string, number>;
-  /** The folders above it, from the outside in. */
-  above: Node[];
   path: string;
   time: number;
-  /** What it is since it has come back. */
-  back?: string;
 }
 
 class Refusal {
@@ -113,6 +111,12 @@ export class Files {
   tree: Tree = new Map();
   journal: Entry[] = [];
   deletions: Deletion[] = [];
+  /** What was deleted, as it was then. */
+  readonly #gone: Tree = new Map();
+  /** The folder that has come back, or was made anew, for one that was deleted. */
+  readonly #now = new Map<string, string>();
+  /** What came back, by its deletion. */
+  readonly #back = new Map<string, string>();
 
   /** Any device can do this, also one without a browser. */
   put(device: string | null, node: Omit<Node, "changed">, isVersion = true): void {
@@ -128,59 +132,70 @@ export class Files {
     const nodes: Node[] = [this.get(id)];
     for (const { id } of nodes) nodes.push(...[...this.tree.values()].filter(({ parent }) => parent === id));
     const versions = new Map(this.journal.filter(({ isVersion }) => isVersion).map(({ id, number }) => [id, number]));
-    const deletion = `${this.journal.length + 1}-9f`;
-    const above = this.way(id).slice(0, -1);
-    this.deletions.push({ deletion, device, nodes, versions, above, path: this.path(id), time: seconds() });
-    for (const { id } of nodes.toReversed()) {
-      this.tree.delete(id);
+    const path = this.path(id);
+    const own = new Map<string, string>();
+    for (const node of nodes.toReversed()) {
       const number = this.journal.length + 1;
-      this.journal.push({ number, device, id, now: undefined, isVersion: false, time: seconds() });
+      this.tree.delete(node.id);
+      this.#gone.set(node.id, node);
+      own.set(node.id, `${number}-9f`);
+      this.journal.push({ number, device, id: node.id, now: undefined, isVersion: false, time: seconds() });
     }
+    const deletion = own.get(id) ?? "";
+    this.deletions.push({ deletion, device, nodes, own, versions, path, time: seconds() });
     return deletion;
   }
 
-  /** All of it, or nothing. */
+  /** All of it, or nothing. A file that went with its folder can also come back alone. */
   undelete(which: string, name?: string, parent?: string): object {
-    const gone = this.deletions.find(({ deletion }) => deletion === which);
-    const [first] = gone?.nodes ?? [];
+    const gone = this.deletions.find(({ own }) => [...own.values()].includes(which));
+    const first = gone?.nodes.find(({ id }) => gone.own.get(id) === which);
     // The server was restored from a backup, and has never heard of it.
     if (!gone || !first) throw new Refusal(409, "changed");
+    const nodes = gone.deletion === which ? gone.nodes : [first];
     let made = 0;
     const answer = () => {
-      const { id, parent, name } = this.get(gone.back);
-      const files = gone.nodes.filter(({ bytes }) => bytes).length;
+      const { id, parent, name } = this.get(this.#back.get(which));
+      const files = nodes.filter(({ bytes }) => bytes).length;
       return { id, parent, name, path: this.path(id), files, made };
     };
-    if (gone.back !== undefined) return answer();
+    if (this.#back.has(which)) return answer();
     const missing: Node[] = [];
-    let into = parent ?? ROOT;
+    let into = parent ?? first.parent;
     if (parent !== undefined) this.folder(parent);
-    else {
-      for (const folder of gone.above) {
-        const there = this.tree.get(folder.id) ?? (missing.length > 0 ? undefined : this.at(into, folder.name));
-        if (there?.bytes) throw new Refusal(409, "taken", { path: this.path(there.id) });
-        if (there) {
-          into = there.id;
-          missing.length = 0;
-        } else missing.push(folder);
-      }
+    while (into !== ROOT && !this.tree.has(into)) {
+      const now = this.#now.get(into);
+      const folder = this.#gone.get(into);
+      if (now === undefined && folder) missing.unshift(folder);
+      into = now ?? folder?.parent ?? ROOT;
+    }
+    while (missing[0]) {
+      const there = this.at(into, missing[0].name);
+      if (there?.bytes) throw new Refusal(409, "taken", { path: this.path(there.id) });
+      if (!there) break;
+      into = there.id;
+      missing.shift();
     }
     const now = name ?? first.name;
     const other = missing.length > 0 ? undefined : this.at(into, now);
     if (other) throw new Refusal(409, "taken", { path: this.path(other.id) });
     this.place(into, now);
-    for (const { name } of missing) {
+    for (const { id: before, name } of missing) {
       const id = newId();
       this.put(null, { id, parent: into, name, bytes: undefined });
+      this.#now.set(before, id);
       into = id;
       made += 1;
     }
-    const ids = new Map(gone.nodes.map(({ id }) => [id, newId()]));
-    for (const { id, parent, name, bytes } of gone.nodes) {
+    const ids = new Map(nodes.map(({ id }) => [id, newId()]));
+    for (const { id, parent, name, bytes, changed } of nodes) {
       const place = id === first.id ? { parent: into, name: now } : { parent: ids.get(parent) ?? "", name };
       this.put(null, { id: ids.get(id) ?? "", ...place, bytes });
+      // It is as old as it was.
+      this.get(ids.get(id)).changed = changed;
+      if (!bytes) this.#now.set(id, ids.get(id) ?? "");
     }
-    gone.back = ids.get(first.id) ?? "";
+    this.#back.set(which, ids.get(first.id) ?? "");
     return answer();
   }
 
@@ -259,7 +274,7 @@ export class Files {
 
   deleted(): { files: object[]; folders: object[] } {
     const tree: Tree = new Map();
-    const files = new Map<string, { version: number; folder?: number } & Record<string, unknown>>();
+    const files = new Map<string, { version: number } & Record<string, unknown>>();
     let last: Entry | undefined;
     const versions = new Map<string, Entry>();
     for (const entry of this.journal) {
@@ -277,15 +292,19 @@ export class Files {
         files.set(path, { path, version: last.number, size: old.bytes.length, changed: entry.time, device: last.device });
       }
     }
-    const all = [...files.values()].reverse();
+    const all: ({ version: number; folder?: number } & Record<string, unknown>)[] = [];
     const folders: object[] = [];
-    for (const { nodes, versions, deletion, path, device, time, back } of this.deletions.toReversed()) {
-      if (nodes[0]?.bytes || back !== undefined) continue;
+    for (const { nodes, own, versions, deletion, path, device, time } of this.deletions.toReversed()) {
+      if (this.#back.has(deletion)) continue;
       const inside = nodes.filter(({ bytes }) => bytes);
-      const own = new Set(inside.map(({ id }) => versions.get(id)));
-      const left = all.filter(({ version, folder }) => own.has(version) && folder === undefined);
-      if (inside.length > 0 && left.length === 0) continue;
-      for (const file of left) file.folder = folders.length;
+      const left = inside.flatMap(({ id }) => {
+        const file = [...files.values()].find(({ version }) => version === versions.get(id));
+        const deletion = own.get(id) ?? "";
+        return file && !this.#back.has(deletion) ? [{ ...file, deletion }] : [];
+      });
+      const isFolder = !nodes[0]?.bytes && (inside.length === 0 || left.length > 0);
+      all.push(...left.map((file) => (isFolder ? { ...file, folder: folders.length } : file)));
+      if (!isFolder) continue;
       const size = inside.reduce((sum, { bytes }) => sum + (bytes?.length ?? 0), 0);
       folders.push({ deletion, path, files: inside.length, size, changed: time, device });
     }

@@ -2,13 +2,13 @@
 // pictures and whatever is just done to it stay, and so that a new order can be seen as a movement.
 import { enter, flip, leave, places, toPixels } from "./motion.js";
 import { date, size } from "./names.js";
-import { button, create, drawing, iconButton, newName, refocus, ring, shown } from "./page.js";
+import { button, create, drawing, icon, iconButton, newName, refocus, ring, shown } from "./page.js";
 import { isImage, showThumb } from "./thumbs.js";
 import { language, words } from "./words.js";
 /** More rows at once are too slow for the browser. The next ones come when their user gets there. */
 const ROWS = 150;
-/** All that can be seen of it, besides how much of it has arrived. */
-const saysOf = ({ sent, ...row }) => JSON.stringify([row, sent !== undefined]);
+/** All that can be seen of it, besides how much of it has arrived and whether it is unfolded. */
+const saysOf = ({ sent, gone, ...row }) => JSON.stringify([row, sent !== undefined, gone?.deletion]);
 export class List {
     element = create("div", { role: "table", className: "table" });
     #head = create("div", { className: "fh", role: "row" });
@@ -21,8 +21,8 @@ export class List {
     #all = [];
     #most = ROWS;
     #editing;
-    /** Ends that, because its row or the list goes. */
-    #stop = () => { };
+    /** Ends that, because its row or, with `isLeft`, its user goes. */
+    #stop = (_isLeft) => { };
     /** The name that was typed is on its way. */
     #sending;
     constructor(label, heads, handlers, sort) {
@@ -72,7 +72,7 @@ export class List {
     show(rows, isMoving, near) {
         // Another device has deleted it. Nobody could end that later.
         if (this.#editing !== undefined && !rows.some(({ id }) => id === this.#editing))
-            this.#stop();
+            this.#stop(false);
         const focused = this.#focused();
         const before = isMoving ? this.#places() : new Map();
         const at = near === undefined ? -1 : rows.findIndex(({ id }) => id === near);
@@ -185,9 +185,9 @@ export class List {
             }
         }
     }
-    /** The list goes. What is still wrong with a name is said somewhere else. */
+    /** Its user goes somewhere else, which means the same for a name as doing that in the list. */
     leave() {
-        this.#stop();
+        this.#stop(true);
     }
     /**
      * The name becomes a field in its place, until it has worked. Whoever goes somewhere else in the list means
@@ -233,21 +233,28 @@ export class List {
                 link.focus({ preventScroll: true });
             place.remove();
         };
-        this.#stop = () => {
-            const problem = wrong.textContent;
+        this.#stop = (isLeft) => {
+            const [name, problem] = [input.value, wrong.textContent];
             over();
-            if (!isRunning && problem)
-                lost(problem);
+            if (isRunning)
+                return;
+            if (problem)
+                lost(name, problem);
+            else if (isLeft)
+                begin();
+            else if (name !== value)
+                lost(name, words.notHere);
         };
         const send = async () => {
             isRunning = true;
             input.readOnly = true;
-            const problem = await act(input.value).finally(() => {
+            const name = input.value;
+            const problem = await act(name).finally(() => {
                 isRunning = false;
                 input.readOnly = false;
             });
             if (isOver)
-                return problem ? lost(problem) : done();
+                return problem ? lost(name, problem) : done();
             if (problem === undefined) {
                 over();
                 return done();
@@ -255,14 +262,16 @@ export class List {
             wrong.textContent = problem;
             input.ariaInvalid = "true";
         };
-        const start = () => {
-            if (isRunning || isOver)
-                return;
+        const begin = () => {
             const mine = send().finally(() => {
                 if (this.#sending === mine)
                     this.#sending = undefined;
             });
             this.#sending = mine;
+        };
+        const start = () => {
+            if (!isRunning && !isOver)
+                begin();
         };
         input.addEventListener("input", () => {
             wrong.textContent = "";
@@ -299,6 +308,8 @@ export class List {
             old.row = row;
             if (row.sent !== undefined)
                 old.show?.(row.sent);
+            if (row.gone)
+                old.link.ariaExpanded = String(row.gone.isOpen);
             return old;
         }
         const made = this.#make(row, says);
@@ -325,9 +336,9 @@ export class List {
         const sent = row.sent === undefined ? undefined : ring();
         sent?.show(row.sent ?? 0);
         const amount = create("div", { className: "sz", role: "cell" }, sent?.image ?? bytes);
-        const element = create("div", { className: "f", role: "row" }, names, 
         // On a phone, there is no room for it beside the name.
-        create("div", { className: "dt", role: "cell" }, time, create("span", { className: "at", textContent: where ? ` · ${where}` : "" })), amount, create("div", { className: "mo", role: "cell" }, this.#button(row, name)));
+        const below = [row.gone ? bytes : "", row.gone && where === words.files ? "" : where].filter(Boolean);
+        const element = create("div", { className: "f", role: "row" }, names, create("div", { className: "dt", role: "cell" }, time, create("span", { className: "at", textContent: below.map((text) => ` · ${text}`).join("") })), amount, create("div", { className: "mo", role: "cell" }, this.#button(row, name)));
         if (sent)
             element.classList.add("up");
         if (row.isInside)
@@ -336,6 +347,8 @@ export class List {
             link.role = "button";
             link.ariaExpanded = String(row.gone.isOpen);
             link.ariaLabel = words.showInside(name);
+            if (entry.files)
+                link.append(icon("right"));
         }
         element.dataset["id"] = row.id;
         const made = { row, element, link, says, show: sent?.show };

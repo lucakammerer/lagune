@@ -246,6 +246,49 @@ test("a whole deletion comes back at once, where it was", async () => {
   assert.equal(await post(here, "undelete", { deletion: "0-0" }), "409 changed");
 });
 
+test("a single file comes back into its folder, and never in the place of another one", async () => {
+  const above = await newFolder();
+  const folder = await newFolder(above, "folder");
+  const ids = [await newFile(folder, "a", "one"), await newFile(folder, "b", "second")];
+  const ask = async (what: string, body: object) => {
+    const headers = { "content-type": "application/json" };
+    const answer = await here(`/web/${what}`, { method: "POST", headers, body: JSON.stringify(body) });
+    return [answer.status, JSON.parse((await answer.text()) || "{}")];
+  };
+  const trash = async () => {
+    const { files } = parseDeleted(await (await here("/web/deleted")).json());
+    return new Map(files.map(({ path, deletion }) => [path, deletion]));
+  };
+  const name = (await look(ROOT)).entries.find(({ id }) => id === above)?.name ?? "";
+
+  const changed = (await look(folder)).entries.find(({ name }) => name === "a")?.changed;
+  assert.ok(changed);
+  await new Promise((resolve) => setTimeout(resolve, 1100));
+
+  // Its folder is there, under another name.
+  const [, { deletion }] = await ask("delete", { id: ids[0], seen: (await look(folder)).seen });
+  assert.equal((await trash()).get(`${name}/folder/a`), deletion);
+  assert.equal(await post(here, "move", { id: folder, parent: above, name: "now", seen: (await look(above)).seen }), "200");
+  const other = await newFile(folder, "a", "new");
+  assert.deepEqual(await ask("undelete", { deletion }), [409, { error: "taken", path: `${name}/now/a` }]);
+  assert.partialDeepStrictEqual(await ask("undelete", { deletion, name: "a (2)" }),
+    [200, { parent: folder, name: "a (2)", path: `${name}/now/a (2)`, files: 1, made: 0 }]);
+  assert.equal(await (await here(`/web/file/${other}`)).text(), "new");
+  assert.equal((await look(folder)).entries.find(({ name }) => name === "a (2)")?.changed, changed, "it has not changed");
+
+  // Its folder is gone. The first file makes it anew, and the next one finds it.
+  await ask("delete", { id: folder, seen: (await look(above)).seen });
+  const gone = await trash();
+  const [status, first] = await ask("undelete", { deletion: gone.get(`${name}/now/a`) });
+  assert.equal(status, 200);
+  assert.partialDeepStrictEqual(first, { path: `${name}/now/a`, files: 1, made: 1 });
+  assert.equal(await post(here, "move", { id: first.parent, parent: above, name: "later", seen: (await look(above)).seen }), "200");
+  const second = [200, { parent: first.parent, path: `${name}/later/b`, files: 1, made: 0 }];
+  assert.partialDeepStrictEqual(await ask("undelete", { deletion: gone.get(`${name}/now/b`) }), second);
+  assert.partialDeepStrictEqual(await ask("undelete", { deletion: gone.get(`${name}/now/b`) }), second, "twice is once");
+  assert.deepEqual([...(await trash()).keys()].filter((path) => path.startsWith(name)), [`${name}/now/a (2)`]);
+});
+
 test("all folders come at once, without files", async () => {
   const folder = await newFolder();
   const inside = await newFolder(folder, "inside \u202e 😀");

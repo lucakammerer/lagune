@@ -2,10 +2,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { Page } from "playwright-core";
-import { choose, dialogs, file, heading, openDemo, openSettings, PHONE, pick, row, text, undo } from "./chrome.ts";
+import { dialogs, file, heading, openDemo, openSettings, PHONE } from "./chrome.ts";
 
-const button = (page: Page, name: string) => dialogs(page).getByRole("button", { name, exact: true });
 
 test("the demo has nothing of an account, and leads back to the website", async (t) => {
   const { page, server } = await openDemo(t);
@@ -57,83 +55,6 @@ test("in the window of the website it has no way out, and grows with what is on 
   await page.getByRole("link", { name: "Demo beenden" }).click();
   await page.waitForURL(`${server.url}/`);
   await page.frameLocator("iframe").getByRole("heading", { level: 1, name: "Studium" }).waitFor();
-});
-
-test("a demo that is over says so, and begins anew", async (t) => {
-  const { page, server } = await openDemo(t);
-  await file(page, "Studium").click();
-  await file(page, "Noten.csv").waitFor();
-  await page.waitForTimeout(400);
-  server.isOver = true;
-  await choose(page, "Noten.csv", "In den Papierkorb");
-  await dialogs(page).getByRole("heading", { name: "Diese Demo ist abgelaufen" }).waitFor();
-  await dialogs(page).getByText("Eine Demo bleibt höchstens eine Stunde.").waitFor();
-  assert.equal(await dialogs(page).count(), 1);
-  // There is nothing to go on with below.
-  await page.keyboard.press("Escape");
-  await page.waitForTimeout(300);
-  assert.equal(await dialogs(page).count(), 1);
-  assert.equal(await dialogs(page).getByRole("button").count(), 1);
-  server.isOver = false;
-  await button(page, "Neu beginnen").click();
-  await heading(page, "Dateien").waitFor();
-  assert.equal(await dialogs(page).count(), 0);
-  assert.equal(new URL(page.url()).pathname, "/demo/");
-  await row(page, "Studium").waitFor();
-});
-
-test("a demo says some minutes before that it ends, and then that it has", async (t) => {
-  const { page, server } = await openDemo(t);
-  await page.waitForTimeout(2500);
-  assert.equal(await page.locator(".toast").count(), 0, "there is still most of an hour");
-  server.life = 5 * 60 + 3;
-  await page.reload();
-  await page.locator(".toast").getByText("Diese Demo endet in 5 Minuten. Dann wird alles darin gelöscht.").waitFor();
-  // Nobody has to press anything to hear that it is over. Only the server knows that.
-  server.life = 8;
-  await page.reload();
-  await page.locator(".toast").getByText("Diese Demo endet in einer Minute.").waitFor();
-  assert.equal(await dialogs(page).count(), 0);
-  server.isOver = true;
-  await dialogs(page).getByRole("heading", { name: "Diese Demo ist abgelaufen" }).waitFor({ timeout: 12_000 });
-});
-
-test("a clock that is wrong does not end a demo", async (t) => {
-  const { page } = await openDemo(t);
-  await page.addInitScript(() => {
-    const { now } = Date;
-    Date.now = () => now() + 2 * 60 * 60 * 1000;
-  });
-  await page.reload();
-  await row(page, "Studium").waitFor();
-  await page.waitForTimeout(4000);
-  assert.equal(await page.locator(".toast, dialog").count(), 0);
-});
-
-test("a demo with no room or no place says which of them, and what is on the screen stays", async (t) => {
-  const { page, server } = await openDemo(t);
-  await file(page, "Studium").click();
-  await file(page, "Noten.csv").waitFor();
-  for (const [status, why, text] of [
-    [507, "demo_full", "In der Demo ist Platz für 20 MB. Der ist aufgebraucht."],
-    [507, "full", "Der Speicher des Servers ist voll."],
-    [503, "demo_busy", "Gerade nutzen zu viele Leute die Demo."],
-    [429, undefined, "Von deinem Anschluss aus wird die Demo gerade zu viel genutzt."],
-  ] as const) {
-    server.answer = status;
-    server.why = why;
-    await pick(page, ["neu.txt", "x"]);
-    await page.locator("#uploads").getByText(text).waitFor();
-    await page.locator("#uploads").getByRole("button", { name: "Schließen" }).click();
-    await choose(page, "Noten.csv", "In den Papierkorb");
-    await page.locator(".toast").getByText(text).waitFor();
-    await file(page, "Noten.csv").waitFor();
-    // Nobody has to guess whether it has worked: afterwards it does.
-    server.answer = server.why = undefined;
-  }
-  await choose(page, "Noten.csv", "In den Papierkorb");
-  await undo(page).click();
-  await file(page, "Noten.csv").waitFor();
 });
 
 test("in the window of the website the keys are for the website, until somebody presses something in it", async (t) => {

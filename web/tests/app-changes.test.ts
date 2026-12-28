@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  choose, dialogs, field, file, focused, heading, look, names, openIn, row, said, signOut, still, text, undo, VIEW,
+  choose, dialogs, field, file, focused, heading, look, names, openIn, row, said, SHOTS, signOut, still, text, undo, VIEW,
 } from "./chrome.ts";
 import { newId, ROOT } from "./server.ts";
 
@@ -141,13 +141,15 @@ test("a folder that is gone is in the trash as one, with its files, and comes ba
   await row(page, "Alt.txt").getByText("Fotos", { exact: true }).waitFor();
   const inside = before.filter((path) => path.startsWith("Studium/"));
   const folder = page.getByRole("button", { name: /^Dateien in .Studium. zeigen$/ });
-  await row(page, "Studium").first().getByText(`${inside.length} Dateien`).waitFor();
+  await row(page, "Studium").first().getByText(`${inside.length} Dateien`, { exact: true }).waitFor();
   assert.equal(await row(page, "Studium").count(), 1);
   assert.equal(await row(page, "Noten.csv").count(), 0);
   await folder.click();
   await row(page, "Noten.csv").getByText("Studium", { exact: true }).waitFor();
   await page.locator(`${VIEW} .where`, { hasText: "Studium / Lineare Algebra" }).first().waitFor();
   assert.equal(await page.locator(`${VIEW} .fs .f.inside`).count(), inside.length);
+  await still(page);
+  await page.screenshot({ path: `${SHOTS}desk-trash-open.png` });
   // One of them can be looked at, also after the page has been loaded anew.
   await file(page, "Noten.csv").click();
   await look(page, "Noten.csv").waitFor();
@@ -282,7 +284,7 @@ test("what another device has changed is shown before anything happens to it", a
   };
   server.ada.put("Server", { id, parent: ids["Studium"] ?? "", name: "Neu.csv", bytes: text("theirs") });
   await bringBack();
-  await said(page, "Ein anderes Gerät war schneller.");
+  await said(page, "Von Neu.csv gibt es inzwischen eine neuere Version. Die bleibt.");
   await page.waitForFunction((count) => document.querySelectorAll(".vs button").length === count, before + 1);
   assert.equal(String(server.ada.tree.get(id)?.bytes), "theirs");
   await window.getByText("theirs").waitFor();
@@ -295,9 +297,10 @@ test("what another device has changed is shown before anything happens to it", a
   await row(page, "Alt.txt").waitFor();
   server.ada.put("Server", { id: newId(), parent: ROOT, name: "Alt.txt", bytes: text("new") });
   await page.getByRole("button", { name: /Alt\.txt.? zurücklegen/ }).click();
-  await said(page, "Ein anderes Gerät war schneller.");
+  await said(page, "Alt.txt ist wieder da, heißt jetzt aber Alt (2).txt, weil der Name vergeben war.");
   await row(page, "Alt.txt").waitFor({ state: "detached" });
-  assert.deepEqual([...server.ada.tree.values()].filter(({ name }) => name === "Alt.txt").map(({ bytes }) => String(bytes)), ["new"]);
+  const now = [...server.ada.tree.values()].filter(({ name }) => name.startsWith("Alt"));
+  assert.deepEqual(now.map(({ name, bytes }) => `${name}: ${bytes}`).sort(), ["Alt (2).txt: alt", "Alt.txt: new"]);
   await page.goBack();
   await heading(page, "Studium").waitFor();
 

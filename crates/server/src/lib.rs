@@ -165,6 +165,13 @@ const TABLES: &str = "
     CREATE TABLE IF NOT EXISTS deletions (
         first INTEGER PRIMARY KEY
     ) STRICT;
+    -- The entries that undo a deletion, and the last one before it about the same file or folder. Only for
+    -- users, who see it as if it had never been deleted.
+    CREATE TABLE IF NOT EXISTS undone (
+        entry INTEGER PRIMARY KEY,
+        origin INTEGER NOT NULL
+    ) STRICT;
+    CREATE INDEX IF NOT EXISTS undone_by_origin ON undone (origin);
     COMMIT;
 ";
 
@@ -401,7 +408,7 @@ impl Server {
     /// Every file that is not there any more but can be restored, the one that was deleted last first.
     pub fn deleted(&self) -> Result<Vec<Deleted>, Error> {
         let deletions = self.read_history(|database| trash::deletions(database, usize::MAX))?;
-        Ok(deletions.files.into_iter().map(|(file, _)| file).collect())
+        Ok(deletions.files.into_iter().map(|(file, ..)| file).collect())
     }
 
     /// Brings one of [`Server::versions`] back to `path`. To the devices this is like a change by
@@ -564,7 +571,7 @@ impl Journal {
         sizes: &[Option<u64>],
     ) -> Result<Vec<(i64, Op)>, Error> {
         self.check_quota(request, false)?;
-        self.apply(request, sizes, false)
+        self.apply(request, sizes, Note::Nothing)
     }
 
     /// Whether a visitor of the demo may do that. They may undo a deletion when they may do nothing else.
@@ -577,12 +584,11 @@ impl Journal {
         }
     }
 
-    /// Notes where it begins if a browser deletes something with all that is in it.
     fn apply(
         &mut self,
         request: &Request,
         sizes: &[Option<u64>],
-        is_deletion: bool,
+        note: Note,
     ) -> Result<Vec<(i64, Op)>, Error> {
         let Request {
             device,
@@ -606,12 +612,12 @@ impl Journal {
         if is_latest && cursors.last() == Some(&cursor) {
             let mut end = cursor;
             let mut sizes = sizes.iter().copied();
-            if is_deletion {
+            if let Note::Deletion = note {
                 transaction
                     .prepare_cached("INSERT OR IGNORE INTO deletions VALUES (?1)")?
                     .execute([cursor.seen + 1])?;
             }
-            for (op, chunks) in batch {
+            for (index, (op, chunks)) in batch.iter().enumerate() {
                 tree.apply(op).map_err(Refusal::Op)?;
                 refuse_foreign(op)?;
                 if let Some(Content(content)) = op.content() {
@@ -633,6 +639,16 @@ impl Journal {
                 end = end.after(&(device, op.clone()));
                 cursors.push(end);
                 append(&transaction, end.seen, device, op)?;
+                if let Note::Undo(origins) = note
+                    && let Some(Some(origin)) = origins.get(index)
+                {
+                    // It can be from an undo itself.
+                    let mut note = transaction.prepare_cached(
+                        "INSERT INTO undone VALUES
+                         (?1, coalesce((SELECT origin FROM undone WHERE entry = ?2), ?2))",
+                    )?;
+                    note.execute((end.seen, origin))?;
+                }
             }
         }
         transaction.commit()?;
@@ -648,6 +664,16 @@ impl Journal {
         let entries = entries.query_map([cursor.seen], read)?;
         Ok(entries.collect::<Result<_, _>>()?)
     }
+}
+
+/// What the journal needs to know beside its entries.
+#[derive(Clone, Copy)]
+enum Note<'a> {
+    Nothing,
+    /// A browser deletes something with all that is in it.
+    Deletion,
+    /// The entry that each of them brings back, see the table `undone`.
+    Undo(&'a [Option<i64>]),
 }
 
 /// What is in the column `chunks` of a content.

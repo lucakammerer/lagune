@@ -9,7 +9,7 @@ use protocol::{Batch, Cursor, Deleted, Refusal};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{
-    Error, Request, Server, hashes,
+    Error, Note, Request, Server, hashes,
     history::{age, find, path},
     is_retired, lock, next_number, random, refuse_foreign, replay,
 };
@@ -30,7 +30,7 @@ struct Removed {
     parent: FileId,
     name: String,
     kind: Kind,
-    /// The entry with its last content.
+    /// The entry with its last content. Of a folder it is the last one.
     version: Option<i64>,
     /// `None` if it is longer than was asked for.
     path: Option<String>,
@@ -82,7 +82,11 @@ impl Trash {
         let mut runs: HashMap<i64, HashMap<FileId, Run>> = HashMap::new();
         let (tree, cursors) = replay(database, |tree, seen, (device, op)| {
             let (id, entry) = (op.id(), seen + 1);
-            if op.content().is_some() {
+            let is_folder = match op {
+                Op::Create { kind, .. } => *kind == Kind::Folder,
+                _ => tree.get(id).is_some_and(|it| it.kind == Kind::Folder),
+            };
+            if op.content().is_some() || is_folder && !matches!(op, Op::Delete { .. }) {
                 versions.insert(id, entry);
             }
             if let Op::Create { kind, .. } = op {
@@ -168,18 +172,34 @@ impl Trash {
             .unwrap_or(Cursor::START)
     }
 
-    /// Where `index` was: a folder that is there in `tree`, and the names of those in it that are not.
-    /// `None` if something was deleted since this was read.
-    fn place(&self, tree: &Tree, index: usize) -> Option<(FileId, Vec<&str>)> {
-        let (mut folder, mut names) = (self.all[index].parent, Vec::new());
-        let is_there = |id| tree.get(id).is_some_and(|it| it.kind == Kind::Folder);
-        while folder != FileId::ROOT && !is_there(folder) {
-            let removed = &self.all[*self.last.get(&(folder, true))?];
-            names.push(&*removed.name);
-            folder = removed.parent;
+    /// Where `index` was: a folder that is there in `tree`, and those in it that are not, with the id that
+    /// each has if it came back together with that folder. `None` if something was deleted since this was
+    /// read.
+    fn place(&self, tree: &Tree, index: usize) -> Option<(FileId, Vec<(usize, FileId)>)> {
+        let (mut folder, mut gone) = (self.all[index].parent, Vec::new());
+        let is_there = |id: &FileId| tree.get(*id).is_some_and(|it| it.kind == Kind::Folder);
+        while folder != FileId::ROOT && !is_there(&folder) {
+            let index = *self.last.get(&(folder, true))?;
+            let deletion = self.deletion(index);
+            // It can have come back, under another name by now, and be gone again.
+            let back = [new_id(deletion, folder), made_id(deletion, folder)];
+            let was_there = |id: &&FileId| self.last.contains_key(&(**id, true));
+            let back = back
+                .iter()
+                .find(|id| is_there(id))
+                .or(back.iter().find(was_there));
+            if let Some(back) = back {
+                folder = *back;
+                for (_, id) in &mut gone {
+                    *id = new_id(deletion, *id);
+                }
+            } else {
+                gone.push((index, folder));
+                folder = self.all[index].parent;
+            }
         }
-        names.reverse();
-        Some((folder, names))
+        gone.reverse();
+        Some((folder, gone))
     }
 }
 
@@ -192,6 +212,12 @@ fn new_id(deletion: Cursor, id: FileId) -> FileId {
     let mut new = [0; 16];
     hasher.finalize_xof().fill(&mut new);
     FileId(u128::from_be_bytes(new))
+}
+
+/// Of a folder that is made anew for something that was in it. So the next thing that was in it finds it,
+/// whatever it is called then.
+fn made_id(deletion: Cursor, id: FileId) -> FileId {
+    new_id(deletion, new_id(deletion, id))
 }
 
 fn is_known(database: &Connection, id: FileId) -> rusqlite::Result<bool> {
@@ -214,8 +240,9 @@ pub struct DeletedFolder {
 /// The newest first.
 #[derive(Default)]
 pub struct Deletions {
-    /// Every one that is gone and can be restored, with the folder it went with, if that is in `folders`.
-    pub files: Vec<(Deleted, Option<usize>)>,
+    /// Every one that is gone and can be restored, with the name of its own deletion, and with the folder it
+    /// went with, if that is in `folders`.
+    pub files: Vec<(Deleted, Cursor, Option<usize>)>,
     /// Those that can come back whole.
     pub folders: Vec<DeletedFolder>,
     /// How many files are not in the list, because their path is too long.
@@ -282,6 +309,11 @@ pub fn deletions(database: &Connection, longest: usize) -> Result<Deletions, Err
         if size.is_none() || trash.last.get(&removed.key()) != Some(&index) {
             continue;
         }
+        let deletion = trash.deletion(index);
+        if is_known(database, new_id(deletion, removed.id))? {
+            paths.extend(removed.path.clone());
+            continue;
+        }
         if let Some(path) = &removed.path {
             if find(&trash.tree, path).is_some() || !paths.insert(path.clone()) {
                 continue;
@@ -292,7 +324,7 @@ pub fn deletions(database: &Connection, longest: usize) -> Result<Deletions, Err
                 device: removed.device,
                 age: removed.time.map(age),
             };
-            deletions.files.push((deleted, folder_of[index]));
+            deletions.files.push((deleted, deletion, folder_of[index]));
         } else {
             deletions.left_out += 1;
         }
@@ -329,7 +361,7 @@ pub fn deletions(database: &Connection, longest: usize) -> Result<Deletions, Err
             });
         }
     }
-    for (_, folder) in &mut deletions.files {
+    for (.., folder) in &mut deletions.files {
         *folder = folder.and_then(|index| places.get(&index).copied());
     }
     Ok(deletions)
@@ -346,6 +378,8 @@ pub(crate) struct Undeletion {
     /// The first one still has its old place. Empty if it came back already.
     batch: Batch,
     sizes: Vec<Option<u64>>,
+    /// Of each in `batch`, see [`Note::Undo`].
+    origins: Vec<Option<i64>>,
 }
 
 /// What came back, in a tree that has it.
@@ -395,7 +429,7 @@ impl Server {
             let id = new_id(deletion, trash.all[index].id);
             let is_file = |&&part: &&usize| trash.all[part].kind != Kind::Folder;
             let files = whole.iter().filter(is_file).count();
-            let (mut batch, mut sizes) = (Batch::new(), Vec::new());
+            let (mut batch, mut sizes, mut origins) = (Batch::new(), Vec::new(), Vec::new());
             if !is_known(database, id)? {
                 let mut contents =
                     database.prepare("SELECT chunks, size FROM contents WHERE content = ?1")?;
@@ -427,6 +461,7 @@ impl Server {
                         kind: removed.kind,
                     };
                     batch.push((op, chunks));
+                    origins.push(removed.version);
                 }
                 if missing > 0 {
                     return Err(Error::Gone(missing));
@@ -439,6 +474,7 @@ impl Server {
                 files,
                 batch,
                 sizes,
+                origins,
             })
         })
     }
@@ -459,6 +495,7 @@ impl Server {
             files,
             batch,
             sizes,
+            origins,
         } = undeletion;
         // From now on none of the chunks goes. The collection can have been faster.
         let _held = self.hold(&batch);
@@ -504,30 +541,37 @@ impl Server {
         let is_folder = |tree: &Tree, id| {
             id == FileId::ROOT || tree.get(id).is_some_and(|it| it.kind == Kind::Folder)
         };
-        let mut all = Batch::new();
+        let (mut all, mut all_origins) = (Batch::new(), Vec::new());
         let parent = if let Some(parent) = parent {
             if !is_folder(&tree, parent) {
                 return Err(Refusal::Op(engine::Error::ParentNotFound).into());
             }
             parent
         } else {
-            let Some((mut folder, names)) = trash.place(&tree, index) else {
+            let Some((mut folder, gone)) = trash.place(&tree, index) else {
                 return Ok(None);
             };
-            for name in names {
-                folder = match tree.at(folder, name) {
+            for (index, back) in gone {
+                let Removed { id, name, .. } = &trash.all[index];
+                let there = Some(back).filter(|id| is_folder(&tree, *id));
+                folder = match there.or_else(|| tree.at(folder, name)) {
                     Some(there) if is_folder(&tree, there) => there,
                     Some(there) => return Err(taken(&tree, there)),
                     None => {
+                        let mut id = made_id(trash.deletion(index), *id);
+                        if is_known(now.database, id)? {
+                            id = FileId(u128::from_ne_bytes(random()?));
+                        }
                         let op = Op::Create {
-                            id: FileId(u128::from_ne_bytes(random()?)),
+                            id,
                             parent: folder,
-                            name: name.into(),
+                            name: name.clone(),
                             kind: Kind::Folder,
                         };
                         tree.apply(&op).map_err(Refusal::Op)?;
                         let id = op.id();
                         all.push((op, Vec::new()));
+                        all_origins.push(trash.all[index].version);
                         id
                     }
                 };
@@ -540,6 +584,7 @@ impl Server {
             return Err(taken(&tree, there));
         }
         all.extend(batch);
+        all_origins.extend(origins);
         if let Some((
             Op::Create {
                 parent: old_parent,
@@ -566,7 +611,7 @@ impl Server {
         // mistake cannot make any. But every folder in a deletion can be a deletion too, and come back as well,
         // so a visitor of the demo needs a limit.
         journal.check_quota(&request, true)?;
-        journal.apply(&request, &sizes, false)?;
+        journal.apply(&request, &sizes, Note::Undo(&all_origins))?;
         Ok(Some(Undeleted {
             tree,
             id,

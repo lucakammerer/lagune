@@ -297,12 +297,14 @@ export class Queue {
     item.state = "failed";
     item.why =
       error instanceof api.Failed ? error.why : error instanceof Unreadable ? "unreadable" : "server";
-    const { why, parent } = item;
+    const { why, parent, file } = item;
     for (const other of this.items) {
       const isSame =
         api.isOut(why as api.Why) ||
         (other.state === "waiting" &&
-          (why === "offline" || why === "full" || why === "demo full" || (why === "gone" && other.parent === parent)));
+          (why === "offline" || why === "full" ||
+            // A smaller one may still fit.
+            (why === "demo full" && other.file.size >= file.size) || (why === "gone" && other.parent === parent)));
       if (!isSame || !isOpen(other)) continue;
       other.state = "failed";
       other.why = why;

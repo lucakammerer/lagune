@@ -43,13 +43,18 @@ export async function load(
   const { bytes, whole } = await api.start(api.fileUrl(file.id, file.version), limitOf, signal);
   if (hasNoViewer) return { kind: "no viewer" };
   if (bytes.length === 0 && !whole) return { kind: "large" };
-  return look(bytes, whole, file.name, PIXELS[use]);
+  return look(bytes, whole, file.name, use);
 }
 
-export function look(bytes: Uint8Array<ArrayBuffer>, whole: boolean, name: string, most = PIXELS.window): Preview {
+export function look(bytes: Uint8Array<ArrayBuffer>, whole: boolean, name: string, use: keyof typeof PIXELS = "window"): Preview {
   const type = typeOf(bytes, name);
   if (type) {
-    if (!whole || (type.kind === "image" && pixelsOf(bytes, type.mime) > most)) return { kind: "large" };
+    if (!whole) return { kind: "large" };
+    if (type.kind === "image") {
+      const pixels = pixelsOf(bytes, type.mime);
+      // Whoever opens an image wants to see it. A small picture that nobody has asked for can be missing.
+      if (pixels > PIXELS[use] || (pixels === 0 && use === "thumb")) return { kind: "large" };
+    }
     return { kind: type.kind, blob: new Blob([bytes], { type: type.mime }) };
   }
   // Many PDFs are plain ASCII, but nobody wants to read that, damaged or not.
@@ -118,10 +123,9 @@ function ofWebp(view: DataView): number {
 /** Its parts follow each other, each with its length. The one with the size is after the small picture. */
 function ofJpeg(view: DataView): number {
   for (let at = 2; ; ) {
-    if (view.getUint8(at) !== 0xff) return 0;
     const mark = view.getUint8(at + 1);
-    // Some programs fill it up with these.
-    if (mark === 0xff) {
+    // Browsers look for the next part too if there is something strange before it.
+    if (view.getUint8(at) !== 0xff || mark === 0xff || mark === 0) {
       at += 1;
       continue;
     }

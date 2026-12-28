@@ -105,21 +105,25 @@ export function shown(name) {
 }
 /** Of the last change, until there is another one. It counts longer than its message can be seen. */
 let undo;
-/** Begins to say so after a moment. */
-let undoing;
+/** Those that are being taken back, one after the other. */
+let undoing = new Set();
+let lastUndo = Promise.resolve();
 /** Says what was done, with a button that takes it back. Other messages stand above it. */
 let offer;
 let message;
 let telling;
-/**
- * The messages, for the eye and for a screen reader, are always in the highest window. Nobody could see,
- * press or hear them behind it.
- */
+/** The messages are always in the highest window. Nobody could see, press or hear them behind it. */
 function raise() {
-    const notes = element("notes", HTMLElement);
-    const place = [...document.querySelectorAll("dialog.lay[open]")].at(-1) ?? document.body;
+    const [notes, said] = [element("notes", HTMLElement), element("said", HTMLElement)];
+    const open = [...document.querySelectorAll("dialog[open]")];
+    const place = open.findLast((dialog) => dialog.matches(".lay")) ?? document.body;
     if (notes.parentElement !== place)
         place.append(notes);
+    // A menu is too small for them, but a screen reader hears nothing of what is behind it either.
+    const highest = open.at(-1);
+    const near = highest?.matches(".menu") ? highest : notes;
+    if (said.parentElement !== near)
+        near.append(said);
 }
 /** Only for a screen reader, which reads it wherever the focus is. */
 export function tell(text) {
@@ -217,37 +221,39 @@ export function forgetUndo() {
 export function endMessages() {
     forgetUndo();
     tell("");
-    clearTimeout(undoing?.timer);
-    undoing = undefined;
+    undoing = new Set();
+    lastUndo = Promise.resolve();
     // Not even while they fade out.
     for (const toast of document.querySelectorAll(".toast"))
         toast.remove();
 }
 /** The last change, also for the keyboard. False if there is nothing to take back. */
 export function takeBack() {
-    if (!undo)
+    const back = undo;
+    if (!back)
         return false;
-    if (!undoing)
-        void run(undo);
+    // Pressed twice, it is still one.
+    if (undoing.has(back))
+        return true;
+    undoing.add(back);
+    offer = hide(offer);
+    message = hide(message);
+    lastUndo = lastUndo.then(() => run(back, undoing));
     return true;
 }
 /** Closing the page now could leave it half done. */
-export const isTakingBack = () => undoing !== undefined;
-async function run(back) {
-    offer = hide(offer);
-    message = hide(message);
+export const isTakingBack = () => undoing.size > 0;
+/** `mine` are those of whoever was here when it was pressed. */
+async function run(back, mine) {
     const timer = setTimeout(() => {
         if (undo !== back)
             return;
         tell(words.takingBack);
         offer = show(words.takingBack, 60_000, { isWaiting: true });
     }, 400);
-    const mine = { timer };
-    undoing = mine;
     const outcome = await back().finally(() => {
         clearTimeout(timer);
-        if (undoing === mine)
-            undoing = undefined;
+        mine.delete(back);
     });
     // Something else was done meanwhile, and the offer is about that. Or somebody else is here.
     const isLast = undo === back;
@@ -263,7 +269,7 @@ async function run(back) {
     else if (kind === "done")
         say(text);
     else if (kind === "over" || !isLast)
-        warn(text);
+        warn(words.notTakenBack(text));
     else {
         const says = words.notTakenBack(text);
         tell(says);
@@ -406,7 +412,9 @@ export function openDialog(dialog, from) {
 }
 /** For signing out. */
 export function dropDialogs() {
-    document.body.append(element("notes", HTMLElement));
+    const notes = element("notes", HTMLElement);
+    notes.append(element("said", HTMLElement));
+    document.body.append(notes);
     for (const dialog of document.querySelectorAll("dialog"))
         dialog.remove();
 }

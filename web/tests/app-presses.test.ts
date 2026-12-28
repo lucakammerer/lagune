@@ -50,13 +50,13 @@ test("a double click in the trash restores one file, and the next click the next
   await twice(page, again(page, "d.txt"));
   assert.deepEqual(back(), ["d.txt"]);
   // A slow answer: the list changes just before the second click.
-  await page.route("**/web/restore", async (route) => {
+  await page.route("**/web/undelete", async (route) => {
     await new Promise((resolve) => setTimeout(resolve, 700));
     await route.continue();
   });
   await twice(page, again(page, "c.txt"), 900);
   assert.deepEqual(back(), ["c.txt", "d.txt"]);
-  await page.unroute("**/web/restore");
+  await page.unroute("**/web/undelete");
   // Who has seen the new list gets the next one at the same place.
   await twice(page, again(page, "b.txt"), 1200);
   assert.deepEqual(back(), ["a.txt", "b.txt", "c.txt", "d.txt"]);

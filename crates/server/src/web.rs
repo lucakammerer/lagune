@@ -763,7 +763,7 @@ fn whole_or_cut((path, is_whole): (String, bool)) -> String {
 impl Entry {
     /// As it was when the journal had `seen` entries.
     fn new(database: &Connection, seen: i64, id: FileId, node: &Node) -> Result<Self, Error> {
-        let Detail { size, time } = history::last_change(database, id, seen)?;
+        let Detail { size, time, .. } = history::last_change(database, id, seen)?;
         Ok(Self {
             id: write_id(id),
             name: node.name.clone(),
@@ -1240,14 +1240,22 @@ async fn versions(
         }
         let path = tree.names(id).join("/");
         let names = names_of_devices(&same, &who.token)?;
-        let mut versions = Vec::new();
+        let mut versions: Vec<OldVersion> = Vec::new();
+        let mut known = HashMap::new();
         for version in server.versions(&path)? {
             let detail = history::of_entry(&lock(&server.details), version.number)?;
+            // Before a deletion that was undone and after it, it is the same one.
+            if let Some(&same) = known.get(&detail.entry) {
+                let same: &mut OldVersion = &mut versions[same];
+                same.current |= version.is_current;
+                continue;
+            }
+            known.insert(detail.entry, versions.len());
             versions.push(OldVersion {
                 version: version.number,
                 size: detail.size,
                 changed: detail.time,
-                device: names.get(&version.device).cloned(),
+                device: names.get(&detail.device).cloned(),
                 current: version.is_current,
             });
         }
@@ -1274,6 +1282,8 @@ struct DeletedFiles {
 
 #[derive(Serialize)]
 struct DeletedFile {
+    /// Its own, so that it can come back alone, see [`Undelete`].
+    deletion: String,
     path: String,
     version: i64,
     size: Option<i64>,
@@ -1310,8 +1320,9 @@ async fn deleted(State(accounts): Shared, Session(who): Session) -> Result<Respo
         let (_, end) = server.look()?;
         let read = |database: &_| trash::deletions(database, longest);
         let deletions = server.read_history(read)?;
-        for (file, folder) in deletions.files {
+        for (file, deletion, folder) in deletions.files {
             files.push(DeletedFile {
+                deletion: write_seen(deletion),
                 size: history::of_entry(&lock(&server.details), file.version)?.size,
                 path: file.path,
                 version: file.version,

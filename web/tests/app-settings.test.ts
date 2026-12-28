@@ -132,7 +132,7 @@ test("without a device the settings say how a computer gets the folder, with thi
   const commands = await window.locator("pre").allTextContents();
   assert.equal(commands.length, 3);
   assert.equal(commands[1], `lagune login ${server.url} ada laptop`);
-  for (const line of commands.join("\n").replace(`${server.url} ada`, "http://localhost:8000 du").split("\n")) {
+  for (const line of commands.join("\n").replace(`${server.url} ada`, "http://localhost:8000 you").split("\n")) {
     assert.ok(readme.includes(`\n${line}\n`), `not in the README: ${line}`);
   }
   await window.getByRole("button", { name: "Den Rechner anmelden: Befehl kopieren" }).click();

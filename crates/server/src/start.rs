@@ -75,11 +75,13 @@ fn check(name: &str, password: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// Files whose account is not known any more. A new one would hide that they are not all there.
+/// Every account has a folder. If there is any, its account is not known any more, and a new one would hide
+/// that something is missing.
 fn refuse_lost_files(accounts: &Path) -> io::Result<()> {
     for entry in fs::read_dir(accounts)? {
-        let folder = entry?.path();
-        if folder.is_dir() && folder.join("journal.sqlite").try_exists()? {
+        let entry = entry?;
+        let folder = entry.path();
+        if folder.is_dir() && entry.file_name() != LOST {
             let message = format!(
                 "{} has files, but {} does not know whose. Was it restored only in part?",
                 folder.display(),

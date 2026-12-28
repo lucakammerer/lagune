@@ -1,0 +1,60 @@
+# 100,000 histories in a row and 24 hours of simulation on the release build, as SPEC.md asks for before version 1. That
+# takes too long for every commit. Four computers simulate on four processors each, and each has to do its quarter.
+name: simulation
+
+on:
+  schedule:
+    - cron: "17 1 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: simulation
+
+jobs:
+  simulation:
+    if: github.event.repository.private == false
+    strategy:
+      fail-fast: false
+      matrix:
+        computer: [0, 1, 2, 3]
+    name: ${{ matrix.computer }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      # In seconds, for each process. A little more than needed, because a process does not always get its processor.
+      LENGTH: 6000
+      # At least, for each process.
+      HISTORIES: 100000
+      # At least, in seconds, for each computer.
+      PROCESSOR_TIME: 21600
+      COMPUTER: ${{ matrix.computer }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked -p sim
+      - name: Simulate
+        run: |
+          # Every process of every run has a billion seeds of its own. All are large enough for every kind of history.
+          first=$(((GITHUB_RUN_NUMBER * 16 + COMPUTER * 4) * 1000000000))
+          TIMEFORMAT='%U %S'
+          processes=()
+          for process in 0 1 2 3; do
+            seed=$((first + process * 1000000000))
+            echo "sim --seed $seed --seconds $LENGTH"
+            # A violation is in the log at once, with its seed and how to repeat it.
+            { time target/release/sim --seed $seed --seconds "$LENGTH" 2>&3 > "histories.$process"; } 3>&2 2> "time.$process" &
+            processes+=($!)
+          done
+          failed=0
+          for process in "${processes[@]}"; do wait "$process" || failed=1; done
+          for process in 0 1 2 3; do
+            echo "- from seed $((first + process * 1000000000)): $(cat "histories.$process")"
+          done | tee -a "$GITHUB_STEP_SUMMARY"
+          awk '{ s += $1 + $2 } END { printf "- %.2f hours of processor time\n", s / 3600 }' time.* | tee -a "$GITHUB_STEP_SUMMARY"
+          [ $failed = 0 ] || exit 1
+          awk -v least="$HISTORIES" '$1 < least { exit 1 }' histories.* || { echo "::error::too few histories"; exit 1; }
+          awk -v least="$PROCESSOR_TIME" '{ s += $1 + $2 } END { exit s < least }' time.* || { echo "::error::too little time"; exit 1; }

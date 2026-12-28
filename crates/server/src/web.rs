@@ -38,7 +38,7 @@ use crate::{
     lock,
     network::{HALF, LISTS, ONE_AT_A_TIME, PATIENCE, SMALL, Shared, aside, tell, with_files},
     places::{Place as Reserved, within},
-    refuse_foreign, sign_ins, space,
+    refuse_foreign, sign_ins, space, trash,
 };
 
 /// The names of the cookie with the session. `__Host-` makes browsers refuse it from any other computer,
@@ -96,7 +96,8 @@ pub fn routes(base: &str, accounts: &Arc<Accounts>) -> Router<Arc<Accounts>> {
         .route(&at("web/deleted"), get(deleted))
         .route(&at("web/recent"), get(recent))
         .route(&at("web/search"), get(search))
-        .route(&at("web/restore"), post(restore).layer(limited()));
+        .route(&at("web/restore"), post(restore).layer(limited()))
+        .route(&at("web/undelete"), post(undelete).layer(limited()));
     if !is_demo {
         router = router
             .route(&at("web/login"), post(login).layer(small()))
@@ -744,13 +745,18 @@ impl Found {
         Ok(Self {
             entry: Entry::new(database, seen, id, node)?,
             parent: write_id(node.parent),
-            path: if is_whole {
-                path
-            } else {
-                format!("…/{path}")
-            },
+            path: whole_or_cut((path, is_whole)),
             cut: !is_whole,
         })
+    }
+}
+
+/// For [`history::path`].
+fn whole_or_cut((path, is_whole): (String, bool)) -> String {
+    if is_whole {
+        path
+    } else {
+        format!("…/{path}")
     }
 }
 
@@ -1125,11 +1131,71 @@ async fn relocate(State(accounts): Shared, Ask(who, ask): Ask<Move>) -> Result<(
     Ok(with_files(accounts, who.token, None, work).await?)
 }
 
-async fn delete(State(accounts): Shared, Ask(who, ask): Ask<Seen>) -> Result<(), Failure> {
+#[derive(Serialize)]
+struct Deletion {
+    /// The browser gives it back with [`Undelete`].
+    deletion: String,
+}
+
+async fn delete(
+    State(accounts): Shared,
+    Ask(who, ask): Ask<Seen>,
+) -> Result<Json<Deletion>, Failure> {
     let work = move |device, server: &Server| {
-        server.delete(device, parse(&ask.id)?, parse_seen(&ask.seen)?)
+        let deletion = server.delete(device, parse(&ask.id)?, parse_seen(&ask.seen)?)?;
+        Ok(Deletion {
+            deletion: write_seen(deletion),
+        })
     };
-    Ok(with_files(accounts, who.token, None, work).await?)
+    Ok(Json(with_files(accounts, who.token, None, work).await?))
+}
+
+/// Without what the browser has seen: nothing is replaced, and the deletion says itself where it is.
+#[derive(Deserialize)]
+struct Undelete {
+    deletion: String,
+    parent: Option<String>,
+    name: Option<String>,
+}
+
+#[derive(Serialize)]
+struct Undeleted {
+    id: String,
+    parent: String,
+    name: String,
+    path: String,
+    files: usize,
+    made: usize,
+}
+
+async fn undelete(
+    State(accounts): Shared,
+    Ask(who, ask): Ask<Undelete>,
+) -> Result<Json<Undeleted>, Failure> {
+    let work = move |device, server: &Server| {
+        let parent = ask.parent.as_deref().map(parse).transpose()?;
+        let name = ask.name.as_deref();
+        name.map_or(Ok(()), check_len)?;
+        let deletion = parse_seen(&ask.deletion)?;
+        let trash::Undeleted {
+            tree,
+            id,
+            files,
+            made,
+        } = server.undelete(device, deletion, parent, name)?;
+        let node = tree.get(id).ok_or_else(not_found)?;
+        Ok(Undeleted {
+            id: write_id(id),
+            parent: write_id(node.parent),
+            name: node.name.clone(),
+            path: whole_or_cut(history::path(&tree, id, LONGEST_PATH)),
+            files,
+            made,
+        })
+    };
+    // It reads the journal, like the list of what is gone.
+    let undeleted = with_files(accounts, who.token, Some(&LISTS), work).await?;
+    Ok(Json(undeleted))
 }
 
 #[derive(Serialize)]
@@ -1189,6 +1255,8 @@ struct DeletedFiles {
     /// As in [`Folder`].
     seen: String,
     files: Vec<DeletedFile>,
+    /// Those that can come back whole, see [`Undelete`].
+    folders: Vec<DeletedFolder>,
     /// How many are not in the list, because their path is longer than [`LONGEST_PATH`].
     #[serde(skip_serializing_if = "Option::is_none")]
     left_out: Option<usize>,
@@ -1202,6 +1270,20 @@ struct DeletedFile {
     /// When it was deleted, and by which device.
     changed: Option<i64>,
     device: Option<String>,
+    /// The one it went with, in [`DeletedFiles::folders`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    folder: Option<usize>,
+}
+
+#[derive(Serialize)]
+struct DeletedFolder {
+    deletion: String,
+    path: String,
+    /// How many went with it, and how large they are together.
+    files: usize,
+    size: Option<i64>,
+    changed: Option<i64>,
+    device: Option<String>,
 }
 
 async fn deleted(State(accounts): Shared, Session(who): Session) -> Result<Response, Failure> {
@@ -1212,24 +1294,35 @@ async fn deleted(State(accounts): Shared, Session(who): Session) -> Result<Respo
     };
     let work = move |_, server: &Server| {
         let names = names_of_devices(&same, &who.token)?;
+        let ago = |age: u64| history::seconds().saturating_sub_unsigned(age);
         let mut files = Vec::new();
         // In this order for the same reason as in `versions`.
         let (_, end) = server.look()?;
-        let read = |database: &_| history::deleted(database, longest);
-        let (deleted, left_out) = server.read_history(read)?;
-        for file in deleted {
-            let ago = |age: u64| history::seconds().saturating_sub_unsigned(age);
+        let read = |database: &_| trash::deletions(database, longest);
+        let deletions = server.read_history(read)?;
+        for (file, folder) in deletions.files {
             files.push(DeletedFile {
                 size: history::of_entry(&lock(&server.details), file.version)?.size,
                 path: file.path,
                 version: file.version,
                 changed: file.age.map(ago),
                 device: names.get(&file.device).cloned(),
+                folder,
             });
         }
+        let folders = deletions.folders.into_iter().map(|folder| DeletedFolder {
+            deletion: write_seen(folder.deletion),
+            path: folder.path,
+            files: folder.files,
+            size: folder.size,
+            changed: folder.age.map(ago),
+            device: names.get(&folder.device).cloned(),
+        });
+        let left_out = deletions.left_out;
         Ok(DeletedFiles {
             seen: write_seen(end),
             files,
+            folders: folders.collect(),
             left_out: (left_out > 0).then_some(left_out),
         })
     };
@@ -1533,6 +1626,14 @@ impl IntoResponse for Failure {
         match self.0 {
             Error::Refused(Refusal::Denied) => StatusCode::UNAUTHORIZED.into_response(),
             Error::Changed => why(StatusCode::CONFLICT, "changed"),
+            Error::Taken(path) => {
+                let why = serde_json::json!({ "error": "taken", "path": path });
+                (StatusCode::CONFLICT, Json(why)).into_response()
+            }
+            Error::Gone(missing) => {
+                let why = serde_json::json!({ "error": "gone", "missing": missing });
+                (StatusCode::NOT_FOUND, Json(why)).into_response()
+            }
             Error::Busy => why(StatusCode::SERVICE_UNAVAILABLE, "busy"),
             Error::Demo(limit) => match limit {
                 Limit::Full => why(StatusCode::INSUFFICIENT_STORAGE, "demo_full"),

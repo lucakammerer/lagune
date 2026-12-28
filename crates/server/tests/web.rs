@@ -1695,15 +1695,103 @@ fn a_deleted_folder_comes_back_whole() {
         browser.post("undelete", &json!({ "deletion": last })),
         done()
     );
-    // One file, into a folder with another name.
-    laptop.change(&vec![place_op(1, 0, "Semester")]);
+    // One file, into its folder, which came back twice since and has another name.
     let (status, back) = browser.ask("undelete", &json!({ "deletion": alone }));
-    // Its folder is gone from there, so there is one with that name again.
     assert_eq!(
         (status, &back["path"], &back["made"]),
-        (200, &json!("Semester/Studium/before"), &json!(1))
+        (200, &json!("moved/before"), &json!(0))
     );
     laptop.tree();
+}
+
+/// Each file in the list has a deletion of its own, also one that went with its folder.
+#[test]
+fn a_deleted_file_comes_back_alone() {
+    let folder = empty_folder("undelete-file");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"bytes");
+    laptop.put(b"new");
+    laptop.change(&vec![
+        new_folder(1, 0, "trip"),
+        new_folder(2, 1, "deep"),
+        file(3, 1, "a", b"bytes"),
+        file(4, 1, "b", b"bytes"),
+        file(5, 2, "c", b"bytes"),
+        file(6, 2, "d", b"bytes"),
+    ]);
+    let gone = || -> BTreeMap<String, Value> {
+        let deleted = browser.json("deleted");
+        let files = deleted["files"].as_array().unwrap().iter();
+        files
+            .map(|it| {
+                let undelete = json!({ "deletion": it["deletion"] });
+                (it["path"].as_str().unwrap().into(), undelete)
+            })
+            .collect()
+    };
+    // Where it is and in which folder, and how many were made for it.
+    let come_back = |undelete: &Value| {
+        let (status, back) = browser.ask("undelete", undelete);
+        assert_eq!((status, &back["files"]), (200, &json!(1)), "{back}");
+        let [path, parent] = ["path", "parent"].map(|it| back[it].as_str().unwrap().to_owned());
+        (path, parent, back["made"].as_u64().unwrap())
+    };
+
+    // Its folder has another name and another place.
+    let trip = format!("{:032x}", 1);
+    delete(&browser, 3);
+    laptop.change(&vec![new_folder(7, 0, "2026"), place_op(1, 7, "journey")]);
+    let a = gone()["trip/a"].clone();
+    assert_eq!(come_back(&a), ("2026/journey/a".into(), trip.clone(), 0));
+    assert!(gone().is_empty());
+    // What has its name now stays.
+    delete(&browser, 4);
+    laptop.change(&vec![file(8, 1, "b", b"new")]);
+    let taken = json!({ "error": "taken", "path": "2026/journey/b" });
+    let named = |undelete: &Value, name: &str| {
+        let mut undelete = undelete.clone();
+        undelete["name"] = name.into();
+        undelete
+    };
+    let deletion = json!({ "deletion": delete(&browser, 8) });
+    laptop.change(&vec![file(9, 1, "b", b"bytes")]);
+    assert_eq!(browser.ask("undelete", &deletion), (409, taken));
+    assert_eq!(browser.bytes(&format!("file/{:032x}", 9)), b"bytes");
+    let (path, ..) = come_back(&named(&deletion, "b (2)"));
+    assert_eq!(path, "2026/journey/b (2)");
+
+    // Its folder is gone. What came back first makes it anew, and the others find it, whatever it is
+    // called by then.
+    delete(&browser, 1);
+    let files = gone();
+    let names = ["a", "b", "b (2)", "deep/c", "deep/d"].map(|name| format!("2026/journey/{name}"));
+    assert!(files.keys().eq(&names), "{files:?}");
+    let (path, made, count) = come_back(&files[&names[0]]);
+    assert_eq!((&*path, count), ("2026/journey/a", 1));
+    let id = u128::from_str_radix(&made, 16).unwrap();
+    laptop.change(&vec![place_op(id, 0, "back")]);
+    let b = ("back/b".into(), made.clone(), 0);
+    assert_eq!(come_back(&files[&names[1]]), b);
+    let (path, deep, count) = come_back(&files[&names[3]]);
+    assert_eq!((&*path, count), ("back/deep/c", 1));
+    let id = u128::from_str_radix(&deep, 16).unwrap();
+    laptop.change(&vec![place_op(id, 0, "deeper")]);
+    let d = ("deeper/d".into(), deep, 0);
+    assert_eq!(come_back(&files[&names[4]]), d);
+    // Twice is once.
+    let len = laptop.journal().len();
+    assert_eq!(come_back(&files[&names[1]]), b);
+    assert_eq!(laptop.journal().len(), len);
+    assert!(gone().keys().eq([&names[2]]));
+
+    // Nothing of the folder is missing after it came back whole, also not what had come back alone.
+    let whole = json!({ "deletion": browser.json("deleted")["folders"][0]["deletion"] });
+    let (status, back) = browser.ask("undelete", &whole);
+    assert_eq!(status, 200, "{back}");
+    assert!(gone().is_empty());
 }
 
 /// Nothing is replaced, and nothing comes back without its place.

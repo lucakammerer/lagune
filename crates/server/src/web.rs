@@ -1274,6 +1274,8 @@ struct DeletedFiles {
 
 #[derive(Serialize)]
 struct DeletedFile {
+    /// Its own, so that it can come back alone, see [`Undelete`].
+    deletion: String,
     path: String,
     version: i64,
     size: Option<i64>,
@@ -1310,8 +1312,9 @@ async fn deleted(State(accounts): Shared, Session(who): Session) -> Result<Respo
         let (_, end) = server.look()?;
         let read = |database: &_| trash::deletions(database, longest);
         let deletions = server.read_history(read)?;
-        for (file, folder) in deletions.files {
+        for (file, deletion, folder) in deletions.files {
             files.push(DeletedFile {
+                deletion: write_seen(deletion),
                 size: history::of_entry(&lock(&server.details), file.version)?.size,
                 path: file.path,
                 version: file.version,

@@ -401,7 +401,7 @@ impl Server {
     /// Every file that is not there any more but can be restored, the one that was deleted last first.
     pub fn deleted(&self) -> Result<Vec<Deleted>, Error> {
         let deletions = self.read_history(|database| trash::deletions(database, usize::MAX))?;
-        Ok(deletions.files.into_iter().map(|(file, _)| file).collect())
+        Ok(deletions.files.into_iter().map(|(file, ..)| file).collect())
     }
 
     /// Brings one of [`Server::versions`] back to `path`. To the devices this is like a change by

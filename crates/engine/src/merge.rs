@@ -757,8 +757,9 @@ impl Synced {
             let mut changed = changed.unwrap_or_default();
             // A file with rules that ignores itself does so again if its user puts it back.
             changed.retain(|file| file.id != id);
-            let is_there =
-                |it: &&Exception| (it.parent, &it.name) == (node.parent, &node.name) && it.is_ignored;
+            let is_there = |it: &&Exception| {
+                (it.parent, &it.name) == (node.parent, &node.name) && it.is_ignored
+            };
             let old = exceptions.get(&id).filter(is_there).cloned();
             if old.as_ref().is_some_and(|old| old.changed.is_empty()) {
                 continue; // It made room, so that has nothing to do with rules.

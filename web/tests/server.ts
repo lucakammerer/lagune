@@ -593,7 +593,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     const own = isApp || isIcon ? ownFile(name) : isDemo ? siteFile(url.pathname, site) : undefined;
     if (own) {
       const { file, type } = own;
-      const rules = { "content-security-policy": isApp || isIcon ? policy : SITE_POLICY, "cache-control": "no-cache" };
+      const rules = { "content-security-policy": isApp || isIcon ? policy : SITE_POLICY, "cache-control": "private, no-cache" };
       response.writeHead(200, { ...headers, "content-type": type, ...rules });
       const bytes = readFileSync(file);
       response.end(type === "text/html" ? bytes.toString().replaceAll("{{name}}", NAME) : bytes);

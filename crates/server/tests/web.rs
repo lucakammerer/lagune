@@ -2721,7 +2721,7 @@ fn every_file_of_the_app_and_the_website_is_there() {
             let headers = [("if-none-match", known)];
             let answer = ask(process, &format!("GET {address}"), &headers, b"");
             assert_eq!(answer.status, status, "{address} {known}");
-            assert_eq!(answer.headers["cache-control"], "no-cache");
+            assert_eq!(answer.headers["cache-control"], "private, no-cache");
         }
     }
 

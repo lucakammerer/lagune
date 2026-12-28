@@ -175,7 +175,8 @@ fn with_name(page: &str) -> String {
 }
 
 /// The browser asks every time whether it still has the newest one, because the address stays the same
-/// after an update.
+/// after an update. `private` is for proxies: Cloudflare turns a mere `no-cache` into four hours, and then
+/// a browser mixes old scripts with a new page.
 fn our_file(kind: &'static str, policy: &str, content: Bytes) -> MethodRouter<Arc<Accounts>> {
     let tag = format!("\"{}\"", blake3::hash(&content));
     let policy = policy.to_owned();
@@ -186,7 +187,7 @@ fn our_file(kind: &'static str, policy: &str, content: Bytes) -> MethodRouter<Ar
         let headers = [
             (header::CONTENT_TYPE, kind.into()),
             (header::CONTENT_SECURITY_POLICY, policy),
-            (header::CACHE_CONTROL, "no-cache".into()),
+            (header::CACHE_CONTROL, "private, no-cache".into()),
             (header::ETAG, tag),
         ];
         if is_known {

@@ -20,7 +20,7 @@
     "answer": {
       "file": "style.css",
       "headers": {
-        "cache-control": "no-cache",
+        "cache-control": "private, no-cache",
         "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; manifest-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'; frame-ancestors 'none'",
         "content-type": "text/css",
         "cross-origin-opener-policy": "same-origin",
@@ -37,7 +37,7 @@
     "answer": {
       "file": "dist/app.js",
       "headers": {
-        "cache-control": "no-cache",
+        "cache-control": "private, no-cache",
         "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; manifest-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'; frame-ancestors 'none'",
         "content-type": "text/javascript",
         "cross-origin-opener-policy": "same-origin",
@@ -54,7 +54,7 @@
     "answer": {
       "file": "dist/api.js",
       "headers": {
-        "cache-control": "no-cache",
+        "cache-control": "private, no-cache",
         "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; manifest-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'; frame-ancestors 'none'",
         "content-type": "text/javascript",
         "cross-origin-opener-policy": "same-origin",

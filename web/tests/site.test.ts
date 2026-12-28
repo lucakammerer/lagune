@@ -94,7 +94,6 @@ test("the page says what it is and leads to the app", async (t) => {
     "App öffnen /app",
     "App öffnen /app",
     "App öffnen /app",
-    "Luca Kammerer https://lucakammerer.de",
     "Impressum https://lucakammerer.de/impressum",
     "Datenschutz https://lucakammerer.de/datenschutz",
   ]);
@@ -113,7 +112,7 @@ test("the keyboard reaches every link, and skips the menu if asked to", async (t
       return { text: element.innerText.trim(), isSeen: outlineStyle === "solid" && clipPath === "none" };
     });
   const seen: string[] = [];
-  for (let presses = 0; presses < 8; presses += 1) {
+  for (let presses = 0; presses < 7; presses += 1) {
     await page.keyboard.press("Tab");
     const { text, isSeen } = await focused();
     assert.ok(isSeen, `nobody sees that ${text} has the focus`);

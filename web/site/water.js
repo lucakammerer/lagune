@@ -71,7 +71,14 @@
 
   function water(view) {
     const canvas = document.createElement("canvas");
-    const gl = canvas.getContext("webgl", { alpha: true, premultipliedAlpha: false, antialias: false, powerPreference: "low-power" });
+    const gl = canvas.getContext("webgl", {
+      alpha: true,
+      premultipliedAlpha: false,
+      antialias: false,
+      powerPreference: "low-power",
+      // Without a graphics card there is only the picture, or the page would be slow.
+      failIfMajorPerformanceCaveat: true,
+    });
     if (!gl) return;
     const pane = view.parentNode.querySelector(".window");
     const program = gl.createProgram();
@@ -103,7 +110,7 @@
     let running = 0;
     let last = 0;
     let time = 0;
-    /** How many of the first pictures came late. Where there is no graphics card, the water would slow down the page. */
+    /** How many of the first pictures came late, and the very late ones count up to three times. With a slow graphics card the water would slow down the page. */
     let first = 40;
     let late = 0;
     view.append(canvas);
@@ -152,7 +159,7 @@
       running = 0;
       if (first > 0) {
         first -= 1;
-        if (now - last > 45 && first < 38) late += 1;
+        if (now - last > 45 && first < 38) late += 1 + Math.min((now - last - 45) / 50, 2);
         if (late > 10) return;
       }
       time += Math.min(now - last, 50) / 1000;

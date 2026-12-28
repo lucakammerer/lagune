@@ -86,7 +86,7 @@ const PHONE = { width: 390, height: 844 };
 const finger = { viewport: PHONE, hasTouch: true, isMobile: true };
 
 /** With `pace` every picture comes that many milliseconds after the one before, however fast the computer is, and the page
- * counts them in `data-pictures`. Fails at the end if anything was refused, missing, broken or asked of another server. */
+ * counts them in `data-pictures`. The water is there without a graphics card too then. Fails at the end if anything was refused, missing, broken or asked of another server. */
 async function open(t: TestContext, path = "/", options: BrowserContextOptions = {}, pace?: number): Promise<Page> {
   const context = await browser.newContext({ viewport: WIDE, ...options });
   const page = await context.newPage();
@@ -117,6 +117,10 @@ async function open(t: TestContext, path = "/", options: BrowserContextOptions =
 }
 
 function keepPace(pace: number) {
+  const { getContext } = HTMLCanvasElement.prototype;
+  HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, kind: string, options?: object) {
+    return getContext.call(this, kind, { ...options, failIfMajorPerformanceCaveat: false });
+  } as typeof getContext;
   const ask = window.requestAnimationFrame.bind(window);
   let now = 0;
   let pictures = 0;

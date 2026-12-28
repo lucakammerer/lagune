@@ -7,7 +7,7 @@ use std::{
 };
 
 use engine::{Content, FileId, Kind, Op, Tree};
-use protocol::{Cursor, Deleted, Refusal, Version};
+use protocol::{Cursor, Refusal, Version};
 use rusqlite::{Connection, OptionalExtension, Row};
 
 use crate::{Error, check_number, random, read, replay};
@@ -138,59 +138,6 @@ pub fn since(database: &Connection, time: i64) -> Result<HashSet<[u8; 32]>, Erro
     Ok(needed)
 }
 
-/// Every file that is gone and can be restored, where it was last. If there is a file by now, the
-/// deleted one is among its versions, for example because it was restored.
-///
-/// Also how many are left out because their path has more than `longest` bytes. A few thousand files, each
-/// in a folder of the one before, would need all memory otherwise.
-pub fn deleted(database: &Connection, longest: usize) -> Result<(Vec<Deleted>, usize), Error> {
-    // The entry with the last content of every file.
-    let mut versions = BTreeMap::new();
-    let mut deletions = BTreeMap::new();
-    let (tree, _) = replay(database, |tree, seen, (device, op)| {
-        let (id, entry) = (op.id(), seen + 1);
-        if op.content().is_some() {
-            versions.insert(id, entry);
-            // A conflict can bring a file back with its id.
-            deletions.remove(&id);
-        } else if matches!(op, Op::Delete { .. })
-            && let Some(version) = versions.remove(&id)
-        {
-            let (path, is_whole) = path(tree, id, longest);
-            deletions.insert(id, (entry, version, *device, is_whole.then_some(path)));
-        }
-    })?;
-
-    let mut deletions: Vec<_> = deletions.into_values().collect();
-    deletions.sort_unstable_by(|a, b| b.cmp(a));
-    let mut time = database.prepare_cached("SELECT time FROM journal WHERE entry = ?1")?;
-    let mut content = database.prepare_cached(
-        "SELECT 1 FROM journal WHERE entry = ?1 AND content IN (SELECT content FROM contents)",
-    )?;
-    let mut paths = HashSet::new();
-    let (mut deleted, mut left_out) = (Vec::new(), 0);
-    for (entry, version, device, path) in deletions {
-        if !content.exists([version])? {
-            continue;
-        }
-        let Some(path) = path else {
-            left_out += 1;
-            continue;
-        };
-        if find(&tree, &path).is_some() || !paths.insert(path.clone()) {
-            continue;
-        }
-        let time: Option<i64> = time.query_row([entry], |row| row.get(0))?;
-        deleted.push(Deleted {
-            path,
-            version,
-            device,
-            age: time.map(age),
-        });
-    }
-    Ok((deleted, left_out))
-}
-
 /// The names of `id` and of all folders it is in, separated by `/`. Only the last ones if these are more
 /// than `longest` bytes. And whether they are all.
 pub fn path(tree: &Tree, id: FileId, longest: usize) -> (String, bool) {
@@ -287,7 +234,7 @@ pub fn find(tree: &Tree, path: &str) -> Option<FileId> {
 }
 
 /// Of what happened at `time`. Somebody may have set the clock back since.
-fn age(time: i64) -> u64 {
+pub fn age(time: i64) -> u64 {
     seconds().saturating_sub(time).max(0).unsigned_abs()
 }
 

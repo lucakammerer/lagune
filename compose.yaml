@@ -1,0 +1,27 @@
+# Lagune behind a proxy on the same computer that ends TLS, such as Caddy, nginx or Traefik.
+# LAGUNE_ACCOUNT and LAGUNE_PASSWORD belong in a file `.env` beside this one.
+services:
+  lagune:
+    image: ghcr.io/lucakammerer/lagune:${LAGUNE_VERSION:-latest}
+    environment:
+      # Only the first start uses them, to make the account.
+      LAGUNE_ACCOUNT: ${LAGUNE_ACCOUNT:?}
+      LAGUNE_PASSWORD: ${LAGUNE_PASSWORD:?}
+    # Only for this computer. With another address anybody could reach the server without TLS and without
+    # the proxy, and claim any address when signing in.
+    ports:
+      - 127.0.0.1:8000:8000
+    volumes:
+      - data:/data
+    restart: unless-stopped
+    mem_limit: 512m
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  data:

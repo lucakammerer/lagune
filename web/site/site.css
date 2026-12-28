@@ -1,0 +1,55 @@
+/* What only the website needs. Everything else is in /shared/design.css. */
+
+body { padding: 10px; background: var(--panel); }
+.btn { min-height: 46px; padding: 0 22px; border-radius: 99px; font-size: 15px; }
+.skip { position: absolute; z-index: 2; top: 18px; left: 18px; padding: 12px 18px; border-radius: 10px; background: var(--panel); }
+.skip:not(:focus) { clip-path: inset(50%); }
+main:focus { outline: none; }
+
+/* The picture. Its text is white, so it is darker where the text is, and has a colour before it is loaded. */
+
+.sn { position: absolute; z-index: 1; inset: 10px 10px auto; display: flex; align-items: center; justify-content: space-between; padding: 20px 32px; color: #ffffff; }
+.sn .brand { padding: 0; font-size: 17px; }
+.sn nav { display: flex; align-items: center; gap: 26px; font-weight: 500; }
+.to-features { padding: 12px 0; }
+.sn .mark, .sn .btn, .lead .btn { background: #ffffff; color: #191816; }
+.sn :focus-visible, .lead :focus-visible { outline-color: #ffffff; }
+.top {
+  overflow: hidden; border-radius: 24px; padding: 170px 32px 0; color: #ffffff;
+  background: linear-gradient(rgb(20 45 52 / 0.5) 47%, rgb(20 45 52 / 0.15) 80%), #4a6066 url(/site/top.webp) bottom / cover;
+}
+.lead { text-align: center; }
+.lead h1 { font-size: clamp(44px, 6.4vw, 88px); font-weight: 400; letter-spacing: -0.035em; line-height: 1; }
+.lead p { max-width: 520px; margin: 22px auto 26px; font-size: 19px; text-wrap: balance; }
+.shot { display: block; max-width: 1120px; margin: 56px auto 0; border-radius: 16px 16px 0 0; overflow: hidden; background: var(--panel); box-shadow: 0 30px 80px rgb(10 25 30 / 0.3); }
+
+.top img, .demo img { display: block; width: 100%; height: auto; }
+
+.fe { display: grid; grid-template-columns: 1fr 1.15fr; gap: 64px; align-items: center; max-width: 1080px; margin: 0 auto; padding: 110px 24px 0; }
+.fe:nth-child(odd) > :first-child { order: 2; }
+.fe h2 { font-size: 44px; font-weight: 400; letter-spacing: -0.025em; }
+.fe p { margin-top: 14px; color: var(--mute); font-size: 17px; }
+.demo { padding: 34px; border-radius: 20px; background: var(--frame); }
+.detail { display: block; border-radius: 14px; overflow: hidden; background: var(--panel); box-shadow: 0 8px 30px rgb(0 0 0 / 0.07); }
+
+.end { padding: 130px 24px 90px; text-align: center; }
+.end h2 { margin-bottom: 26px; font-size: clamp(36px, 5vw, 56px); font-weight: 400; letter-spacing: -0.03em; text-wrap: balance; }
+.fo { display: flex; flex-wrap: wrap; align-items: center; gap: 0 24px; max-width: 1080px; margin: 0 auto; padding: 10px 22px; border-top: 1px solid var(--line); color: var(--mute); }
+.fo > * { padding: 12px 0; }
+.fo span { margin-right: auto; }
+.fo a:hover { color: var(--ink); }
+
+@media (max-width: 820px) {
+  .sn { padding: 20px 16px; }
+  .top { padding: 160px 16px 0; background-image: linear-gradient(rgb(20 45 52 / 0.5) 60%, rgb(20 45 52 / 0.15) 90%), url(/site/top-phone.webp); }
+  .fe { grid-template-columns: minmax(0, 1fr); gap: 28px; padding-top: 70px; }
+  .fe:nth-child(odd) > :first-child { order: 0; }
+  .fe h2 { font-size: 38px; }
+  .end { padding-top: 100px; }
+}
+@media (max-width: 520px) {
+  .to-features { display: none; }
+  .shot { margin-top: 44px; }
+  .demo { padding: 24px; }
+  .fo span { width: 100%; }
+}

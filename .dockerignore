@@ -1,0 +1,8 @@
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!demo
+!web
+**/.DS_Store
+**/node_modules

@@ -1,0 +1,496 @@
+// A small server that answers the app like the real one, refusals included, for tests that change
+// something. contract.test.ts asks it and the real one the same things, so that it stays honest.
+
+import { randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { AddressInfo } from "node:net";
+
+export const ROOT = "0".repeat(32);
+export const PASSWORD = "Ä password";
+
+/** As in crates/server/src/web.rs, with the words for our fonts and for the preview of a PDF. */
+export const PAGE_POLICY =
+  "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; " +
+  "font-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; " +
+  "require-trusted-types-for 'script'; trusted-types 'none'";
+const FILE_POLICY = "default-src 'none'; frame-ancestors 'none'; sandbox";
+
+/** Which of our files has this address, and what it is. */
+function page(path: string): { file: string; type: string } | undefined {
+  if (path === "/app") return { file: "index.html", type: "text/html" };
+  if (path === "/app/style.css") return { file: "style.css", type: "text/css" };
+  if (path === "/shared/design.css") return { file: "design.css", type: "text/css" };
+  const [, script] = /^\/app\/([a-z]+\.js)$/.exec(path) ?? [];
+  if (script) return { file: `dist/${script}`, type: "text/javascript" };
+  const [, font] = /^\/shared\/fonts\/([a-z-]+\.woff2)$/.exec(path) ?? [];
+  return font ? { file: `fonts/${font}`, type: "font/woff2" } : undefined;
+}
+
+export const NAME = readFileSync(new URL("../name.txt", import.meta.url), "utf8").trim();
+
+interface Node {
+  id: string;
+  parent: string;
+  name: string;
+  /** Nothing for a folder. */
+  bytes: Buffer | undefined;
+  changed: number;
+}
+
+/** What an entry of the journal has done: how it is afterwards, or nothing if it was deleted. */
+interface Entry {
+  number: number;
+  device: string | null;
+  id: string;
+  now: Node | undefined;
+  /** Whether these bytes are new. */
+  isVersion: boolean;
+}
+
+class Refusal {
+  readonly status: number;
+  readonly error: string | undefined;
+
+  constructor(status: number, error?: string) {
+    this.status = status;
+    this.error = error;
+  }
+}
+
+type Tree = Map<string, Node>;
+
+/** The files of one account. */
+export class Files {
+  tree: Tree = new Map();
+  journal: Entry[] = [];
+
+  /** Any device can do this, also one without a browser. */
+  put(device: string | null, node: Omit<Node, "changed">, isVersion = true): void {
+    const now = { ...node, changed: Math.floor(Date.now() / 1000) };
+    if (!isVersion) now.changed = this.tree.get(node.id)?.changed ?? now.changed;
+    this.tree.set(node.id, now);
+    const number = this.journal.length + 1;
+    this.journal.push({ number, device, id: node.id, now, isVersion: isVersion && !!node.bytes });
+  }
+
+  delete(device: string | null, id: string): void {
+    for (const node of [...this.tree.values()]) {
+      if (node.parent === id) this.delete(device, node.id);
+    }
+    this.tree.delete(id);
+    const number = this.journal.length + 1;
+    this.journal.push({ number, device, id, now: undefined, isVersion: false });
+  }
+
+  get(id: unknown): Node {
+    const node = this.tree.get(String(id));
+    if (!node) throw new Refusal(404);
+    return node;
+  }
+
+  folder(id: unknown): void {
+    if (id !== ROOT && this.get(id).bytes) throw new Refusal(404);
+  }
+
+  at(parent: string, name: string, tree = this.tree): Node | undefined {
+    return [...tree.values()].find((node) => node.parent === parent && node.name === name);
+  }
+
+  place(parent: unknown, name: unknown, id?: string): { parent: string; name: string } {
+    if (typeof name !== "string" || typeof parent !== "string") throw new Refusal(400);
+    const isWrong = name === "" || name === "." || name === ".." || /[/\0]/.test(name);
+    if (isWrong || Buffer.byteLength(name) > 255) throw new Refusal(400, "name");
+    if (/^\.git$/i.test(name) || (parent === ROOT && name === ".cloud-unfinished")) {
+      throw new Refusal(400, "name");
+    }
+    this.folder(parent);
+    const other = this.at(parent, name);
+    if (other && other.id !== id) throw new Refusal(409, "taken");
+    return { parent, name };
+  }
+
+  isInside(id: string, folder: string): boolean {
+    for (let at = this.tree.get(id); at; at = this.tree.get(at.parent)) {
+      if (at.id === folder) return true;
+    }
+    return false;
+  }
+
+  /** Refuses if somebody else has changed one of `ids` after `seen`. */
+  unchanged(device: string, seen: unknown, ids: Set<string>, folder?: string): void {
+    if (typeof seen !== "string") throw new Refusal(422);
+    if (!/^\d+$/.test(seen)) throw new Refusal(409, "changed");
+    const isSame = this.journal.slice(Number(seen)).every((entry) => {
+      const isIn = ids.has(entry.id) || (folder && entry.now?.parent === folder);
+      return entry.device === device || !isIn;
+    });
+    if (!isSame) throw new Refusal(409, "changed");
+  }
+
+  /** The names on the way, from the outside in. */
+  way(id: string, tree = this.tree): Node[] {
+    const way: Node[] = [];
+    for (let at = tree.get(id); at; at = tree.get(at.parent)) way.unshift(at);
+    return way;
+  }
+
+  /** Every version of every file that was ever at `path`, until it left. */
+  versions(path: string): (Entry & { now: Node })[] {
+    const tree: Tree = new Map();
+    const last = new Map<string, number>();
+    for (const { id, now, number } of this.journal) {
+      if (now) tree.set(id, now);
+      else tree.delete(id);
+      for (const [id, node] of tree) if (node.bytes && this.path(id, tree) === path) last.set(id, number);
+    }
+    return this.journal
+      .filter((entry): entry is Entry & { now: Node } => entry.isVersion && !!entry.now)
+      .filter((entry) => entry.number <= (last.get(entry.id) ?? 0))
+      .reverse();
+  }
+
+  path(id: string, tree = this.tree): string {
+    return this.way(id, tree)
+      .map(({ name }) => name)
+      .join("/");
+  }
+
+  deleted(): object[] {
+    const tree: Tree = new Map();
+    const files = new Map<string, object>();
+    let last: Entry | undefined;
+    const versions = new Map<string, Entry>();
+    for (const entry of this.journal) {
+      if (entry.isVersion) versions.set(entry.id, entry);
+      last = versions.get(entry.id);
+      const old = tree.get(entry.id);
+      if (entry.now) {
+        tree.set(entry.id, entry.now);
+        files.delete(this.path(entry.id, tree));
+      } else if (old) {
+        const path = this.path(entry.id, tree);
+        tree.delete(entry.id);
+        if (!old.bytes || !last) continue;
+        files.delete(path);
+        const { changed } = old;
+        files.set(path, { path, version: last.number, size: old.bytes.length, changed, device: last.device });
+      }
+    }
+    return [...files.values()].reverse();
+  }
+
+  restore(device: string, path: string, number: number, seen: unknown): string {
+    if (typeof seen !== "string") throw new Refusal(422);
+    const version = this.versions(path).find((entry) => entry.number === number);
+    if (!version?.now.bytes) throw new Refusal(404);
+    const { bytes } = version.now;
+    const names = path.split("/");
+    const name = names.pop() ?? "";
+    let parent = ROOT;
+    for (const folder of names) {
+      const there = this.at(parent, folder);
+      if (there?.bytes) throw new Refusal(404);
+      const id = there?.id ?? newId();
+      if (!there) this.put(null, { id, parent, name: folder, bytes: undefined });
+      parent = id;
+    }
+    const there = this.at(parent, name);
+    if (there && !there.bytes) throw new Refusal(409, "taken");
+    if (there?.bytes?.equals(bytes)) return there.id;
+    if (there) this.unchanged(device, seen, new Set([there.id]));
+    const id = there?.id ?? newId();
+    this.put(null, { id, parent, name, bytes });
+    return id;
+  }
+}
+
+export function newId(): string {
+  return randomBytes(16).toString("hex");
+}
+
+export interface Server {
+  url: string;
+  ada: Files;
+  bob: Files;
+  /** Method, path and status of every answer, also if it was lost. */
+  log: string[];
+  /** The next changes never arrive, or their answers do not: one letter for each, `b` or `a`. */
+  lose: string;
+  /** Before the disk is full, or everything breaks. */
+  answer: number | undefined;
+  /** Every request is sent on to this page, as something in front of the server may do. */
+  elsewhere: string | undefined;
+  /** Too many downloads are open. */
+  isBusy: boolean;
+  /** So many deleted files are missing in the list. */
+  leftOut: number;
+  devices: { name: string; seen: number | null; current: boolean | null }[];
+  /** Of the page `/bare`. */
+  policy: string;
+  /** No upload is read to its end before that. */
+  hold: Promise<void> | undefined;
+  /** Changes are done at once, but nobody hears of it before that. */
+  late: Promise<void> | undefined;
+  revokeAll(): void;
+  close(): void;
+}
+
+export async function start(): Promise<Server> {
+  const accounts = new Map([
+    ["ada", new Files()],
+    ["bob", new Files()],
+  ]);
+  const sessions = new Map<string, { name: string; files: Files; device: string }>();
+
+  const upload = (files: Files, device: string, headers: IncomingMessage["headers"], bytes: Buffer) => {
+    const { id, parent, name, seen } = json(String(headers["lagune-file"]));
+    if (seen !== undefined) {
+      const node = files.get(id);
+      if (!node.bytes) throw new Refusal(404);
+      // The same twice changes nothing.
+      if (node.bytes.equals(bytes)) return;
+      files.unchanged(device, seen, new Set([node.id]));
+      files.put(device, { ...node, bytes });
+      return;
+    }
+    if (typeof id !== "string" || !/^[0-9a-f]{32}$/.test(id)) throw new Refusal(400);
+    const old = files.tree.get(id);
+    if (old?.parent === parent && old?.name === name && old?.bytes?.equals(bytes)) return;
+    const place = files.place(parent, name);
+    if (old) throw new Refusal(409, "taken");
+    files.put(device, { id, ...place, bytes });
+  };
+
+  const change = (files: Files, device: string, what: string, body: Record<string, unknown>) => {
+    if (what === "create") {
+      const id = String(body["id"]);
+      const old = files.tree.get(id);
+      if (old && !old.bytes && old.parent === body["parent"] && old.name === body["name"]) return {};
+      const place = files.place(body["parent"], body["name"]);
+      if (old) throw new Refusal(409, "taken");
+      files.put(device, { id, ...place, bytes: undefined });
+    } else if (what === "move") {
+      const node = files.get(body["id"]);
+      if (node.parent === body["parent"] && node.name === body["name"]) return {};
+      files.unchanged(device, body["seen"], new Set([node.id]));
+      if (files.isInside(String(body["parent"]), node.id)) throw new Refusal(400, "itself");
+      const place = files.place(body["parent"], body["name"], node.id);
+      files.put(device, { ...node, ...place }, false);
+    } else if (what === "delete") {
+      const { id } = files.get(body["id"]);
+      const inside = [...files.tree.keys()].filter((other) => files.isInside(other, id));
+      // Also what was in it at that time and is somewhere else now.
+      const before: Tree = new Map();
+      for (const entry of files.journal.slice(0, Number(body["seen"]))) {
+        if (entry.now) before.set(entry.id, entry.now);
+        else before.delete(entry.id);
+      }
+      const old = [...before.keys()].filter((other) =>
+        files.way(other, before).some((above) => above.id === id),
+      );
+      files.unchanged(device, body["seen"], new Set([...inside, ...old]), id);
+      files.delete(device, id);
+    } else if (what === "restore") {
+      return { id: files.restore(device, String(body["path"]), Number(body["version"]), body["seen"]) };
+    } else {
+      throw new Refusal(404);
+    }
+    return {};
+  };
+
+  const look = (files: Files, what: string, id: string, query: URLSearchParams): object | Buffer => {
+    const entry = ({ id, name, bytes, changed }: Node) => {
+      const own = { id, name, folder: !bytes, size: bytes?.length ?? null, changed };
+      if (bytes) return own;
+      const inside = [...files.tree.values()].filter(
+        (node) => node.bytes && files.isInside(node.id, id),
+      );
+      return { ...own, files: inside.length };
+    };
+    const version = query.get("version");
+    const seen = String(files.journal.length);
+    const text = query.get("q") ?? "";
+    if (what === "folder") {
+      files.folder(id);
+      const entries = [...files.tree.values()].filter((node) => node.parent === id);
+      return { path: files.way(id).map(entry), entries: entries.map(entry), seen };
+    }
+    if (what === "deleted") {
+      return { files: files.deleted(), seen, ...(server.leftOut > 0 ? { left_out: server.leftOut } : {}) };
+    }
+    if (what === "file" && server.isBusy) throw new Refusal(503, "busy");
+    const found = (node: Node) => ({ ...entry(node), parent: node.parent, path: files.path(node.id) });
+    if (what === "recent") {
+      const all = [...files.tree.values()].filter(({ bytes }) => bytes);
+      return { files: all.toSorted((a, b) => b.changed - a.changed).slice(0, 50).map(found) };
+    }
+    if (what === "search") {
+      const plain = (text: string) => text.normalize().toLowerCase().replaceAll("ß", "ss");
+      const all = [...files.tree.values()].filter(({ name }) => plain(name).includes(plain(text)));
+      return { found: all.slice(0, 50).map(found) };
+    }
+    if (what === "devices") return { devices: server.devices };
+    // The version alone says which file it is, so a deleted one can be looked at too.
+    if (what === "file" && version !== null) {
+      const old = files.journal.find(({ number }) => number === Number(version));
+      if (!old?.isVersion || !old.now?.bytes) throw new Refusal(404);
+      return old.now.bytes;
+    }
+    const node = files.get(id);
+    if (!node.bytes) throw new Refusal(404);
+    if (what === "file") return node.bytes;
+    const path = files.path(id);
+    if (what !== "versions") throw new Refusal(404);
+    let isNewest = true;
+    const versions = files.versions(path).map(({ number, device, id: other, now }) => {
+      const current = other === id && isNewest;
+      if (current) isNewest = false;
+      return { version: number, size: now.bytes?.length, changed: now.changed, device, current };
+    });
+    return { path, versions, seen };
+  };
+
+  const handle = async (request: IncomingMessage, response: ServerResponse) => {
+    const url = new URL(request.url ?? "/", "http://localhost");
+    const headers = {
+      "cache-control": "no-store",
+      "referrer-policy": "no-referrer",
+      "x-content-type-options": "nosniff",
+      "cross-origin-opener-policy": "same-origin",
+      "cross-origin-resource-policy": "same-origin",
+      "content-security-policy": FILE_POLICY,
+    };
+    if (url.pathname === "/bare") {
+      // Nothing of the app, but its rules.
+      const own = { "content-type": "text/html", "content-security-policy": server.policy };
+      response.writeHead(200, { ...headers, ...own }).end("<!doctype html><title>bare</title>");
+      return;
+    }
+    const own = page(url.pathname);
+    if (own) {
+      const { file, type } = own;
+      const policy = { "content-type": type, "content-security-policy": PAGE_POLICY };
+      response.writeHead(200, { ...headers, ...policy });
+      const bytes = readFileSync(new URL(`../${file}`, import.meta.url));
+      response.end(type === "text/html" ? bytes.toString().replaceAll("{{name}}", NAME) : bytes);
+      return;
+    }
+    if (server.elsewhere) {
+      response.writeHead(303, { location: server.elsewhere }).end();
+      return;
+    }
+    const isChange = request.method === "POST" && !/log(in|out)$/.test(url.pathname);
+    const lost = isChange ? server.lose[0] : undefined;
+    if (isChange) server.lose = server.lose.slice(1);
+    let status = 200;
+    let answer: object | Buffer = {};
+    try {
+      if (request.headers["sec-fetch-site"] !== "same-origin") throw new Refusal(403);
+      const [, , what = "", id = ""] = url.pathname.split("/");
+      const cookie = /(?:^|; )__Host-token=(\w+)/.exec(request.headers.cookie ?? "")?.[1] ?? "";
+      const session = sessions.get(cookie);
+      if (what !== "login" && !session) throw new Refusal(401);
+      // A link cannot say for whom it is.
+      const sender = request.headers["lagune-account"] ?? (request.method === "GET" ? undefined : "");
+      const isOther = session && sender !== undefined && sender !== encodeURIComponent(session.name);
+      if (what !== "login" && isOther) throw new Refusal(401, "other_account");
+      const parts: Buffer[] = [];
+      for await (const part of request) {
+        parts.push(part);
+        if (what === "upload") await server.hold;
+      }
+      const bytes = Buffer.concat(parts);
+      if (lost === "b") {
+        request.socket.destroy();
+        return;
+      }
+      if (isChange && server.answer) throw new Refusal(server.answer);
+      if (what === "login") {
+        const { name, password, device } = json(bytes.toString());
+        const files = accounts.get(String(name));
+        if (!files || password !== PASSWORD) throw new Refusal(401);
+        const token = randomBytes(32).toString("hex");
+        // Here the name is the device, so two browsers in a test need two names.
+        sessions.set(token, { name: String(name), files, device: String(device) });
+        const rules = "Path=/; Secure; HttpOnly; SameSite=Strict";
+        response.setHeader("set-cookie", `__Host-token=${token}; ${rules}`);
+      } else if (session) {
+        const { files, device } = session;
+        if (what === "logout") sessions.delete(cookie);
+        else if (what === "upload") upload(files, device, request.headers, bytes);
+        else if (request.method === "POST") answer = change(files, device, what, json(bytes.toString()));
+        else answer = look(files, what, id, url.searchParams);
+      }
+    } catch (error) {
+      if (!(error instanceof Refusal)) throw error;
+      status = error.status;
+      answer = error.error ? { error: error.error } : Buffer.of();
+    }
+    server.log.push(`${request.method} ${request.url} ${status}`);
+    if (isChange) await server.late;
+    if (lost === "a") {
+      request.socket.destroy();
+      return;
+    }
+    const isBytes = Buffer.isBuffer(answer);
+    const type = isBytes ? "application/octet-stream" : "application/json";
+    if (isBytes) response.setHeader("content-disposition", "attachment");
+    response.writeHead(status, { ...headers, "content-type": type });
+    response.end(isBytes ? answer : JSON.stringify(answer));
+  };
+
+  const http = createServer((request, response) => {
+    // An upload that was stopped breaks off here.
+    handle(request, response).catch((error) => {
+      if (!request.destroyed) console.error(error);
+      response.destroy();
+    });
+  });
+  await new Promise<void>((resolve) => http.listen(0, "localhost", resolve));
+  const server: Server = {
+    url: `http://localhost:${(http.address() as AddressInfo).port}`,
+    ada: accounts.get("ada") ?? new Files(),
+    bob: accounts.get("bob") ?? new Files(),
+    log: [],
+    lose: "",
+    answer: undefined,
+    elsewhere: undefined,
+    isBusy: false,
+    leftOut: 0,
+    devices: [],
+    policy: PAGE_POLICY,
+    hold: undefined,
+    late: undefined,
+    revokeAll: () => sessions.clear(),
+    close: () => {
+      http.close();
+      http.closeAllConnections();
+    },
+  };
+  return server;
+}
+
+function json(text: string): Record<string, unknown> {
+  try {
+    return Object(JSON.parse(text));
+  } catch {
+    throw new Refusal(400);
+  }
+}
+
+/** Some tests put another one in its place. */
+const { fetch: realFetch } = globalThis;
+
+/** A browser without a window: it keeps the cookie, and says where its requests come from. */
+export async function browse(url: string, name = "ada", device = "Web browser"): Promise<typeof fetch> {
+  const headers = { "sec-fetch-site": "same-origin", "lagune-account": encodeURIComponent(name), cookie: "" };
+  const ask: typeof fetch = (path, init) =>
+    realFetch(`${url}${path}`, { ...init, headers: { ...headers, ...init?.headers } });
+  const body = JSON.stringify({ name, password: PASSWORD, device });
+  const json = { "content-type": "application/json" };
+  const answer = await ask("/web/login", { method: "POST", headers: json, body });
+  if (!answer.ok) throw new Error(`no login: ${answer.status}`);
+  headers.cookie = answer.headers.get("set-cookie")?.split(";")[0] ?? "";
+  return ask;
+}

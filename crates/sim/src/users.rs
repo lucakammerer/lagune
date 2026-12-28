@@ -1,0 +1,417 @@
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    iter,
+    ops::Range,
+};
+
+use engine::{FileId, RULE_FILES};
+
+use crate::{
+    Ids,
+    disk::{Item, Items},
+};
+
+/// A part of the synced folder that a change writes or relies on. Moving a file and editing it
+/// touch different parts, so two users can do both at once.
+#[derive(PartialEq, Eq)]
+pub enum Part {
+    Existence(FileId),
+    Place(FileId),
+    Content(FileId),
+    /// A name in a folder, taken or free.
+    Name(FileId, String),
+    /// What decides whether something is ignored after a move.
+    Rules,
+}
+
+struct Touch {
+    device: usize,
+    /// Which change this belongs to.
+    change: usize,
+    part: Part,
+    is_write: bool,
+}
+
+/// One user per device. They change things before they see what the others did. As long as they do
+/// not contradict each other, it is known what everything has to look like in the end, and an
+/// engine cannot pass just because all devices agree on something wrong.
+pub struct Users {
+    pub wanted: Items,
+    /// Otherwise a change that contradicts another one is dropped.
+    pub may_contradict: bool,
+    /// What one of them moves can be ignored because of a rule of another one.
+    pub have_rules: bool,
+    /// Then they also use the newest of the files with rules.
+    pub have_all_rules: bool,
+    /// They did since the last pause, so `wanted` is only one of many good outcomes.
+    pub contradicted: bool,
+    /// What the changes were about that contradicted each other since the last pause. How the rest
+    /// has to end is still known.
+    pub disputed: Ids,
+    /// Everything a user ever wanted. What else there is comes from the engine.
+    pub known: Ids,
+    /// What a user deleted that was wanted. The other devices may not know that yet.
+    deleted: Ids,
+    /// What everybody had after the last pause.
+    pub settled: Items,
+    /// What every change was about.
+    changes: Vec<Ids>,
+    /// The bytes that no user replaced or deleted after seeing them. Bytes that were written
+    /// twice are left out, because it is not known which of the two a user meant.
+    pub latest: BTreeSet<Vec<u8>>,
+    /// Folders that are deleted, but had to stay on a disk. If its user puts something in one, or
+    /// what is in it is not ignored any more, it comes back.
+    pub returned: Ids,
+    /// What had the same place as something else on another device, where only one is ignored or
+    /// was until now. If they meet, one of them has to make room.
+    pub collided: Ids,
+    /// The names of what was on a detour when its user moved it to where it is ignored.
+    pub names: BTreeSet<String>,
+    /// What a device got just before it was killed. It does not know that its user has seen it, so a
+    /// change of it contradicts the others. Usually `log` says so too, but not if it had been ignored
+    /// until the rules changed on another device.
+    pub not_recorded: Option<Vec<Part>>,
+    written: BTreeSet<Vec<u8>>,
+    log: Vec<Touch>,
+    /// How long the log was when a device had last sent everything.
+    sent: Vec<usize>,
+    /// For every device: up to where in the log it has what each of the others did.
+    arrived: Vec<Vec<usize>>,
+    /// For every device: where in the log is what its own user did, but what it does not have any more,
+    /// because its computer went back to a snapshot. That is like what others did.
+    forgotten: Vec<Range<usize>>,
+}
+
+/// What a computer that goes back to a snapshot knows then.
+#[derive(Clone)]
+pub struct Known {
+    sent: usize,
+    arrived: Vec<usize>,
+}
+
+impl Users {
+    pub fn new(devices: usize) -> Self {
+        Self {
+            wanted: Items::new(),
+            may_contradict: false,
+            have_rules: false,
+            have_all_rules: false,
+            returned: Ids::new(),
+            collided: Ids::new(),
+            names: BTreeSet::new(),
+            not_recorded: None,
+            contradicted: false,
+            disputed: Ids::new(),
+            known: Ids::new(),
+            deleted: Ids::new(),
+            settled: Items::new(),
+            changes: Vec::new(),
+            latest: BTreeSet::new(),
+            written: BTreeSet::new(),
+            log: Vec::new(),
+            sent: vec![0; devices],
+            arrived: vec![vec![0; devices]; devices],
+            forgotten: vec![0..0; devices],
+        }
+    }
+
+    pub fn known_by(&self, device: usize) -> Known {
+        Known {
+            sent: self.sent[device],
+            arrived: self.arrived[device].clone(),
+        }
+    }
+
+    /// The computer went back. What its user did since, or had not sent yet at that time, may be gone or
+    /// not. `unsent` is what the snapshot has of that, and what was only on this disk until now.
+    pub fn go_back(&mut self, device: usize, known: Known, unsent: Ids) {
+        let forgotten = known.sent..self.log.len();
+        let touches = self.log[forgotten.clone()].iter();
+        let own = touches.filter(|touch| touch.device == device);
+        let ids = own.flat_map(|touch| &self.changes[touch.change]);
+        self.disputed.extend(ids.chain(&unsent));
+        self.contradicted = true;
+        self.forgotten[device] = forgotten;
+        self.sent[device] = known.sent;
+        self.arrived[device] = known.arrived;
+    }
+
+    /// `device` has sent everything and has everything the server knows.
+    pub fn synced(&mut self, device: usize) {
+        self.sent[device] = self.log.len();
+        self.arrived[device] = self.sent.clone();
+        self.forgotten[device] = 0..0;
+    }
+
+    /// `device` sent something that was ignored there until another user changed the rules. Its own user
+    /// may have created it long ago, but for the others it is new.
+    pub fn sent_new(&mut self, device: usize, id: FileId, item: &Item) {
+        let since_last = &self.log[self.sent[device]..];
+        let is_logged = since_last.iter().any(|touch| {
+            touch.device == device && touch.is_write && touch.part == Part::Existence(id)
+        });
+        if is_logged {
+            return;
+        }
+        let change = self.changes.len();
+        self.changes.push(Ids::from([id]));
+        let touches = all_parts(id, item).map(|part| Touch {
+            device,
+            change,
+            part,
+            is_write: true,
+        });
+        self.log.extend(touches);
+    }
+
+    /// The user of `device` wants to change `old` to `new`. False if that would contradict a
+    /// change that has not arrived there yet, unless they may. Otherwise it is wanted everywhere
+    /// from now on.
+    ///
+    /// `switched` is what this change makes ignored, or not ignored any more. For the others that is
+    /// a deletion if it was synced, or a new file. `deleted` is what the server does not have any more.
+    pub fn change(
+        &mut self,
+        device: usize,
+        old: &Items,
+        new: &Items,
+        switched: &Ids,
+        deleted: &Ids,
+    ) -> bool {
+        let (mut writes, mut reads) = parts(old, new);
+        let switched = old.iter().filter(|(id, _)| switched.contains(id));
+        writes.extend(switched.flat_map(|(&id, item)| all_parts(id, item)));
+        if self.have_rules {
+            let (is_rule, is_moved) = rules_and_moves(old, new);
+            writes.extend(is_rule.then_some(Part::Rules));
+            reads.extend(is_moved.then_some(Part::Rules));
+        }
+        let returning = self.returning(old, new, deleted);
+        for (&id, item) in old.iter().filter(|(id, _)| returning.contains(id)) {
+            writes.extend(all_parts(id, item));
+            reads.push(Part::Existence(item.place.0));
+        }
+        let change = self.changes.len();
+        let touch = |is_write| {
+            move |part| Touch {
+                device,
+                change,
+                part,
+                is_write,
+            }
+        };
+        let writes = writes.into_iter().map(touch(true));
+        let touches: Vec<_> = writes.chain(reads.into_iter().map(touch(false))).collect();
+        let contradicts = |(index, earlier): (usize, &Touch)| {
+            let is_unknown = match earlier.device == device {
+                true => self.forgotten[device].contains(&index),
+                false => index >= self.arrived[device][earlier.device],
+            };
+            is_unknown
+                && touches
+                    .iter()
+                    .any(|touch| touch.part == earlier.part && (touch.is_write || earlier.is_write))
+        };
+        let earlier = self.log.iter().enumerate().filter(|&it| contradicts(it));
+        let earlier: BTreeSet<_> = earlier.map(|(_, touch)| touch.change).collect();
+        let ids: BTreeSet<_> = old.keys().chain(new.keys()).copied().collect();
+        let about = ids.into_iter().filter(|id| old.get(id) != new.get(id));
+        let about: Ids = about.collect();
+        // A conflict copy is not known yet. Another device can have made the same one.
+        let copies = about.iter().filter(|id| old.contains_key(id));
+        let copies = copies.filter(|id| !self.known.contains(id));
+        self.disputed.extend(copies);
+        let mut not_recorded = self.not_recorded.iter().flatten();
+        let is_not_recorded =
+            not_recorded.any(|part| touches.iter().any(|touch| touch.part == *part));
+        if is_not_recorded || !earlier.is_empty() {
+            if !self.may_contradict {
+                return false;
+            }
+            self.contradicted = true;
+            self.disputed.extend(&about);
+            let earlier = earlier.iter().flat_map(|&change| &self.changes[change]);
+            self.disputed.extend(earlier);
+        }
+        self.changes.push(about);
+        self.log.extend(touches);
+        self.record(old, new);
+        let wanted = self.wanted.keys();
+        let deleted = wanted.filter(|id| old.contains_key(id) && !new.contains_key(id));
+        self.deleted.extend(deleted);
+        self.wanted
+            .retain(|id, _| !old.contains_key(id) || new.contains_key(id));
+        for (id, new) in new {
+            let old = old
+                .get(id)
+                .filter(|old| *old == new || !returning.contains(id));
+            let Some(old) = old else {
+                self.wanted.insert(*id, new.clone());
+                continue;
+            };
+            // Only what changed here. The rest may have changed elsewhere, or be gone.
+            let Some(wanted) = self.wanted.get_mut(id) else {
+                if returning.contains(id) {
+                    self.wanted.insert(*id, new.clone());
+                }
+                continue;
+            };
+            if old.place != new.place {
+                wanted.place = new.place.clone();
+            }
+            if old.bytes != new.bytes {
+                wanted.bytes = new.bytes.clone();
+            }
+        }
+        self.known.extend(self.wanted.keys());
+        self.returned.extend(returning);
+        self.note_collisions();
+        true
+    }
+
+    fn note_collisions(&mut self) {
+        let mut places = BTreeMap::new();
+        for (id, item) in &self.wanted {
+            if let Some(other) = places.insert(&item.place, *id) {
+                self.collided.extend([*id, other]);
+            }
+        }
+    }
+
+    /// What is deleted elsewhere but still here, because something ignored is in it, and comes back
+    /// if this change is synced: its user moves it or puts something in it.
+    fn returning(&self, old: &Items, new: &Items, deleted: &Ids) -> Ids {
+        let above = |id| iter::successors(Some(id), |id| Some(new.get(id)?.place.0));
+        let is_changed = |id: &FileId| new.get(id) != old.get(id);
+        let changed = new.keys().filter(|id| is_changed(id));
+        let within_changed = new
+            .keys()
+            .filter(|&&id| above(id).any(|id| is_changed(&id)));
+        let returning = changed
+            .flat_map(|&id| above(id))
+            .chain(within_changed.copied());
+        returning
+            .filter(|id| old.contains_key(id))
+            .filter(|id| !self.wanted.contains_key(id) || deleted.contains(id))
+            .collect()
+    }
+
+    /// Some of what is ignored on one device, or has to stay because of that, got new ids there.
+    /// `on_disk` is what it has now, and `only_here` what of that the others do not have. A folder can
+    /// be in `new_ids` twice: first it gets an id of its own, and then that of a new one.
+    pub fn change_ids(&mut self, new_ids: &[(FileId, FileId)], on_disk: &Items, only_here: &Ids) {
+        let old_id = |id| {
+            let last_first = new_ids.iter().rev();
+            last_first.fold(id, |id, (old, new)| if *new == id { *old } else { id })
+        };
+        for (_, new) in new_ids {
+            let Some(item) = on_disk.get(new) else {
+                continue;
+            };
+            let old = old_id(*new);
+            // Others can have `old` as well, somewhere else.
+            let place = (old_id(item.place.0), item.place.1.clone());
+            if self
+                .wanted
+                .get(&old)
+                .is_some_and(|wanted| wanted.place == place)
+            {
+                self.wanted.remove(&old);
+            }
+            // If it was combined with a new folder of the server, that one is in there already. Or its user
+            // has deleted it since, and then both go as soon as that arrives.
+            if !self.deleted.contains(new) {
+                self.wanted.entry(*new).or_insert_with(|| item.clone());
+            }
+        }
+        for (&id, item) in on_disk.iter().filter(|(id, _)| only_here.contains(id)) {
+            let old_parent = old_id(item.place.0);
+            let wanted = self.wanted.get_mut(&id);
+            if let Some(wanted) = wanted.filter(|wanted| wanted.place.0 == old_parent) {
+                wanted.place.0 = item.place.0;
+            }
+        }
+        // Two folders may have become one.
+        self.note_collisions();
+    }
+
+    /// Notes which bytes are the latest ones.
+    pub fn record(&mut self, old: &Items, new: &Items) {
+        let differs = |id, item: &Item, other: &Items| {
+            other.get(id).is_none_or(|other| other.bytes != item.bytes)
+        };
+        for (_, item) in old.iter().filter(|(id, item)| differs(id, item, new)) {
+            if let Some(bytes) = &item.bytes {
+                self.latest.remove(bytes);
+            }
+        }
+        for (_, item) in new.iter().filter(|(id, item)| differs(id, item, old)) {
+            if let Some(bytes) = &item.bytes {
+                if self.written.insert(bytes.clone()) {
+                    self.latest.insert(bytes.clone());
+                } else {
+                    self.latest.remove(bytes);
+                }
+            }
+        }
+    }
+}
+
+/// Everything about `item`, as if it was deleted.
+pub fn all_parts(id: FileId, item: &Item) -> [Part; 4] {
+    let (parent, name) = item.place.clone();
+    [
+        Part::Existence(id),
+        Part::Place(id),
+        Part::Content(id),
+        Part::Name(parent, name),
+    ]
+}
+
+/// Whether a change can have an effect on what is ignored, and whether such a change can have an
+/// effect on this one, because it moves something or deletes a folder.
+fn rules_and_moves(old: &Items, new: &Items) -> (bool, bool) {
+    let is_moved =
+        |(id, item): (&FileId, &Item)| old.get(id).is_some_and(|before| before.place != item.place);
+    let mut moved = new.iter().filter(|&(id, item)| is_moved((id, item)));
+    let is_moved = moved.clone().next().is_some();
+    let is_folder_moved = moved.any(|(_, item)| item.bytes.is_none());
+    let has_rule_name =
+        |item: &Item| item.place.1 == ".git" || RULE_FILES.contains(&&*item.place.1);
+    let removed = old.iter().filter(|&(id, item)| new.get(id) != Some(item));
+    let added = new.iter().filter(|&(id, item)| old.get(id) != Some(item));
+    let is_rule = removed.chain(added).any(|(_, item)| has_rule_name(item));
+    let mut deleted = old.iter().filter(|(id, _)| !new.contains_key(id));
+    let is_folder_deleted = deleted.any(|(_, item)| item.bytes.is_none());
+    (is_rule || is_folder_moved, is_moved || is_folder_deleted)
+}
+
+/// What a change writes, and what it relies on.
+fn parts(old: &Items, new: &Items) -> (Vec<Part>, Vec<Part>) {
+    let mut writes = Vec::new();
+    let mut reads = Vec::new();
+    let name = |item: &Item| Part::Name(item.place.0, item.place.1.clone());
+    for (&id, item) in new.iter().filter(|&(id, item)| old.get(id) != Some(item)) {
+        let before = old.get(&id);
+        match before {
+            None => writes.push(Part::Existence(id)),
+            Some(_) => reads.push(Part::Existence(id)),
+        }
+        if before.is_some_and(|before| before.bytes != item.bytes) {
+            writes.push(Part::Content(id));
+        }
+        if before.is_none_or(|before| before.place != item.place) {
+            writes.extend([Part::Place(id), name(item)]);
+            writes.extend(before.map(name));
+            reads.push(Part::Existence(item.place.0));
+            if item.bytes.is_none() {
+                // If a folder above moved into this one, the two moves would form a circle.
+                let above = iter::successors(Some(item.place.0), |id| Some(new.get(id)?.place.0));
+                reads.extend(above.map(Part::Place));
+            }
+        }
+    }
+    let deleted = old.iter().filter(|(id, _)| !new.contains_key(id));
+    writes.extend(deleted.flat_map(|(&id, item)| all_parts(id, item)));
+    (writes, reads)
+}

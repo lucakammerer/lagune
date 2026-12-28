@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="de" data-app="folder" data-name="{{name}}">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{{name}}</title>
+    <link rel="stylesheet" href="/shared/design.css" />
+    <link rel="stylesheet" href="/app/style.css" />
+    <script type="module" src="/app/app.js"></script>
+  </head>
+  <body>
+    <noscript>Diese Seite braucht JavaScript. This page needs JavaScript.</noscript>
+    <main id="login" class="login" hidden></main>
+    <div id="app" class="app" hidden>
+      <a id="skip" class="btn skip" href="#view"></a>
+      <aside id="side" class="side"></aside>
+      <div class="main">
+        <nav id="tabs" class="tabs"></nav>
+        <div class="panels">
+          <main id="view" class="panel" tabindex="-1"></main>
+        </div>
+      </div>
+    </div>
+    <section id="uploads" class="uploads" hidden></section>
+    <p id="said" class="sr" role="status"></p>
+    <p id="toast" class="toast" aria-hidden="true" hidden></p>
+  </body>
+</html>

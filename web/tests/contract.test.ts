@@ -1,0 +1,247 @@
+// What the app expects of the server. It runs against the server of the tests, and with `LAGUNE_SERVER` against a real
+// one with an empty account `ada`, whose password is the one in server.ts:
+// LAGUNE_SERVER=http://localhost:4848 node --test tests/contract.test.ts
+
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import { ascii, type Folder, parseDeleted, parseFolder, parseVersions } from "../src/api.ts";
+import { browse, newId, ROOT, start } from "./server.ts";
+
+let url = process.env["LAGUNE_SERVER"] ?? "";
+let close = () => {};
+let here: typeof fetch;
+let elsewhere: typeof fetch;
+
+before(async () => {
+  if (!url) ({ url, close } = await start());
+  here = await browse(url, "ada", "here");
+  elsewhere = await browse(url, "ada", "elsewhere");
+});
+
+after(() => close());
+
+async function post(ask: typeof fetch, what: string, body: object): Promise<string> {
+  const headers = { "content-type": "application/json" };
+  return said(await ask(`/web/${what}`, { method: "POST", headers, body: JSON.stringify(body) }));
+}
+
+async function upload(ask: typeof fetch, target: object, body: string): Promise<string> {
+  const headers = { "lagune-file": ascii(target as { id: string; seen: string }) };
+  return said(await ask("/web/upload", { method: "POST", headers, body }));
+}
+
+/** The status, and which of the two conflicts it is. */
+async function said(answer: Response): Promise<string> {
+  const { error = "" } = Object(await answer.json().catch(() => ({})));
+  return `${answer.status} ${error}`.trim();
+}
+
+async function look(id: string): Promise<Folder> {
+  return parseFolder(await (await here(`/web/folder/${id}`)).json());
+}
+
+async function newFolder(parent = ROOT, name = newId()): Promise<string> {
+  const id = newId();
+  assert.equal(await post(here, "create", { id, parent, name }), "200");
+  return id;
+}
+
+async function newFile(parent: string, name: string, body: string): Promise<string> {
+  const id = newId();
+  assert.equal(await upload(here, { id, parent, name }, body), "200");
+  return id;
+}
+
+test("a folder says what is in it, how large it is and since when", async () => {
+  const folder = await newFolder();
+  const inside = await newFolder(folder, "inside");
+  const file = await newFile(folder, `neu "ä" 😀.txt`, "wörld");
+  const { path, entries, seen } = await look(folder);
+  assert.deepEqual(path.map(({ id }) => id), [folder]);
+  assert.notEqual(seen, "");
+  assert.equal((await look(folder)).seen, seen, "the same as long as nothing changes");
+  const [first, second] = entries.toSorted((a, b) => Number(b.folder) - Number(a.folder));
+  assert.partialDeepStrictEqual(first, { id: inside, name: "inside", folder: true, size: null });
+  assert.partialDeepStrictEqual(second, { id: file, name: `neu "ä" 😀.txt`, folder: false, size: 6 });
+  assert.ok(Math.abs(Date.now() / 1000 - (second?.changed ?? 0)) < 60, String(second?.changed));
+});
+
+test("the same request twice is done once", async () => {
+  const folder = await newFolder();
+  const place = { id: newId(), parent: folder, name: "a" };
+  for (let tries = 0; tries < 2; tries += 1) {
+    assert.equal(await upload(here, place, "one"), "200");
+  }
+  const { seen } = await look(folder);
+  const moved = { ...place, name: "b", seen };
+  for (let tries = 0; tries < 2; tries += 1) {
+    assert.equal(await upload(here, { id: place.id, seen }, "two"), "200");
+  }
+  for (let tries = 0; tries < 2; tries += 1) assert.equal(await post(here, "move", moved), "200");
+  const { entries } = await look(folder);
+  assert.deepEqual(entries.map(({ name }) => name), ["b"]);
+  const versions = await (await here(`/web/versions/${place.id}`)).json();
+  assert.equal(parseVersions(versions).versions.length, 2);
+  assert.equal(await post(here, "delete", { id: place.id, seen }), "200");
+  assert.match(await post(here, "delete", { id: place.id, seen }), /^(200|404)$/);
+});
+
+test("nothing is replaced that has this name already", async () => {
+  const folder = await newFolder();
+  await newFile(folder, "a", "one");
+  const other = await newFile(folder, "b", "two");
+  const { seen } = await look(folder);
+  assert.equal(await upload(here, { id: newId(), parent: folder, name: "a" }, "x"), "409 taken");
+  assert.equal(await post(here, "create", { id: newId(), parent: folder, name: "a" }), "409 taken");
+  const move = { id: other, parent: folder, name: "a", seen };
+  assert.equal(await post(here, "move", move), "409 taken");
+  assert.deepEqual((await look(folder)).entries.map(({ size }) => size), [3, 3]);
+});
+
+test("what another device has changed is not touched before somebody has seen it", async () => {
+  const folder = await newFolder();
+  const file = await newFile(folder, "a", "one");
+  const inside = await newFolder(folder, "inside");
+  const { seen } = await look(folder);
+  assert.equal(await upload(elsewhere, { id: file, seen }, "theirs"), "200");
+  const place = { id: file, parent: folder, name: "b" };
+  assert.equal(await upload(here, { id: file, seen }, "mine"), "409 changed");
+  assert.equal(await post(here, "move", { ...place, seen }), "409 changed");
+  assert.equal(await post(here, "delete", { id: file, seen }), "409 changed");
+  assert.equal(await (await here(`/web/file/${file}`)).text(), "theirs");
+  // Something else has not changed.
+  assert.equal(await post(here, "delete", { id: inside, seen }), "200");
+  const now = await look(folder);
+  assert.equal(await post(here, "move", { ...place, seen: now.seen }), "200");
+  // What was done from here since then was no other device.
+  assert.equal(await upload(here, { id: file, seen: now.seen }, "mine"), "200");
+});
+
+test("a folder is not deleted if something came into it", async () => {
+  const above = await newFolder();
+  const folder = await newFolder(above, "folder");
+  const deep = await newFolder(folder, "deep");
+  const before = await look(above);
+  const late = { id: newId(), parent: deep, name: "late" };
+  assert.equal(await upload(elsewhere, late, "late"), "200");
+  assert.equal(await post(here, "delete", { id: folder, seen: before.seen }), "409 changed");
+  assert.equal(await (await here(`/web/file/${late.id}`)).text(), "late");
+  const { seen } = await look(above);
+  assert.equal(await post(here, "delete", { id: folder, seen }), "200");
+  assert.equal((await here(`/web/file/${late.id}`)).status, 404);
+  assert.deepEqual((await look(above)).entries, []);
+});
+
+test("names that no device can have, and places that do not exist, are refused", async () => {
+  const folder = await newFolder();
+  const inside = await newFolder(folder, "inside");
+  const { seen } = await look(ROOT);
+  for (const name of ["", ".", "..", "a/b", "ä".repeat(128), ".git", ".GIT"]) {
+    const place = { id: newId(), parent: folder, name };
+    assert.equal(await post(here, "create", place), "400 name", name);
+    assert.equal(await upload(here, place, "x"), "400 name", name);
+    assert.equal(await post(here, "move", { ...place, id: inside, seen }), "400 name", name);
+  }
+  const reserved = { id: newId(), parent: ROOT, name: ".cloud-unfinished" };
+  assert.equal(await post(here, "create", reserved), "400 name");
+  assert.equal(await post(here, "move", { id: folder, parent: inside, name: "a", seen }), "400 itself");
+  const nowhere = { id: newId(), parent: newId(), name: "a" };
+  assert.equal(await post(here, "create", nowhere), "404");
+  assert.equal(await upload(here, nowhere, "x"), "404");
+  assert.equal(await post(here, "move", { ...nowhere, id: inside, seen }), "404");
+  assert.equal(await upload(here, { id: newId(), seen }, "x"), "404");
+  assert.equal((await here(`/web/folder/${newId()}`)).status, 404);
+  assert.equal((await here(`/web/versions/${folder}`)).status, 404);
+});
+
+test("older versions and deleted files come back", async () => {
+  const name = newId();
+  const folder = await newFolder(ROOT, name);
+  const file = await newFile(folder, "a", "one");
+  const { seen } = await look(folder);
+  assert.equal(await upload(elsewhere, { id: file, seen }, "second"), "200");
+  const versions = async (id: string) =>
+    parseVersions(await (await here(`/web/versions/${id}`)).json());
+  const { path, versions: both, seen: before } = await versions(file);
+  assert.equal(path, `${name}/a`);
+  assert.deepEqual(
+    both.map(({ size, device, current }) => ({ size, device, current })),
+    [
+      { size: 6, device: "elsewhere", current: true },
+      { size: 3, device: "here", current: false },
+    ],
+  );
+  const [second, first] = both.map(({ version }) => version);
+  assert.equal(await (await here(`/web/file/${file}?version=${first}`)).text(), "one");
+  const third = { id: file, seen: before };
+  assert.equal(await upload(elsewhere, third, "a third"), "200");
+  assert.equal(await post(here, "restore", { path, version: first, seen: before }), "409 changed");
+  assert.equal(await (await here(`/web/file/${file}`)).text(), "a third");
+  const now = (await versions(file)).seen;
+  assert.equal(await post(here, "restore", { path, version: first, seen: now }), "200");
+  // The same once more, because the answer was lost.
+  assert.equal(await post(here, "restore", { path, version: first, seen: now }), "200");
+  assert.equal(await (await here(`/web/file/${file}`)).text(), "one");
+  assert.equal((await versions(file)).versions.length, 4);
+
+  assert.equal(await post(here, "delete", { id: folder, seen: (await look(ROOT)).seen }), "200");
+  const deleted = async () => parseDeleted(await (await here("/web/deleted")).json());
+  const { files: [last], seen: then } = await deleted();
+  assert.partialDeepStrictEqual(last, { path, size: 3 });
+  assert.equal(await post(here, "restore", { path, version: last?.version }), "422");
+  assert.equal(await post(here, "restore", { path, version: last?.version, seen: then }), "200");
+  assert.ok(!(await deleted()).files.some((file) => file.path === path));
+  const again = (await look(ROOT)).entries.find((entry) => entry.name === name);
+  const back = (await look(again?.id ?? "")).entries[0];
+  assert.equal(await (await here(`/web/file/${back?.id}`)).text(), "one");
+  const { seen: latest } = await versions(back?.id ?? "");
+  assert.equal(await post(here, "restore", { path, version: second, seen: latest }), "200");
+  assert.equal(await post(here, "restore", { path: `${name}/never`, version: first, seen: latest }), "404");
+
+  // A deleted one, where somebody else has put something new meanwhile.
+  assert.equal(await post(here, "delete", { id: back?.id, seen: (await look(ROOT)).seen }), "200");
+  const { files: gone, seen: old } = await deleted();
+  const version = gone.find((file) => file.path === path)?.version;
+  const fresh = { id: newId(), parent: again?.id ?? "", name: "a" };
+  assert.equal(await upload(elsewhere, fresh, "new"), "200");
+  assert.equal(await post(here, "restore", { path, version, seen: old }), "409 changed");
+  assert.equal(await (await here(`/web/file/${fresh.id}`)).text(), "new");
+});
+
+test("nothing happens to an account that is not the one of the cookie", async () => {
+  const folder = await newFolder();
+  const { seen, path } = await look(folder);
+  const name = String(path[0]?.name);
+  const as = (account: string): typeof fetch => (url, init) =>
+    here(url, { ...init, headers: { ...(init?.headers as Record<string, string>), "lagune-account": account } });
+  for (const account of ["bob", "", "Ada", "%"]) {
+    const refused = "401 other_account";
+    const id = newId();
+    assert.equal(await upload(as(account), { id, parent: folder, name: "a" }, "a"), refused, account);
+    assert.equal(await post(as(account), "create", { id, parent: folder, name: "b" }), refused);
+    assert.equal(await post(as(account), "move", { id: folder, parent: ROOT, name: "c", seen }), refused);
+    assert.equal(await post(as(account), "delete", { id: folder, seen }), refused);
+    assert.equal(await post(as(account), "logout", {}), refused);
+    for (const what of [`folder/${folder}`, "recent", "deleted", "devices", "search?q=a"]) {
+      assert.equal(await said(await as(account)(`/web/${what}`)), refused, what);
+    }
+  }
+  const { path: after, entries } = await look(folder);
+  assert.deepEqual([after.map(({ name }) => name), entries], [[name], []]);
+  assert.equal(await post(as("ada"), "delete", { id: folder, seen }), "200");
+});
+
+test("nobody gets an answer without a login, or from another page", async () => {
+  const headers = { "sec-fetch-site": "same-origin" };
+  const cross = { "sec-fetch-site": "cross-site" };
+  for (const what of [`folder/${ROOT}`, `file/${ROOT}`, `versions/${ROOT}`, "deleted"]) {
+    assert.equal((await fetch(`${url}/web/${what}`, { headers })).status, 401, what);
+    assert.equal((await here(`/web/${what}`, { headers: cross })).status, 403, what);
+  }
+  for (const what of ["upload", "create", "move", "delete", "restore", "logout"]) {
+    const answer = await fetch(`${url}/web/${what}`, { method: "POST", headers, body: "{}" });
+    assert.equal(answer.status, 401, what);
+    const from = await here(`/web/${what}`, { method: "POST", headers: cross, body: "{}" });
+    assert.equal(from.status, 403, what);
+  }
+});

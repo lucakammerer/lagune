@@ -142,7 +142,7 @@ test("every picture of the app has the size that the page keeps free for it", as
         return { name, kept, alt: image?.alt, real: `${image?.naturalWidth} ${image?.naturalHeight}` };
       }),
     );
-    assert.equal(pictures.length, 3);
+    assert.equal(pictures.length, 4);
     for (const { name, kept, real, alt } of pictures) {
       assert.ok(name.endsWith(`-${scheme}.webp`), `${name} is not ${scheme}`);
       assert.equal(kept, real, name);

@@ -2,7 +2,8 @@
 // sizes into the page. It only looks: nothing of the account changes, and it signs out at the end.
 //   APP=http://127.0.0.1:4848/app ACCOUNT=demo PASSWORD=... node tests/site-pictures.ts
 // `CHROME` is the path of another Chrome than the installed one. The account has only made-up data,
-// with files and folders at the top, and three versions of `Packliste.txt`.
+// with files and folders at the top, and three versions of `Packliste.txt`,
+// and `Linsensuppe (conflict).md` beside `Linsensuppe.md`.
 
 import { readFileSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -24,6 +25,8 @@ interface Picture {
   above?: number;
 }
 
+/** What is at the top. The pictures are public, so nothing else that is there for now may be on them. */
+const FOLDERS = ["Fotos", "Notizen", "Reisen", "Rezepte", "Studium"];
 const TRIP = ["Reisen", "Lissabon 2027"];
 const PICTURES: Picture[] = [
   { name: "app", width: 1360, height: 680, path: [] },
@@ -35,8 +38,9 @@ const PICTURES: Picture[] = [
     height: 844,
     path: [...TRIP, "Packliste.txt"],
     part: ".versions",
-    above: -1,
+    above: -2,
   },
+  { name: "both", width: 390, height: 844, path: ["Rezepte"], part: "table.files" },
 ];
 const SPACE = 16;
 
@@ -50,7 +54,7 @@ await signedIn.locator("[autocomplete=username]").fill(ACCOUNT);
 await signedIn.locator("[autocomplete=current-password]").fill(PASSWORD);
 await signedIn.keyboard.press("Enter");
 await signedIn.locator("#view h1").waitFor();
-const { cookies } = await session.storageState();
+const storageState = await session.storageState();
 
 async function take({ width, height, path, part, above = SPACE }: Picture, colorScheme: "light" | "dark") {
   const context = await browser.newContext({
@@ -58,7 +62,7 @@ async function take({ width, height, path, part, above = SPACE }: Picture, color
     viewport: { width, height },
     deviceScaleFactor: width < 800 ? 3 : 2,
     colorScheme,
-    storageState: { cookies, origins: [] },
+    storageState,
   });
   const page = await context.newPage();
   page.setDefaultTimeout(10_000);
@@ -100,6 +104,11 @@ async function toWebp(page: Page, png: Buffer) {
 }
 
 try {
+  const tiles = signedIn.locator("#view .tile b");
+  await tiles.first().waitFor();
+  const there = await tiles.allTextContents();
+  if (String(there) !== String(FOLDERS)) throw new Error(`not only the demo is there: ${there}`);
+
   const blank = await browser.newPage();
   const schemes = ["light", "dark"] as const;
   const all = PICTURES.flatMap((picture) => schemes.map((scheme) => ({ picture, scheme })));
@@ -120,6 +129,8 @@ try {
   }
   writeFileSync(`${SITE}index.html`, html);
 } finally {
-  await signedIn.evaluate(() => fetch("/web/logout", { method: "POST" }));
+  await signedIn.getByRole("button", { name: "Einstellungen" }).click();
+  await signedIn.getByRole("button", { name: "Abmelden" }).click();
+  await signedIn.getByRole("heading", { name: "Anmelden" }).waitFor();
   await browser.close();
 }

@@ -67,6 +67,8 @@
     }`;
 
   const calm = matchMedia("(prefers-reduced-motion: reduce)");
+  /** Whether the graphics card is, as soon as one of them has asked it. */
+  let isQuick;
   for (const view of document.querySelectorAll(".view")) water(view);
 
   function water(view) {
@@ -129,9 +131,28 @@
       }
       if (url !== shown) return;
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, image);
-      canvas.dataset.ready = "";
       measure();
+      isQuick ??= quick();
+      if (!isQuick) return canvas.remove();
+      canvas.dataset.ready = "";
       go();
+    }
+
+    /** Draws a quarter of a picture before the water begins. While each one takes long, Chrome forgets to scroll when
+     * somebody presses a key, so it would be too late to find out from the first ones. */
+    function quick() {
+      gl.viewport(0, 0, canvas.width / 2, canvas.height / 2);
+      let took = Infinity;
+      // The first one also waits for the shader and for the picture.
+      for (let tries = 3; tries && took > 12; tries -= 1) {
+        const begun = performance.now();
+        gl.drawArrays(gl.TRIANGLES, 0, 3);
+        // Nothing else waits until it is drawn.
+        gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array(4));
+        took = performance.now() - begun;
+      }
+      gl.viewport(0, 0, canvas.width, canvas.height);
+      return took <= 12;
     }
 
     function measure() {

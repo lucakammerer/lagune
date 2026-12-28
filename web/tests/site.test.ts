@@ -92,7 +92,7 @@ async function open(t: TestContext, path = "/", options: BrowserContextOptions =
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
   const problems: string[] = [];
-  // Without a graphics card Chrome says of itself that a screenshot is slow. That is not from the page.
+  // Without a graphics card Chrome says of itself that it is slow to look at a picture, for a screenshot or for the water.
   const isOwn = /^\[\.WebGL-\w+\]GL Driver Message \(OpenGL, Performance, .*GPU stall due to ReadPixels/;
   page.on("console", (message) => void (isOwn.test(message.text()) || problems.push(message.text())));
   page.on("pageerror", (error) => problems.push(String(error)));
@@ -121,6 +121,8 @@ function keepPace(pace: number) {
   HTMLCanvasElement.prototype.getContext = function (this: HTMLCanvasElement, kind: string, options?: object) {
     return getContext.call(this, kind, { ...options, failIfMajorPerformanceCaveat: false });
   } as typeof getContext;
+  // Then the water does not wait for what it draws, and takes every computer for a fast one.
+  WebGLRenderingContext.prototype.readPixels = () => {};
   const ask = window.requestAnimationFrame.bind(window);
   let now = 0;
   let pictures = 0;
@@ -560,6 +562,17 @@ test("the water stops where the computer is too slow for it, and the picture sta
   }
   assert.ok(last > 5, `only ${last} pictures`);
   assert.ok(await page.locator(".scene canvas[data-ready]").first().isVisible());
+});
+
+test("the water does not begin where a picture of it takes long", async (t) => {
+  const page = await open(t);
+  await page.context().addInitScript(() => {
+    WebGLRenderingContext.prototype.readPixels = () => {
+      for (const end = performance.now() + 30; performance.now() < end; );
+    };
+  });
+  await page.reload({ waitUntil: "networkidle" });
+  assert.equal(await page.locator(".scene").first().locator("canvas").count(), 0);
 });
 
 test("a small scene plays once when it comes into view, and again under the mouse", async (t) => {

@@ -563,15 +563,15 @@ impl Journal {
         request: &Request,
         sizes: &[Option<u64>],
     ) -> Result<Vec<(i64, Op)>, Error> {
-        self.check_quota(request)?;
+        self.check_quota(request, false)?;
         self.apply(request, sizes, false)
     }
 
-    /// Whether a visitor of the demo may do that.
-    fn check_quota(&self, request: &Request) -> Result<(), Error> {
+    /// Whether a visitor of the demo may do that. They may undo a deletion when they may do nothing else.
+    fn check_quota(&self, request: &Request, is_undo: bool) -> Result<(), Error> {
         match &self.quota {
             Some(quota) if !request.batch.is_empty() => {
-                quota.check_entries(request.cursor.seen, request.batch.len())
+                quota.check_entries(request.cursor.seen, request.batch.len(), is_undo)
             }
             _ => Ok(()),
         }

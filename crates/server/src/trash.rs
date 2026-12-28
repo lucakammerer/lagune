@@ -15,7 +15,7 @@ use crate::{
 };
 
 /// A device deletes a folder in one request for each file, so nothing else says that these belong together.
-/// But there is never more than this between two of them, in seconds.
+/// But there is never more than this between two of them in the folder, in seconds.
 const PAUSE: i64 = 60;
 
 /// In bytes, in an answer.
@@ -47,12 +47,13 @@ impl Removed {
     }
 }
 
-/// What a device has deleted without a pause.
+/// What a device has deleted in a folder that is still there, without a pause.
 #[derive(Default)]
 struct Run {
+    /// Of the last deletion in this folder or in one below it.
     time: Option<i64>,
-    /// By the folder it was in.
-    parts: HashMap<FileId, Vec<usize>>,
+    /// What was directly in it, in [`Trash::all`].
+    parts: Vec<usize>,
 }
 
 /// Everything that was ever deleted, and how everything is now.
@@ -78,7 +79,7 @@ impl Trash {
 
         let mut all: Vec<Removed> = Vec::new();
         let (mut last, mut versions) = (HashMap::new(), HashMap::new());
-        let mut runs: HashMap<i64, Run> = HashMap::new();
+        let mut runs: HashMap<i64, HashMap<FileId, Run>> = HashMap::new();
         let (tree, cursors) = replay(database, |tree, seen, (device, op)| {
             let (id, entry) = (op.id(), seen + 1);
             if op.content().is_some() {
@@ -92,17 +93,25 @@ impl Trash {
                 return;
             };
             let time = times.get(&entry).copied().flatten();
-            let run = runs.entry(*device).or_default();
-            let is_late = time
-                .zip(run.time)
-                .is_some_and(|(now, before)| now - before > PAUSE);
-            if is_late || starts.contains(&entry) {
-                run.parts.clear();
+            let runs = runs.entry(*device).or_default();
+            if starts.contains(&entry) {
+                runs.clear();
             }
-            run.time = time;
+            let mut folder = Some(id);
+            while let Some(id) = folder {
+                if let Some(run) = runs.get_mut(&id) {
+                    let pause = time.zip(run.time).map(|(now, before)| now - before);
+                    // If the clock was changed or is not known, nobody knows how long it was.
+                    if !pause.is_some_and(|pause| (0..=PAUSE).contains(&pause)) {
+                        run.parts.clear();
+                    }
+                    run.time = time;
+                }
+                folder = tree.get(id).map(|node| node.parent);
+            }
             // Something with the same id or name can have been there before. That one was deleted alone.
             let mut names = HashSet::new();
-            let mut parts = run.parts.remove(&id).unwrap_or_default();
+            let mut parts = runs.remove(&id).unwrap_or_default().parts;
             parts.reverse();
             parts.retain(|&part| {
                 let removed = &all[part];
@@ -111,7 +120,11 @@ impl Trash {
             for &part in &parts {
                 all[part].is_part = true;
             }
-            run.parts.entry(node.parent).or_default().push(all.len());
+            if node.parent != FileId::ROOT {
+                let run = runs.entry(node.parent).or_default();
+                run.time = time;
+                run.parts.push(all.len());
+            }
             last.insert((id, node.kind == Kind::Folder), all.len());
             let (path, is_whole) = path(tree, id, longest);
             all.push(Removed {
@@ -549,8 +562,10 @@ impl Server {
             cursor: now.end(),
             batch: all,
         };
-        // Without a look at the limits of the demo or at the space that is left: this is little, whoever has
-        // deleted something by mistake cannot make any, and each deletion comes back only once.
+        // Without a look at the space that is left: this is little, and whoever has deleted something by
+        // mistake cannot make any. But every folder in a deletion can be a deletion too, and come back as well,
+        // so a visitor of the demo needs a limit.
+        journal.check_quota(&request, true)?;
         journal.apply(&request, &sizes, false)?;
         Ok(Some(Undeleted {
             tree,

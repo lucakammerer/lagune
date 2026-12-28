@@ -3014,3 +3014,44 @@ fn an_account_from_before_the_web_app_works() {
     laptop.remote = Remote::new(&process.url(), &laptop.token);
     assert_eq!(laptop.journal().len(), 2);
 }
+
+/// "Without a pause of more than a minute" is about what it deleted in the folder. A program that deletes
+/// something elsewhere all the time does not make one deletion of a whole day.
+#[test]
+fn what_a_computer_deleted_hours_before_is_not_a_part() {
+    const OTHERS: u128 = 200;
+    let folder = empty_folder("undelete-hours");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"bytes");
+    laptop.change(&vec![
+        new_folder(1, 0, "folder"),
+        file(2, 1, "old draft", b"bytes"),
+        file(3, 1, "final", b"bytes"),
+        new_folder(4, 0, "build"),
+    ]);
+    let others: Batch = (0..OTHERS)
+        .map(|number| file(100 + number, 4, &format!("file {number}"), b"bytes"))
+        .collect();
+    laptop.change(&others);
+    let gone = |id| vec![(Op::Delete { id: FileId(id) }, Vec::new())];
+    laptop.change(&gone(2));
+    for number in 0..OTHERS {
+        laptop.change(&gone(100 + number));
+    }
+    laptop.change(&gone(3));
+    laptop.change(&gone(1));
+    drop(process);
+    // 50 seconds between two deletions, so almost three hours between the draft and the folder.
+    let database = account(&folder).join("journal.sqlite");
+    let database = rusqlite::Connection::open(database).unwrap();
+    let dated = "UPDATE journal SET time = 1000000 + 50 * entry";
+    database.execute(dated, ()).unwrap();
+    drop(database);
+
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let whole = json!(["folder", 1, 5, "laptop"]);
+    assert_eq!(deleted_folders(&browser), [whole]);
+}

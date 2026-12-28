@@ -142,7 +142,8 @@ fn app_policy(is_demo: bool) -> String {
     format!("{APP_POLICY} {frames}")
 }
 
-const ROBOTS: &str = "User-agent: *\nDisallow: /demo/\n\n\
+// The demo is not forbidden here: who may not read it does not see its `noindex` either, and could list the address.
+const ROBOTS: &str = "User-agent: *\nDisallow:\n\n\
     Sitemap: https://lagune.lucakammerer.de/sitemap.xml\n";
 
 /// The website.

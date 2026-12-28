@@ -387,7 +387,7 @@ fn the_demo_is_only_for_people_and_only_the_demo() {
         assert_eq!(website.headers[header], page.headers[header]);
     }
     let robots = String::from_utf8(get("/robots.txt").body).unwrap();
-    assert!(robots.contains("Disallow: /demo/"), "{robots}");
+    assert!(!robots.contains("Disallow: /"), "{robots}");
     // It names the list of the pages, and each of them can be found.
     let home = "https://lagune.lucakammerer.de";
     let line = format!("\nSitemap: {home}/sitemap.xml\n");

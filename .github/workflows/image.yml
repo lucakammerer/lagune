@@ -1,0 +1,88 @@
+# Builds the image for both kinds of processors, tries it, and puts it into ghcr.io: `latest` is main, every image has
+# the first seven characters of its commit, and a released one its version.
+name: image
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  # On another branch it only builds and tries.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-${{ github.ref }}
+
+env:
+  IMAGE: ghcr.io/lucakammerer/lagune
+
+jobs:
+  build:
+    if: github.event.repository.private == false
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, arch: amd64 }
+          - { runner: ubuntu-24.04-arm, arch: arm64 }
+    name: ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./licences.sh
+      - run: ./image.sh
+      - name: Push it for ${{ matrix.arch }}
+        if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+        env:
+          TOKEN: ${{ github.token }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          docker tag "$IMAGE" "$IMAGE:${GITHUB_SHA::7}-$ARCH"
+          docker push "$IMAGE:${GITHUB_SHA::7}-$ARCH"
+          docker logout ghcr.io
+
+  publish:
+    needs: build
+    if: github.event.repository.private == false && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      packages: write
+    steps:
+      - name: One name for both
+        env:
+          TOKEN: ${{ github.token }}
+        run: |
+          echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          commit=${GITHUB_SHA::7}
+          case $GITHUB_REF in
+            refs/tags/v*) name=${GITHUB_REF_NAME#v} ;;
+            *) name=latest ;;
+          esac
+          docker buildx imagetools create --tag "$IMAGE:$commit" --tag "$IMAGE:$name" "$IMAGE:$commit-amd64" "$IMAGE:$commit-arm64"
+          docker buildx imagetools inspect "$IMAGE:$name"
+          docker logout ghcr.io
+          echo "\`$IMAGE:$commit\` and \`$IMAGE:$name\`" >> "$GITHUB_STEP_SUMMARY"
+
+  # As somebody who has only read the README, without signing in anywhere.
+  try:
+    needs: publish
+    if: github.event.repository.private == false && github.ref == 'refs/heads/main'
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./image.sh published

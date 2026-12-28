@@ -1,0 +1,99 @@
+# A tag such as v0.1.0 makes a release with the program `lagune` for Linux. image.yml makes the image of the same tag.
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  # Without a tag it only builds.
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  notes:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The version is the same everywhere, and CHANGELOG.md has it
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          if [[ $GITHUB_REF == refs/tags/* && $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "::error::Cargo.toml says $version, the tag $GITHUB_REF_NAME"
+            exit 1
+          fi
+          awk -v title="## $version" '$0 == title { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md > notes.md
+          grep -q '[^[:space:]]' notes.md || { echo "::error::CHANGELOG.md says nothing about $version"; exit 1; }
+          cat notes.md
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: notes
+          path: notes.md
+          retention-days: 1
+
+  program:
+    if: github.event.repository.private == false
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./licences.sh
+      - run: docker build --target program --output type=local,dest=out .
+      - name: Pack it, if it needs no library
+        run: |
+          file out/lagune | tee /dev/stderr | grep -qE 'static(-pie|ally) linked'
+          ./out/lagune 2>&1 | grep -q 'usage: lagune' || exit 1
+          cp LICENSE THIRD_PARTY.txt out
+          name=lagune-linux-$(uname -m).tar.gz
+          tar czf "$name" --owner 0 --group 0 -C out lagune LICENSE THIRD_PARTY.txt
+          sha256sum "$name" | tee "$name.sha256"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: program-${{ matrix.runner }}
+          path: lagune-linux-*
+          retention-days: 5
+
+  release:
+    needs: [notes, program]
+    if: github.event.repository.private == false && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat lagune-linux-*.sha256 > SHA256SUMS
+          sha256sum -c SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes-file notes.md lagune-linux-*.tar.gz SHA256SUMS
+
+  # As somebody who has only read the README.
+  try:
+    needs: release
+    if: github.event.repository.private == false && startsWith(github.ref, 'refs/tags/v')
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          bash -ec "$(python3 .github/block.py README.md 'curl -fsSL')"
+          lagune 2>&1 | grep 'usage: lagune'

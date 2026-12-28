@@ -5,15 +5,17 @@ use core::{iter, ops::RangeInclusive};
 /// tell `.GIT` from it, or do without invisible signs and what is at the end. `git~1` is its short name
 /// on Windows. Git accepts none of these names in a project either, except for a few of the signs.
 pub(crate) fn is_git_folder(name: &str) -> bool {
-    let is_called = |git: &str| {
-        let mut rest = name.chars().filter(|&sign| !is_invisible(sign));
-        let is_next = |sign: char| rest.next().is_some_and(|it| it.eq_ignore_ascii_case(&sign));
-        let starts_like_it = git.chars().all(is_next);
-        let end = rest.find(|sign| !['.', ' '].contains(sign));
-        // On Windows, a colon ends the name of a file, and a backslash that of a folder.
-        starts_like_it && end.is_none_or(|sign| [':', '\\'].contains(&sign))
-    };
-    is_called(".git") || is_called("git~1")
+    is_called(name, ".git") || is_called(name, "git~1")
+}
+
+/// Whether some disk may open what is called `name` as `other`.
+pub(crate) fn is_called(name: &str, other: &str) -> bool {
+    let mut rest = name.chars().filter(|&sign| !is_invisible(sign));
+    let is_next = |sign: char| rest.next().is_some_and(|it| it.eq_ignore_ascii_case(&sign));
+    let starts_like_it = other.chars().all(is_next);
+    let end = rest.find(|sign| !['.', ' '].contains(sign));
+    // On Windows, a colon ends the name of a file, and a backslash that of a folder.
+    starts_like_it && end.is_none_or(|sign| [':', '\\'].contains(&sign))
 }
 
 fn is_invisible(sign: char) -> bool {
@@ -82,6 +84,21 @@ enum Source {
     Own,
 }
 
+/// How many rules match something that none leaves out in the end, or a folder above it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Said {
+    pub(crate) against: u32,
+    /// Those with `!`, and one more if Git tracks it.
+    pub(crate) in_favour: u32,
+}
+
+impl Said {
+    /// Whether that has changed in its favour since `old`. A rule about something else changes nothing.
+    pub(crate) fn allows_more(self, old: Self) -> bool {
+        self.against < old.against || self.in_favour > old.in_favour
+    }
+}
+
 impl Rules {
     /// The rules for what is in the synced folder itself.
     pub fn new(files: IgnoreFiles) -> Self {
@@ -123,6 +140,32 @@ impl Rules {
             Some(Source::Own) => true,
             Some(Source::Git) => !self.is_tracked(name, is_folder),
         }
+    }
+
+    /// What the rules say about `name` in this folder. `None` if they leave it out.
+    pub fn said(&self, name: &str, is_folder: bool) -> Option<Said> {
+        if self.is_ignored(name, is_folder) {
+            return None;
+        }
+        let mut said = Said {
+            against: 0,
+            in_favour: u32::from(self.is_tracked(name, is_folder)),
+        };
+        let path = format!("{}{name}", self.0.path);
+        for folder in self.folders() {
+            let path = &path[folder.path.len()..];
+            let above = path.match_indices('/').map(|(slash, _)| (&path[..slash], true));
+            for (path, is_folder) in above.chain([(path, is_folder)]) {
+                let patterns = folder.gitignore.iter().chain(&folder.own);
+                for pattern in patterns.filter(|it| it.matches(path.as_bytes(), is_folder)) {
+                    match pattern.is_negated {
+                        true => said.in_favour += 1,
+                        false => said.against += 1,
+                    }
+                }
+            }
+        }
+        Some(said)
     }
 
     fn ignored_by(&self, name: &str, is_folder: bool) -> Option<Source> {

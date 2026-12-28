@@ -1,10 +1,7 @@
-use alloc::{
-    collections::{BTreeMap, BTreeSet},
-    vec::Vec,
-};
+use alloc::{collections::BTreeMap, vec::Vec};
 use core::cell::{OnceCell, RefCell};
 
-use crate::{FileId, Kind, Node, Rules, Synced, Tree, ignore::is_git_folder};
+use crate::{FileId, Kind, Node, Rules, Said, Synced, Tree, ignore::is_git_folder};
 
 /// Decides during a scan of the disk what is not synced.
 ///
@@ -16,8 +13,8 @@ pub struct Scan<'a> {
     /// The places of what is synced, see [`Synced::other_places`], with the id that was there. Few scans
     /// need them.
     places: OnceCell<BTreeMap<(FileId, &'a str, bool), FileId>>,
-    /// The same for what is ignored without a rule.
-    ignored_places: BTreeSet<(FileId, &'a str)>,
+    /// The same for what is ignored without a rule, see [`Synced::ignored_places`].
+    ignored_places: BTreeMap<(FileId, &'a str), Option<Said>>,
     /// Folders that others have deleted. Only what is ignored in them still has its place.
     deleted: OnceCell<BTreeMap<(FileId, &'a str), FileId>>,
     /// The new folders in the place of synced ones, the id of those, and whether they or one above are
@@ -101,13 +98,21 @@ impl<'a> Scan<'a> {
             }
         }
         let was_synced = old.is_some() && !is_deleted;
+        // Its user has changed the rules for it since then, so they decide again.
+        let is_allowed = |parent: FileId| {
+            let old = self.ignored_places.get(&(parent, name)).copied().flatten();
+            let is_more = |old| rules.said(name, is_folder).is_some_and(|it| it.allows_more(old));
+            old.is_some_and(is_more)
+        };
         let exception = self.synced.exception(id, parent, name);
+        let exception = exception.filter(|&is_ignored| !(is_ignored && is_allowed(parent)));
         exception.unwrap_or_else(|| {
             // The rules know the name that the file had, and not the one of its detour.
             let is_saved_on_detour = !is_folder && self.synced.replaced(id, name).is_some();
             // The last merge may know the new folder already, but not yet that the old one is gone.
             let mut folders = [parent, old_parent].into_iter();
-            let stays_ignored = folders.any(|it| self.ignored_places.contains(&(it, name)));
+            let is_there = |it: FileId| self.ignored_places.contains_key(&(it, name));
+            let stays_ignored = folders.any(|it| is_there(it) && !is_allowed(it));
             !was_synced
                 && !is_saved_on_detour
                 && (stays_ignored || rules.is_ignored(name, is_folder))

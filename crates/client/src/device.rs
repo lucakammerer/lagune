@@ -12,7 +12,9 @@ use std::{
 };
 
 use blake3::{Hash, Hasher};
-use engine::{Aside, Content, FileId, Held, Kind, Node, Op, RULE_FILES, Synced, Tree};
+use engine::{
+    Aside, Content, FileId, Held, Kind, Node, Op, RULE_FILES, Repositories, Synced, Tree,
+};
 use protocol::{Batch, Cursor, Refusal};
 use rustix::time::{ClockId, clock_gettime};
 
@@ -69,6 +71,8 @@ pub struct Device {
     asides: VecDeque<Aside>,
     /// What could not get out of the way. The plan does without that.
     held: Held,
+    /// Where nothing in these plans may change the folder.
+    repositories: Repositories,
     /// What is left of the plans for both sides.
     downloads: VecDeque<Op>,
     uploads: VecDeque<Op>,
@@ -127,6 +131,7 @@ impl Device {
             moved: BTreeSet::new(),
             asides: VecDeque::new(),
             held: Held::default(),
+            repositories: Repositories::default(),
             downloads: VecDeque::new(),
             uploads: VecDeque::new(),
             is_upload_next: true,
@@ -230,6 +235,7 @@ impl Device {
         for op in &self.downloads {
             // What relies on something that was left out fails too.
             if self.held.allows_local(op)
+                && self.repository(op).is_none()
                 && self.folder.in_the_way(op).is_none()
                 && local.apply(op).is_ok()
             {
@@ -268,8 +274,9 @@ impl Device {
         loop {
             self.plan()?;
             let asides = mem::take(&mut self.asides);
-            // This changes only what is known about the folder, and scans it again.
-            if let Some(aside) = asides.iter().find(|aside| is_new_id(&aside.op)) {
+            // This changes only what is known about the folder, and scans it again. Or it is not possible.
+            let is_no_change = |op: &Op| is_new_id(op) || self.repository(op).is_some();
+            if let Some(aside) = asides.iter().find(|aside| is_no_change(&aside.op)) {
                 if !self.set_aside(aside)? {
                     self.held.insert(aside);
                 }
@@ -490,6 +497,14 @@ impl Device {
             }
             Err(asides) => self.asides = asides.into(),
         }
+        let (local, by_rules) = (self.folder.local(), self.folder.by_rules());
+        self.synced
+            .keep_ignored(&self.remote, local, by_rules, &self.held);
+        self.repositories = if self.downloads.is_empty() && self.asides.is_empty() {
+            Repositories::default()
+        } else {
+            Repositories::new(&self.remote, local)
+        };
         // Whatever has the id of something new is in an ignored folder.
         let ops = self.asides.iter().map(|aside| &aside.op);
         let created = ops.chain(&self.downloads).filter_map(|op| match op {
@@ -716,6 +731,24 @@ impl Device {
         false
     }
 
+    /// The repository in which `op` would change something in the folder, see [`Repositories`].
+    fn repository(&self, op: &Op) -> Option<FileId> {
+        let (remote, local) = (&self.remote, self.folder.local());
+        self.repositories.changed_by(op, remote, local)
+    }
+
+    /// Always false.
+    fn leave_repository(&mut self, repository: FileId, op: &Op) -> bool {
+        let id = match repository {
+            FileId::ROOT => op.id(),
+            _ => repository,
+        };
+        let reason = "Git takes this folder for a repository and runs what its files say, so nothing \
+                      that others change in it comes here";
+        let error = io::Error::new(ErrorKind::PermissionDenied, reason);
+        self.leave_out(id, Error::Disk(error))
+    }
+
     /// `op` is not possible now, because something else is not.
     fn let_wait(&mut self, op: &Op) {
         let reason = "it waits for something else that is not possible now";
@@ -747,6 +780,9 @@ impl Device {
             self.note_changes(&before);
             self.scan()?;
             return Ok(true);
+        }
+        if let Some(repository) = self.repository(op) {
+            return Ok(self.leave_repository(repository, op));
         }
         let is_copy = matches!(op, Op::Create { .. });
         let mut set_aside = || {
@@ -900,6 +936,9 @@ impl Device {
             return Ok(false);
         };
         let id = op.id();
+        if let Some(repository) = self.repository(&op) {
+            return Ok(self.leave_repository(repository, &op));
+        }
         // Something further back may make room.
         if !self.held.allows_local(&op) || self.left_out && self.folder.local().check(&op).is_err()
         {
@@ -956,6 +995,10 @@ impl Device {
                 self.state.set_synced(id, &self.synced);
                 if let Op::Move { .. } = op {
                     self.moved.insert(id);
+                    // The rules may say something else about what is ignored in it.
+                    let is_folder = |node: &Node| node.kind == Kind::Folder;
+                    self.is_outdated |= !self.folder.ignored().is_empty()
+                        && self.folder.local().get(id).is_some_and(is_folder);
                 }
                 if had_rules || has_rules(self) {
                     self.scan()?;

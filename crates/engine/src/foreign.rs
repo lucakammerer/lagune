@@ -1,6 +1,13 @@
-use alloc::{collections::BTreeSet, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, BTreeSet},
+    vec::Vec,
+};
+use core::iter;
 
-use crate::{FileId, Tree, ignore::is_git_folder};
+use crate::{
+    FileId, Op, Tree,
+    ignore::{is_called, is_git_folder},
+};
 
 /// What has no place yet on a device, or was just taken out of it, is in this folder. It is in the
 /// synced folder itself.
@@ -28,4 +35,48 @@ pub(crate) fn without_foreign(remote: &Tree, ids: &mut BTreeSet<FileId>) -> Tree
         tree.take(id);
     }
     tree
+}
+
+/// The folders that Git takes for a repository although they are not called `.git`, or would if all
+/// that is on the server came here. Git runs the commands that the `config` in there names, so nothing
+/// that others do in one gets to the disk.
+#[derive(Debug, Default)]
+pub struct Repositories(BTreeSet<FileId>);
+
+/// What makes a folder a repository: the first one, with either the second one, which says where the
+/// others are, or both of the others.
+const PARTS: [&str; 4] = ["HEAD", "commondir", "objects", "refs"];
+
+impl Repositories {
+    /// What only one of the two sides has counts too, because both come together in one folder.
+    pub fn new(remote: &Tree, local: &Tree) -> Self {
+        let mut found: BTreeMap<FileId, [bool; 4]> = BTreeMap::new();
+        for (_, node) in remote.iter().chain(local.iter()) {
+            if let Some(part) = PARTS.iter().position(|part| is_called(&node.name, part)) {
+                found.entry(node.parent).or_default()[part] = true;
+            }
+        }
+        let is_repository =
+            |[head, common, objects, refs]: &[bool; 4]| *head && (*common || *objects && *refs);
+        found.retain(|_, parts| is_repository(parts));
+        Self(found.into_keys().collect())
+    }
+
+    /// The one in which `op` would change something in `local`, or which it would delete.
+    pub fn changed_by(&self, op: &Op, remote: &Tree, local: &Tree) -> Option<FileId> {
+        let above = |id: FileId| Some(local.get(id).or(remote.get(id))?.parent);
+        let from = match op {
+            Op::Delete { id } => Some(*id),
+            _ => above(op.id()),
+        };
+        let to = match op {
+            Op::Create { parent, .. } | Op::Move { parent, .. } => Some(*parent),
+            _ => None,
+        };
+        let mut folders = [from, to].into_iter().flatten();
+        folders.find_map(|folder| {
+            let mut ways = iter::successors(Some(folder), |id| above(*id));
+            ways.find(|id| self.0.contains(id))
+        })
+    }
 }

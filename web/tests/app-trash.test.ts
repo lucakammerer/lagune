@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  choose, dialogs, gate, heading, names, openIn, openSettings, pick, row, said, spoken, text, undo,
+  choose, dialogs, gate, heading, names, openIn, openSettings, pick, row, said, spoken, text, undo, VIEW,
 } from "./chrome.ts";
 import { newId, ROOT, type Server } from "./server.ts";
 
@@ -145,7 +145,7 @@ test("two files of the same place are two rows, and each comes back as itself", 
   assert.equal(await rows.count(), 2);
   await page.getByRole("button", { name: /^Dateien in .Studium. zeigen$/ }).click();
   await rows.nth(2).waitFor();
-  const seen = () => page.locator("[data-id]").evaluateAll((all) => all.map((one) => (one instanceof HTMLElement ? one.dataset["id"] : "")));
+  const seen = () => page.locator(`${VIEW} [data-id]`).evaluateAll((all) => all.map((one) => (one instanceof HTMLElement ? one.dataset["id"] : "")));
   const before = await seen();
   assert.equal(new Set(before).size, before.length);
 

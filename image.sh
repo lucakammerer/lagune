@@ -299,7 +299,13 @@ program_in_alpine() {
     exit 1" <<< "$password" > "$work/said" 2>&1 || { cat "$work/said"; fail "the program does not sync through TLS"; }
   echo "ok: the program signs in and syncs through TLS in an empty Alpine, and refuses a wrong certificate"
 }
-proxy() { docker run -d --name "proxy-$1" --network host "${@:2}" > /dev/null; others+=("proxy-$1"); }
+proxy() {
+  # On the computers of GitHub, something else has it for a moment now and then.
+  for _ in $(seq 60); do [ -n "$(ss -Hltn 'sport = :443')" ] || break; sleep 1; done
+  [ -z "$(ss -Hltn 'sport = :443')" ] || { sudo -n ss -ltnp 'sport = :443' || true; fail "$1: the port 443 is taken"; }
+  docker run -d --name "proxy-$1" --network host "${@:2}" > /dev/null
+  others+=("proxy-$1")
+}
 through() {
   # A server that starts anew has forgotten the tries.
   docker restart lagune > /dev/null

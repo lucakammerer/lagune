@@ -3,7 +3,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::{Read, Write},
+    io::{Read, Write, stdout},
     net::TcpStream,
     os::unix::fs::symlink,
     path::{Path, PathBuf},
@@ -908,10 +908,13 @@ fn two_hundred_copies_fit_into_the_memory() {
         .unwrap()
         .parse()
         .unwrap();
-    println!(
-        "200 visits and copies in {whole:?}, the slowest in {slowest:?}, {} MB",
+    // Not with `println`, which is only shown if the test fails.
+    writeln!(
+        stdout(),
+        "200 visits and copies in {whole:?}, the slowest copy in {slowest:?}, {} MB",
         kilobytes / 1024
-    );
+    )
+    .unwrap();
     assert!(kilobytes < 300 * 1024, "{kilobytes} kB");
     assert!(whole < Duration::from_secs(60), "{whole:?}");
     let answer = ask(&process.address, "203.0.113.250", "GET /demo/", &[], b"");

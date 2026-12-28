@@ -14,7 +14,8 @@ RUN cargo build --release --locked -p client
 FROM scratch AS program
 COPY --from=build-program /lagune/target/release/lagune /
 
-FROM source AS build-server
+# It goes on from there, because both need many of the same libraries.
+FROM build-program AS build-server
 RUN cargo build --release --locked -p server && mkdir /data
 
 # No shell and nothing else to run. Its user is 65532.

@@ -4,13 +4,13 @@
 It is formatting, clippy with warnings as errors, all tests, a minute of simulation with fresh seeds, the tests of the web app and the website in Chrome, and those of the app with the real server. `--locked` makes a stale lockfile fail. `./gate.sh` runs everything, `./gate.sh <part>` one part of it.
 
 ## The gate on GitHub
-- **`.github/workflows/gate.yml` runs the parts of `./gate.sh` and nothing else**, for every pull request and every push to `main` and `work/**`. It only prepares the computers, so there is no second list of checks. The parts run at the same time, each on a computer of its own.
+- **`.github/workflows/gate.yml` runs the parts of `./gate.sh` and nothing else**, for every pull request and every push to `main` and `work/**`. It only prepares the computers, so there is no second list of checks. The parts run at the same time, each on a computer of its own. The tests of the server are three parts, because one after the other they took six minutes, twice as long as any other part. Those that take long are named in `gate.sh`, and all others are in `server`, so a new one cannot be forgotten.
 - **On main a run that has started is never cancelled.** Elsewhere a new push ends the run of the last one. If several wait on main, only the newest one is checked, which contains the others.
 - **The tests are built with `opt-level = 1` there**, which saves over a minute and a half. Overflow checks and debug assertions stay on.
 - **The files of the tests are on an `ext4` in memory there**, which saves another 40 seconds, because the tests sync all the time. The system calls and the file system are the same, and no test can notice whether something survives a power failure.
 - **It uses the Git of Ubuntu 24.04, 2.43.** Since 2.52, `foo**/bar` no longer matches `foobar`, because that was a bug, but the engine still does what Git did before. The Git on GitHub's computers is newer, so `ignores_what_git_ignores` fails with it. Whoever has a new Git and such a rule therefore has files that Git shows and that are not synced, until the engine does the same as the new one.
 - **The computer with one core does not work**: its file system has no file handles, which the client needs.
-- **`mac.yml` builds the server on macOS and runs the tests of the crates that work there** (`./gate.sh mac`). The client watches folders with inotify, and the tests of the server and the simulator use the client, so those stay on Linux. The server is kept for five days, to try it on a Mac.
+- **`mac.yml` builds the server on macOS and runs the tests of the crates that work there** (`./gate.sh mac`). The client watches folders with inotify, and the tests of the server and the simulator use the client, so those stay on Linux. The files of the tests are on a volume that tells a from A. Without it Git takes both for the same in its rules, so `[[:lower:]]` ignores `A` too, and the engine does not. A program for macOS has to decide about that first. The server is kept for five days, to try it on a Mac.
 
 ## Names from before
 The project had another name at first. What carried it on the disk of somebody still counts, each with a test:

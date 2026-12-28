@@ -9,12 +9,12 @@ use std::{
 
 use axum::{
     extract::Request,
-    http::{HeaderMap, StatusCode, header::RETRY_AFTER},
+    http::{HeaderMap, Method, StatusCode, header::RETRY_AFTER},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 
-use crate::lock;
+use crate::{lock, network, web};
 
 /// From one address in [`WHILE`]. Those that succeed count too, or somebody with an account could keep
 /// everybody else waiting, because the server looks at one password at a time.
@@ -25,10 +25,16 @@ const WHILE: Duration = Duration::from_secs(10 * 60);
 /// Only those of the last [`WHILE`], so this does not grow for ever.
 static TRIED: Mutex<Vec<(Option<IpAddr>, Instant)>> = Mutex::new(Vec::new());
 
-/// Before anything of the body is read.
+/// Before anything of the body is read. What is refused without a look at the password is no try, or any
+/// website could make those of its visitors, for example with pictures from `/login`.
 pub async fn limit(request: Request, next: Next) -> Response {
-    let is_sign_in = ["/login", "/web/login"].contains(&request.uri().path());
-    if is_sign_in
+    let is_let_through = match request.uri().path() {
+        "/login" => !network::is_from_a_page(request.headers()),
+        "/web/login" => web::is_from_the_app(request.headers()),
+        _ => false,
+    };
+    if is_let_through
+        && request.method() == Method::POST
         && !may_try(
             &mut lock(&TRIED),
             address(request.headers()),

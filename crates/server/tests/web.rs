@@ -26,6 +26,7 @@ use client::Remote;
 use common::{PASSWORD, Process, create_account, empty_folder};
 use cursor::cursor_after;
 use engine::{Content, FileId, Kind, Op, Tree};
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use protocol::{Batch, Cursor, Refusal, Token};
 use serde_json::{Value, json};
 use ureq::{Agent, http::Request};
@@ -82,6 +83,9 @@ fn ask(process: &Process, ask: &str, headers: &[(&str, &str)], body: &[u8]) -> A
 }
 
 const APP: (&str, &str) = ("sec-fetch-site", "same-origin");
+
+/// Whom the window is for that asks.
+const ADA: (&str, &str) = ("cloud-account", "ada");
 
 const BROWSER: &str = "Web browser, 2026-12-25 21:40";
 
@@ -301,7 +305,7 @@ fn only_the_app_gets_an_answer_with_the_cookie() {
     ];
     for from in [None, Some("none"), Some("same-site"), Some("cross-site")] {
         for what in asks {
-            let mut headers = vec![("cookie", &*cookie), ("cloud-file", &*place)];
+            let mut headers = vec![("cookie", &*cookie), ("cloud-file", &*place), ADA];
             headers.extend(from.map(|from| ("sec-fetch-site", from)));
             let answer = ask(&process, what, &headers, b"");
             assert_eq!(answer.status, 403, "{what} {from:?}");
@@ -327,7 +331,7 @@ fn only_the_app_gets_an_answer_with_the_cookie() {
     let logout = ask(
         &process,
         "POST /web/logout",
-        &[APP, ("cookie", &cookie)],
+        &[APP, ("cookie", &cookie), ADA],
         b"",
     );
     assert_eq!(logout.status, 200);
@@ -347,7 +351,7 @@ fn an_uploaded_file_is_that_of_a_device() {
     }
     for (id, bytes) in [(20, &*bytes), (21, b"")] {
         let place = place(id, &format!("file {id}"));
-        let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place)];
+        let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place), ADA];
         assert_eq!(
             ask(&process, "POST /web/upload", &headers, bytes).status,
             200
@@ -383,7 +387,7 @@ fn the_same_upload_twice_is_one_file() {
     let cookie = login(&process, "ada");
     let upload = |id, bytes: &[u8]| {
         let place = place(id, "file");
-        let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place)];
+        let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place), ADA];
         ask(&process, "POST /web/upload", &headers, bytes).status
     };
     // The browser sends the same request again, then its user chooses the file again.
@@ -393,7 +397,7 @@ fn the_same_upload_twice_is_one_file() {
     assert_eq!(upload(22, b"other bytes"), 409);
     // The same id for something else is no second try.
     let place = place(20, "other");
-    let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place)];
+    let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place), ADA];
     let answer = ask(&process, "POST /web/upload", &headers, b"bytes");
     assert_eq!(answer.status, 409);
     let journal = device(&process, "ada")
@@ -417,7 +421,7 @@ fn an_upload_that_breaks_off_is_no_file() {
         let mut stream = TcpStream::connect(&process.address).unwrap();
         let request = format!(
             "POST /web/upload HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\n\
-             Cookie: {cookie}\r\nCloud-File: {place}\r\n{body}"
+             Cookie: {cookie}\r\nCloud-Account: ada\r\nCloud-File: {place}\r\n{body}"
         );
         stream.write_all(request.as_bytes()).unwrap();
         stream.shutdown(std::net::Shutdown::Write).unwrap();
@@ -426,7 +430,7 @@ fn an_upload_that_breaks_off_is_no_file() {
         assert!(!answer.starts_with(b"HTTP/1.1 200"));
     }
     // This one has the same name, so it is refused if there is a half one.
-    let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place)];
+    let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place), ADA];
     assert_eq!(
         ask(&process, "POST /web/upload", &headers, b"whole").status,
         200
@@ -450,7 +454,7 @@ fn others_get_answers_while_browsers_upload_slowly() {
             let mut stream = TcpStream::connect(&process.address).unwrap();
             let request = format!(
                 "POST /web/upload HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\n\
-                 Cookie: {cookie}\r\nCloud-File: {}\r\nContent-Length: 5\r\n\r\nhalf",
+                 Cookie: {cookie}\r\nCloud-Account: ada\r\nCloud-File: {}\r\nContent-Length: 5\r\n\r\nhalf",
                 place(20 + id, &format!("file {id}"))
             );
             stream.write_all(request.as_bytes()).unwrap();
@@ -491,7 +495,7 @@ fn a_revoked_browser_uploads_nothing() {
     let cookie = login(&process, "ada");
     let mut stream = TcpStream::connect(&process.address).unwrap();
     let request = format!(
-        "POST /web/upload HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\nCookie: {cookie}\r\n\
+        "POST /web/upload HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\nCookie: {cookie}\r\nCloud-Account: ada\r\n\
          Cloud-File: {}\r\nConnection: close\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
         place(20, "late")
     );
@@ -516,7 +520,7 @@ fn a_revoked_browser_uploads_nothing() {
 fn start_upload(address: &str, cookie: &str, place: &str, len: usize) -> io::Result<TcpStream> {
     let mut stream = TcpStream::connect(address)?;
     let head = format!(
-        "POST /web/upload HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\nCookie: {cookie}\r\n\
+        "POST /web/upload HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\nCookie: {cookie}\r\nCloud-Account: ada\r\n\
          Cloud-File: {place}\r\nConnection: close\r\nContent-Length: {len}\r\n\r\n"
     );
     stream.write_all(head.as_bytes())?;
@@ -551,7 +555,7 @@ fn half_a_file_never_looks_like_a_whole_one() {
     let cookie = login(&process, "ada");
     let mut stream = TcpStream::connect(&process.address).unwrap();
     let request = format!(
-        "GET /web/file/{:032x} HTTP/1.0\r\nSec-Fetch-Site: same-origin\r\nCookie: {cookie}\r\n\r\n",
+        "GET /web/file/{:032x} HTTP/1.0\r\nSec-Fetch-Site: same-origin\r\nCookie: {cookie}\r\nCloud-Account: ada\r\n\r\n",
         20
     );
     stream.write_all(request.as_bytes()).unwrap();
@@ -586,7 +590,7 @@ fn a_revoked_browser_gets_no_more_of_a_file() {
     let mut stream = TcpStream::connect(&process.address).unwrap();
     let request = format!(
         "GET /web/file/{:032x} HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\n\
-         Cookie: {cookie}\r\nConnection: close\r\n\r\n",
+         Cookie: {cookie}\r\nCloud-Account: ada\r\nConnection: close\r\n\r\n",
         20
     );
     stream.write_all(request.as_bytes()).unwrap();
@@ -642,7 +646,7 @@ fn a_revoked_browser_creates_not_even_an_empty_file() {
     let cookie = login(&process, "ada");
     let mut stream = TcpStream::connect(&process.address).unwrap();
     let head = format!(
-        "POST /web/upload HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\nCookie: {cookie}\r\n\
+        "POST /web/upload HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\nCookie: {cookie}\r\nCloud-Account: ada\r\n\
          Cloud-File: {}\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\
          Expect: 100-continue\r\n\r\n",
         place(20, "empty")
@@ -689,7 +693,7 @@ fn a_taken_name_takes_no_longer_than_a_free_one() {
         let start = Instant::now();
         for number in 0..10 {
             let place = place(first_id + number, &format!("{name} {number}"));
-            let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place)];
+            let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place), ADA];
             let answer = ask(&process, "POST /web/upload", &headers, b"bytes");
             assert_eq!(answer.status, expected);
         }
@@ -711,7 +715,7 @@ fn a_name_that_is_too_long_for_a_device_is_refused() {
         let place = json!({ "id": format!("{id:032x}"), "parent": ROOT, "name": name });
         // Only ASCII, as the app sends it.
         let place = place.to_string().replace('ü', "\\u00fc");
-        let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place)];
+        let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place), ADA];
         let answer = ask(&process, "POST /web/upload", &headers, b"bytes");
         assert_eq!(answer.status, expected);
     }
@@ -754,7 +758,7 @@ fn uploads_at_the_same_time_are_one_file_for_each_name() {
     let len = 1_000_000;
     let upload = &|id: u128, name: &str, bytes: &[u8]| {
         let place = place(id, name);
-        let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place)];
+        let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place), ADA];
         ask(&process, "POST /web/upload", &headers, bytes).status
     };
     let (same_name, same_bytes) = thread::scope(|scope| {
@@ -887,7 +891,7 @@ fn an_upload_that_cannot_be_stored_is_no_file() {
     let mut answer = Vec::new();
     let _ = stream.read_to_end(&mut answer);
     assert!(!answer.starts_with(b"HTTP/1.1 200"));
-    let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place)];
+    let headers = [APP, ("cookie", &*cookie), ("cloud-file", &*place), ADA];
     let what = format!("GET /web/file/{:032x}", 20);
     assert_eq!(ask(&process, &what, &headers[..2], b"").status, 404);
 
@@ -903,16 +907,27 @@ fn an_upload_that_cannot_be_stored_is_no_file() {
 struct Browser<'a> {
     process: &'a Process,
     cookie: String,
+    /// As it is sent.
+    account: String,
 }
 
 impl<'a> Browser<'a> {
     fn new(process: &'a Process, name: &str) -> Self {
         let cookie = login(process, name);
-        Self { process, cookie }
+        let account = utf8_percent_encode(name, NON_ALPHANUMERIC).to_string();
+        Self {
+            process,
+            cookie,
+            account,
+        }
     }
 
     fn get(&self, path: &str) -> Answer {
-        let headers = [APP, ("cookie", &self.cookie)];
+        let headers = [
+            APP,
+            ("cookie", &*self.cookie),
+            ("cloud-account", &*self.account),
+        ];
         ask(self.process, &format!("GET /web/{path}"), &headers, b"")
     }
 
@@ -942,6 +957,7 @@ impl<'a> Browser<'a> {
         let headers = [
             APP,
             ("cookie", &*self.cookie),
+            ("cloud-account", &*self.account),
             ("content-type", "application/json"),
         ];
         let body = body.to_string();
@@ -956,7 +972,12 @@ impl<'a> Browser<'a> {
 
     fn upload(&self, place: &Value, bytes: &[u8]) -> (u16, String) {
         let place = place.to_string();
-        let headers = [APP, ("cookie", &*self.cookie), ("cloud-file", &*place)];
+        let headers = [
+            APP,
+            ("cookie", &*self.cookie),
+            ("cloud-account", &*self.account),
+            ("cloud-file", &*place),
+        ];
         outcome(ask(self.process, "POST /web/upload", &headers, bytes))
     }
 }
@@ -1303,8 +1324,9 @@ fn a_file_has_versions_and_comes_back() {
         assert_eq!(browser.get(&format!("versions/{id:032x}")).status, 404);
     }
 
+    let seen = &versions["seen"];
     let restore = |path: &str, version: i64| {
-        let ask = json!({ "path": path, "version": version });
+        let ask = json!({ "path": path, "version": version, "seen": seen });
         browser.post("restore", &ask)
     };
     // Twice, because the first answer may have been lost.
@@ -1316,7 +1338,174 @@ fn a_file_has_versions_and_comes_back() {
     assert_eq!(restore("folder/file", 9), refused(404, ""));
     assert_eq!(restore("other", 2), refused(404, ""));
 
-    assert_eq!(browser.json("deleted"), json!({ "files": [] }));
+    assert_eq!(browser.json("deleted")["files"], json!([]));
+}
+
+/// Nothing is replaced that its user has not seen, and nothing else is in the way.
+#[test]
+fn a_restore_says_what_is_in_its_way() {
+    let folder = empty_folder("restore");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"old");
+    laptop.put(b"new");
+    laptop.change(&vec![file(1, 0, "a", b"old"), edit(1, b"new")]);
+    let restore = |version: i64, seen: &Value| {
+        let ask = json!({ "path": "a", "version": version, "seen": seen });
+        browser.post("restore", &ask)
+    };
+    let look = |id: u128| browser.json(&format!("versions/{id:032x}"))["seen"].clone();
+    let first = &look(1);
+    // The second time the answer to the first one was lost.
+    assert_eq!(restore(1, first), done());
+    assert_eq!(restore(1, first), done());
+    assert_eq!(laptop.journal().len(), 3);
+    // A restoration is by nobody in particular, so it could be from another browser.
+    assert_eq!(restore(2, first), refused(409, "changed"));
+    assert_eq!(restore(2, &look(1)), done());
+    // What this browser did itself is nothing new to its user.
+    let seen = &look(1);
+    assert_eq!(browser.upload(&after(seen, 1), b"mine"), done());
+    assert_eq!(restore(1, seen), done());
+    assert_eq!(laptop.journal().len(), 6);
+
+    // Nothing is there any more, so nothing is replaced.
+    laptop.change(&vec![(Op::Delete { id: FileId(1) }, Vec::new())]);
+    assert_eq!(restore(2, first), done());
+    let id = laptop.tree().at(FileId::ROOT, "a").unwrap();
+    assert_ne!(id, FileId(1));
+    laptop.change(&vec![
+        (Op::Delete { id }, Vec::new()),
+        new_folder(2, 0, "a"),
+    ]);
+    assert_eq!(restore(2, &browser.seen()), refused(409, "taken"));
+
+    let nonsense = json!("9-0");
+    assert_eq!(restore(2, &nonsense), refused(409, "changed"));
+    let without = json!({ "path": "a", "version": 2 });
+    assert_eq!(browser.post("restore", &without).0, 422);
+}
+
+/// Whoever sends a large file over a slow line would hear it hours later.
+#[test]
+fn an_upload_in_vain_is_refused_before_its_bytes_come() {
+    let folder = empty_folder("in-vain");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    assert_eq!(browser.post("create", &at(1, 0, "folder")), done());
+    assert_eq!(browser.upload(&at(2, 0, "taken"), b"bytes"), done());
+    let start = |place: &Value, len| {
+        let place = place.to_string();
+        let stream = start_upload(&process.address, &browser.cookie, &place, len).unwrap();
+        let patience = Some(Duration::from_secs(20));
+        stream.set_read_timeout(patience).unwrap();
+        stream
+    };
+    let status = |mut stream: TcpStream| {
+        let mut start = [0; 12];
+        stream.read_exact(&mut start).unwrap();
+        String::from_utf8(start.into()).unwrap()
+    };
+    for (place, expected) in [
+        (at(9, 0, "taken"), "HTTP/1.1 409"),
+        (at(9, 0, "folder"), "HTTP/1.1 409"),
+        (at(2, 1, "id is taken"), "HTTP/1.1 409"),
+        (at(9, 0, ".git"), "HTTP/1.1 400"),
+        (at(9, 8, "in no folder"), "HTTP/1.1 404"),
+        (after(&browser.seen(), 8), "HTTP/1.1 404"),
+    ] {
+        assert_eq!(status(start(&place, 1_000_000_000)), expected, "{place}");
+    }
+    // Some browsers send all of it before they look.
+    let large = vec![0; 20_000_000];
+    assert_eq!(
+        browser.upload(&at(9, 0, "taken"), &large),
+        refused(409, "taken")
+    );
+    // With as many bytes it can be the same file, and then it is no error.
+    for (bytes, expected) in [(b"bytes", "HTTP/1.1 200"), (b"other", "HTTP/1.1 409")] {
+        let mut stream = start(&at(9, 0, "taken"), 5);
+        stream.write_all(bytes).unwrap();
+        assert_eq!(status(stream), expected);
+    }
+}
+
+/// So the browser never asks without TLS again. On this computer there is none.
+#[test]
+fn only_a_visitor_with_tls_is_told_to_keep_it() {
+    let folder = empty_folder("tls");
+    let process = Process::start(&folder);
+    for what in ["GET /", "GET /app", "GET /web/deleted"] {
+        let answer = |proxy| ask(&process, what, &[APP, ("x-forwarded-proto", proxy)], b"");
+        let header = "strict-transport-security";
+        assert_eq!(answer("https").headers[header], "max-age=31536000");
+        assert!(!answer("http").headers.contains_key(header));
+    }
+}
+
+/// A list with every path would need more memory than the server has. But nobody may take it for all.
+#[test]
+fn a_list_says_what_it_leaves_out() {
+    let folder = empty_folder("deep");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"bytes");
+    let name = "d".repeat(255);
+    let mut batch = Batch::new();
+    for level in 1..=30 {
+        batch.push(new_folder(level, level - 1, &name));
+        batch.push(file(100 + level, level, "file", b"bytes"));
+    }
+    laptop.change(&batch);
+    for (what, list) in [("recent", "files"), ("search?q=file", "found")] {
+        let answer = browser.json(what);
+        let found = answer[list].as_array().unwrap();
+        assert_eq!(found.len(), 30);
+        for file in found {
+            let level = u128::from_str_radix(file["parent"].as_str().unwrap(), 16).unwrap();
+            let path = file["path"].as_str().unwrap();
+            let whole = format!("{}file", format!("{name}/").repeat(level as usize));
+            if level <= 15 {
+                assert_eq!((path, file.get("cut")), (&*whole, None));
+            } else {
+                assert_eq!(file["cut"], true);
+                let end = path.strip_prefix("…/").unwrap();
+                assert!(end.len() <= 4096 && whole.ends_with(&format!("/{end}")));
+            }
+        }
+    }
+    assert_eq!(browser.json("deleted").get("left_out"), None);
+    assert_eq!(browser.post("delete", &after(&browser.seen(), 1)), done());
+    let deleted = browser.json("deleted");
+    assert_eq!(deleted["files"].as_array().unwrap().len(), 15);
+    assert_eq!(deleted["left_out"], 15);
+    // A device gets all of them.
+    assert_eq!(laptop.remote.deleted().unwrap().len(), 30);
+}
+
+/// Everybody would wait for it otherwise, each time somebody opens the folder above.
+#[test]
+fn too_many_files_are_not_counted() {
+    let folder = empty_folder("count");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let mut laptop = Laptop::new(&process, "ada");
+    let mut batch = vec![new_folder(1, 0, "few"), new_folder(2, 0, "many")];
+    batch.extend((0..200_001).map(|number| {
+        let parent = if number < 10 { 1 } else { 2 };
+        let (op, _) = file(10 + number, parent, &number.to_string(), b"");
+        (op, Vec::new())
+    }));
+    laptop.change(&batch);
+    let listed = Browser::new(&process, "ada").folder(0);
+    assert_eq!(listed["entries"][0]["files"], 10);
+    assert_eq!(listed["entries"][1]["name"], "many");
+    assert_eq!(listed["entries"][1].get("files"), None);
 }
 
 /// What was deleted is in the list, with whoever did it, and can be brought back.
@@ -1339,6 +1528,7 @@ fn deleted_files_come_back() {
     assert_eq!(browser.post("delete", &after(&browser.seen(), 1)), done());
 
     let deleted = browser.json("deleted");
+    let seen = &deleted["seen"];
     let files = deleted["files"].as_array().unwrap().iter();
     let files: Vec<_> = files
         .map(|it| {
@@ -1354,10 +1544,11 @@ fn deleted_files_come_back() {
         ]
     );
 
-    let ask = json!({ "path": "folder/a", "version": 2 }).to_string();
+    let ask = json!({ "path": "folder/a", "version": 2, "seen": seen }).to_string();
     let headers = [
         APP,
         ("cookie", &*browser.cookie),
+        ADA,
         ("content-type", "application/json"),
     ];
     let answer = ask_text(&process, "POST /web/restore", &headers, &ask);
@@ -1405,7 +1596,7 @@ fn nobody_reaches_the_files_of_others() {
         }
     }
     assert_eq!(bob.get(&format!("file/{:032x}?version=2", 2)).status, 404);
-    assert_eq!(bob.json("deleted"), json!({ "files": [] }));
+    assert_eq!(bob.json("deleted")["files"], json!([]));
     // Also with what Ada has seen.
     for seen in [seen, &ada.seen()] {
         assert_eq!(bob.post("delete", &after(seen, 1)).0, 404);
@@ -1414,17 +1605,18 @@ fn nobody_reaches_the_files_of_others() {
     }
     assert_eq!(bob.post("create", &at(3, 1, "in there")).0, 404);
     assert_eq!(bob.upload(&at(3, 1, "in there"), b"bytes").0, 404);
-    let restore = json!({ "path": "folder/file", "version": 2 });
+    let restore = json!({ "path": "folder/file", "version": 2, "seen": seen });
     assert_eq!(bob.post("restore", &restore).0, 404);
     assert_eq!(laptop.journal(), journal);
     assert_eq!(Laptop::new(&process, "bob").journal(), []);
 
     // Whoever has no session at all gets nothing, and neither does one that has ended.
-    let logout = [APP, ("cookie", &*ada.cookie)];
+    let logout = [APP, ("cookie", &*ada.cookie), ADA];
     assert_eq!(ask(&process, "POST /web/logout", &logout, b"").status, 200);
     let nobody = Browser {
         process: &process,
         cookie: "a=b".into(),
+        account: "ada".into(),
     };
     for stranger in [&ada, &nobody] {
         let lists = ["deleted", "recent", "search?q=e", "devices"].map(String::from);
@@ -1448,6 +1640,89 @@ fn nobody_reaches_the_files_of_others() {
     assert_eq!(laptop.journal(), journal);
 }
 
+/// All windows of a browser have one cookie. After somebody else has signed in with one of them, the
+/// others still show the files of the first.
+#[test]
+fn a_window_of_another_account_changes_nothing() {
+    let folder = empty_folder("other-window");
+    create_account(&folder, "ada");
+    create_account(&folder, "bo ö%");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "bo ö%");
+    for id in [1, 2, 3] {
+        let place = at(id, 0, &format!("file {id}"));
+        assert_eq!(browser.upload(&place, b"bytes"), done());
+    }
+    let first = browser.seen();
+    assert_eq!(browser.post("delete", &after(&first, 3)), done());
+
+    // All of this would work, as the end shows.
+    let gone = &browser.json("deleted")["files"][0];
+    let seen = &browser.seen();
+    let restore = json!({ "path": gone["path"], "version": gone["version"], "seen": seen });
+    let changes = [
+        ("create", at(4, 0, "folder"), None),
+        ("move", move_to(seen, 1, 0, "moved"), None),
+        ("delete", after(seen, 2), None),
+        ("restore", restore, None),
+        // More than fits into the connection, and the browser still has to get the answer.
+        ("upload", at(5, 0, "new"), Some(some_bytes(5, 20_000_000))),
+        ("upload", after(seen, 1), Some(b"other bytes".to_vec())),
+        ("logout", Value::Null, None),
+    ];
+    let change = |account: Option<&str>| {
+        let one = |(path, body, bytes): &(&str, Value, Option<Vec<u8>>)| {
+            let body = body.to_string();
+            let mut headers = vec![
+                APP,
+                ("cookie", &*browser.cookie),
+                ("content-type", "application/json"),
+                ("cloud-file", &*body),
+            ];
+            headers.extend(account.map(|account| ("cloud-account", account)));
+            let bytes = bytes.as_deref().unwrap_or(body.as_bytes());
+            outcome(ask(&process, &format!("POST /web/{path}"), &headers, bytes))
+        };
+        changes.iter().map(one).collect::<Vec<_>>()
+    };
+    let refused = (401, String::from("other_account"));
+    let there = browser.folder(0);
+    let chunks = count_all_chunks(&folder);
+    for account in [None, Some("ada"), Some(""), Some("bo"), Some("Bo ö%25")] {
+        // A header has only ASCII.
+        let account = account.map(|name| name.replace('ö', "%C3%B6"));
+        for said in change(account.as_deref()) {
+            assert_eq!(said, refused, "{account:?}");
+        }
+    }
+    assert_eq!(browser.folder(0), there);
+    assert_eq!(count_all_chunks(&folder), chunks);
+
+    // Nor does it show the files of the second as those of the first.
+    let window = Browser {
+        process: &process,
+        cookie: browser.cookie.clone(),
+        account: "ada".into(),
+    };
+    let lists = ["deleted", "recent", "search?q=e", "devices"].map(String::from);
+    let of_one = ["folder", "file", "versions"].map(|path| format!("{path}/{:032x}", 1));
+    for path in lists.iter().chain(&of_one) {
+        assert_eq!(outcome(window.get(path)), refused, "{path}");
+    }
+    // A link cannot say for whom it is.
+    let headers = [APP, ("cookie", &*browser.cookie)];
+    let what = format!("GET /web/{}", of_one[1]);
+    assert_eq!(ask(&process, &what, &headers, b"").status, 200);
+
+    assert_eq!(change(Some(&browser.account)), vec![done(); changes.len()]);
+}
+
+/// Of all accounts.
+fn count_all_chunks(folder: &Path) -> usize {
+    let entries = fs::read_dir(folder).unwrap();
+    entries.map(|it| count_chunks(&it.unwrap().path())).sum()
+}
+
 /// A form can be sent by any page and without asking first, but it cannot say that it is JSON.
 #[test]
 fn a_form_changes_nothing() {
@@ -1462,11 +1737,16 @@ fn a_form_changes_nothing() {
         "multipart/form-data",
     ] {
         // Even if the browser were wrong about where it comes from.
-        let headers = [APP, ("cookie", &*browser.cookie), ("content-type", kind)];
+        let headers = [
+            APP,
+            ("cookie", &*browser.cookie),
+            ("content-type", kind),
+            ADA,
+        ];
         let answer = ask(&process, "POST /web/create", &headers, body.as_bytes());
         assert_eq!(answer.status, 415, "{kind}");
     }
-    let headers = [APP, ("cookie", &*browser.cookie)];
+    let headers = [APP, ("cookie", &*browser.cookie), ADA];
     let answer = ask(&process, "POST /web/upload", &headers, b"bytes");
     assert_eq!(answer.status, 400);
     assert_eq!(Laptop::new(&process, "ada").journal(), []);
@@ -1613,12 +1893,13 @@ fn a_folder_is_never_deleted_by_half() {
         let browser = Browser {
             process: &process,
             cookie: cookie.clone(),
+            account: "ada".into(),
         };
         let body = after(&browser.seen(), first).to_string();
         let mut stream = TcpStream::connect(&process.address).unwrap();
         let request = format!(
             "POST /web/delete HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\n\
-             Cookie: {cookie}\r\nContent-Type: application/json\r\nConnection: close\r\n\
+             Cookie: {cookie}\r\nCloud-Account: ada\r\nContent-Type: application/json\r\nConnection: close\r\n\
              Content-Length: {}\r\n\r\n{body}",
             body.len()
         );
@@ -1878,6 +2159,7 @@ fn a_device_is_only_said_to_be_late() {
         let browser = Browser {
             process,
             cookie: cookie.clone(),
+            account: "ada".into(),
         };
         let devices = browser.json("devices")["devices"].clone();
         // The browser itself syncs nothing.
@@ -1896,6 +2178,7 @@ fn a_device_is_only_said_to_be_late() {
     let browser = Browser {
         process: &process,
         cookie: cookie.clone(),
+        account: "ada".into(),
     };
     assert_eq!(browser.post("create", &at(1, 0, "folder")), done());
     assert_eq!(devices(&process), (seen, false.into()));

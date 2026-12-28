@@ -1266,6 +1266,7 @@ dependencies = [
  "getrandom 0.4.4",
  "oorandom",
  "peak_alloc",
+ "percent-encoding",
  "protocol",
  "rcgen",
  "rusqlite",

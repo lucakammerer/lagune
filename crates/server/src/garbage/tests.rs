@@ -3,9 +3,13 @@
 
 use std::{
     collections::HashSet,
-    env, fs, mem,
+    env,
+    fs::{self, File},
+    io::Write,
+    mem,
     path::{Path, PathBuf},
-    process,
+    process::{self, Command},
+    thread,
 };
 
 use blake3::Hash;
@@ -14,7 +18,7 @@ use oorandom::Rand64;
 use protocol::{Batch, Cursor, RESTORED, Refusal};
 
 use super::KEPT;
-use crate::{Error, Request, Server, lock};
+use crate::{Error, Request, Server, history, lock};
 
 const DAY: i64 = 24 * 60 * 60;
 const DEVICES: usize = 3;
@@ -306,6 +310,54 @@ impl World {
         let chunks = contents.map(|content| self.server().chunks(content).unwrap().unwrap());
         chunks.flatten().collect()
     }
+}
+
+/// While `change` reads the chunk `bytes`, everything goes that nobody needs. `now` is in seconds since 1970.
+fn collect_during(
+    server: &Server,
+    folder: &Path,
+    now: i64,
+    change: impl FnOnce() -> Result<(), Error> + Send,
+) {
+    // The server waits for its bytes until somebody writes them.
+    let name = blake3::hash(b"bytes").to_string();
+    let slow = folder.join(&name[..2]).join(&name);
+    let _ = fs::remove_file(&slow);
+    let made = Command::new("mkfifo").arg(&slow).status().unwrap();
+    assert!(made.success());
+    thread::scope(|scope| {
+        let answer = scope.spawn(change);
+        // Waits until the server reads it.
+        let mut slow = File::options().write(true).open(&slow).unwrap();
+        server.collect(now, Some(1)).unwrap();
+        slow.write_all(b"bytes").unwrap();
+        drop(slow);
+        answer.join().unwrap().unwrap();
+    });
+    fs::remove_file(&slow).unwrap();
+    server.store.put(b"bytes").unwrap();
+}
+
+/// What a browser sends and what somebody restores is not in the journal yet, or not any more. The first
+/// chunk is old garbage each time, and the server has just seen that it is there.
+#[test]
+fn what_a_change_under_way_needs_is_not_removed() {
+    let folder = empty_folder("under-way");
+    let server = Server::open(&folder).unwrap();
+    let chunks = vec![server.store.put(b"some ").unwrap(), blake3::hash(b"bytes")];
+    let now = history::seconds();
+    server.collect(now, Some(1)).unwrap();
+    let upload = || server.create(1, create(b"some bytes"), chunks);
+    collect_during(&server, &folder, now + 2 * KEPT, upload);
+    assert!(is_there(&server, b"some "), "lost during an upload");
+
+    let (_, seen) = server.look().unwrap();
+    server.delete(1, FileId(1), seen).unwrap();
+    server.collect(now + 2 * DAY, Some(1)).unwrap();
+    let restore = || server.restore(1, "x", 1);
+    collect_during(&server, &folder, now + 2 * KEPT, restore);
+    assert!(is_there(&server, b"some "), "lost during a restoration");
+    fs::remove_dir_all(folder).unwrap();
 }
 
 #[test]

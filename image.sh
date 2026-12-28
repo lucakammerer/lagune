@@ -40,7 +40,7 @@ YAML
 compose() { docker compose -f compose.yaml -f "$work/proxy.yaml" "$@"; }
 trap 'code=$?; [ $code = 0 ] || compose logs --tail 40 || true; compose down -v > /dev/null 2>&1; rm -r "$work"' EXIT
 
-ask() { curl -sk --max-time 60 -H 'sec-fetch-site: same-origin' -b "$work/cookies" "$@"; }
+ask() { curl -sk --max-time 60 -H 'sec-fetch-site: same-origin' -H 'cloud-account: ada' -b "$work/cookies" "$@"; }
 status() { ask -o /dev/null -w '%{http_code}' "$@"; }
 sign_in() {
   jq -n --arg password "$1" '{name: "ada", password: $password, device: "Test"}' |
@@ -117,8 +117,13 @@ PLATFORM_PASSWORD=$good
 compose down > /dev/null 2>&1
 volume=cloud-test_cloud-data
 docker run --rm -v $volume:/data:ro -v "$work":/backup alpine:3.24 tar czf /backup/cloud.tar.gz -C /data .
-docker run --rm -v $volume:/data alpine:3.24 sh -c 'rm -rf /data/*'
-docker run --rm -v $volume:/data -v "$work":/backup alpine:3.24 tar xzpf /backup/cloud.tar.gz -C /data
+look='tar tzf /backup/cloud.tar.gz > /tmp/list && grep -qx ./cloud/accounts.sqlite /tmp/list'
+back() { docker run --rm -v $volume:/data -v "$work":/backup alpine:3.24 sh -c "$look && rm -rf /data/* && tar xzpf /backup/cloud.tar.gz -C /data"; }
+mv "$work/cloud.tar.gz" "$work/good"
+head -c 100000 "$work/good" > "$work/cloud.tar.gz"
+if back 2> /dev/null; then fail "it takes half a backup"; fi
+mv "$work/good" "$work/cloud.tar.gz"
+back
 start
 is_there "the same from a backup"
 

@@ -140,7 +140,10 @@ pub fn since(database: &Connection, time: i64) -> Result<HashSet<[u8; 32]>, Erro
 
 /// Every file that is gone and can be restored, where it was last. If there is a file by now, the
 /// deleted one is among its versions, for example because it was restored.
-pub fn deleted(database: &Connection) -> Result<Vec<Deleted>, Error> {
+///
+/// Also how many are left out because their path has more than `longest` bytes. A few thousand files, each
+/// in a folder of the one before, would need all memory otherwise.
+pub fn deleted(database: &Connection, longest: usize) -> Result<(Vec<Deleted>, usize), Error> {
     // The entry with the last content of every file.
     let mut versions = BTreeMap::new();
     let mut deletions = BTreeMap::new();
@@ -153,7 +156,8 @@ pub fn deleted(database: &Connection) -> Result<Vec<Deleted>, Error> {
         } else if matches!(op, Op::Delete { .. })
             && let Some(version) = versions.remove(&id)
         {
-            deletions.insert(id, (entry, version, *device, tree.names(id).join("/")));
+            let (path, is_whole) = path(tree, id, longest);
+            deletions.insert(id, (entry, version, *device, is_whole.then_some(path)));
         }
     })?;
 
@@ -164,12 +168,16 @@ pub fn deleted(database: &Connection) -> Result<Vec<Deleted>, Error> {
         "SELECT 1 FROM journal WHERE entry = ?1 AND content IN (SELECT content FROM contents)",
     )?;
     let mut paths = HashSet::new();
-    let mut deleted = Vec::new();
+    let (mut deleted, mut left_out) = (Vec::new(), 0);
     for (entry, version, device, path) in deletions {
-        if find(&tree, &path).is_some()
-            || !content.exists([version])?
-            || !paths.insert(path.clone())
-        {
+        if !content.exists([version])? {
+            continue;
+        }
+        let Some(path) = path else {
+            left_out += 1;
+            continue;
+        };
+        if find(&tree, &path).is_some() || !paths.insert(path.clone()) {
             continue;
         }
         let time: Option<i64> = time.query_row([entry], |row| row.get(0))?;
@@ -180,7 +188,25 @@ pub fn deleted(database: &Connection) -> Result<Vec<Deleted>, Error> {
             age: time.map(age),
         });
     }
-    Ok(deleted)
+    Ok((deleted, left_out))
+}
+
+/// The names of `id` and of all folders it is in, separated by `/`. Only the last ones if these are more
+/// than `longest` bytes. And whether they are all.
+pub fn path(tree: &Tree, id: FileId, longest: usize) -> (String, bool) {
+    let (mut names, mut len) = (Vec::new(), 0);
+    let mut above = tree.get(id);
+    while let Some(node) = above {
+        // Without the `/` before the first one.
+        if len + node.name.len() > longest {
+            break;
+        }
+        len += node.name.len() + 1;
+        names.push(&*node.name);
+        above = tree.get(node.parent);
+    }
+    names.reverse();
+    (names.join("/"), above.is_none())
 }
 
 /// What users want to know about an entry of the journal. Nothing decides by it.

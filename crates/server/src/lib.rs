@@ -82,6 +82,7 @@ pub struct Server {
     places: Arc<Semaphore>,
     /// See [`web`].
     uploads: Arc<Semaphore>,
+    downloads: Arc<Semaphore>,
 }
 
 struct Journal {
@@ -153,6 +154,7 @@ impl Server {
             store,
             places: Arc::new(Semaphore::new(network::PLACES)),
             uploads: Arc::new(Semaphore::new(web::UPLOADS_OF_ONE)),
+            downloads: Arc::new(Semaphore::new(web::DOWNLOADS_OF_ONE)),
         })
     }
 
@@ -198,12 +200,25 @@ impl Server {
 
     /// Every file that is not there any more but can be restored, the one that was deleted last first.
     pub fn deleted(&self) -> Result<Vec<Deleted>, Error> {
-        self.read_history(history::deleted)
+        let (deleted, _) = self.read_history(|database| history::deleted(database, usize::MAX))?;
+        Ok(deleted)
     }
 
     /// Brings one of [`Server::versions`] back to `path`. To the devices this is like a change by
     /// another one, and what it replaces is one of the versions from then on.
     pub fn restore(&self, device: i64, path: &str, version: i64) -> Result<(), Error> {
+        self.restore_unless_changed(device, path, version, None)
+    }
+
+    /// The same, but [`Error::Changed`] if there is a file at `path` that another device has changed since
+    /// `seen`. Where nothing is any more, nothing is replaced.
+    pub(crate) fn restore_unless_changed(
+        &self,
+        device: i64,
+        path: &str,
+        version: i64,
+        seen: Option<Cursor>,
+    ) -> Result<(), Error> {
         loop {
             let history = self.read_history(|database| History::read(database, path))?;
             let cursor = history.cursor;
@@ -229,6 +244,12 @@ impl Server {
                 return Err(Refusal::Denied.into());
             }
             let ops: Vec<_> = batch.iter().map(|(op, _)| op.clone()).collect();
+            if let Some(seen) = seen {
+                let replaced = ops.iter().filter(|op| matches!(op, Op::Edit { .. }));
+                let replaced: Vec<_> = replaced.map(Op::id).collect();
+                // If this is not what `history` was read from, `answer` does nothing.
+                journal.now()?.is_seen(&replaced, seen, device)?;
+            }
             let request = Request {
                 device: RESTORED,
                 number: 0,

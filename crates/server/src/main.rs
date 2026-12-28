@@ -22,8 +22,9 @@ usage: server create <folder> <account>
            version that was replaced or deleted may go. It takes 30 days more until it is gone.
        server demo <folder> <address> <files>
            Serves one account with made-up files, see Dockerfile. If the folder is empty, it makes the
-           account first, with the name and the password from CLOUD_ACCOUNT and CLOUD_PASSWORD. Here
-           nobody but the proxy may reach the address, because that one says who tries to sign in.
+           account first, with the name and the password from CLOUD_ACCOUNT and CLOUD_PASSWORD. If only
+           something else is in there, it does not start. Here nobody but the proxy may reach the
+           address, because that one says who tries to sign in.
        server health <address>
            Fails if the server there does not answer or cannot read its database.";
 

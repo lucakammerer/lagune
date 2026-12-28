@@ -94,9 +94,10 @@ test("a browser that does not keep the sign-in gets a reason", async (t) => {
 
 test("who was signed out by another device is told so", async (t) => {
   const { page, server } = await openIn(t, "Studium");
-  server.revokeAll();
   await choose(page, "Noten.csv", "Umbenennen");
   await field(page).fill("a");
+  // Not before: the app looks for changes now and then, and the row would go while the menu opens.
+  server.revokeAll();
   await page.keyboard.press("Enter");
   await page.getByRole("alert").getByText("Du wurdest abgemeldet. Bitte melde dich neu an.").waitFor();
   assert.equal(await page.locator("dialog").count(), 0);

@@ -59,7 +59,8 @@ pub struct Device {
     /// there counts as the same file, saved anew.
     stays_before: Vec<(FileId, Stay)>,
     /// Where the last plan wanted to move what is ignored to make room. If it is in its old place, the engine
-    /// does not know whether it has been there, so what is new there may be the same file, saved anew.
+    /// does not know whether it has been there, so what is new there may be the same file, saved anew. If it is
+    /// there, the engine does not know whether its user was faster.
     making_room: Vec<(FileId, Place)>,
     /// What a conflict keeps here, with a new name or as a copy, or what is in the last place of
     /// something shared, and where. No rule applies to it until its user takes it away from there. The
@@ -298,7 +299,8 @@ impl Device {
             }
         }
         for (id, place) in &self.making_room {
-            if let Some(&other) = ids.get(place).filter(|other| *other != id) {
+            // That can be itself: its user may have given it this name before the device did.
+            if let Some(&other) = ids.get(place) {
                 let stay = Stay {
                     place: place.clone(),
                     rules: None,
@@ -1039,6 +1041,15 @@ impl Device {
         Ok(self.waiting.iter().any(|op| !self.waits_for_rules(op)))
     }
 
+    /// Whether no rule applies to `id` in this place. On a detour it still has the place from before.
+    fn is_exempt(&self, id: FileId, place: Option<&Place>) -> bool {
+        let places = self.exempt.get(&id);
+        let is_in = |it: &Vec<Place>| {
+            place.is_some_and(|place| place.1.starts_with(DETOUR) || it.contains(place))
+        };
+        self.shared.contains_key(&id) || places.is_some_and(is_in)
+    }
+
     /// Copies or renames something on the disk only, as if the user had done it.
     fn set_aside(&mut self, aside: &Aside, disk: &mut Disk) -> Result<(), String> {
         let is_current = self.is_current(aside.id, disk);
@@ -1071,6 +1082,7 @@ impl Device {
             }
             return self.scan(disk);
         }
+        let had_place = self.local.get(aside.id).map(place);
         self.local
             .apply(&aside.op)
             .map_err(|error| format!("engine refused {aside:?}: {error:?}"))?;
@@ -1098,11 +1110,12 @@ impl Device {
                     must_stay: true,
                 };
                 self.stays.insert(id, stay);
-            } else {
+            } else if id != aside.id || self.is_exempt(id, had_place.as_ref()) {
                 self.exempt.entry(id).or_default().push(place);
             }
         }
         if id == aside.id {
+            self.synced.made_room(&aside.op);
             // If it only gets its old name back, the rules may decide again.
             if !old_path.contains(DETOUR) {
                 self.note_stays_within(aside, true);

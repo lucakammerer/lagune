@@ -120,6 +120,53 @@ fn check_what_cannot_be_read_holds_up_nothing(folder: &Path, logins: &[Login; 2]
     }
 }
 
+/// The device is killed when it is about to give `.env` a conflict name. Its user makes a rule for that name and
+/// gives it to the file before the device starts again. That was planned, but the rule counts.
+fn check_a_planned_name_follows_the_rules(folder: &Path, logins: &[Login; 2]) {
+    let folders = ["first", "second"].map(|name| folder.join(name));
+    let [first, second] = &folders;
+    for step in 1.. {
+        let process = copy_of_template(folder);
+        for folder in &folders {
+            for name in ["state", "synced"] {
+                fs::create_dir_all(folder.join(name)).unwrap();
+            }
+        }
+        let mut other = open(second, &process.url(), &logins[1]);
+        write(second, ".env", "shared");
+        other.sync().unwrap();
+        write(first, ".env", "secret");
+        let (number, token) = &logins[0];
+        let token = Hash::from_bytes(*token);
+        let device = format!("{} {} {number} {token}", first.display(), process.url());
+        let fault = format!("inject=renameat2:error=EPERM:signal=KILL:when={step}");
+        let trace = folder.with_extension("trace");
+        let is_done = strace::strace(
+            &trace,
+            "renameat2",
+            &["-e", &fault],
+            DEVICE,
+            device.as_ref(),
+        );
+        assert!(!is_done, "it never makes room");
+        let trace = fs::read_to_string(trace).unwrap();
+        if !trace.lines().last().unwrap().contains("(conflict)") {
+            continue;
+        }
+        write(first, ".gitignore", ".env*");
+        rename(first, ".env", ".env (conflict)");
+        let mut device = open(first, &process.url(), &logins[0]);
+        device.sync().unwrap();
+        other.sync().unwrap();
+        let [found, others] = folders.each_ref().map(|folder| files(folder));
+        assert_eq!(found[".env (conflict)"].as_deref(), Some("secret"));
+        assert_eq!(found[".env"].as_deref(), Some("shared"));
+        assert_eq!(others[".gitignore"].as_deref(), Some(".env*"));
+        assert_eq!(others.get(".env (conflict)"), None, "it was sent");
+        return;
+    }
+}
+
 fn write(folder: &Path, path: &str, bytes: &str) {
     fs::write(folder.join("synced").join(path), bytes).unwrap();
 }
@@ -339,6 +386,7 @@ fn main() {
     let process = copy_of_template(&safe);
     check_files_are_safe_before_they_count(&safe.join("first"), &process.url(), &logins[0]);
     drop(process);
+    check_a_planned_name_follows_the_rules(&folder.join("planned"), &logins);
     check_what_cannot_be_read_holds_up_nothing(&folder.join("unreadable"), &logins);
 
     // The first ones are those in which the state is created.

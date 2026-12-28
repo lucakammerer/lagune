@@ -4,7 +4,7 @@ use alloc::{
 };
 use core::cell::{OnceCell, RefCell};
 
-use crate::{FileId, Rules, Synced, Tree, ignore::is_git_folder};
+use crate::{FileId, Kind, Node, Rules, Synced, Tree, ignore::is_git_folder};
 
 /// Decides during a scan of the disk what is not synced.
 ///
@@ -56,6 +56,13 @@ impl<'a> Scan<'a> {
                 let places = || self.synced.other_places(self.remote).collect();
                 self.places.get_or_init(places).get(&place).copied()
             })
+    }
+
+    /// Whether `id` is new in the place of something synced, or of something on a detour.
+    pub(crate) fn is_replacement(&self, id: FileId, node: &Node) -> bool {
+        let is_folder = node.kind == Kind::Folder;
+        let old = self.synced_there(node.parent, &node.name, is_folder);
+        old.is_some() || !is_folder && self.synced.replaced(id, &node.name).is_some()
     }
 
     /// The same for a folder that others have deleted.

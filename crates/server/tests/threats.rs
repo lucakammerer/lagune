@@ -148,6 +148,134 @@ fn a_repository_that_is_on_the_server_already_gets_to_no_disk() {
     }
 }
 
+/// What the server has, and the cursor after that. `number` is that of the request.
+fn look(stolen: &Remote, number: i64) -> (Tree, Cursor) {
+    let entries = stolen.sync(number, Cursor::START, &Vec::new()).unwrap();
+    let mut tree = Tree::default();
+    entries.iter().for_each(|(_, op)| tree.apply(op).unwrap());
+    (tree, cursor_after(Cursor::START, &entries))
+}
+
+/// The file `id` has other `bytes` now.
+fn edit(stolen: &Remote, id: FileId, bytes: &str) -> (Op, Vec<Hash>) {
+    let chunk = stolen.put(bytes.as_bytes()).unwrap();
+    let content = Content(chunk.into());
+    (Op::Edit { id, content }, vec![chunk])
+}
+
+/// Whatever another device writes into the rules, what is ignored here is for the user here to allow.
+#[test]
+fn rules_from_another_device_do_not_send_what_was_ignored() {
+    for (name, rules) in [(".laguneignore", "!.env\n"), (".gitignore", "other\n")] {
+        let (process, stolen, folder) = start(&format!("foreign-rules{name}"));
+        let synced = folder.join("synced");
+        fs::write(synced.join(".gitignore"), ".env\n").unwrap();
+        fs::write(synced.join(".env"), "secret").unwrap();
+        sync(&process, &folder).unwrap();
+        let (tree, cursor) = look(&stolen, 1);
+        let change = match tree.at(FileId::ROOT, name) {
+            Some(id) => edit(&stolen, id, rules),
+            None => create(&stolen, 1, FileId::ROOT, name, Some(rules)),
+        };
+        stolen.sync(2, cursor, &vec![change]).unwrap();
+        for _ in 0..2 {
+            sync(&process, &folder).unwrap();
+        }
+        assert_eq!(read(&folder, name).as_deref(), Some(rules));
+        let is_sent = |number| look(&stolen, number).0.at(FileId::ROOT, ".env").is_some();
+        assert!(!is_sent(3), "{name}");
+
+        fs::write(synced.join(name), format!("{rules}!.env\n")).unwrap();
+        sync(&process, &folder).unwrap();
+        assert!(is_sent(4), "{name}");
+    }
+}
+
+/// Git needs no `.git` for a repository, only a few names in a folder. The `config` in there names a
+/// command that `git status` runs.
+#[test]
+fn a_folder_does_not_become_a_repository_because_of_another_device() {
+    let (process, stolen, folder) = start("foreign-repository");
+    let docs = folder.join("synced/docs");
+    fs::create_dir(&docs).unwrap();
+    fs::write(docs.join("note"), "note").unwrap();
+    sync(&process, &folder).unwrap();
+
+    let ran = folder.join("ran");
+    let config = format!(
+        "[core]\n\trepositoryformatversion = 0\n\tworktree = .\n\tfsmonitor = \"touch '{}'\"\n",
+        ran.display()
+    );
+    let has_run = |path: &Path| {
+        let mut git = Command::new("git");
+        git.arg("-C").arg(path).arg("status").output().unwrap();
+        ran.exists()
+    };
+    let (tree, cursor) = look(&stolen, 1);
+    let parent = tree.at(FileId::ROOT, "docs").unwrap();
+    let head = "ref: refs/heads/main\n";
+    let batch = vec![
+        create(&stolen, 1, parent, "HEAD", Some(head)),
+        create(&stolen, 2, parent, "objects", None),
+        create(&stolen, 3, parent, "refs", None),
+        create(&stolen, 4, parent, "config", Some(&config)),
+    ];
+    stolen.sync(2, cursor, &batch).unwrap();
+    for _ in 0..2 {
+        let error = sync(&process, &folder).unwrap_err().to_string();
+        assert!(error.starts_with("\"docs\": Git takes"), "{error}");
+        assert!(!has_run(&docs));
+    }
+    let names = fs::read_dir(&docs).unwrap().map(|it| it.unwrap().file_name());
+    assert_eq!(names.collect::<Vec<_>>(), ["note"]);
+
+    // Git would have done it.
+    for folder in ["objects", "refs"] {
+        fs::create_dir(docs.join(folder)).unwrap();
+    }
+    fs::write(docs.join("HEAD"), head).unwrap();
+    fs::write(docs.join("config"), &config).unwrap();
+    assert!(has_run(&docs));
+}
+
+/// It is sent like any other folder, so the server has a copy. But nothing that another device does in it
+/// gets here, and it is not deleted either.
+#[test]
+fn another_device_changes_nothing_in_a_repository_without_git_folder() {
+    let (process, stolen, folder) = start("own-repository");
+    let own = folder.join("synced/own.git");
+    for path in ["objects", "refs"] {
+        fs::create_dir_all(own.join(path)).unwrap();
+    }
+    for path in ["HEAD", "config", "objects/x"] {
+        fs::write(own.join(path), "own").unwrap();
+    }
+    sync(&process, &folder).unwrap();
+
+    let (tree, cursor) = look(&stolen, 1);
+    let parent = tree.at(FileId::ROOT, "own.git").unwrap();
+    let [head, config, objects] =
+        ["HEAD", "config", "objects"].map(|name| tree.at(parent, name).unwrap());
+    let object = tree.at(objects, "x").unwrap();
+    let mut batch = vec![
+        edit(&stolen, config, "stolen"),
+        create(&stolen, 1, parent, "hooks", None),
+        create(&stolen, 2, FileId(1), "post-update", Some("stolen")),
+    ];
+    batch.extend([head, object, objects].map(|id| (Op::Delete { id }, Vec::new())));
+    stolen.sync(2, cursor, &batch).unwrap();
+    fs::write(own.join("description"), "own").unwrap();
+    for _ in 0..2 {
+        sync(&process, &folder).unwrap_err();
+        for path in ["HEAD", "config", "objects/x", "description"] {
+            assert_eq!(read(&folder, &format!("own.git/{path}")).as_deref(), Some("own"));
+        }
+        assert!(!own.join("hooks").exists());
+    }
+    let (tree, _) = look(&stolen, 3);
+    assert!(tree.at(parent, "description").is_some());
+}
+
 /// The program of a thief can look for new devices all the time. It does not know the password, so
 /// whoever does must still be able to lock it out.
 #[test]

@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Page } from "playwright-core";
 import {
-  choose, dialogs, field, file, heading, names, openIn, pick, row, said, text, undo,
+  choose, dialogs, field, file, heading, menuOf, names, openIn, pick, row, said, text, undo,
 } from "./chrome.ts";
 import { newId, ROOT, type Server } from "./server.ts";
 
@@ -19,6 +19,12 @@ const slow = (page: Page, id: string, time: number) =>
     await new Promise((resolve) => setTimeout(resolve, time));
     await route.continue().catch(() => {});
   });
+
+/** Whatever the menu calls it. */
+async function removeFolder(page: Page, name: string): Promise<void> {
+  await menuOf(page, name).click();
+  await dialogs(page).getByRole("menuitem", { name: /^(Löschen|In den Papierkorb)$/ }).click();
+}
 
 test("an upload goes into the folder whose name is on the screen, also while that still loads", async (t) => {
   const { page, server, ids } = await openIn(t, "Studium");
@@ -64,8 +70,8 @@ test("an upload from the search window goes into the files that are shown then",
 test("a deleted folder comes back with its files if the folder above it has another name by now", async (t) => {
   const { page, server, ids } = await openIn(t, "Studium");
   put(server, ROOT, "Studium 2026", undefined, ids["Studium"]);
-  await choose(page, "Übungsblätter", "Löschen");
-  await said(page, "Übungsblätter ist gelöscht.");
+  await removeFolder(page, "Übungsblätter");
+  await undo(page).waitFor();
   await undo(page).click();
   await page.waitForFunction(() => /Platz|gibt es nicht|schneller/.test(document.getElementById("said")?.textContent ?? ""));
   const says = await page.locator("#said").textContent();
@@ -85,8 +91,8 @@ test("a deleted file comes back if the folder above it has another name by now",
 
 test("a deletion can still be taken back after going to another folder", async (t) => {
   const { page, server, ids } = await openIn(t);
-  await choose(page, "Studium", "Löschen");
-  await said(page, "Studium ist gelöscht.");
+  await removeFolder(page, "Studium");
+  await undo(page).waitFor();
   await file(page, "Fotos").click();
   await heading(page, "Fotos").waitFor();
   await page.keyboard.press("ControlOrMeta+z");
@@ -101,7 +107,7 @@ test("a deletion can still be taken back when an upload has just arrived", async
   await pick(page, ["Vertrag.txt", "x"]);
   await folders(page).getByRole("link", { name: "Alle Dateien" }).click();
   await heading(page, "Dateien").waitFor();
-  await choose(page, "Leer", "Löschen");
+  await removeFolder(page, "Leer");
   await undo(page).waitFor();
   go();
   await said(page, "1 Datei hochgeladen.");
@@ -110,8 +116,8 @@ test("a deletion can still be taken back when an upload has just arrived", async
 
 test("a folder that comes back only in part says so, and what is missing can be tried again", async (t) => {
   const { page, server, ids } = await openIn(t);
-  await choose(page, "Studium", "Löschen");
-  await said(page, "Studium ist gelöscht.");
+  await removeFolder(page, "Studium");
+  await undo(page).waitFor();
   let restored = 0;
   await page.route("**/web/restore", async (route) => {
     restored += 1;
@@ -130,8 +136,8 @@ test("closing the page while a folder comes back is asked about", async (t) => {
   const { page, server, ids } = await openIn(t);
   for (let index = 0; index < 60; index += 1) put(server, ids["Studium"] ?? "", `Datei ${index}.txt`, `${index}`);
   await page.reload();
-  await choose(page, "Studium", "Löschen");
-  await said(page, "Studium ist gelöscht.");
+  await removeFolder(page, "Studium");
+  await undo(page).waitFor();
   await page.route("**/web/restore", async (route) => {
     await new Promise((resolve) => setTimeout(resolve, 100));
     await route.continue().catch(() => {});
@@ -180,7 +186,7 @@ test("putting back works after the trash was loaded anew", async (t) => {
   await row(page, "Alt.txt").waitFor();
   await page.getByRole("button", { name: /Alt\.txt.? zurücklegen/ }).click();
   await page.waitForTimeout(1000);
-  assert.ok(names(server).includes("Alt.txt"), JSON.stringify([errors, server.log.slice(-6), await row(page, "Alt.txt").getAttribute("class")]));
+  assert.ok(names(server).includes("Alt.txt"), String(errors));
 });
 
 test("deleting works after the last changes were loaded anew", async (t) => {

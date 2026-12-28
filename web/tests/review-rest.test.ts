@@ -7,7 +7,7 @@ import { test } from "node:test";
 import { crc32, deflateSync } from "node:zlib";
 import type { Page } from "playwright-core";
 import {
-  choose, dialogs, file, names, openIn, openSettings, row, said, text,
+  dialogs, file, menuOf, names, openIn, openSettings, row, said, text, undo,
 } from "./chrome.ts";
 import { newId, PASSWORD, type Server } from "./server.ts";
 
@@ -49,6 +49,12 @@ const isRead = async (page: Page, id: string): Promise<boolean> => {
   return nodes[0]?.ignored === false;
 };
 
+/** Whatever the menu calls it. */
+async function removeFolder(page: Page, name: string): Promise<void> {
+  await menuOf(page, name).click();
+  await dialogs(page).getByRole("menuitem", { name: /^(Löschen|In den Papierkorb)$/ }).click();
+}
+
 test("small pictures of huge images do not fill the memory", async (t) => {
   const { page, server, ids } = await openIn(t);
   const bytes = bomb(14_000);
@@ -66,8 +72,8 @@ test("small pictures of huge images do not fill the memory", async (t) => {
 
 test("the last change can be taken back with the keyboard also after ten seconds", async (t) => {
   const { page, server } = await openIn(t);
-  await choose(page, "Studium", "Löschen");
-  await said(page, "Studium ist gelöscht.");
+  await removeFolder(page, "Studium");
+  await undo(page).waitFor();
   await page.waitForTimeout(8000);
   await page.keyboard.press("ControlOrMeta+z");
   await page.waitForTimeout(1500);

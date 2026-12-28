@@ -48,7 +48,7 @@ test("names of any length fit, in English too", async (t) => {
     await row(page, "many words").getByRole("button").click();
     await fits(`menu-${width}`);
     await item(page, "Move").click();
-    await dialogs(page).getByText("It is here already.").waitFor();
+    await dialogs(page).getByText("It is already here.").waitFor();
     await fits(`move-${width}`);
     await page.keyboard.press("Escape");
     await choose(page, "many words", "Move to trash");

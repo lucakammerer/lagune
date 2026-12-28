@@ -199,7 +199,8 @@ a.brand:hover { background: var(--hover); }
 .f::before { content: ""; position: absolute; inset: 1px 0; border-radius: 10px; background: var(--hover); opacity: 0; transform: scale(0.99); transition: opacity 0.16s, transform 0.35s var(--sp); }
 .f:hover::before, .f:has(.ib[aria-expanded="true"])::before { opacity: 1; transform: none; }
 .f:active::before { background: var(--press); }
-.f::after { content: ""; position: absolute; left: 54px; right: 0; bottom: 0; border-bottom: 1px solid var(--line); }
+/* Nothing for a finger: a browser would think that the line is meant, and open its row instead of the next one. */
+.f::after { content: ""; position: absolute; left: 54px; right: 0; bottom: 0; border-bottom: 1px solid var(--line); pointer-events: none; }
 .f.drop::before { opacity: 1; background: var(--tint); box-shadow: inset 0 0 0 2px var(--accent); }
 .f > * { position: relative; min-width: 0; }
 .f.drag, .f.busy { opacity: 0.4; }
@@ -209,6 +210,8 @@ a.brand:hover { background: var(--hover); }
 .nm { display: flex; align-items: center; gap: 10px; }
 .go { display: flex; align-items: center; gap: 14px; min-width: 0; outline: 0; }
 .go .cut, .nm .where { line-height: 1.4; }
+.go > svg { width: 13px; height: 13px; margin-left: -6px; color: var(--mute); transition: transform 0.4s var(--sp); }
+.go[aria-expanded="true"] > svg { transform: rotate(90deg); }
 .at { display: none; }
 .inside .nm { padding-left: 30px; }
 .where { flex: 0 1 auto; max-width: 45%; color: var(--mute); font-size: 13px; }
@@ -281,7 +284,7 @@ dialog.leaving { display: block; z-index: 70; pointer-events: none; }
 .sr-row .s { display: block; }
 .steps { margin: 6px 0 0; padding: 0; list-style: none; }
 .steps li + li { margin-top: 6px; }
-.steps pre { margin: 0; padding: 12px 14px; overflow: auto; border-radius: 10px; background: var(--soft); font: 12.5px/1.6 ui-monospace, "SF Mono", Menlo, monospace; user-select: text; -webkit-user-select: text; }
+.steps pre { margin: 0; padding: 12px 14px; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 10px; background: var(--soft); font: 12.5px/1.6 ui-monospace, "SF Mono", Menlo, monospace; user-select: text; -webkit-user-select: text; }
 .steps .s { display: block; margin-top: 6px; }
 .sr-row > .m:last-child { flex: none; font-size: 13.5px; }
 .ask > p { margin-top: 8px; color: var(--mute); overflow-wrap: anywhere; }
@@ -370,6 +373,8 @@ dialog.leaving { display: block; z-index: 70; pointer-events: none; }
 .unseen { visibility: hidden; }
 #notes { position: fixed; left: 50%; bottom: 26px; translate: -50% 0; z-index: 80; display: flex; flex-direction: column; align-items: center; gap: 8px; width: max-content; max-width: calc(100vw - 24px); }
 /* What can be taken back stays in its place, and other messages come above it. */
+/* Not wider than the window that it is about. */
+.lay:not(.ql) #notes { max-width: min(400px, calc(100vw - 24px)); }
 .toast:has(button) { order: 1; }
 .toast { display: flex; align-items: center; gap: 16px; min-height: 44px; max-width: 100%; padding: 6px 18px; border-radius: 14px; background: #2a2c2df2; color: #fff; font-size: 14px; box-shadow: var(--shadow); }
 .toast span { min-width: 0; overflow-wrap: anywhere; }
@@ -438,6 +443,7 @@ dialog.leaving { display: block; z-index: 70; pointer-events: none; }
   .fs:not(.g) .go .cut, .ghosts:not(.g) .go .cut { padding-bottom: 17px; }
   .f:has(.edit) .dt { visibility: hidden; }
   .fs:not(.g) .where, .ghosts:not(.g) .where { display: none; }
+  .fs:not(.g) .go > svg { margin-bottom: 17px; }
   .at { display: inline; }
   .inside .dt { left: 76px; }
   .inside .nm { padding-left: 22px; }

@@ -3,9 +3,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Page } from "playwright-core";
-import { choose, dialogs, heading, names, openIn, pick, said, text } from "./chrome.ts";
+import {
+  choose, dialogs, gate, heading, names, openIn, openSettings, pick, said, signIn, spoken, text,
+} from "./chrome.ts";
+import { type Server } from "./server.ts";
 
+const put = (server: Server, parent: string, name: string, id: string) =>
+  server.ada.put("Server", { id, parent, name, bytes: undefined });
 const folders = (page: Page) => page.locator("#side .tree");
+const goTo = async (page: Page, name: string) => {
+  await folders(page).getByRole("link", { name }).click();
+  await heading(page, name === "Alle Dateien" ? "Dateien" : name).waitFor();
+};
 
 /** Every answer for this folder comes only after so many milliseconds. */
 const slow = (page: Page, id: string, time: number) =>
@@ -76,4 +85,80 @@ test("files that are dropped while another folder still loads go nowhere, and no
   await page.dispatchEvent("#stage", "drop", { dataTransfer: data });
   await said(page, "1 Datei hochgeladen.");
   assert.deepEqual(names(server, ids["Leer"]), ["Vertrag.txt"]);
+});
+
+test("files that were chosen before their folder was there are counted, also after signing in anew", async (t) => {
+  const { page, server, ids } = await openIn(t, "Studium");
+  const { wait, open } = gate();
+  await page.route(`**/web/folder/${ids["Leer"]}`, async (route) => {
+    await wait;
+    await route.continue().catch(() => {});
+  });
+  await folders(page).getByRole("link", { name: "Leer" }).click();
+  await page.getByText("Wird geladen").waitFor();
+  await pick(page, ["1.txt", "x"], ["2.txt", "x"]);
+  await openSettings(page);
+  await dialogs(page).getByRole("button", { name: "Abmelden", exact: true }).click();
+  await dialogs(page).getByRole("button", { name: /Abmelden/ }).last().click();
+  await page.getByRole("heading", { name: "Anmelden" }).waitFor();
+  assert.match(await page.locator("#uploads").innerText(), /2 Dateien/);
+  await signIn(page);
+  open();
+  await page.waitForTimeout(700);
+  // One is on its way now.
+  server.hold = gate().wait;
+  await goTo(page, "Fotos");
+  await pick(page, ["3.txt", "x"]);
+  await page.waitForTimeout(300);
+  let isAsked = false;
+  page.on("dialog", (dialog) => {
+    isAsked = true;
+    void dialog.dismiss();
+  });
+  await page.reload().catch(() => {});
+  await page.waitForTimeout(500);
+  assert.ok(isAsked, "the page is closed while a file is on its way");
+});
+
+test("closing the page is asked about while the folder of an upload still loads", async (t) => {
+  const { page, server, ids } = await openIn(t, "Studium");
+  const { wait, open } = gate();
+  await page.route(`**/web/folder/${ids["Leer"]}`, async (route) => {
+    await wait;
+    await route.continue().catch(() => {});
+  });
+  await folders(page).getByRole("link", { name: "Leer" }).click();
+  await page.getByText("Wird geladen").waitFor();
+  await pick(page, ["1.txt", "x"]);
+  // Another device gives it another name and place meanwhile, and its user goes on.
+  put(server, ids["Fotos"] ?? "", "Voll", ids["Leer"] ?? "");
+  let isAsked = false;
+  page.on("dialog", (dialog) => {
+    isAsked = true;
+    void dialog.dismiss();
+  });
+  await page.reload().catch(() => {});
+  assert.ok(isAsked);
+  await goTo(page, "Studium");
+  open();
+  await said(page, "1 Datei hochgeladen.");
+  assert.deepEqual(names(server, ids["Leer"]), ["1.txt"]);
+});
+
+test("a folder that is gone before its files are chosen is said, and they go nowhere else", async (t) => {
+  const { page, server, ids } = await openIn(t, "Studium");
+  const { wait, open } = gate();
+  await page.route(`**/web/folder/${ids["Leer"]}`, async (route) => {
+    await wait;
+    await route.continue().catch(() => {});
+  });
+  const before = server.ada.tree.size;
+  await folders(page).getByRole("link", { name: "Leer" }).click();
+  await page.getByText("Wird geladen").waitFor();
+  await pick(page, ["1.txt", "x"]);
+  server.ada.delete("Server", ids["Leer"] ?? "");
+  open();
+  await page.waitForTimeout(800);
+  assert.equal(server.ada.tree.size, before - 1);
+  assert.match(await spoken(page), /gibt es nicht mehr/);
 });

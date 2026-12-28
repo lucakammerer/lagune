@@ -74,6 +74,22 @@ test("an image says how many pixels it has, and too many of them are not shown",
   new DataView(huge.buffer).setUint32(16, 14_000);
   new DataView(huge.buffer).setUint32(20, 14_000);
   assert.equal(look(huge, true, "a.png").kind, "large");
-  assert.equal(look(PNG, true, "a.png", 63).kind, "large");
-  assert.equal(look(PNG, true, "a.png", 64).kind, "image");
+  assert.equal(look(PNG, true, "a.png").kind, "image");
+  assert.equal(look(PNG, true, "a.png", "thumb").kind, "image");
+  // Enough for its window, but nobody has asked for a small picture.
+  new DataView(huge.buffer).setUint32(16, 9000);
+  new DataView(huge.buffer).setUint32(20, 9000);
+  assert.equal(look(huge, true, "a.png").kind, "image");
+  assert.equal(look(huge, true, "a.png", "thumb").kind, "large");
+});
+
+test("a photo that does not say how large it is gets no small picture", () => {
+  const [, head] = HEADS.find(([type]) => type === "image/jpeg") ?? [];
+  const photo = new Uint8Array(Buffer.from(head ?? "", "base64"));
+  // Browsers look past what does not belong between two parts of it.
+  const strange = new Uint8Array([...photo.subarray(0, 2), 0, 7, 0xff, 0, 0xff, ...photo.subarray(2)]);
+  assert.equal(pixelsOf(strange, "image/jpeg"), 40 * 30);
+  const cut = photo.subarray(0, 9);
+  assert.equal(look(cut, true, "a.jpg", "thumb").kind, "large");
+  assert.equal(look(cut, true, "a.jpg").kind, "image");
 });

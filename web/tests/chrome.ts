@@ -185,6 +185,17 @@ export const said = (page: Page, text: string) =>
     text,
   );
 
+/** All that is said now, to those who see it and to those who hear it. */
+export const spoken = async (page: Page) =>
+  (await page.locator("#said, .toast:not(.gone)").allTextContents()).join(" | ").replace(/[\u2068\u2069]/g, "");
+
+/** Something waits for it until it is opened. */
+export function gate(): { wait: Promise<void>; open: () => void } {
+  let open = () => {};
+  const wait = new Promise<void>((resolve) => (open = resolve));
+  return { wait, open };
+}
+
 export async function pick(page: Page, ...files: [string, string][]): Promise<void> {
   const [chooser] = await Promise.all([
     page.waitForEvent("filechooser"),

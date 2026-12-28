@@ -3,7 +3,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Page } from "playwright-core";
-import { dialogs, file, heading, openDemo, openIn, openSettings, pick, row, said, still, text } from "./chrome.ts";
+import {
+  choose, dialogs, file, gate, heading, menuOf, openDemo, openIn, openSettings, pick, row, said, spoken, still, text, undo,
+} from "./chrome.ts";
 import { newId, PASSWORD } from "./server.ts";
 import { check, visitAll } from "./visit.ts";
 
@@ -47,8 +49,10 @@ test("tiles, an empty folder, failures and the demo have roles, names and contra
   }
   const demo = await openDemo(t);
   await check(demo.page, "demo");
+  // A pointer on its way there would ask the server before it presses, and hear then that it is over.
+  await file(demo.page, "Studium").focus();
   demo.server.isOver = true;
-  await file(demo.page, "Studium").click();
+  await demo.page.keyboard.press("Enter");
   await demo.page.getByText("Diese Demo ist abgelaufen").waitFor();
   await still(demo.page);
   await check(demo.page, "demo is over");
@@ -85,4 +89,41 @@ test("a table with more rows than are made says how many there are", async (t) =
   // The head is one of them.
   assert.equal(count, "401");
   assert.equal(await row(page, "0.txt").first().getAttribute("aria-rowindex"), "2");
+});
+
+test("a screen reader hears what has happened while a menu is open", async (t) => {
+  const { page, server } = await openIn(t, "Studium");
+  const { wait, open } = gate();
+  server.hold = wait;
+  await pick(page, ["Vertrag.txt", "x"]);
+  await menuOf(page, "Noten.csv").click();
+  await dialogs(page).waitFor();
+  await page.waitForTimeout(300);
+  open();
+  await said(page, "1 Datei hochgeladen.");
+  assert.ok(await isRead(page, "said"), "the text is behind the open menu");
+});
+
+test("the trash can be used with the keyboard, and unfolds and folds where its user is", async (t) => {
+  const { page, server } = await openIn(t);
+  await choose(page, "Studium", "In den Papierkorb");
+  await undo(page).waitFor();
+  await page.getByRole("link", { name: "Papierkorb" }).click();
+  const folder = page.getByRole("button", { name: /^Dateien in .Studium. zeigen$/ });
+  await folder.focus();
+  await page.keyboard.press("Enter");
+  await row(page, "Noten.csv").waitFor();
+  assert.ok(await folder.evaluate((element) => element === document.activeElement && element.ariaExpanded === "true"));
+  const table = page.getByRole("table", { name: "Papierkorb" });
+  const [count, last] = await table.evaluate((element) => [element.getAttribute("aria-rowcount"), [...element.querySelectorAll("[role=row]")].at(-1)?.ariaRowIndex]);
+  assert.equal(count, last);
+  // The file of a folder in its window, and then the folder comes back in another window of the browser.
+  await file(page, "Noten.csv").click();
+  await dialogs(page).waitFor();
+  const [gone] = server.ada.deletions.slice(-1);
+  server.ada.undelete(gone?.deletion ?? "");
+  await page.waitForTimeout(600);
+  await dialogs(page).getByRole("button", { name: /zurücklegen|Zurücklegen/ }).click();
+  await page.waitForTimeout(1000);
+  assert.equal([...server.ada.tree.values()].filter(({ name }) => name === "Noten.csv").length, 1, await spoken(page));
 });

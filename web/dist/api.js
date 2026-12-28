@@ -299,10 +299,10 @@ export function parseDeleted(value) {
         return { deletion, path, files: count(files) ?? 0, changed: count(changed), device: text(device) };
     });
     const files = list(Object(value).files).map((value) => {
-        const { path, version, size, changed, device, folder } = Object(value);
-        if (typeof path !== "string" || !Number.isSafeInteger(version))
+        const { deletion, path, version, size, changed, device, folder } = Object(value);
+        if (typeof deletion !== "string" || typeof path !== "string" || !Number.isSafeInteger(version))
             throw unknown();
-        const file = { path, version, size: count(size), changed: count(changed), device: text(device) };
+        const file = { deletion, path, version, size: count(size), changed: count(changed), device: text(device) };
         if (folder === undefined)
             return file;
         // Otherwise nobody would find it.

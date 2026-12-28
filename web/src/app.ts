@@ -313,10 +313,10 @@ function arrive(next: Address, wasThere = false): void {
     if (before.file && !next.file && isHere) refocus(before.file);
     return;
   }
-  view?.list?.leave();
   if (view) scrolled.set(view.place, { top: view.element.scrollTop, most: view.list?.most ?? 0 });
-  // They are about what was there before.
+  // It is about what was there before.
   say("");
+  view?.list?.leave();
   draft = undefined;
   look?.shut();
   look = undefined;
@@ -518,6 +518,7 @@ function noneOf({ view }: Address): HTMLElement {
 /** Without the folder there is still a way to the others. */
 function showNothing(why: api.Why): void {
   if (!view) return;
+  view.list?.leave();
   view.list?.element.remove();
   view.list = undefined;
   for (const old of view.inside.querySelectorAll(":scope > .none, :scope > .foot")) old.remove();
@@ -706,7 +707,7 @@ function actOn(row: Row, at: Place): unknown {
   }
   if (act.kind === "put back") {
     const folder = row.gone && trash?.folders.find(({ deletion }) => deletion === row.gone?.deletion);
-    return folder ? actions.putBackFolder(place, row.id, folder) : putBack(row.id);
+    return folder ? actions.putBack(place, row.id, folder) : putBack(row.id);
   }
   if (!api.isId(row.id) || row.id === draft?.id) return undefined;
   // The list below the menu can be another one before something in it is chosen.
@@ -737,7 +738,7 @@ function remove(id: string, folder = current.folder): void {
 
 function putBack(id: string): Promise<void> | undefined {
   const file = trash?.files.find(({ version }) => String(version) === id);
-  return trash && file && actions.putBack(place, file, trash);
+  return file && actions.putBack(place, id, file);
 }
 
 async function newFolder(): Promise<void> {
@@ -782,6 +783,7 @@ function refresh(why?: api.Why): void {
     look?.shut();
     look = undefined;
     side.goTo(address, true);
+    view?.list?.leave();
     put("higher");
     render(false);
     settle("higher", before.id);
@@ -858,7 +860,7 @@ function showFile(isMoving: boolean): void {
         closeFile();
         void putBack(id);
       },
-      bringBack: (item, versions, version, time) => actions.bringBack(place, item.id, versions, version, time),
+      bringBack: (item, versions, version, time) => actions.bringBack(place, item.id, versions, version, { name: item.name, time }),
       thumb: (id) => view?.list?.thumb(id),
     },
     isMoving,
@@ -934,7 +936,7 @@ function choose(): void {
       if (api.account !== account) return;
       coming -= files.length;
       if (api.isOut(why)) return;
-      if (why) return warn(words.notDone(words.why[why]));
+      if (why) return warn(`${words.uploadOpen(files.length)} ${words.why[why]}`);
     }
     if (folder) upload(files, id, folder);
   });
@@ -961,7 +963,7 @@ function watchUploads(): void {
     arrived: async (parents) => {
       current.forget();
       changed();
-      const isHere = address.view === "folder" ? parents.has(address.id) : address.view === "recent";
+      const isHere = address.view !== "folder" || parents.has(address.id);
       if (isHere) await lookQuietly();
     },
     isSeen: (parent) => address.view === "folder" && address.id === parent && !document.hidden,
@@ -1097,6 +1099,8 @@ function showOver(): void {
   if (document.querySelector(".over")) return;
   endUploads();
   forgetLost();
+  // That it ends soon is no news any more, and there is nothing to take back.
+  endMessages();
   sessionStorage.removeItem("demo");
   const { dialog } = ask({
     title: words.demoOver,

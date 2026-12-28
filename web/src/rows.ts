@@ -47,8 +47,8 @@ export interface Handlers {
 export interface Edit {
   /** Says what is wrong with the name, or nothing if it has it now. */
   act(name: string): Promise<string | undefined>;
-  /** Its user cannot read that any more, because the row or the whole list is gone. */
-  lost(problem: string): void;
+  /** `name` was typed, and is not taken. Its user cannot read why, because the row or the whole list is gone. */
+  lost(name: string, problem: string): void;
   /** The row is a row again. */
   done(): void;
   drop(): void;
@@ -67,8 +67,8 @@ interface Shown {
   show: ((part: number) => void) | undefined;
 }
 
-/** All that can be seen of it, besides how much of it has arrived. */
-const saysOf = ({ sent, ...row }: Row) => JSON.stringify([row, sent !== undefined]);
+/** All that can be seen of it, besides how much of it has arrived and whether it is unfolded. */
+const saysOf = ({ sent, gone, ...row }: Row) => JSON.stringify([row, sent !== undefined, gone?.deletion]);
 
 export class List {
   readonly element = create("div", { role: "table", className: "table" });
@@ -82,8 +82,8 @@ export class List {
   #all: Row[] = [];
   #most = ROWS;
   #editing: string | undefined;
-  /** Ends that, because its row or the list goes. */
-  #stop = () => {};
+  /** Ends that, because its row or, with `isLeft`, its user goes. */
+  #stop = (_isLeft: boolean) => {};
   /** The name that was typed is on its way. */
   #sending: Promise<void> | undefined;
 
@@ -136,7 +136,7 @@ export class List {
   /** The rows that somebody can see come from where they were. `near` is one that has to be there. */
   show(rows: Row[], isMoving: boolean, near?: string): void {
     // Another device has deleted it. Nobody could end that later.
-    if (this.#editing !== undefined && !rows.some(({ id }) => id === this.#editing)) this.#stop();
+    if (this.#editing !== undefined && !rows.some(({ id }) => id === this.#editing)) this.#stop(false);
     const focused = this.#focused();
     const before = isMoving ? this.#places() : new Map<string, DOMRect>();
     const at = near === undefined ? -1 : rows.findIndex(({ id }) => id === near);
@@ -248,9 +248,9 @@ export class List {
     }
   }
 
-  /** The list goes. What is still wrong with a name is said somewhere else. */
+  /** Its user goes somewhere else, which means the same for a name as doing that in the list. */
   leave(): void {
-    this.#stop();
+    this.#stop(true);
   }
 
   /**
@@ -293,19 +293,23 @@ export class List {
       if (hadFocus) link.focus({ preventScroll: true });
       place.remove();
     };
-    this.#stop = () => {
-      const problem = wrong.textContent;
+    this.#stop = (isLeft) => {
+      const [name, problem] = [input.value, wrong.textContent];
       over();
-      if (!isRunning && problem) lost(problem);
+      if (isRunning) return;
+      if (problem) lost(name, problem);
+      else if (isLeft) begin();
+      else if (name !== value) lost(name, words.notHere);
     };
     const send = async () => {
       isRunning = true;
       input.readOnly = true;
-      const problem = await act(input.value).finally(() => {
+      const name = input.value;
+      const problem = await act(name).finally(() => {
         isRunning = false;
         input.readOnly = false;
       });
-      if (isOver) return problem ? lost(problem) : done();
+      if (isOver) return problem ? lost(name, problem) : done();
       if (problem === undefined) {
         over();
         return done();
@@ -313,12 +317,14 @@ export class List {
       wrong.textContent = problem;
       input.ariaInvalid = "true";
     };
-    const start = () => {
-      if (isRunning || isOver) return;
+    const begin = () => {
       const mine = send().finally(() => {
         if (this.#sending === mine) this.#sending = undefined;
       });
       this.#sending = mine;
+    };
+    const start = () => {
+      if (!isRunning && !isOver) begin();
     };
     input.addEventListener("input", () => {
       wrong.textContent = "";
@@ -353,6 +359,7 @@ export class List {
     if (old && (old.says === says || this.#editing === row.id)) {
       old.row = row;
       if (row.sent !== undefined) old.show?.(row.sent);
+      if (row.gone) old.link.ariaExpanded = String(row.gone.isOpen);
       return old;
     }
     const made = this.#make(row, says);
@@ -378,12 +385,13 @@ export class List {
     const sent = row.sent === undefined ? undefined : ring();
     sent?.show(row.sent ?? 0);
     const amount = create("div", { className: "sz", role: "cell" }, sent?.image ?? bytes);
+    // On a phone, there is no room for it beside the name.
+    const below = [row.gone ? bytes : "", row.gone && where === words.files ? "" : where].filter(Boolean);
     const element = create(
       "div",
       { className: "f", role: "row" },
       names,
-      // On a phone, there is no room for it beside the name.
-      create("div", { className: "dt", role: "cell" }, time, create("span", { className: "at", textContent: where ? ` · ${where}` : "" })),
+      create("div", { className: "dt", role: "cell" }, time, create("span", { className: "at", textContent: below.map((text) => ` · ${text}`).join("") })),
       amount,
       create("div", { className: "mo", role: "cell" }, this.#button(row, name)),
     );
@@ -393,6 +401,7 @@ export class List {
       link.role = "button";
       link.ariaExpanded = String(row.gone.isOpen);
       link.ariaLabel = words.showInside(name);
+      if (entry.files) link.append(icon("right"));
     }
     element.dataset["id"] = row.id;
     const made: Shown = { row, element, link, says, show: sent?.show };

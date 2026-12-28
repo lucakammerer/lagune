@@ -256,11 +256,11 @@ function arrive(next, wasThere = false) {
             refocus(before.file);
         return;
     }
-    view?.list?.leave();
     if (view)
         scrolled.set(view.place, { top: view.element.scrollTop, most: view.list?.most ?? 0 });
-    // They are about what was there before.
+    // It is about what was there before.
     say("");
+    view?.list?.leave();
     draft = undefined;
     look?.shut();
     look = undefined;
@@ -481,6 +481,7 @@ function noneOf({ view }) {
 function showNothing(why) {
     if (!view)
         return;
+    view.list?.leave();
     view.list?.element.remove();
     view.list = undefined;
     for (const old of view.inside.querySelectorAll(":scope > .none, :scope > .foot"))
@@ -666,7 +667,7 @@ function actOn(row, at) {
     }
     if (act.kind === "put back") {
         const folder = row.gone && trash?.folders.find(({ deletion }) => deletion === row.gone?.deletion);
-        return folder ? actions.putBackFolder(place, row.id, folder) : putBack(row.id);
+        return folder ? actions.putBack(place, row.id, folder) : putBack(row.id);
     }
     if (!api.isId(row.id) || row.id === draft?.id)
         return undefined;
@@ -699,7 +700,7 @@ function remove(id, folder = current.folder) {
 }
 function putBack(id) {
     const file = trash?.files.find(({ version }) => String(version) === id);
-    return trash && file && actions.putBack(place, file, trash);
+    return file && actions.putBack(place, id, file);
 }
 async function newFolder() {
     // The folder may still be on its way.
@@ -748,6 +749,7 @@ function refresh(why) {
         look?.shut();
         look = undefined;
         side.goTo(address, true);
+        view?.list?.leave();
         put("higher");
         render(false);
         settle("higher", before.id);
@@ -824,7 +826,7 @@ function showFile(isMoving) {
             closeFile();
             void putBack(id);
         },
-        bringBack: (item, versions, version, time) => actions.bringBack(place, item.id, versions, version, time),
+        bringBack: (item, versions, version, time) => actions.bringBack(place, item.id, versions, version, { name: item.name, time }),
         thumb: (id) => view?.list?.thumb(id),
     }, isMoving);
 }
@@ -897,7 +899,7 @@ function choose() {
             if (api.isOut(why))
                 return;
             if (why)
-                return warn(words.notDone(words.why[why]));
+                return warn(`${words.uploadOpen(files.length)} ${words.why[why]}`);
         }
         if (folder)
             upload(files, id, folder);
@@ -927,7 +929,7 @@ function watchUploads() {
         arrived: async (parents) => {
             current.forget();
             changed();
-            const isHere = address.view === "folder" ? parents.has(address.id) : address.view === "recent";
+            const isHere = address.view !== "folder" || parents.has(address.id);
             if (isHere)
                 await lookQuietly();
         },
@@ -1066,6 +1068,8 @@ function showOver() {
         return;
     endUploads();
     forgetLost();
+    // That it ends soon is no news any more, and there is nothing to take back.
+    endMessages();
     sessionStorage.removeItem("demo");
     const { dialog } = ask({
         title: words.demoOver,

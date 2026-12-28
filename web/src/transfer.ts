@@ -238,7 +238,7 @@ function fill(row: HTMLElement, item: Item): void {
       ? button("link", words.decide, () => decide(item))
       : isMoving(item)
         ? button("link", words.stop, () => queue.stop(item))
-        : why === "signed out" || why === "over" || why === "name"
+        : why === "signed out" || why === "over" || why === "name" || why === "demo full"
           ? undefined
           : button("link", words.again, () => queue.retry(item));
   if (act) act.setAttribute("aria-label", `${act.textContent}: ${name}`);

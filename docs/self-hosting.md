@@ -100,12 +100,12 @@ Everything is in the volume, and the backup is not encrypted: whoever has it can
 
 ```sh
 docker stop lagune
-(umask 077 && docker run --rm -v lagune:/data:ro alpine:3.24 tar czf - -C /data . > lagune.new)
+(umask 077 && docker run --rm -v lagune:/data:ro alpine:3.24 tar czf - -C /data . > lagune.new) || rm lagune.new
 docker start lagune
-tar tzf lagune.new | grep -x ./lagune/accounts.sqlite && mv -f lagune.new lagune.tar.gz
+names=$(tar tzf lagune.new) && echo "$names" | grep -x ./lagune/accounts.sqlite && mv -f lagune.new lagune.tar.gz
 ```
 
-The last line has to print `./lagune/accounts.sqlite`. If it prints nothing, the new backup is empty, for example because of a typing error in the name of the volume. Then `lagune.tar.gz` is still the one from before.
+The last line has to print `./lagune/accounts.sqlite`. If it does not, the new backup is empty or not complete, for example because the disk is full or there is a typing error in the name of the volume. Then `lagune.tar.gz` is still the one from before.
 
 ## Restore
 
@@ -155,7 +155,7 @@ A browser is signed out after 30 days without use, and 180 days after signing in
 
 ## Log
 
-`docker logs lagune` says who signed in, with the address and the name of the device, and who had a wrong password. No password is in it, and no name that is not an account, because some type their password there. Of an IPv6 address it has the /64. After 50 wrong tries within ten minutes the others are not listed.
+`docker logs lagune` says who signed in, with the address and the name of the device, and who tried to sign in with a wrong password. A wrong one when somebody changes the password or signs out others is not in it. No password is in it, and no name that is not an account, because some type their password there. Of an IPv6 address it has the /64. After 50 wrong tries within ten minutes for one account the others for it are not listed. The same goes for all names without an account together.
 
 ## Variables
 

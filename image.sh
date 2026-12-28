@@ -154,9 +154,17 @@ echo "--- back up, restore, new password"
 cd "$work"
 # One from before, which others can read.
 (umask 022 && touch lagune.tar.gz)
-is "a backup" "$(bash -ec "$(block docs/self-hosting.md $'docker stop lagune\n(umask')" | tail -1)" \
-  ./lagune/accounts.sqlite
+backup=$(block docs/self-hosting.md $'docker stop lagune\n(umask')
+is "a backup" "$(bash -ec "$backup" | tail -1)" ./lagune/accounts.sqlite
 is "only its owner can read it" "$(stat -c '%a %u' lagune.tar.gz)" "600 $(id -u)"
+whole=$(sha256sum lagune.tar.gz)
+breaks_off() {
+  docker() { if [ "$1" = run ]; then command docker "$@" | head -c 100000; else command docker "$@"; fi; }
+  export -f docker
+  bash -ec "$backup"
+}
+if (breaks_off) > /dev/null 2>&1; then fail "it is content with half a backup"; fi
+is "half a backup does not replace a whole one" "$(sha256sum lagune.tar.gz)" "$whole"
 restore=$(block docs/self-hosting.md $'docker stop lagune\ndocker run --rm -v lagune:/data -v')
 sudo mv lagune.tar.gz good
 head -c 100000 good > lagune.tar.gz

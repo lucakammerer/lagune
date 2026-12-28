@@ -352,6 +352,10 @@ impl Server {
     fn verify_and_answer(&self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
         // This can take minutes, so others must not wait for it.
         let verified = self.verify(&request.batch, request.device, request.number);
+        if verified.is_ok() && !request.batch.is_empty() {
+            // All of it is there, and what is left of its space is for the journal.
+            lock(&self.sent(request.device)).reserved = None;
+        }
         let mut journal = lock(&self.journal);
         let result = verified.and_then(|sizes| {
             let _reserved = self.reserve(&request.batch)?;

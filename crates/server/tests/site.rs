@@ -1148,6 +1148,9 @@ fn two_hundred_copies_fit_into_the_memory() {
     .unwrap();
     assert!(kilobytes < 400 * 1024, "{kilobytes} kB");
     assert!(waited < Duration::from_secs(5), "{waited:?}");
+    // The disk of the tests is a small one.
+    drop(process);
+    fs::remove_dir_all(folder).unwrap();
 }
 
 /// Others for each `seed`.

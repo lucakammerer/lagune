@@ -79,7 +79,7 @@ fn check(name: &str, password: &str) -> io::Result<()> {
 fn refuse_lost_files(accounts: &Path) -> io::Result<()> {
     for entry in fs::read_dir(accounts)? {
         let folder = entry?.path();
-        if folder.join("journal.sqlite").try_exists()? {
+        if folder.is_dir() && folder.join("journal.sqlite").try_exists()? {
             let message = format!(
                 "{} has files, but {} does not know whose. Was it restored only in part?",
                 folder.display(),

@@ -90,7 +90,11 @@ async function open(t: TestContext, path = "/", options: BrowserContextOptions =
   const problems: string[] = [];
   page.on("console", (message) => problems.push(message.text()));
   page.on("pageerror", (error) => problems.push(String(error)));
-  page.on("requestfailed", (request) => problems.push(`failed: ${request.url()}`));
+  page.on("requestfailed", (request) => {
+    // The browser asks for the icon last, and gives up on it if the test leaves the page before it is there.
+    const isLeft = request.failure()?.errorText === "net::ERR_ABORTED" && request.url() === `${address}/site/icon.svg`;
+    if (!isLeft) problems.push(`failed: ${request.url()}`);
+  });
   page.on("response", (response) => {
     if (response.status() !== 200) problems.push(`${response.status()}: ${response.url()}`);
   });
@@ -135,6 +139,7 @@ test("every page has one heading, its landmarks, and links that lead somewhere",
   }
   assert.deepEqual([...elsewhere].sort(), [
     "https://github.com/lucakammerer/lagune",
+    "https://github.com/lucakammerer/lagune#sync-a-folder",
     "https://lucakammerer.de",
     "https://lucakammerer.de/impressum",
     "https://www.baden-wuerttemberg.datenschutz.de/",
@@ -167,12 +172,16 @@ test("the command to install is the one in the README, and can be copied", async
   assert.ok(expected, "the README has no command");
   for (const path of ["/", "/en"]) {
     const page = await open(t, path);
-    assert.equal(plain((await page.locator("pre").textContent()) ?? ""), expected);
+    const command = plain((await page.locator("pre").textContent()) ?? "");
+    // The two values are only examples, and in the language of the page.
+    const general = (command: string | undefined) => command?.replace(/(LAGUNE_ACCOUNT|LAGUNE_PASSWORD)=\S+/g, "$1=");
+    assert.equal(general(command), general(expected));
+    assert.match(command ?? "", path === "/" ? /=du .*=dein-passwort / : /=you .*=your-password /);
     await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
     const button = page.locator("[data-copy]");
     await button.click();
     await page.getByRole("button", { name: /^(Kopiert|Copied)$/ }).waitFor();
-    assert.equal(plain(await page.evaluate(() => navigator.clipboard.readText())), expected);
+    assert.equal(plain(await page.evaluate(() => navigator.clipboard.readText())), command);
   }
 });
 
@@ -288,9 +297,9 @@ test("light or dark is what the visitor has chosen in the app, otherwise what th
   await choose("light");
   await page.locator("html[data-theme=light]").waitFor();
   assert.ok(!(await isDark()));
-  await page.goto(`${address}/datenschutz`);
+  await page.goto(`${address}/datenschutz`, { waitUntil: "networkidle" });
   assert.ok(!(await isDark()));
-  await page.goto(`${address}/`);
+  await page.goto(`${address}/`, { waitUntil: "networkidle" });
   await choose("system");
   await page.locator("html:not([data-theme])").waitFor();
   assert.ok(await isDark());

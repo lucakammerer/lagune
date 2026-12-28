@@ -13,7 +13,6 @@ use axum::{
     middleware::{Next, from_fn},
     response::{IntoResponse, Response},
     routing::{get as when_get, post},
-    serve::ListenerExt,
 };
 use blake3::Hash;
 use protocol::{LIMIT, Refusal, Token, decode, encode};
@@ -24,7 +23,12 @@ use tokio::{
 };
 
 use crate::{
-    Accounts, Error, Limits, Request, Server, Space, demo::Demo, is_missing, sign_ins, web,
+    Accounts, Error, Limits, Request, Server, Space,
+    connection::{self, HEAD},
+    demo::{Demo, Who},
+    is_missing,
+    places::{Place, within},
+    sign_ins, web,
 };
 
 /// What the server reads from anybody.
@@ -45,6 +49,11 @@ pub static LISTS: Semaphore = Semaphore::const_new(64);
 /// How many questions about the files of one account are answered at once. Each keeps a thread while it
 /// waits for the disk or for the journal of the account, however quick it is itself.
 pub const PLACES: usize = 32;
+
+/// Memory for the answers to one account and to all of them that are more than [`SMALL`], in bytes.
+/// Lists have no limit, and are in memory until whoever asked has read them.
+pub const ANSWERS_OF_ONE: usize = 64 * 1024 * 1024;
+pub const ANSWERS: usize = 256 * 1024 * 1024;
 
 pub type Shared = State<Arc<Accounts>>;
 /// Whatever needs longer to look into a small file is not working.
@@ -100,7 +109,7 @@ pub fn serve_site(
         .merge(web::site())
         .merge(web::routes("/demo/", &accounts))
         .with_state(accounts);
-    run(router, address, Some(limits.patience), ready)
+    run(router, address, limits.head, Some(limits.patience), ready)
 }
 
 fn listen(
@@ -120,6 +129,7 @@ fn listen(
     let limited = || DefaultBodyLimit::max(LIMIT);
     let router = Router::new()
         .route("/sync", post(sync))
+        .route("/room", post(room).layer(limited()))
         .route("/put", post(put).layer(limited()))
         .route("/get", post(get).layer(limited()))
         .route("/chunks", post(chunks).layer(limited()))
@@ -136,16 +146,17 @@ fn listen(
         .route("/health", when_get(health))
         .merge(web::routes("/", &accounts))
         .with_state(accounts);
-    run(protect(router), address, None, |address| {
+    run(protect(router), address, HEAD, None, |address| {
         println!("listening on {address}");
     })
 }
 
-/// Hangs up if somebody reads nothing for as long as `patience`.
+/// For `head` and `answer` see [`connection::serve`].
 fn run(
     router: Router,
     address: &str,
-    patience: Option<Duration>,
+    head: Duration,
+    answer: Option<Duration>,
     ready: impl FnOnce(SocketAddr),
 ) -> Result<(), Error> {
     // Each connection and each file of a journal needs one. Many systems give a process only 1,024 unless
@@ -161,16 +172,7 @@ fn run(
     Runtime::new()?.block_on(async {
         let listener = TcpListener::bind(address).await?;
         ready(listener.local_addr()?);
-        let listener = listener.tap_io(move |stream| {
-            // Only Linux has this. Elsewhere nobody runs a demo for strangers.
-            #[cfg(target_os = "linux")]
-            if let Some(patience) = patience.and_then(|it| it.as_millis().try_into().ok()) {
-                let _ = rustix::net::sockopt::set_tcp_user_timeout(&*stream, patience);
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = (&stream, patience);
-        });
-        Ok(axum::serve(listener, router).await?)
+        Ok(connection::serve(listener, router, head, answer).await?)
     })
 }
 
@@ -220,12 +222,12 @@ async fn login(State(accounts): Shared, Small(body): Small) -> Answer {
 /// A place among those of the account, and then one of `shared`. In this order, so that nobody keeps a
 /// place that others need while they wait for their own account.
 ///
-/// The result has to live until the work is done, even if whoever asked hangs up.
+/// The results have to live until the work is done, even if whoever asked hangs up.
 async fn wait_for_place(
     accounts: Arc<Accounts>,
     token: Token,
     shared: Option<&'static Semaphore>,
-) -> Result<impl Send + 'static, Error> {
+) -> Result<(impl Send + 'static, impl Send + 'static), Error> {
     let (_, server) = aside(move || accounts.enter(&token)).await?;
     let own = server.places.clone().acquire_owned().await;
     let shared = match shared {
@@ -252,8 +254,15 @@ async fn sync(State(accounts): Shared, question: Question) -> Answer {
     answer_device(accounts, question, Some(&HALF), work).await
 }
 
+/// Before a device sends many chunks, it says how many bytes they are together. Then none of them travels
+/// for nothing.
+async fn room(State(accounts): Shared, question: Question) -> Answer {
+    let work = |device, server: &Server, len| server.make_room(device, len);
+    answer_device(accounts, question, None, work).await
+}
+
 async fn put(State(accounts): Shared, question: Question) -> Answer {
-    let work = |_, server: &Server, bytes: Vec<u8>| server.put(&bytes);
+    let work = |device, server: &Server, bytes: Vec<u8>| server.put_one(device, &bytes);
     answer_device(accounts, question, None, work).await
 }
 
@@ -301,7 +310,7 @@ async fn revoke(State(accounts): Shared, Question(token, body): Question) -> Ans
     answer(body, move |device| accounts.revoke(&token, device)).await
 }
 
-/// What a device asks about the files of its account. For `places` and `work` see [`with_files`].
+/// What a device asks about the files of its account. For `places` and `work` see [`with_place`].
 async fn answer_device<Q, A>(
     accounts: Arc<Accounts>,
     Question(token, body): Question,
@@ -312,33 +321,72 @@ where
     Q: DeserializeOwned,
     A: Serialize,
 {
-    let work = move |device, server: &Server| match decode(&body) {
-        Ok(question) => {
-            let answer = work(device, server, question)?;
-            Ok(encode(&Ok::<_, Refusal>(answer)).into_response())
-        }
-        Err(_) => Ok(StatusCode::BAD_REQUEST.into_response()),
+    let who = Who {
+        token,
+        address: None,
     };
-    with_files(accounts, token, places, work).await
+    let answer = tell(accounts, who, places, move |device, server| {
+        let question = decode(&body).map_err(|_| Error::NotUnderstood)?;
+        Ok(encode(&Ok::<_, Refusal>(work(device, server, question)?)))
+    });
+    Ok(answer.await?.into_response())
 }
 
-/// Works with the files of an account, with one of `places` if they are not `None`. `work` gets the
-/// number of the device too.
+/// [`with_place`] for `work` that makes an answer. That has a place in memory until it is sent.
+pub async fn tell(
+    accounts: Arc<Accounts>,
+    who: Who,
+    places: Option<&'static Semaphore>,
+    work: impl FnOnce(i64, &Server) -> Result<Vec<u8>, Error> + Send + 'static,
+) -> Result<Bytes, Error> {
+    if let Some(demo) = &accounts.demo {
+        // Not after the work: many at once would have all of their answers in memory while they wait.
+        let place = demo.place_for_answer(&who).await;
+        let mut place = place.ok_or(Error::Busy)?;
+        let answer = with_files(accounts, who.token, places, work).await?;
+        place.shrink(answer.len());
+        return Ok(within(&Arc::new(place), answer));
+    }
+    // Nobody knows before how long a list is, but no more than [`PLACES`] wait here at once.
+    let same = accounts.clone();
+    let (answer, server, _place) = with_place(accounts, who.token, places, work).await?;
+    if answer.len() <= SMALL {
+        return Ok(answer.into());
+    }
+    let from = [server.answers.clone(), same.answers.clone()];
+    let place = Place::memory(from, answer.len().min(ANSWERS_OF_ONE), PATIENCE).await;
+    Ok(within(&Arc::new(place.ok_or(Error::Busy)?), answer))
+}
+
+/// [`with_place`] if nobody needs more than the result.
 pub async fn with_files<T: Send + 'static>(
     accounts: Arc<Accounts>,
     token: Token,
     places: Option<&'static Semaphore>,
     work: impl FnOnce(i64, &Server) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
-    let place = wait_for_place(accounts.clone(), token, places).await?;
+    let (result, ..) = with_place(accounts, token, places, work).await?;
+    Ok(result)
+}
+
+/// Works with the files of an account, with one of `places` if they are not `None`. `work` gets the
+/// number of the device too. Its place among those of the account is a part of what this returns.
+async fn with_place<T: Send + 'static>(
+    accounts: Arc<Accounts>,
+    token: Token,
+    places: Option<&'static Semaphore>,
+    work: impl FnOnce(i64, &Server) -> Result<T, Error> + Send + 'static,
+) -> Result<(T, Arc<Server>, impl Send + 'static), Error> {
+    let (own, shared) = wait_for_place(accounts.clone(), token, places).await?;
     aside(move || {
-        let _place = place;
+        // Others wait for this one.
+        let _shared = shared;
         let (device, server) = accounts.enter(&token)?;
         let result = work(device, &server);
         // It may have been revoked meanwhile, because a disk can hang and verifying files can take
         // hours. Then nothing of this is its business any more.
         accounts.find(&token)?;
-        result
+        Ok((result?, server, own))
     })
     .await
 }
@@ -369,6 +417,8 @@ impl IntoResponse for Error {
     fn into_response(self) -> Response {
         match self {
             Self::Refused(refusal) => encode(&Err::<(), _>(refusal)).into_response(),
+            Self::NotUnderstood => StatusCode::BAD_REQUEST.into_response(),
+            Self::Busy => StatusCode::SERVICE_UNAVAILABLE.into_response(),
             error => {
                 eprintln!("{error:?}");
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()

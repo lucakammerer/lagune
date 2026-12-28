@@ -303,6 +303,23 @@ fn wait_until(problem: &str, mut is_so: impl FnMut() -> bool) {
     }
 }
 
+/// Until nothing of a lot is left. On a busy computer that can take minutes, so only a minute in which it did
+/// not get less is too long.
+fn wait_until_none_is_left(problem: &str, mut left: impl FnMut() -> usize) {
+    let (mut least, mut since) = (usize::MAX, Instant::now());
+    loop {
+        let now = left();
+        if now == 0 {
+            return;
+        }
+        if now < least {
+            (least, since) = (now, Instant::now());
+        }
+        assert!(since.elapsed() < Duration::from_secs(60), "{problem}");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
 /// Until it stays the same for a second.
 fn wait_until_still(problem: &str, mut count: impl FnMut() -> usize) -> usize {
     let mut before = count();
@@ -1068,20 +1085,24 @@ fn plan_takes_nothing_that_sync_does_for_a_change_by_the_user() {
     for (change, what) in kinds {
         laptop.run("pause");
         (0..FILES).for_each(change);
-        wait_until("not everything is sent", || desktop.plan() == NOTHING);
+        let left = |plan: &str| match plan {
+            NOTHING => 0,
+            _ => plan.lines().count(),
+        };
+        wait_until_none_is_left("not everything is sent", || left(&desktop.plan()));
         let mut halfway = 0;
         let all_arrive = || {
             laptop.run("resume");
-            wait_until("not everything arrives", || {
+            wait_until_none_is_left("not everything arrives", || {
                 let plan = laptop.plan();
                 if plan == NOTHING {
-                    return true;
+                    return 0;
                 }
                 let mut lines = plan.lines();
                 assert_eq!(lines.next(), Some("In the folder:"), "{plan}");
                 assert!(lines.all(|line| line.contains(what)), "{plan}");
                 halfway += usize::from(plan.lines().count() <= FILES);
-                false
+                left(&plan)
             });
         };
         on_laptop.slowed_during(all_arrive);

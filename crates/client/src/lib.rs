@@ -133,6 +133,12 @@ impl Remote {
         verified(blake3::hash(bytes), self.ask("put", &bytes)?)
     }
 
+    /// Whether there is space for chunks of `len` bytes together that come now. An older server does not
+    /// understand that.
+    pub(crate) fn room(&self, len: u64) -> Result<(), Error> {
+        self.ask("room", &len)
+    }
+
     pub fn get(&self, hash: &Hash) -> Result<Vec<u8>, Error> {
         let bytes: Vec<u8> = self.ask("get", hash)?;
         verified(*hash, blake3::hash(&bytes))?;
@@ -201,7 +207,7 @@ fn ask<T: DeserializeOwned>(
         return Err(io::Error::new(ErrorKind::InvalidData, message).into());
     }
     let limit = match what {
-        "login" | "put" | "get" | "revoke" => LIMIT as u64,
+        "login" | "room" | "put" | "get" | "revoke" => LIMIT as u64,
         // A list.
         _ => u64::MAX,
     };

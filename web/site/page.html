@@ -38,7 +38,7 @@
       <nav aria-label="[[Hauptmenü||Main menu]]">
         <a class="wide" href="#[[installieren||install]]">[[Installieren||Install]]</a>
         <a href="https://github.com/lucakammerer/lagune">GitHub</a>
-        <a data-open href="/demo/">Demo</a>
+        <a data-open href="/demo/[[||?lang=en]]">Demo</a>
       </nav>
     </header>
     <main id="main" tabindex="-1">
@@ -49,7 +49,7 @@
             [[Lagune hält einen Ordner auf deinen Linux-Rechnern gleich, auch wenn sie zwischendurch offline waren, und hebt ältere Versionen auf. Überall sonst öffnest du ihn im Browser.||Lagune keeps a folder the same on your Linux computers, even if they were offline in between, and keeps older versions. Everywhere else you open it in the browser.]]
           </p>
           <div class="go">
-            <a class="btn big" data-open href="/demo/">[[Demo öffnen||Open the demo]]</a>
+            <a class="btn big" data-open href="/demo/[[||?lang=en]]">[[Demo öffnen||Open the demo]]</a>
             <a class="btn big quiet" href="#[[installieren||install]]">[[Selbst hosten||Host it yourself]]</a>
           </div>
         </div>
@@ -58,12 +58,12 @@
         <div class="hold">
           <div class="window" id="window">
             <iframe title="[[Lagune, Demo zum Ausprobieren||Lagune, a demo to try]]"></iframe>
-            <a class="cover" data-open href="/demo/" tabindex="-1" aria-hidden="true"></a>
+            <a class="cover" data-open href="/demo/[[||?lang=en]]" tabindex="-1" aria-hidden="true"></a>
           </div>
           <div class="cap">
             <span class="mouse">[[Das ist die echte App mit Beispieldaten. Klick hinein.||This is the real app with sample files. Click into it.]]</span>
             <span class="touch">[[Das ist die echte App mit Beispieldaten. Tippen öffnet sie.||This is the real app with sample files. A tap opens it.]]</span>
-            <a data-open href="/demo/">[[Im Vollbild öffnen||Open full screen]]</a>
+            <a data-open href="/demo/[[||?lang=en]]">[[Im Vollbild öffnen||Open full screen]]</a>
           </div>
         </div>
       </section>
@@ -129,6 +129,8 @@
               <tr><th scope="row">Server</th><td>[[fertig||ready]]</td></tr>
               <tr><th scope="row">[[Web-App||Web app]]</th><td>[[fertig||ready]]</td></tr>
               <tr><th scope="row">[[Kommandozeile für Linux||Command line for Linux]]</th><td>[[fertig||ready]]</td></tr>
+              <tr><th scope="row">[[Ältere Versionen||Older versions]]</th><td>[[fertig||ready]]</td></tr>
+              <tr><th scope="row">[[Papierkorb, auch für ganze Ordner||Trash, also for whole folders]]</th><td>[[fertig||ready]]</td></tr>
               <tr><th scope="row">[[Freigabelinks||Share links]]</th><td>[[geplant||planned]]</td></tr>
               <tr><th scope="row">macOS, Windows</th><td>[[geplant||planned]]</td></tr>
               <tr><th scope="row">iPhone, Android</th><td>[[geplant||planned]]</td></tr>
@@ -145,10 +147,14 @@
             <button class="script" type="button" data-copy="[[Kopiert||Copied]]" data-failed="[[Bitte markieren||Please select it]]">[[Kopieren||Copy]]</button>
             <pre tabindex="0" aria-label="[[Befehl zum Installieren||Command to install]]">docker run -d --name lagune -p 127.0.0.1:8000:8000 \
   -v lagune:/data \
-  -e LAGUNE_ACCOUNT=du \
-  -e LAGUNE_PASSWORD=dein-passwort \
+  -e LAGUNE_ACCOUNT=[[du||you]] \
+  -e LAGUNE_PASSWORD=[[dein-passwort||your-password]] \
   ghcr.io/lucakammerer/lagune</pre>
           </div>
+          <p>
+            [[Danach verbindest du deine Linux-Rechner.||Then you connect your Linux computers.]]
+            <a href="https://github.com/lucakammerer/lagune#sync-a-folder">[[Die Befehle dafür stehen auf GitHub||The commands for that are on GitHub]]</a>.
+          </p>
         </section>
       </div>
     </main>

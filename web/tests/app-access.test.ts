@@ -1,8 +1,10 @@
 // Who can use it: with a screen reader, with little contrast. In Chrome.
 
+import assert from "node:assert/strict";
 import { test } from "node:test";
-import { file, heading, openDemo, openIn, pick, still } from "./chrome.ts";
-import { newId } from "./server.ts";
+import type { Page } from "playwright-core";
+import { dialogs, file, heading, openDemo, openIn, openSettings, pick, row, said, still, text } from "./chrome.ts";
+import { newId, PASSWORD } from "./server.ts";
 import { check, visitAll } from "./visit.ts";
 
 for (const colorScheme of ["light", "dark"] as const) {
@@ -50,4 +52,37 @@ test("tiles, an empty folder, failures and the demo have roles, names and contra
   await demo.page.getByText("Diese Demo ist abgelaufen").waitFor();
   await still(demo.page);
   await check(demo.page, "demo is over");
+});
+
+const isRead = async (page: Page, id: string): Promise<boolean> => {
+  const session = await page.context().newCDPSession(page);
+  const { result } = await session.send("Runtime.evaluate", { expression: `document.getElementById("${id}")` });
+  const { nodes } = await session.send("Accessibility.getPartialAXTree", { objectId: result.objectId ?? "", fetchRelatives: false });
+  return nodes[0]?.ignored === false;
+};
+
+test("a screen reader hears what was done in the settings", async (t) => {
+  const { page } = await openIn(t);
+  assert.ok(await isRead(page, "said"), "without a window it is read");
+  await openSettings(page);
+  await dialogs(page).getByRole("button", { name: "Passwort ändern" }).click();
+  await page.getByLabel("Bisheriges Passwort").fill(PASSWORD);
+  await page.getByLabel("Neues Passwort").fill("a new long password");
+  await page.keyboard.press("Enter");
+  await said(page, "Das Passwort ist geändert.");
+  await page.waitForTimeout(500);
+  assert.ok(await isRead(page, "said"), "the text is behind the open window, where nobody reads it");
+});
+
+test("a table with more rows than are made says how many there are", async (t) => {
+  const { page, server, ids } = await openIn(t);
+  for (let index = 0; index < 400; index += 1) {
+    server.ada.put("Server", { id: newId(), parent: ids["Leer"] ?? "", name: `${index}.txt`, bytes: text("x") });
+  }
+  await file(page, "Leer").click();
+  await row(page, "0.txt").first().waitFor();
+  const count = await page.getByRole("table", { name: "Leer" }).getAttribute("aria-rowcount");
+  // The head is one of them.
+  assert.equal(count, "401");
+  assert.equal(await row(page, "0.txt").first().getAttribute("aria-rowindex"), "2");
 });

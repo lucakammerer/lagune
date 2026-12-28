@@ -16,6 +16,9 @@ export interface Hit {
 /** In milliseconds. Nobody asks for every single letter. */
 const PAUSE = 120;
 
+/** In milliseconds. What comes sooner does not have to say that it is on its way. */
+const PATIENCE = 300;
+
 /** Where something is, without its own name. */
 export function folderOf(path: string): string {
   const name = path.split("/").at(-2);
@@ -32,11 +35,18 @@ function inOrder(found: api.Found[], text: string): api.Found[] {
   return [...all.filter(begins), ...all.filter((one) => !begins(one))];
 }
 
+/** The same for a list of what is gone, with the whole way to it. */
+export function wayOf(path: string): string {
+  return path.split("/").slice(0, -1).map(shown).join(" / ") || words.files;
+}
+
 /** `first` is what is there without a text, `recent` below a heading of its own. */
 export function search(first: Hit[], recent: Hit[], open: (found: api.Found) => void): void {
   let asking = new AbortController();
   let hits: { hit: Hit; element: HTMLElement }[] = [];
   let at = 0;
+  /** Whether the list is the one that is there without a text. */
+  let isFirst = true;
   const thumb = create("div", { className: "thumb" });
   const list = create("div", { className: "res", id: newName(), role: "listbox", ariaLabel: words.search });
   const said = create("p", { className: "sr", role: "status" });
@@ -55,6 +65,7 @@ export function search(first: Hit[], recent: Hit[], open: (found: api.Found) => 
     hits[at]?.element.classList.remove("on");
     at = index;
     const element = hits[at]?.element;
+    thumb.hidden = !element;
     if (!element) return void input.removeAttribute("aria-activedescendant");
     element.setAttribute("aria-selected", "true");
     element.classList.add("on");
@@ -70,6 +81,7 @@ export function search(first: Hit[], recent: Hit[], open: (found: api.Found) => 
 
   const show = (groups: { label?: string; hits: Hit[] }[]) => {
     hits = [];
+    isFirst = false;
     const parts: HTMLElement[] = [];
     for (const { label, hits: some } of groups) {
       if (some.length === 0) continue;
@@ -106,6 +118,7 @@ export function search(first: Hit[], recent: Hit[], open: (found: api.Found) => 
 
   const showFirst = () => {
     show([{ hits: first }, { label: words.recent, hits: recent }]);
+    isFirst = true;
     said.textContent = "";
   };
 
@@ -114,15 +127,21 @@ export function search(first: Hit[], recent: Hit[], open: (found: api.Found) => 
     asking = new AbortController();
     const { signal } = asking;
     if (!text) return showFirst();
+    // Nothing of what is there without a text is an answer to it.
+    if (isFirst) mark(-1);
+    const waiting = isFirst ? setTimeout(() => showNone(words.loading), PATIENCE) : undefined;
+    signal.addEventListener("abort", () => clearTimeout(waiting));
     await new Promise((resolve) => setTimeout(resolve, PAUSE));
     if (signal.aborted) return;
     let found: api.Found[];
     try {
       found = inOrder(await api.search(text, signal), text);
     } catch (error) {
+      clearTimeout(waiting);
       if (!signal.aborted) showNone(words.why[error instanceof api.Failed ? error.why : "server"]);
       return;
     }
+    clearTimeout(waiting);
     if (signal.aborted) return;
     if (found.length === 0) return showNone(words.nothingFound);
     show([

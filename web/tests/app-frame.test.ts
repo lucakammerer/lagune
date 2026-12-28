@@ -176,6 +176,23 @@ test("the last changes and the search", async (t) => {
   await page.locator(`${VIEW} .edit input`).waitFor();
 });
 
+test("with a slow server the folder says its name at once, and the search marks nothing that is no hit", async (t) => {
+  const { page } = await openIn(t);
+  let release = () => {};
+  const until = new Promise<void>((resolve) => (release = resolve));
+  await page.route(/web\/(folder|search)/, (route) => until.then(() => route.continue()));
+  await page.locator("#side").getByRole("link", { name: "Fotos", exact: true }).click();
+  await page.getByText("Wird geladen").waitFor();
+  await heading(page, "Fotos").waitFor();
+  await page.getByRole("button", { name: "Suchen" }).click();
+  await page.keyboard.type("b");
+  assert.equal(await dialogs(page).locator("[aria-selected=true]").count(), 0);
+  await dialogs(page).getByRole("option", { name: "Wird geladen" }).waitFor();
+  assert.equal(await dialogs(page).getByRole("option", { name: "Hochladen" }).count(), 0);
+  release();
+  await dialogs(page).locator("[aria-selected=true]").filter({ hasText: /blatt/i }).waitFor();
+});
+
 test("the line about the devices says only what the server knows", async (t) => {
   const { page, server } = await openIn(t);
   const now = Math.floor(Date.now() / 1000);
@@ -389,21 +406,20 @@ test("10,000 files in a folder do not freeze the app", async (t) => {
 });
 
 test("an answer that comes late changes nothing", async (t) => {
-  const { page, ids } = await openIn(t);
+  const { page, server, ids } = await openIn(t);
   let release = () => {};
   const until = new Promise<void>((resolve) => (release = resolve));
   await page.route(`**/web/folder/${ids["Studium"]}`, async (route) => {
-    const answer = await route.fetch();
     await until;
-    await route.fulfill({ response: answer }).catch(() => {});
+    await route.continue().catch(() => {});
   });
   await row(page, "Studium").getByRole("link").click();
-  await pick(page, ["hier.txt", "x"]);
-  await said(page, "1 Datei hochgeladen.");
+  await pick(page, ["dort.txt", "x"]);
   await page.getByRole("link", { name: "Zuletzt" }).click();
   await heading(page, "Zuletzt").waitFor();
   release();
-  await page.waitForTimeout(300);
+  await said(page, "1 Datei hochgeladen.");
+  assert.ok(names(server, ids["Studium"]).includes("dort.txt"), "where its user was going then");
   await heading(page, "Zuletzt").waitFor();
 });
 
@@ -418,6 +434,8 @@ test("without a connection the app says so, and works again later", async (t) =>
   assert.equal(new URL(page.url()).hash.length, ROOT.length + 1);
   await page.goto(`${page.url().split("#")[0]}#${newId()}`);
   await page.getByRole("heading", { name: "Das gibt es nicht mehr." }).waitFor();
+  // It is where the last button was, and a press there right after a change is taken for a double one.
+  await page.waitForTimeout(600);
   await page.getByRole("button", { name: "Zu den Dateien" }).click();
   await heading(page, "Dateien").waitFor();
 });

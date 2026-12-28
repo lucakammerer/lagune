@@ -3,16 +3,19 @@
 //! needed at any moment.
 
 use std::{
-    collections::HashSet,
-    io,
-    sync::{Arc, Weak},
+    collections::{HashMap, HashSet},
+    io, mem,
+    sync::{Arc, Mutex, Weak},
 };
 
 use blake3::Hash;
 use protocol::Batch;
 use rusqlite::Connection;
 
-use crate::{Error, Server, hashes, history, lock};
+use crate::{
+    Error, Server, hashes, history, lock,
+    space::{self, Reserved},
+};
 
 #[cfg(test)]
 mod tests;
@@ -27,11 +30,36 @@ const KEPT: i64 = 30 * DAY;
 /// Whoever needs the journal too locks that one first.
 #[derive(Default)]
 pub struct Uses {
-    /// What the requests under way rely on, as long as somebody has the other end. Not `[Hash]`,
-    /// because that would stay in memory as long as there is a [`Weak`].
-    held: Vec<Weak<Vec<Hash>>>,
+    /// What the requests under way rely on, as long as somebody has the other end.
+    held: Vec<Weak<Mutex<Holding>>>,
     /// What the collection is about to remove.
     doomed: HashSet<Hash>,
+    /// The same for [`Server::give_up`]. Not in one set: whoever puts a chunk in there has not looked yet
+    /// whether a version needs it, and the other one must not remove it before that. With how much of the
+    /// disk each of them needs.
+    given_up: HashMap<Hash, u64>,
+}
+
+/// Chunks that are not removed before this is gone.
+pub(crate) type Held = Arc<Mutex<Holding>>;
+
+#[derive(Default)]
+pub(crate) struct Holding {
+    chunks: Vec<Hash>,
+    /// Those that came with an upload that has failed since. If this one fails too, they are to go with it.
+    left: Vec<(Hash, u64)>,
+}
+
+/// A file on its way to the server.
+#[derive(Default)]
+pub(crate) struct Sending {
+    /// Only if all of it comes in one request. A device can be gone for days between two chunks, and hears
+    /// in the end what is missing.
+    pub held: Option<Held>,
+    /// Space for the rest of it, if somebody knows how much that is.
+    pub reserved: Option<Reserved>,
+    /// What was not there before, and how much of the disk each of them needs.
+    pub new: Vec<(Hash, u64)>,
 }
 
 impl Server {
@@ -41,27 +69,110 @@ impl Server {
     pub fn collect(&self, now: i64, days: Option<u32>) -> Result<(), Error> {
         let chunks = self.store.list()?;
         for chunk in self.condemn(chunks, now, days)? {
-            self.remove(&chunk)?;
+            self.remove(&chunk, |uses| uses.doomed.remove(&chunk))?;
         }
         Ok(())
     }
 
     /// As long as somebody has the result, the chunks of the batch are not removed. Any that are gone
     /// already are missing when they are read after this.
-    pub(crate) fn hold(&self, batch: &Batch) -> Arc<Vec<Hash>> {
-        let chunks: Vec<_> = batch
-            .iter()
-            .flat_map(|(_, chunks)| chunks)
-            .copied()
-            .collect();
-        let chunks = Arc::new(chunks);
-        let mut uses = lock(&self.uses);
-        for chunk in &*chunks {
-            uses.doomed.remove(chunk);
+    pub(crate) fn hold(&self, batch: &Batch) -> Held {
+        let held = Held::default();
+        {
+            let mut uses = lock(&self.uses);
+            uses.held.retain(|held| held.strong_count() > 0);
+            uses.held.push(Arc::downgrade(&held));
         }
-        uses.held.retain(|held| held.strong_count() > 0);
-        uses.held.push(Arc::downgrade(&chunks));
-        chunks
+        self.hold_too(&held, batch.iter().flat_map(|(_, chunks)| chunks));
+        held
+    }
+
+    /// Adds more to the result of [`Self::hold`].
+    pub(crate) fn hold_too<'a>(&self, held: &Held, chunks: impl Iterator<Item = &'a Hash>) {
+        // In this order everywhere.
+        let mut uses = lock(&self.uses);
+        let mut held = lock(held);
+        for chunk in chunks {
+            uses.doomed.remove(chunk);
+            if let Some(len) = uses.given_up.remove(chunk) {
+                held.left.push((*chunk, len));
+            }
+            held.chunks.push(*chunk);
+        }
+    }
+
+    /// Removes at once what came with an upload that failed, or it would take the space of others for
+    /// [`KEPT`]. What anybody else needs stays.
+    ///
+    /// Whoever adds a version holds its chunks until it is in the journal. If they began that before
+    /// `mark`, it finds them held, or the version is there when `spare` looks. If they began it later, the
+    /// chunk is not marked any more, and `remove` leaves it alone or was faster, so they find it missing.
+    pub(crate) fn give_up(&self, sending: &mut Sending) -> Result<(), Error> {
+        let marked = self.mark(mem::take(sending));
+        for (chunk, len) in self.spare(marked)? {
+            if self.remove(&chunk, |uses| uses.given_up.remove(&chunk).is_some())?
+                && let Some(quota) = &self.quota
+            {
+                quota.give_back(len);
+            }
+        }
+        Ok(())
+    }
+
+    /// [`Self::give_up`] if `error` says that nothing in the journal needs it. After one of the database
+    /// that is not sure before the next start, so then the collection does it later.
+    pub(crate) fn give_up_after(&self, error: &Error, sending: &mut Sending) {
+        if matches!(error, Error::Database(_)) && !space::is_full(error) {
+            return;
+        }
+        if let Err(error) = self.give_up(sending) {
+            eprintln!("{error:?}");
+        }
+    }
+
+    /// The first step of [`Self::give_up`]: without what somebody else removes, or holds. They get it with
+    /// the duty to remove it if they fail.
+    fn mark(&self, sending: Sending) -> Vec<(Hash, u64)> {
+        let Sending { held, new, .. } = sending;
+        let mut chunks: HashMap<_, _> = new.into_iter().collect();
+        let mut uses = lock(&self.uses);
+        if let Some(held) = held {
+            chunks.extend(mem::take(&mut lock(&held).left));
+        }
+        for holding in uses.held.iter().filter_map(Weak::upgrade) {
+            let mut holding = lock(&holding);
+            let Holding { chunks: held, left } = &mut *holding;
+            let held = held.iter().collect::<HashSet<_>>().into_iter();
+            left.extend(held.filter_map(|chunk| chunks.remove_entry(chunk)));
+        }
+        chunks.retain(|chunk, len| {
+            !uses.doomed.contains(chunk) && uses.given_up.insert(*chunk, *len).is_none()
+        });
+        chunks.into_iter().collect()
+    }
+
+    /// The second one: without what is in a version by now.
+    fn spare(&self, mut marked: Vec<(Hash, u64)>) -> Result<Vec<(Hash, u64)>, Error> {
+        if marked.is_empty() {
+            return Ok(marked);
+        }
+        let mut unused: HashSet<_> = marked.iter().map(|(chunk, _)| *chunk).collect();
+        self.read_history(|database| {
+            Ok(for_each_content(database, |_, chunks| {
+                for chunk in hashes(chunks) {
+                    unused.remove(&chunk);
+                }
+            })?)
+        })?;
+        let mut uses = lock(&self.uses);
+        marked.retain(|(chunk, _)| {
+            let is_unused = unused.contains(chunk);
+            if !is_unused {
+                uses.given_up.remove(chunk);
+            }
+            is_unused
+        });
+        Ok(marked)
     }
 
     /// Which of these chunks have been garbage for long enough. Notes since when the others are.
@@ -89,10 +200,8 @@ impl Server {
             }
         })?;
         let mut uses = lock(&self.uses);
-        for held in uses.held.iter().filter_map(Weak::upgrade) {
-            for chunk in &*held {
-                garbage.remove(chunk);
-            }
+        for chunk in uses.all_held() {
+            garbage.remove(&chunk);
         }
 
         let mut doomed = Vec::new();
@@ -135,15 +244,30 @@ impl Server {
         Ok(doomed)
     }
 
-    /// Unless a request has needed the chunk since it was condemned. Whether it is gone now.
-    fn remove(&self, chunk: &Hash) -> Result<bool, Error> {
+    /// Unless a request has needed the chunk since it was in the set from which `take` takes it. Whether it
+    /// is gone now.
+    fn remove(&self, chunk: &Hash, take: impl FnOnce(&mut Uses) -> bool) -> Result<bool, Error> {
         // Whoever needs it next has to wait until it is gone, and then finds it missing.
         let mut uses = lock(&self.uses);
-        let is_doomed = uses.doomed.remove(chunk);
-        if is_doomed {
-            self.store.remove(chunk)?;
+        let may_go = take(&mut uses);
+        if may_go {
+            // It can be in both.
+            uses.doomed.remove(chunk);
+            uses.given_up.remove(chunk);
+            match self.store.remove(chunk) {
+                // The other one was faster.
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                result => result?,
+            }
         }
-        Ok(is_doomed)
+        Ok(may_go)
+    }
+}
+
+impl Uses {
+    fn all_held(&self) -> HashSet<Hash> {
+        let held = self.held.iter().filter_map(Weak::upgrade);
+        held.flat_map(|held| lock(&held).chunks.clone()).collect()
     }
 }
 

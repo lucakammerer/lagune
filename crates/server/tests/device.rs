@@ -1209,35 +1209,31 @@ fn a_device_that_forgot_its_last_number_is_heard_at_once() {
     let [state, backup] = ["state", "backup"].map(|name| first.folder.join(name));
     fs::copy(&state, &backup).unwrap();
     first.start();
-    let (start, clock) = (Instant::now(), SystemTime::now());
+    let start = Instant::now();
     for _ in 0..500 {
         first.sync();
     }
     let many = start.elapsed();
-    // A number is the time in milliseconds, but always a new one. So those of a fast computer are ahead of
-    // the clock by now, and nobody restores a backup that soon.
-    thread::sleep(Duration::from_millis(600).saturating_sub(many));
-
-    first.device = None;
-    fs::copy(&backup, &state).unwrap();
-    first.start();
-    first.write("new", "new");
-    // If it is ignored, this says whether the clock or the numbers were the reason.
+    // A number is the time in milliseconds, but always a new one. So if the last requests took less than a
+    // millisecond each, their numbers are ahead of the clock by now, and nobody restores a backup that soon.
     let mut paths = fs::read_dir(folder.join("server")).unwrap();
     let account = paths.find_map(|it| Some(it.unwrap().path()).filter(|it| it.is_dir()));
     let journal = Connection::open(account.unwrap().join("journal.sqlite")).unwrap();
     let latest = "SELECT max(latest) FROM devices";
     let latest: i64 = journal.query_row(latest, (), |row| row.get(0)).unwrap();
     drop(journal);
-    let (waited, now) = (start.elapsed(), SystemTime::now());
+    let latest = SystemTime::UNIX_EPOCH + Duration::from_millis(latest.try_into().unwrap());
+    let ahead = latest.duration_since(SystemTime::now()).unwrap_or_default();
+    assert!(ahead < Duration::from_millis(500), "{ahead:?}");
+    thread::sleep(ahead + Duration::from_millis(1));
+
+    first.device = None;
+    fs::copy(&backup, &state).unwrap();
+    first.start();
+    first.write("new", "new");
     let start = Instant::now();
-    let result = first.device.as_mut().unwrap().sync();
+    first.sync();
     let one = start.elapsed();
-    assert!(
-        result.is_ok(),
-        "{result:?}, {many:?} for many, then {waited:?}, by the clock {:?}, now {now:?}, latest {latest}",
-        now.duration_since(clock)
-    );
     assert_eq!(Observer::new(&process).journal().len(), 1);
     assert!(one < many / 10, "{one:?} of {many:?}");
 }
@@ -3392,5 +3388,66 @@ fn a_device_that_was_away_for_longer_than_versions_stay_still_syncs() {
     assert_eq!(
         [first.files(), second.files(), new.files()],
         [files.clone(), files.clone(), files]
+    );
+}
+
+/// How much is in a folder and all those in it.
+fn size(folder: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return 0;
+    };
+    let sizes = entries.flatten().map(|entry| match entry.file_type() {
+        Ok(kind) if kind.is_dir() => size(&entry.path()),
+        _ => entry.metadata().map_or(0, |it| it.len()),
+    });
+    sizes.sum()
+}
+
+/// A file for which there is not enough space must not take the space of all others.
+#[test]
+fn a_file_that_is_too_large_leaves_space_for_small_ones() {
+    let (process, folder) = start("too-large");
+    let mut computer = Computer::new(&process, &folder, "first");
+    let mut observer = Observer::new(&process);
+    drop(process);
+    let accounts_folder = folder.join("server");
+    let there = size(&accounts_folder);
+    let same = accounts_folder.clone();
+    // Ten MB, and what is stored there makes it less, as on a real disk.
+    let space = Space::measured(1, move || {
+        Ok((there + 10_000_000).saturating_sub(size(&same)))
+    });
+    let accounts = Accounts::open(&accounts_folder).unwrap();
+    let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let address = address.unwrap().to_string();
+    computer.url = format!("http://{address}");
+    observer.server = Remote::new(&computer.url, &observer.token);
+    thread::spawn(move || server::serve(accounts.with_space(space), &address, None));
+    let start = Instant::now();
+    while observer.server.devices().is_err() {
+        assert!(start.elapsed() < LONG, "the server does not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    computer.start();
+
+    let mut large = vec![0; 30_000_000];
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"large");
+    hasher.finalize_xof().fill(&mut large);
+    fs::write(computer.path("large"), large).unwrap();
+    let result = computer.device.as_mut().unwrap().sync();
+    assert!(
+        matches!(result, Err(Error::Refused(Refusal::Full))),
+        "{result:?}"
+    );
+    let taken = size(&accounts_folder) - there;
+    // Half of what was free, and more than what is left between two chunks.
+    let small = "small ".repeat(800_000);
+    computer.write("small", &small);
+    let _ = computer.device.as_mut().unwrap().sync();
+    let problems = computer.device.as_ref().unwrap().problems();
+    assert!(
+        observer.has(&small),
+        "{taken} bytes are taken by a file that is not there: {problems:?}"
     );
 }

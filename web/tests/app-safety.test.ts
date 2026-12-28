@@ -1,11 +1,13 @@
 // Who may see what, and what names, strangers and other pages can do. In Chrome.
 
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
+import { crc32, deflateSync } from "node:zlib";
 import {
-  choose, dialogs, field, file, heading, item, look, open, openDemo, openIn, row, SHOTS, signIn, still, undo,
+  choose, dialogs, field, file, heading, item, look, open, openDemo, openIn, row, SHOTS, signIn, signOut, still, undo,
 } from "./chrome.ts";
 import { NAME, newId, PASSWORD } from "./server.ts";
 
@@ -187,4 +189,64 @@ test("the demo is the same app, with the same rules", async (t) => {
   });
   assert.ok(refused);
   errors.length = 0;
+});
+
+/** An image of one colour: few bytes in the file, and very many in the memory. */
+function bomb(side: number): Buffer {
+  const chunk = (type: string, body: Buffer) => {
+    const inside = Buffer.concat([Buffer.from(type), body]);
+    const [length, sum] = [Buffer.alloc(4), Buffer.alloc(4)];
+    length.writeUInt32BE(body.length);
+    sum.writeUInt32BE(crc32(inside));
+    return Buffer.concat([length, inside, sum]);
+  };
+  const head = Buffer.alloc(13);
+  head.writeUInt32BE(side, 0);
+  head.writeUInt32BE(side, 4);
+  head.set([8, 2], 8);
+  const lines = deflateSync(Buffer.alloc((side * 3 + 1) * side), { level: 9 });
+  return Buffer.concat([Buffer.from("89504e470d0a1a0a", "hex"), chunk("IHDR", head), chunk("IDAT", lines), chunk("IEND", Buffer.alloc(0))]);
+}
+
+/** Of all windows of the Chrome of this test, in megabytes. */
+function memory(): number {
+  const lines = execFileSync("ps", ["-axo", "ppid=,pid=,rss=,command="]).toString().split("\n");
+  const all = lines.map((line) => line.trim().split(/\s+/));
+  const own = new Set(all.filter(([above]) => above === String(process.pid)).map(([, pid]) => pid));
+  const inside = all.filter(([above = "", , , ...command]) => own.has(above) && /type=(renderer|gpu)/.test(command.join(" ")));
+  return inside.reduce((sum, [, , size]) => sum + Number(size), 0) / 1024;
+}
+
+test("small pictures of huge images do not fill the memory", async (t) => {
+  const { page, server, ids } = await openIn(t);
+  const bytes = bomb(14_000);
+  for (let index = 0; index < 4; index += 1) {
+    server.ada.put("Server", { id: newId(), parent: ids["Leer"] ?? "", name: `Karte ${index}.png`, bytes });
+  }
+  const before = memory();
+  let most = before;
+  await file(page, "Leer").click();
+  for (let round = 0; round < 60; round += 1) {
+    most = Math.max(most, memory());
+    await page.waitForTimeout(100);
+  }
+  t.diagnostic(`one file: ${bytes.length} bytes, before ${before.toFixed()} MB, at most ${most.toFixed()} MB`);
+  assert.ok(most - before < 500, `${(most - before).toFixed()} MB more`);
+});
+
+test("small pictures do not stay in the memory for the next one", async (t) => {
+  const { page, server, ids } = await openIn(t, "Studium");
+  const path = `GET /web/file/${ids["Studium/Tafelbild.png"]} 200`;
+  const picture = row(page, "Tafelbild.png").locator("canvas");
+  const loads = () => server.log.filter((line) => line === path).length;
+  await picture.waitFor();
+  // Whoever comes back to the folder sees it without another request.
+  await page.getByRole("link", { name: "Zuletzt" }).click();
+  await picture.waitFor();
+  assert.equal(loads(), 1);
+  await signOut(page);
+  await signIn(page);
+  await file(page, "Studium").click();
+  await picture.waitFor();
+  assert.equal(loads(), 2);
 });

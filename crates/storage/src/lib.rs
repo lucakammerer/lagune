@@ -94,6 +94,12 @@ impl Store {
         Ok(bytes)
     }
 
+    /// Whether there is one, damaged or not.
+    pub fn has(&self, hash: &Hash) -> io::Result<bool> {
+        let (folder, name) = self.place(hash);
+        folder.join(name).try_exists()
+    }
+
     /// Like [`Self::get`]. When this returns, the chunk also survives a power failure: whoever wrote
     /// it may have been killed before that was so.
     pub fn secure(&self, hash: &Hash) -> io::Result<Vec<u8>> {

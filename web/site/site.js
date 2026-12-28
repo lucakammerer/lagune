@@ -6,10 +6,38 @@ const calm = matchMedia("(prefers-reduced-motion: reduce)");
 /** Where a small frame would be a trap for the finger that scrolls the page. The same is in site.css. */
 const small = matchMedia("(max-width: 820px), (pointer: coarse)");
 
+const HOMES = { de: "/", en: "/en" };
+
 demo(document.querySelector(".window"));
 versions(document.querySelector("#versions"));
 conflict(document.querySelector("#conflict"));
 copy(document.querySelector("[data-copy]"));
+for (const link of document.querySelectorAll("a[lang]")) {
+  // Then the app is in this one too.
+  link.addEventListener("click", () => attempt(() => localStorage.setItem("language", link.lang)));
+}
+
+/** The browser may keep nothing for us, and a frame may show an error page of its own. */
+function attempt(act) {
+  try {
+    return act();
+  } catch {
+    return undefined;
+  }
+}
+
+/** For the next page of the website in this tab: how far this one was scrolled, and what the app showed. */
+function keep(place) {
+  attempt(() => sessionStorage.setItem("place", JSON.stringify(place)));
+}
+
+function takeKept() {
+  return attempt(() => {
+    const place = JSON.parse(sessionStorage.getItem("place"));
+    sessionStorage.removeItem("place");
+    return place;
+  });
+}
 
 /** The window shows the app as large as it is in full screen, only scaled. So nothing jumps when it grows. */
 function demo(frame) {
@@ -32,20 +60,47 @@ function demo(frame) {
   reach();
   small.addEventListener("change", reach);
 
-  // Whoever comes back from the app sees in the window what they have just left.
-  const before = window.navigation?.activation?.from?.url;
-  const isDemo = before?.startsWith(`${location.origin}/demo/`);
-  app.src = isDemo ? before : "/demo/";
+  /** Where the app is that its visitor comes from, if they do. */
+  const left = () => {
+    const url = window.navigation?.activation?.from?.url;
+    return url?.startsWith(`${location.origin}/demo/`) ? url : undefined;
+  };
+  const shown = () => attempt(() => app.contentWindow.location.href);
+  /** The language can be chosen in the app too, and the page around it is in the same one. */
+  const follow = (language, place) => {
+    if (!(language in HOMES) || language === root.lang) return false;
+    keep(place);
+    location.replace(HOMES[language]);
+    return true;
+  };
+  const chosen = () => attempt(() => localStorage.getItem("language"));
+  addEventListener("storage", ({ key, newValue }) => {
+    if (key === "language") follow(newValue, { top: scrollY, app: shown() });
+  });
+
+  const kept = takeKept();
+  const from = left() ?? kept?.app;
+  if (from && follow(chosen(), { top: kept?.top ?? 0, app: from })) return;
+  // Whoever comes back from the app sees in the window what they have just left, at the place where it was.
+  const start = new URL(from ?? "/demo/", location.href);
+  start.search = root.lang === "en" ? "?lang=en" : "";
+  app.src = start.href;
+  if (kept && (from || !window.navigation?.activation)) scrollTo({ top: kept.top, behavior: "instant" });
+  // The browser can also bring the page back as it was.
+  addEventListener("pageshow", ({ persisted }) => {
+    const from = persisted && left();
+    if (!from) return;
+    takeKept();
+    if (follow(chosen(), { top: scrollY, app: from })) return;
+    attempt(() => app.contentWindow.location.replace(new URL(from).hash));
+  });
 
   for (const link of document.querySelectorAll("[data-open]")) {
     // Before the browser follows it, also into a new tab. The window can be somewhere in the app by now.
-    link.addEventListener("click", () => {
-      try {
-        const { href, pathname } = app.contentWindow.location;
-        if (pathname.startsWith("/demo/")) link.href = href;
-      } catch {
-        // It shows an error page of the browser. Then the link stays as it is.
-      }
+    link.addEventListener("click", (event) => {
+      const href = shown();
+      if (href?.startsWith(`${location.origin}/demo/`)) link.href = href;
+      if (!event.metaKey && !event.ctrlKey && !event.shiftKey) keep({ top: scrollY });
     });
   }
 }

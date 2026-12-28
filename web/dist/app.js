@@ -11,10 +11,10 @@ import { hideLogin, isSigningIn, showLogin } from "./login.js";
 import { downloadLink, Look } from "./look.js";
 import { enter, leave, rise } from "./motion.js";
 import { ago, sorted } from "./names.js";
-import { ask, button, create, element, guardPresses, icon, iconButton, openBeside, openMenu, refocus, say, shown, shut, takeBack, warn, write, } from "./page.js";
+import { ask, button, create, dropDialogs, element, endMessages, guardPresses, icon, iconButton, isTakingBack, openBeside, openMenu, hasKeys, refocus, say, shown, shut, takeBack, warn, write, } from "./page.js";
 import { List } from "./rows.js";
-import { folderOf, search } from "./search.js";
-import { deviceLines, isNow, settings } from "./settings.js";
+import { folderOf, search, wayOf } from "./search.js";
+import { connect, deviceLines, isNow, settings } from "./settings.js";
 import { Side } from "./side.js";
 import { followTheme } from "./theme.js";
 import { forgetThumbs, recallThumbs, saveThumbs } from "./thumbs.js";
@@ -57,7 +57,7 @@ let side;
 let bar;
 function brand(tag) {
     const mark = create("span", { className: "mark" }, icon("mark"));
-    const made = create(tag, { className: "brand" }, mark, create("b", { textContent: NAME }));
+    const made = create(tag, { className: "brand" }, mark, create("span", { textContent: NAME }));
     if (made instanceof HTMLAnchorElement) {
         made.href = writeAddress(ROOT);
         made.addEventListener("click", (event) => {
@@ -120,10 +120,9 @@ function titleOf(address) {
 function showStatus() {
     const number = uploading();
     const open = asking();
+    // Those that wait for an answer have a window of their own, which says so.
     if (number > open)
         return side.status(words.uploadingNow(number - open), "ring", uploaded());
-    if (open > 0)
-        return side.status(words.uploadAsks(open), "up");
     const late = devices.find(({ current, seen }) => current === false && seen !== null && !isNow(seen));
     const text = late?.seen ? words.deviceSeen(shown(late.name), ago(late.seen, language)) : words.devices;
     side.status(text, "device", 0, !isDemo);
@@ -139,7 +138,7 @@ async function loadDevices() {
     devices = found;
     showStatus();
 }
-function openDevices(button) {
+function openDevices(at) {
     if (isDemo)
         return;
     void loadDevices();
@@ -147,11 +146,15 @@ function openDevices(button) {
     const content = lines.length > 0
         ? create("div", { role: "list" }, ...lines)
         : create("p", { className: "dv m", textContent: words.noDevices });
-    const dialog = create("dialog", { className: "menu", ariaLabel: words.devices, tabIndex: -1 }, content);
-    openBeside(dialog, button);
+    const more = button("", words.connect, () => {
+        shut(dialog);
+        connect();
+    });
+    const dialog = create("dialog", { className: "menu", ariaLabel: words.devices, tabIndex: -1 }, content, more);
+    openBeside(dialog, at);
 }
 function openSettings() {
-    settings({ isDemo, devices, signOut: wantSignOut });
+    settings({ isDemo, isFramed, devices, signOut: wantSignOut });
 }
 function openSearch() {
     if (app.hidden || document.querySelector("dialog[open]"))
@@ -170,6 +173,8 @@ function openSearch() {
 }
 /** Somewhere else than in a folder, there is no place for something new. */
 function inFolder(act) {
+    if (isReturning)
+        return void afterReturning.push(() => inFolder(act));
     if (address.view !== "folder")
         go(ROOT);
     act();
@@ -251,6 +256,7 @@ function arrive(next, wasThere = false) {
             refocus(before.file);
         return;
     }
+    view?.list?.leave();
     if (view)
         scrolled.set(view.place, { top: view.element.scrollTop, most: view.list?.most ?? 0 });
     // They are about what was there before.
@@ -260,9 +266,11 @@ function arrive(next, wasThere = false) {
     look = undefined;
     const change = depthOf(next) - depthOf(before);
     side.goTo(next, true, true);
-    void open(change > 0 ? "deeper" : change < 0 ? "higher" : "beside", before);
+    opened = open(change > 0 ? "deeper" : change < 0 ? "higher" : "beside", before);
     isFresh ||= wasThere;
 }
+/** The list of the address, or why there is none, is on the screen. */
+let opened = Promise.resolve();
 const depthOf = (address) => (address.view === "folder" ? side.depthOf(address.id) : 0);
 /** Shows the list of the address: at once if it is known, and in any case what the server says then. */
 async function open(how, before) {
@@ -296,6 +304,8 @@ async function open(how, before) {
     const waiting = setTimeout(() => {
         if (!isPut())
             put(how);
+        if (view)
+            write(view.heading, titleOf(address));
         view?.inside.append(create("p", { className: "none", role: "status", textContent: words.loading }));
         showBar();
     }, PATIENCE);
@@ -323,7 +333,7 @@ function settle(how, from) {
         return;
     if (how === "higher" && from && view?.list?.elements.some((row) => row.dataset["id"] === from))
         refocus(from);
-    else
+    else if (hasKeys())
         view?.heading.focus({ preventScroll: true });
 }
 function isKnown(address) {
@@ -457,9 +467,11 @@ function render(isMoving, near) {
     }
     showScrolled(view.element);
 }
+/** As in style.css. The button for uploads is only an arrow there. */
+const isPhone = matchMedia("(max-width: 820px)");
 function noneOf({ view }) {
     const [title, text] = {
-        folder: [words.empty, words.emptyFolder],
+        folder: [words.empty, isPhone.matches ? words.emptyFolderPhone : words.emptyFolder],
         recent: [words.empty, words.emptyRecent],
         deleted: [words.emptyTrash, words.emptyTrashText],
     }[view];
@@ -563,14 +575,7 @@ function rowsOf(address) {
         }));
     }
     if (address.view === "deleted") {
-        return (trash?.files ?? []).map(({ path, version, size, changed }) => ({
-            id: String(version),
-            entry: { id: api.ROOT, name: path.split("/").at(-1) ?? "", folder: false, size, changed },
-            version,
-            href: writeAddress({ view: "deleted", file: String(version) }),
-            where: folderOf(path),
-            act: { kind: "put back" },
-        }));
+        return trashRows();
     }
     const { id, folder } = current;
     if (!folder || id !== address.id)
@@ -605,7 +610,47 @@ function rowsOf(address) {
         };
     });
 }
-function openRow({ id, entry }) {
+/** What went with a folder is in that one, as it was before. The last one that was deleted comes first. */
+function trashRows() {
+    if (!trash)
+        return [];
+    const { files, folders } = trash;
+    const alone = files.filter(({ folder }) => folder === undefined).map((file) => ({ time: file.changed, rows: [deletedRow(file)] }));
+    const together = folders.map((folder, index) => {
+        const { deletion, path, changed } = folder;
+        const its = files.filter((file) => file.folder === index);
+        const isOpen = unfolded.has(deletion) || its.some(({ version }) => String(version) === address.file);
+        const entry = { id: api.ROOT, name: path.split("/").at(-1) ?? "", folder: true, size: null, changed, files: folder.files };
+        const row = {
+            id: `in-${deletion}`,
+            entry,
+            href: writeAddress({ view: "deleted" }),
+            where: wayOf(path),
+            act: { kind: "put back" },
+            gone: { deletion, isOpen },
+        };
+        return { time: changed, rows: isOpen ? [row, ...its.map((file) => ({ ...deletedRow(file), isInside: true }))] : [row] };
+    });
+    return [...together, ...alone].sort((a, b) => (b.time ?? 0) - (a.time ?? 0)).flatMap(({ rows }) => rows);
+}
+function deletedRow({ path, version, size, changed }) {
+    return {
+        id: String(version),
+        entry: { id: api.ROOT, name: path.split("/").at(-1) ?? "", folder: false, size, changed },
+        version,
+        href: writeAddress({ view: "deleted", file: String(version) }),
+        where: wayOf(path),
+        act: { kind: "put back" },
+    };
+}
+/** The folders in the trash whose files are shown. */
+const unfolded = new Set();
+function openRow({ id, entry, gone }) {
+    if (gone) {
+        if (!unfolded.delete(gone.deletion))
+            unfolded.add(gone.deletion);
+        return render(true);
+    }
     if (entry.folder)
         return go({ view: "folder", id: entry.id });
     // It is not on the server yet, or only just.
@@ -619,8 +664,10 @@ function actOn(row, at) {
         const pending = pendingIn(current.id).find(({ id, key }) => key === row.id || id === row.id);
         return pending?.stop();
     }
-    if (act.kind === "put back")
-        return putBack(row.id);
+    if (act.kind === "put back") {
+        const folder = row.gone && trash?.folders.find(({ deletion }) => deletion === row.gone?.deletion);
+        return folder ? actions.putBackFolder(place, row.id, folder) : putBack(row.id);
+    }
     if (!api.isId(row.id) || row.id === draft?.id)
         return undefined;
     // The list below the menu can be another one before something in it is chosen.
@@ -638,8 +685,7 @@ function actOn(row, at) {
             { text: words.move, icon: "move", act: () => actions.move(place, entry, asked) },
         ]);
     }
-    const text = entry.folder ? words.removeFolder : words.remove;
-    groups.push([{ text, icon: "trash", isDangerous: true, act: () => remove(row.id, folder) }]);
+    groups.push([{ text: words.remove, icon: "trash", isDangerous: true, act: () => remove(row.id, folder) }]);
     openMenu(at, words.more(shown(entry.name)), ...groups);
     return undefined;
 }
@@ -653,11 +699,18 @@ function remove(id, folder = current.folder) {
 }
 function putBack(id) {
     const file = trash?.files.find(({ version }) => String(version) === id);
-    return trash && file && actions.putBack(place, file, trash.seen);
+    return trash && file && actions.putBack(place, file, trash);
 }
-function newFolder() {
+async function newFolder() {
+    // The folder may still be on its way.
+    if (!isHere()) {
+        const mine = address;
+        await opened;
+        if (mine !== address)
+            return;
+    }
     const { folder } = current;
-    if (draft || !folder || address.view !== "folder" || current.id !== address.id || !isPut())
+    if (draft || !folder || !isHere())
         return;
     draft = actions.draftFolder(folder);
     const mine = draft;
@@ -673,6 +726,7 @@ function newFolder() {
 const place = {
     current,
     refresh,
+    isShown: (id) => address.view === "folder" && address.id === id && isPut(),
     busy: (id, isBusy) => view?.list?.busy(id, isBusy),
 };
 /** Shows what is there now, after a change of its own. */
@@ -814,25 +868,43 @@ function closeFile() {
     showBar();
 }
 // Uploading
-/** Into the folder that is shown now, also if its user goes elsewhere while they choose. */
+/** Whether the folder that the address names is the one on the screen. Before that, its name is there alone. */
+const isHere = () => address.view === "folder" && isPut() && current.id === address.id && current.folder !== undefined;
+/** So many files are chosen, but their folder has not answered yet. */
+let coming = 0;
+/** How many would be lost if the page was closed now. */
+const notThere = () => uploading() + coming;
+/** Into the folder whose name is on the screen now, also if its user goes elsewhere while they choose. */
 function choose() {
-    const { id, folder } = current;
-    const { account } = api;
-    if (!folder)
+    if (address.view !== "folder")
         return;
+    const { id } = address;
+    const { account } = api;
+    let folder = current.id === id ? current.folder : undefined;
     const chosen = create("input", { type: "file", multiple: true });
-    chosen.addEventListener("change", () => {
+    chosen.addEventListener("change", async () => {
         const files = [...(chosen.files ?? [])];
         // The window of the system stays open, whoever signs in meanwhile.
-        if (api.account === account)
+        if (api.account !== account)
+            return lose(files.length);
+        if (!folder) {
+            coming += files.length;
+            const why = await failure(async () => (folder = await api.folder(id)));
+            // Then `quit` has counted them.
+            if (api.account !== account)
+                return;
+            coming -= files.length;
+            if (api.isOut(why))
+                return;
+            if (why)
+                return warn(words.notDone(words.why[why]));
+        }
+        if (folder)
             upload(files, id, folder);
-        else
-            lose(files.length);
     });
     chosen.click();
 }
-const canUpload = () => !app.hidden && address.view === "folder" && isPut() && current.id === address.id && current.folder !== undefined &&
-    !document.querySelector("dialog[open]");
+const canUpload = () => !app.hidden && isHere() && !document.querySelector("dialog[open]");
 function watchUploads() {
     onUploads({
         changed: () => {
@@ -872,27 +944,30 @@ function quit() {
     current.close();
     // The next one to sign in here may be somebody else, who must not get the rest of the files.
     endUploads();
+    if (coming > 0)
+        lose(coming);
+    coming = 0;
     showing.abort();
     look = undefined;
     if (signedIn() === api.account)
         localStorage.removeItem("account");
     last = api.account ?? last;
     api.workAs(undefined);
-    for (const dialog of document.querySelectorAll("dialog"))
-        dialog.remove();
+    dropDialogs();
     stage.replaceChildren();
     element("side", HTMLElement).replaceChildren();
     element("bar", HTMLElement).replaceChildren();
     element("tabs", HTMLElement).replaceChildren();
     view = undefined;
     draft = recent = trash = undefined;
+    unfolded.clear();
     rows = [];
     devices = [];
     scrolled.clear();
     forgetThumbs();
     changes += 1;
     asked += 1;
-    say("");
+    endMessages();
     document.title = NAME;
     app.hidden = true;
 }
@@ -939,7 +1014,7 @@ function signIn(message = "") {
 }
 /** What is still on its way would be lost, as when the page is closed. */
 function wantSignOut() {
-    const number = uploading();
+    const number = notThere();
     if (number === 0)
         return void signOut();
     ask({
@@ -962,6 +1037,29 @@ async function signOut() {
     // The next one here must not be sent to a folder of somebody else.
     history.replaceState(null, "", writeAddress(ROOT));
 }
+const MINUTE = 60_000;
+/** So long before the end of a demo its visitor hears of it, in time to take something along. */
+const NOTICE = 5 * MINUTE;
+/** `until` is when it ends, in milliseconds. Whether it really has, only the server knows. */
+function watchEnd(until) {
+    let isSaid = false;
+    const look = () => {
+        if (document.querySelector(".over"))
+            return;
+        const left = until - api.now();
+        // On the website, somebody may just be reading what is around it.
+        if (hasKeys() && left <= 0)
+            void lookQuietly();
+        else if (hasKeys() && left <= NOTICE && !isSaid) {
+            isSaid = true;
+            warn(words.demoEnds(Math.ceil(left / MINUTE)));
+        }
+        // The computer may sleep meanwhile, and the first answer may say that its clock is wrong.
+        setTimeout(look, left > NOTICE ? Math.min(left - NOTICE, MINUTE) : Math.min(Math.max(left, 5000), MINUTE));
+    };
+    // Then the first answer of the server has come.
+    setTimeout(look, 2000);
+}
 /** The copy of this visitor is gone, and only a new page makes a new one. */
 function showOver() {
     if (document.querySelector(".over"))
@@ -975,7 +1073,7 @@ function showOver() {
         action: words.startAnew,
         act: async () => {
             // Without the folder, which has another id in the next one.
-            location.replace(location.pathname);
+            location.replace(location.pathname + location.search);
             return "";
         },
     });
@@ -1012,12 +1110,14 @@ function recallDemo() {
 /** Shows the app to `name`. With what the page has brought along, that is done before the first frame. */
 async function begin(name, how) {
     const isFirst = how === "at once";
-    api.workAs(name);
+    api.workAs(name, isDemo);
     address = parseAddress(location.hash);
     const { at, over } = stateNow();
     farthest = Math.max(farthest, at);
     history.replaceState({ at, over: over && address.file !== undefined }, "", location.hash || writeAddress(address));
-    let { root, branches } = isFirst ? start : { root: undefined, branches: undefined };
+    let root;
+    let branches;
+    ({ root, branches } = isFirst ? start : { root: undefined, branches: undefined });
     if (!root || !branches) {
         const why = await failure(async () => {
             [root, branches] = await Promise.all([api.folder(api.ROOT), api.folders()]);
@@ -1039,13 +1139,16 @@ async function begin(name, how) {
         recallDemo();
     if (root)
         current.learn(api.ROOT, root);
+    // From the other lists something can be done too, and all of that belongs to a folder.
+    if (address.view !== "folder")
+        current.recall(api.ROOT);
     hideLogin();
     app.hidden = false;
     if (branches)
         side.show(branches, false);
     showStatus();
     side.goTo(address, false);
-    const opened = open("first");
+    opened = open("first");
     (window.requestIdleCallback ?? setTimeout)(() => {
         if (api.account !== name)
             return;
@@ -1101,8 +1204,9 @@ function setUp() {
         else if (key === "." && !document.querySelector("dialog[open]"))
             document.getElementById("toggle")?.click();
         else if (key === "z" && !event.shiftKey) {
-            // In a field, it is about what was typed there.
-            if (event.target instanceof HTMLInputElement || !takeBack())
+            // In a field, it is about what was typed there. In a window, only what that says can be taken back.
+            const isBehind = document.querySelector("dialog[open]") && !document.querySelector("dialog .toast:not(.gone) button");
+            if (event.target instanceof HTMLInputElement || isBehind || !takeBack())
                 return;
         }
         else
@@ -1124,11 +1228,13 @@ function setUp() {
     });
     api.onSignedOut((why) => (why === "over" ? showOver() : void follow(true)));
     addEventListener("beforeunload", (event) => {
-        if (uploading() > 0)
+        if (notThere() > 0 || isTakingBack())
             event.preventDefault();
     });
     if (isDemo)
         addEventListener("pagehide", saveDemo);
+    if (isDemo && start.until !== null)
+        watchEnd(start.until * 1000);
 }
 setUp();
 const known = signedIn();

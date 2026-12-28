@@ -9,6 +9,7 @@ use std::{
     collections::BTreeMap,
     fs,
     io::{self, Read, Write},
+    iter,
     net::TcpStream,
     path::{Path, PathBuf},
     process::Command,
@@ -203,7 +204,7 @@ fn settle(value: &mut Value) {
         Value::Object(values) => {
             for (name, value) in values {
                 match &**name {
-                    "seen" => *value = SEEN.into(),
+                    "seen" | "deletion" => *value = SEEN.into(),
                     "changed" if value.is_number() => *value = CHANGED.into(),
                     _ => settle(value),
                 }
@@ -297,6 +298,7 @@ fn only_the_app_gets_an_answer_with_the_cookie() {
         "POST /web/move",
         "POST /web/delete",
         "POST /web/restore",
+        "POST /web/undelete",
         &format!("GET /web/versions/{:032x}", 4),
         "GET /web/deleted",
         "GET /web/recent",
@@ -963,6 +965,12 @@ impl<'a> Browser<'a> {
 
     /// The status, and why.
     fn post(&self, path: &str, body: &Value) -> (u16, String) {
+        let (status, answer) = self.ask(path, body);
+        (status, answer["error"].as_str().unwrap_or_default().into())
+    }
+
+    /// The status, and all that it says.
+    fn ask(&self, path: &str, body: &Value) -> (u16, Value) {
         let headers = [
             APP,
             ("cookie", &*self.cookie),
@@ -976,7 +984,8 @@ impl<'a> Browser<'a> {
             &headers,
             body.as_bytes(),
         );
-        outcome(ask)
+        let answer = serde_json::from_slice(&ask.body.unwrap());
+        (ask.status, answer.unwrap_or_default())
     }
 
     fn upload(&self, place: &Value, bytes: &[u8]) -> (u16, String) {
@@ -1571,6 +1580,352 @@ fn deleted_files_come_back() {
         tree.names(FileId(u128::from_str_radix(id, 16).unwrap())),
         ["folder", "a"]
     );
+}
+
+/// What `POST /web/delete` says about the deletion of `id`.
+fn delete(browser: &Browser, id: u128) -> Value {
+    let (status, answer) = browser.ask("delete", &after(&browser.seen(), id));
+    assert_eq!(status, 200, "{answer}");
+    answer["deletion"].clone()
+}
+
+/// The folders in the list of what is gone: path, files, size, device.
+fn deleted_folders(browser: &Browser) -> Vec<Value> {
+    let deleted = browser.json("deleted");
+    let folders = deleted["folders"].as_array().unwrap().iter();
+    folders
+        .map(|it| json!([it["path"], it["files"], it["size"], it["device"]]))
+        .collect()
+}
+
+/// Every path, with the content if it is a file.
+fn paths(tree: &Tree) -> BTreeMap<String, Kind> {
+    tree.iter()
+        .map(|(id, node)| (tree.names(id).join("/"), node.kind))
+        .collect()
+}
+
+/// With what is empty, and where it is now. But without what was deleted before.
+#[test]
+fn a_deleted_folder_comes_back_whole() {
+    let folder = empty_folder("undelete");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"bytes");
+    laptop.put(b"new");
+    laptop.change(&vec![
+        new_folder(1, 0, "Uni"),
+        new_folder(2, 1, "Studium"),
+        new_folder(3, 2, "empty"),
+        file(4, 2, "a", b"bytes"),
+        new_folder(5, 2, "deep"),
+        file(6, 5, "a", b"bytes"),
+        file(7, 2, "before", b"bytes"),
+    ]);
+    laptop.change(&vec![edit(4, b"new")]);
+    let alone = delete(&browser, 7);
+    let before = paths(&laptop.tree());
+    let seen = browser.seen();
+    let deletion = delete(&browser, 2);
+    // The answer was lost.
+    let (status, again) = browser.ask("delete", &after(&seen, 2));
+    assert_eq!((status, &again["deletion"]), (200, &deletion));
+    assert_ne!(alone, deletion);
+
+    let whole = json!(["Uni/Studium", 2, 8, BROWSER]);
+    assert_eq!(deleted_folders(&browser), [whole]);
+    let deleted = browser.json("deleted");
+    assert_eq!(deleted["folders"][0]["deletion"], deletion);
+    let files = deleted["files"].as_array().unwrap().iter();
+    let files: BTreeMap<_, _> = files
+        .map(|it| (it["path"].as_str().unwrap(), it.get("folder")))
+        .collect();
+    let first = json!(0);
+    let expected = [
+        ("Uni/Studium/a", Some(&first)),
+        ("Uni/Studium/before", None),
+        ("Uni/Studium/deep/a", Some(&first)),
+    ];
+    assert_eq!(files, BTreeMap::from(expected));
+
+    let undelete = json!({ "deletion": deletion });
+    let (status, back) = browser.ask("undelete", &undelete);
+    assert_eq!(status, 200, "{back}");
+    let id = u128::from_str_radix(back["id"].as_str().unwrap(), 16).unwrap();
+    let expected = json!({
+        "id": back["id"], "parent": format!("{:032x}", 1), "name": "Studium", "path": "Uni/Studium",
+        "files": 2, "made": 0,
+    });
+    assert_eq!(back, expected);
+    let tree = laptop.tree();
+    assert_eq!(paths(&tree), before);
+    assert_ne!(id, 2, "a device could not tell that it was deleted");
+    // Its files have their versions.
+    let file = tree.at(FileId(id), "a").unwrap();
+    let versions = browser.json(&format!("versions/{:032x}", file.0));
+    let versions = versions["versions"].as_array().unwrap().len();
+    assert_eq!(versions, 3);
+    assert_eq!(browser.bytes(&format!("file/{:032x}", file.0)), b"new");
+
+    // A second time does nothing, wherever it is by now.
+    laptop.change(&vec![place_op(id, 0, "moved")]);
+    let len = laptop.journal().len();
+    for ask in [
+        undelete.clone(),
+        json!({ "deletion": deletion, "name": "other" }),
+    ] {
+        let (status, again) = browser.ask("undelete", &ask);
+        assert_eq!((status, &again["id"]), (200, &back["id"]));
+        assert_eq!(
+            (&again["path"], &again["files"]),
+            (&json!("moved"), &json!(2))
+        );
+    }
+    assert_eq!(laptop.journal().len(), len);
+    // It is not missing any more, also not at the old place.
+    let deleted = browser.json("deleted");
+    assert_eq!(deleted["folders"], json!([]));
+    assert_eq!(deleted["files"].as_array().unwrap().len(), 1);
+
+    let last = delete(&browser, id);
+    assert_eq!(browser.post("undelete", &undelete), refused(404, ""));
+    assert_eq!(
+        browser.post("undelete", &json!({ "deletion": last })),
+        done()
+    );
+    // One file, into a folder with another name.
+    laptop.change(&vec![place_op(1, 0, "Semester")]);
+    let (status, back) = browser.ask("undelete", &json!({ "deletion": alone }));
+    // Its folder is gone from there, so there is one with that name again.
+    assert_eq!(
+        (status, &back["path"], &back["made"]),
+        (200, &json!("Semester/Studium/before"), &json!(1))
+    );
+    laptop.tree();
+}
+
+/// Nothing is replaced, and nothing comes back without its place.
+#[test]
+fn a_deletion_says_what_is_in_its_way() {
+    let folder = empty_folder("undelete-way");
+    create_account(&folder, "ada");
+    create_account(&folder, "bob");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"bytes");
+    laptop.change(&vec![
+        new_folder(1, 0, "a"),
+        new_folder(2, 1, "b"),
+        file(3, 2, "file", b"bytes"),
+    ]);
+    let inner = delete(&browser, 2);
+    let undelete = |deletion: &Value| browser.ask("undelete", &json!({ "deletion": deletion }));
+
+    laptop.change(&vec![new_folder(4, 1, "b")]);
+    let len = laptop.journal().len();
+    let taken = |path: &str| (409, json!({ "error": "taken", "path": path }));
+    assert_eq!(undelete(&inner), taken("a/b"));
+    let other = |name: &str| json!({ "deletion": inner, "name": name });
+    assert_eq!(browser.ask("undelete", &other("b")), taken("a/b"));
+    let too_long = "x".repeat(256);
+    for name in ["", "..", "x/y", ".git", &*too_long] {
+        assert_eq!(browser.post("undelete", &other(name)), refused(400, "name"));
+    }
+    let into = |parent: u128| json!({ "deletion": inner, "parent": format!("{parent:032x}") });
+    for parent in [3, 9] {
+        assert_eq!(browser.post("undelete", &into(parent)), refused(404, ""));
+    }
+    assert_eq!(laptop.journal().len(), len);
+    let (status, back) = browser.ask("undelete", &other("b (2)"));
+    assert_eq!((status, &back["path"]), (200, &json!("a/b (2)")));
+    let id = u128::from_str_radix(back["id"].as_str().unwrap(), 16).unwrap();
+
+    // One after the other, like the notices that offer it. The folder that came back is another one.
+    let inner = delete(&browser, id);
+    let outer = delete(&browser, 1);
+    assert_eq!(undelete(&outer).0, 200);
+    let (_, back) = undelete(&inner);
+    assert_eq!(
+        (&back["path"], &back["made"]),
+        (&json!("a/b (2)"), &json!(0))
+    );
+    let tree = laptop.tree();
+    let expected = ["a", "a/b", "a/b (2)", "a/b (2)/file"];
+    assert!(paths(&tree).into_keys().eq(expected));
+
+    // Without the folder above, and with something else there.
+    let a = tree.at(FileId::ROOT, "a").unwrap();
+    let id = tree.at(a, "b (2)").unwrap();
+    let inner = delete(&browser, id.0);
+    delete(&browser, a.0);
+    laptop.change(&vec![file(5, 0, "a", b"bytes")]);
+    assert_eq!(undelete(&inner), taken("a"));
+    laptop.change(&vec![place_op(5, 0, "another")]);
+    let (_, back) = undelete(&inner);
+    assert_eq!(
+        (&back["path"], &back["made"]),
+        (&json!("a/b (2)"), &json!(1))
+    );
+
+    // The answer to something that is no deletion, or not one of this account.
+    let len = laptop.journal().len();
+    let (seen, bob) = (browser.seen(), Browser::new(&process, "bob"));
+    assert_eq!(undelete(&seen).0, 404);
+    let foreign = json!({ "deletion": inner });
+    assert_eq!(bob.post("undelete", &foreign), refused(409, "changed"));
+    for made_up in ["", "1", &format!("1-{}", "0".repeat(64)), "99999-ab"] {
+        assert_eq!(undelete(&json!(made_up)).0, 409, "{made_up}");
+    }
+    assert_eq!(laptop.journal().len(), len);
+}
+
+/// It sends one request for each file, and meanwhile others do something too.
+#[test]
+fn what_a_computer_deleted_is_one_folder() {
+    let folder = empty_folder("undelete-device");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"bytes");
+    laptop.change(&vec![
+        new_folder(1, 0, "folder"),
+        new_folder(2, 1, "inside"),
+        file(3, 2, "a", b"bytes"),
+        file(4, 1, "b", b"bytes"),
+        file(5, 0, "other", b"bytes"),
+    ]);
+    let before = paths(&laptop.tree());
+    let gone = |id| vec![(Op::Delete { id: FileId(id) }, Vec::new())];
+    // A program that saved by replacing it.
+    laptop.change(&gone(4));
+    laptop.change(&vec![file(6, 1, "b", b"bytes")]);
+    for id in [5, 3, 2] {
+        laptop.change(&gone(id));
+    }
+    assert_eq!(browser.post("create", &at(7, 0, "new")), done());
+    laptop.change(&gone(6));
+    laptop.change(&gone(1));
+
+    let whole = json!(["folder", 2, 10, "laptop"]);
+    assert_eq!(deleted_folders(&browser), [whole]);
+    let deleted = browser.json("deleted");
+    assert_eq!(deleted["files"].as_array().unwrap().len(), 3);
+    let undelete = json!({ "deletion": deleted["folders"][0]["deletion"] });
+    assert_eq!(browser.post("undelete", &undelete), done());
+    let mut now = paths(&laptop.tree());
+    assert_eq!(now.remove("new"), Some(Kind::Folder));
+    now.extend(
+        before
+            .get_key_value("other")
+            .map(|(path, kind)| (path.clone(), *kind)),
+    );
+    assert_eq!(now, before);
+
+    // Two that are the same twice are one, and an empty one is there too.
+    for id in [10, 11] {
+        assert_eq!(browser.post("create", &at(id, 0, "empty")), done());
+        delete(&browser, id);
+    }
+    assert_eq!(deleted_folders(&browser), [json!(["empty", 0, 0, BROWSER])]);
+    assert_eq!(browser.post("create", &at(12, 0, "empty")), done());
+    assert_eq!(deleted_folders(&browser), [] as [Value; 0]);
+}
+
+/// One that was there and one that was away all the time.
+#[test]
+fn computers_get_what_came_back() {
+    let folder = empty_folder("undelete-devices");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut computers = ["first", "second"].map(|name| {
+        let (number, token) = client::login(&process.url(), "ada", PASSWORD, name).unwrap();
+        let [state, synced] = ["state", "synced"].map(|part| folder.join(name).join(part));
+        fs::create_dir_all(&synced).unwrap();
+        let remote = Remote::new(&process.url(), &token);
+        let device = client::Device::open(&state, &synced, remote, number).unwrap();
+        (synced, device)
+    });
+    let [(first, _), (second, _)] = &computers;
+    let (first, second) = (first.clone(), second.clone());
+    fs::create_dir_all(first.join("folder/inside/empty")).unwrap();
+    for (path, bytes) in [("folder/a", "one"), ("folder/inside/b", "two")] {
+        fs::write(first.join(path), bytes).unwrap();
+    }
+    for (_, device) in &mut computers {
+        device.sync().unwrap();
+    }
+    assert!(second.join("folder/inside/empty").is_dir());
+
+    let root = browser.folder(0);
+    let id = root["entries"][0]["id"].as_str().unwrap();
+    let deletion = delete(&browser, u128::from_str_radix(id, 16).unwrap());
+    computers[0].1.sync().unwrap();
+    assert!(!first.join("folder").exists());
+    assert_eq!(
+        browser.post("undelete", &json!({ "deletion": deletion })),
+        done()
+    );
+    for _ in 0..2 {
+        for (_, device) in &mut computers {
+            device.sync().unwrap();
+        }
+    }
+    for synced in [&first, &second] {
+        assert_eq!(fs::read(synced.join("folder/a")).unwrap(), b"one");
+        assert_eq!(fs::read(synced.join("folder/inside/b")).unwrap(), b"two");
+        assert!(synced.join("folder/inside/empty").is_dir());
+        // No copy because of a conflict.
+        assert_eq!(fs::read_dir(synced.join("folder")).unwrap().count(), 2);
+    }
+    assert_eq!(deleted_folders(&browser), [] as [Value; 0]);
+}
+
+/// Nobody waits for the undo of a mistake, and it does not read the files.
+#[test]
+fn thousands_of_files_come_back_at_once() {
+    const FILES: u128 = 2_000;
+    let folder = empty_folder("undelete-many");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    let contents: Vec<_> = (0..20).map(|number| some_bytes(number, 1000)).collect();
+    for bytes in &contents {
+        laptop.put(bytes);
+    }
+    let mut batch = vec![new_folder(1, 0, "folder")];
+    batch.extend((0..20).map(|number| new_folder(2 + number, 1, &format!("folder {number}"))));
+    let files = iter::zip(0..FILES, contents.iter().cycle());
+    batch.extend(files.map(|(number, bytes)| {
+        file(
+            100 + number,
+            2 + number % 20,
+            &format!("file {number}"),
+            bytes,
+        )
+    }));
+    laptop.change(&batch);
+    let before = paths(&laptop.tree());
+    // Whoever reads them would notice, and with real files that takes minutes.
+    for bytes in &contents {
+        damage(&folder, &blake3::hash(bytes));
+    }
+
+    let deletion = delete(&browser, 1);
+    assert_eq!(laptop.tree(), Tree::default());
+    let start = Instant::now();
+    let (status, back) = browser.ask("undelete", &json!({ "deletion": deletion }));
+    let took = start.elapsed();
+    // Not with `println`, which is only shown if the test fails.
+    writeln!(io::stdout(), "{FILES} files came back in {took:?}").unwrap();
+    assert_eq!((status, &back["files"]), (200, &json!(FILES)));
+    assert!(took < Duration::from_secs(2), "{took:?}");
+    assert_eq!(paths(&laptop.tree()), before);
 }
 
 fn ask_text(process: &Process, what: &str, headers: &[(&str, &str)], body: &str) -> Value {
@@ -2477,7 +2832,10 @@ fn uploads_leave_some_of_the_disk_free() {
     let seen = &browser.seen();
     assert_eq!(browser.post("move", &move_to(seen, 1, 3, "moved")), done());
     assert_eq!(browser.bytes(&format!("file/{:032x}", 1)), b"bytes");
-    assert_eq!(browser.post("delete", &after(seen, 1)), done());
+    let (status, answer) = browser.ask("delete", &after(seen, 1));
+    assert_eq!(status, 200);
+    let undelete = json!({ "deletion": answer["deletion"] });
+    assert_eq!(browser.post("undelete", &undelete), done());
     laptop.change(&vec![new_folder(4, 0, "from the laptop")]);
 }
 
@@ -2655,4 +3013,45 @@ fn an_account_from_before_the_web_app_works() {
     // Its token is still good.
     laptop.remote = Remote::new(&process.url(), &laptop.token);
     assert_eq!(laptop.journal().len(), 2);
+}
+
+/// "Without a pause of more than a minute" is about what it deleted in the folder. A program that deletes
+/// something elsewhere all the time does not make one deletion of a whole day.
+#[test]
+fn what_a_computer_deleted_hours_before_is_not_a_part() {
+    const OTHERS: u128 = 200;
+    let folder = empty_folder("undelete-hours");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"bytes");
+    laptop.change(&vec![
+        new_folder(1, 0, "folder"),
+        file(2, 1, "old draft", b"bytes"),
+        file(3, 1, "final", b"bytes"),
+        new_folder(4, 0, "build"),
+    ]);
+    let others: Batch = (0..OTHERS)
+        .map(|number| file(100 + number, 4, &format!("file {number}"), b"bytes"))
+        .collect();
+    laptop.change(&others);
+    let gone = |id| vec![(Op::Delete { id: FileId(id) }, Vec::new())];
+    laptop.change(&gone(2));
+    for number in 0..OTHERS {
+        laptop.change(&gone(100 + number));
+    }
+    laptop.change(&gone(3));
+    laptop.change(&gone(1));
+    drop(process);
+    // 50 seconds between two deletions, so almost three hours between the draft and the folder.
+    let database = account(&folder).join("journal.sqlite");
+    let database = rusqlite::Connection::open(database).unwrap();
+    let dated = "UPDATE journal SET time = 1000000 + 50 * entry";
+    database.execute(dated, ()).unwrap();
+    drop(database);
+
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let whole = json!(["folder", 1, 5, "laptop"]);
+    assert_eq!(deleted_folders(&browser), [whole]);
 }

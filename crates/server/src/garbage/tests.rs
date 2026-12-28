@@ -475,6 +475,35 @@ fn a_version_that_came_back_stays_as_long_as_any_other() {
     fs::remove_dir_all(folder).unwrap();
 }
 
+/// It does not know the table `gone`, so it leaves a version in there that somebody makes again.
+#[test]
+fn collection_goes_on_after_an_older_server_ran_in_between() {
+    let folder = empty_folder("older-server");
+    let mut world = World::new(&folder, 0, Some(20));
+    world.send(create(b"a"), b"a");
+    world.send(edit(b"b"), b"b");
+    for day in [20, 50] {
+        world.server().collect(day * DAY, Some(20)).unwrap();
+    }
+    assert!(!is_there(world.server(), b"a"));
+    world.now = 51 * DAY;
+    world.send(edit(b"a"), b"a");
+    let left = lock(&world.server().journal).database.execute(
+        "INSERT INTO gone VALUES (?1)",
+        [blake3::hash(b"a").as_bytes()],
+    );
+    assert_eq!(left.unwrap(), 1);
+    world.now = 52 * DAY;
+    world.send(edit(b"b"), b"b");
+    for (day, is_left) in [(80, true), (110, false), (111, false)] {
+        world.server().collect(day * DAY, Some(20)).unwrap();
+        assert_eq!(is_there(world.server(), b"a"), is_left, "after {day} days");
+        assert!(is_there(world.server(), b"b"));
+    }
+    drop(world);
+    fs::remove_dir_all(folder).unwrap();
+}
+
 /// The server looks for that when it starts, but it can run for years. If the last change of a file is
 /// missing, the version that the file has now looks like one that was replaced long ago.
 #[test]

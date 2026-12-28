@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
-import { ascii, parseDeleted, parseFolder, parseVersions, ROOT, whyOf } from "../src/api.ts";
+import { ascii, browserName, parseBranches, parseDeleted, parseFolder, parseStart, parseVersions, ROOT, whyOf } from "../src/api.ts";
 
 interface Exchange {
   /** For example `GET /web/folder/…`. */
@@ -105,6 +105,40 @@ test("refuses what is not a list of versions", () => {
   }
 });
 
+test("whatever is strange in the start of the page is asked for later", () => {
+  const root = { path: [], entries: [], seen: "7" };
+  const folders = { folders: [{ id: id(1), parent: ROOT, name: "a" }], cut: true };
+  const start = { demo: true, account: null, root, folders, until: 1_766_000_000 };
+  const read = (value: unknown) => parseStart(JSON.stringify(value));
+  assert.deepEqual(read(start), { isDemo: true, account: "demo", root, branches: folders, until: 1_766_000_000 });
+  assert.deepEqual(read({ ...start, demo: false, account: "ada", until: null }),
+    { isDemo: false, account: "ada", root, branches: folders, until: null });
+  const nothing = { isDemo: false, account: undefined, root: undefined, branches: undefined, until: null };
+  assert.deepEqual(read({ demo: false, account: null, root: null, folders: null, until: null }), nothing);
+  for (const wrong of ["", "{{start}}", "null", "7", '{"demo":"yes","account":7,"root":{},"folders":[],"until":"soon"}']) {
+    assert.deepEqual(parseStart(wrong), nothing, wrong);
+  }
+});
+
+test("refuses what is not a list of folders", () => {
+  const one = { id: id(1), parent: ROOT, name: "a" };
+  assert.deepEqual(parseBranches({ folders: [one] }), { folders: [one], cut: false });
+  for (const wrong of [null, {}, { folders: {} }, { folders: [{ ...one, id: "x" }] }, { folders: [{ ...one, parent: null }] }, { folders: [{ ...one, name: 7 }] }]) {
+    assert.throws(() => parseBranches(wrong), { why: "server" });
+  }
+});
+
+test("a browser has a name that its user knows again", () => {
+  const mac = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko)";
+  assert.equal(browserName(`${mac} Chrome/143.0.0.0 Safari/537.36`), "Chrome, macOS");
+  assert.equal(browserName(`${mac} Chrome/143.0.0.0 Safari/537.36 Edg/143.0.0.0`), "Edge, macOS");
+  assert.equal(browserName(`${mac} Version/19.0 Safari/605.1.15`), "Safari, macOS");
+  assert.equal(browserName("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"), "Firefox, Linux");
+  assert.equal(browserName("Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) CriOS/143.0 Mobile Safari/604.1"), "Chrome, iPhone");
+  assert.equal(browserName("Mozilla/5.0 (Linux; Android 16) Chrome/143.0 Mobile Safari/537.36"), "Chrome, Android");
+  assert.equal(browserName("curl/8"), "");
+});
+
 test("every refusal has a word", () => {
   for (const [status, body, why] of [
     [400, "", "name"],
@@ -120,6 +154,15 @@ test("every refusal has a word", () => {
     [502, "<html>", "offline"],
     [507, "", "full"],
     [403, "", "server"],
+    [400, '{"error": "short"}', "short"],
+    [401, '{"error": "demo_over"}', "over"],
+    [401, '{"error": "other_account"}', "signed out"],
+    [403, '{"error": "password"}', "password"],
+    [503, '{"error": "demo_busy"}', "crowded"],
+    [503, '{"error": "busy"}', "busy"],
+    [503, "", "offline"],
+    [507, '{"error": "full"}', "full"],
+    [507, '{"error": "demo_full"}', "demo full"],
     [500, "", "server"],
   ] as const) {
     assert.equal(whyOf(status, body), why);

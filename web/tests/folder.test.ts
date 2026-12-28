@@ -12,13 +12,14 @@ test("every address leads back to the same place, and a wrong one to the root", 
     ["#deleted", { view: "deleted" }],
     ["#recent", { view: "recent" }],
     [`#recent/${file}`, { view: "recent", file }],
+    ["#deleted/12", { view: "deleted", file: "12" }],
     [`#${id}`, { view: "folder", id }],
     [`#${id}/${file}`, { view: "folder", id, file }],
   ] as const) {
     assert.deepEqual(parseAddress(hash), address);
     assert.equal(writeAddress(address), hash);
   }
-  for (const hash of ["", "#", "#x", `#${id}0`, `#${id}/2`, `#${id}/`, "#Deleted", `#deleted/${id}`]) {
+  for (const hash of ["", "#", "#x", `#${id}0`, `#${id}/2`, `#${id}/`, "#Deleted", `#deleted/${id}`, "#deleted/0"]) {
     assert.deepEqual(parseAddress(hash), { view: "folder", id: ROOT }, hash);
   }
 });
@@ -136,6 +137,27 @@ test("what is gone before the first try was deleted by somebody else", async (t)
   const old = only(current);
   server.ada.delete("laptop", file);
   assert.equal(await current.remove(old), "gone");
+});
+
+test("a folder that was open before is there at once, but not after a change", async (t) => {
+  const { server, current } = await open(t);
+  assert.equal(current.recall(ROOT), false, "it has never been open");
+  await current.open(ROOT);
+  const asked = server.log.length;
+  assert.equal(current.recall(id), true);
+  assert.deepEqual([current.id, names(current)], [id, ["a.txt"]]);
+  assert.equal(server.log.length, asked, "without a request");
+  // Its answer is late, and must not take the place of the one that was recalled meanwhile.
+  await current.open(ROOT);
+  const late = current.open(ROOT);
+  current.recall(id);
+  assert.deepEqual([await late, current.id], [false, id]);
+  await current.open(id);
+  assert.equal(await current.move(only(current), id, "b.txt"), undefined);
+  assert.equal(current.recall(ROOT), false, "the size of a folder above may have changed");
+  await current.open(ROOT);
+  current.close();
+  assert.equal(current.recall(ROOT), false, "the next one to sign in may be somebody else");
 });
 
 test("a name that is taken shows what has it", async (t) => {

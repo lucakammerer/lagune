@@ -698,9 +698,8 @@ fn find(database: &Connection, token: &Token) -> Result<(i64, String), Error> {
 
 /// [`Accounts::find`], and whether it is a browser.
 fn look_up(database: &Connection, token: &Token) -> Result<(i64, String, bool), Error> {
-    let sql = format!(
-        "SELECT device, account, is_browser FROM devices WHERE token = ?2 AND NOT {OVER}"
-    );
+    let sql =
+        format!("SELECT device, account, is_browser FROM devices WHERE token = ?2 AND NOT {OVER}");
     database
         .prepare_cached(&sql)?
         .query_row((seconds(), key(token)), |row| {

@@ -28,10 +28,11 @@ server() {
 sim() { cargo test -p sim --locked; }
 seeds() { cargo run --release --locked -p sim -- --seconds 60; }
 crates() { cargo test --workspace --exclude server --exclude sim --locked; }
-# What works on macOS too. The Git of Apple, because Homebrew's is too new.
+# What works on macOS too. All of it is also in `lint` and `crates`, except `fsevents`, which is empty on Linux,
+# and what the client does only there. The Git of Apple, because Homebrew's is too new.
 mac() {
-  cargo clippy -p client --all-targets --locked -- -D warnings
-  PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p engine -p protocol -p storage
+  cargo clippy -p client -p fsevents --all-targets --locked -- -D warnings
+  PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p engine -p fsevents -p protocol -p storage
 }
 # The same for what depends on the disk with the files of the tests.
 mac_client() {

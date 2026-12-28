@@ -511,7 +511,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       const all = [...files.tree.values()].filter(({ name }) => plain(name).includes(plain(text)));
       return { found: all.slice(0, 50).map(found) };
     }
-    if (what === "devices") return { devices: server.devices };
+    if (what === "devices") return { devices: server.devices.map((device) => ({ id: device.name, ...device })) };
     // The version alone says which file it is, so a deleted one can be looked at too.
     if (what === "file" && version !== null) {
       const old = files.journal.find(({ number }) => number === Number(version));
@@ -537,20 +537,32 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       .filter(({ name }) => name === own.name)
       .map(({ id, device, seen }) => ({ id, name: device, seen, current: id === own.id }));
 
-  const signOut = (own: Session, { id, others }: Record<string, unknown>) => {
+  const mayAsk = (own: Session, { id, others, password }: Record<string, unknown>) => {
+    if (typeof password !== "string") throw new Refusal(422);
     if (id === undefined && others !== true) throw new Refusal(400);
+    if (password !== accounts.get(own.name)?.password) throw new Refusal(403, "password");
+  };
+
+  /** Here the name of a device is its id. Unlike in the real one, they are those of everybody. */
+  const signOutDevices = (own: Session, which: Record<string, unknown>) => {
+    mayAsk(own, which);
+    server.devices = server.devices.filter(({ name }) => which["id"] !== undefined && which["id"] !== name);
+  };
+
+  const signOut = (own: Session, { id }: Record<string, unknown>) => {
     for (const [token, session] of sessions) {
       if (session.name !== own.name) continue;
       if (id === undefined ? session.id !== own.id : session.id === id) sessions.delete(token);
     }
   };
 
-  const changePassword = (own: Session, { old, new: fresh }: Record<string, unknown>) => {
+  const changePassword = (own: Session, { old, new: fresh, devices }: Record<string, unknown>) => {
     if ([...String(fresh)].length < SHORTEST) throw new Refusal(400, "short");
     const account = accounts.get(own.name);
     if (!account || old !== account.password) throw new Refusal(403, "password");
     account.password = String(fresh);
-    signOut(own, { others: true });
+    signOut(own, {});
+    if (devices === true) server.devices = [];
   };
 
   const handle = async (request: IncomingMessage, response: ServerResponse) => {
@@ -607,7 +619,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       response.writeHead(303, { location: server.elsewhere }).end();
       return;
     }
-    const isChange = request.method === "POST" && !/(log(in|out)|password|browsers.out)$/.test(url.pathname);
+    const isChange = request.method === "POST" && !/(log(in|out)|password|(browsers|devices).out)$/.test(url.pathname);
     const lost = isChange ? server.lose[0] : undefined;
     if (isChange) server.lose = server.lose.slice(1);
     let status = 200;
@@ -650,7 +662,11 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
         const { files, device } = session;
         if (what === "logout") sessions.delete(cookie);
         else if (what === "browsers" && request.method === "GET") answer = { browsers: browsersOf(session) };
-        else if (what === "browsers") signOut(session, json(bytes.toString()));
+        else if (what === "browsers") {
+          const which = json(bytes.toString());
+          mayAsk(session, which);
+          signOut(session, which);
+        } else if (what === "devices" && request.method === "POST") signOutDevices(session, json(bytes.toString()));
         else if (what === "password") changePassword(session, json(bytes.toString()));
         else if (what === "upload") upload(files, device, request.headers, bytes);
         else if (request.method === "POST") answer = change(files, device, what, json(bytes.toString()));

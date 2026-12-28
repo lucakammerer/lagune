@@ -142,7 +142,7 @@ function openDevices(at) {
     if (isDemo)
         return;
     void loadDevices();
-    const lines = deviceLines(devices).map(([name, state]) => create("div", { className: "dv", role: "listitem" }, create("span", { className: "cut", textContent: name }), create("span", { className: "m", textContent: state })));
+    const lines = deviceLines(devices).map(({ name, state }) => create("div", { className: "dv", role: "listitem" }, create("span", { className: "cut", textContent: name }), create("span", { className: "m", textContent: state })));
     const content = lines.length > 0
         ? create("div", { role: "list" }, ...lines)
         : create("p", { className: "dv m", textContent: words.noDevices });
@@ -154,7 +154,11 @@ function openDevices(at) {
     openBeside(dialog, at);
 }
 function openSettings() {
-    settings({ isDemo, isFramed, devices, signOut: wantSignOut });
+    const reload = async () => {
+        await loadDevices();
+        return devices;
+    };
+    settings({ isDemo, isFramed, devices, reload, signOut: wantSignOut });
 }
 function openSearch() {
     if (app.hidden || document.querySelector("dialog[open]"))

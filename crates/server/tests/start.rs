@@ -101,6 +101,61 @@ fn without_a_name_and_a_good_password_it_does_not_start() {
     assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
 }
 
+/// A copy of the folder broke off, or somebody made it by hand. A server without an account would look
+/// healthy, but nobody could sign in.
+#[test]
+fn a_folder_without_accounts_gets_one() {
+    let folder = empty_folder("no-accounts");
+    let accounts = folder.join("lagune");
+    fs::create_dir(&accounts).unwrap();
+    let mut without = start(&folder, PASSWORD);
+    without.env_remove("LAGUNE_PASSWORD");
+    assert_eq!(
+        refusal(&without.output().unwrap()),
+        "LAGUNE_PASSWORD is missing or has less than 12 characters\n"
+    );
+    let process = Process::spawn(start(&folder, PASSWORD));
+    client::login(&process.url(), "ada", PASSWORD, "laptop").unwrap();
+    drop(process);
+
+    // If there are files, somebody misses them.
+    for file in fs::read_dir(&accounts).unwrap() {
+        let path = file.unwrap().path();
+        if path.is_file() {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    let output = start(&folder, PASSWORD).output().unwrap();
+    let message = refusal(&output);
+    assert!(message.contains("accounts.sqlite"), "{message}");
+    assert_eq!(message.lines().count(), 1);
+}
+
+/// It is there on every new disk, and nobody has put it there.
+#[test]
+fn a_new_disk_is_as_good_as_an_empty_folder() {
+    let folder = empty_folder("new-disk");
+    fs::create_dir(folder.join("lost+found")).unwrap();
+    drop(Process::spawn(start(&folder, PASSWORD)));
+    assert!(folder.join("lost+found").exists());
+}
+
+/// More than there is on any disk has to stay free.
+#[test]
+fn it_leaves_some_of_the_disk_free() {
+    let folder = empty_folder("start-keep-free");
+    let mut command = start(&folder, PASSWORD);
+    command.env(common::KEEP_FREE, "1000000000000");
+    let process = Process::spawn(command);
+    let (_, laptop) = client::login(&process.url(), "ada", PASSWORD, "laptop").unwrap();
+    let laptop = client::Remote::new(&process.url(), &laptop);
+    let refused = laptop.put(b"bytes");
+    assert!(
+        matches!(refused, Err(client::Error::Refused(Refusal::Full))),
+        "{refused:?}"
+    );
+}
+
 /// For example a folder that was mounted by mistake.
 #[test]
 fn files_of_others_stay_alone() {

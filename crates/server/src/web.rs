@@ -76,7 +76,11 @@ const LONGEST_NAME: usize = 255;
 pub fn routes(base: &str, accounts: &Arc<Accounts>) -> Router<Arc<Accounts>> {
     let is_demo = accounts.demo.is_some();
     // Many strangers at once must not need all the memory. An account can have very long paths.
-    let largest = if is_demo { SMALL } else { LIMIT };
+    let largest = if is_demo {
+        demo::LONGEST_QUESTION
+    } else {
+        LIMIT
+    };
     let limited = || DefaultBodyLimit::max(largest);
     let small = || DefaultBodyLimit::max(SMALL);
     let at = |path: &str| format!("{base}{path}");
@@ -396,9 +400,11 @@ fn sorry(status: StatusCode) -> Response {
 /// Around everything of the demo that is not only a file of ours.
 async fn limit_visitors(State(accounts): Shared, request: Request, next: Next) -> Response {
     let address = sign_ins::address(request.headers());
-    match &accounts.demo {
-        Some(demo) if !demo.may_ask(address) => sorry(StatusCode::TOO_MANY_REQUESTS),
-        _ => next.run(request).await,
+    let place = accounts.demo.as_ref().map(|demo| demo.may_ask(address));
+    match place {
+        Some(None) => sorry(StatusCode::TOO_MANY_REQUESTS),
+        // The place is given back at the end of this.
+        _place => next.run(request).await,
     }
 }
 

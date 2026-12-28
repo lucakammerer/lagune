@@ -51,6 +51,12 @@ impl Place {
         Self::take(from, bytes.div_ceil(UNIT), patience).await
     }
 
+    /// One permit of each, if they have one now.
+    pub fn take_now(from: impl IntoIterator<Item = Arc<Semaphore>>) -> Option<Self> {
+        let permits = from.into_iter().map(|it| it.try_acquire_owned().ok());
+        permits.collect::<Option<_>>().map(Self)
+    }
+
     /// Gives back what is more than `bytes`.
     pub fn shrink(&mut self, bytes: usize) {
         for permits in &mut self.0 {

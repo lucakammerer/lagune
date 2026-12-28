@@ -88,7 +88,7 @@ pub const LONGEST_ANSWER: usize = MB;
 /// In bytes, in that list.
 pub const LONGEST_PATH: usize = 1024;
 
-/// Memory for one visitor, for one address and for a network of many.
+/// How much one visitor, one address and a network of many have. If that is memory, in bytes.
 struct Shares {
     visitor: usize,
     address: usize,
@@ -106,6 +106,18 @@ const ANSWERS: Shares = Shares {
     address: 3 * MB,
     network: 12 * MB,
 };
+
+/// How many requests may wait for something at once. Each needs a little memory too, for its head and for
+/// what it asks.
+const QUESTIONS: Shares = Shares {
+    visitor: 64,
+    address: 64,
+    network: 256,
+};
+const ALL_QUESTIONS: usize = 1024;
+
+/// In bytes. The longest one says where a file was.
+pub const LONGEST_QUESTION: usize = 16 * 1024;
 
 /// The same for all visitors together. The program has to do with 512 MB, and 200 copies need 130.
 const ALL_FILES: usize = 96 * MB;
@@ -179,6 +191,7 @@ pub struct Demo {
     files: Arc<Semaphore>,
     large_files: Arc<Semaphore>,
     answers: Arc<Semaphore>,
+    questions: Arc<Semaphore>,
     /// For the name of the next folder.
     next: AtomicU64,
     /// When this began, so that no change of the clock makes a visit longer.
@@ -233,6 +246,7 @@ struct Guest {
     requests: u32,
     files: Arc<Semaphore>,
     answers: Arc<Semaphore>,
+    questions: Arc<Semaphore>,
 }
 
 impl Guests {
@@ -242,17 +256,16 @@ impl Guests {
             self.forget();
         }
         self.known.entry(key).or_insert_with(|| {
-            let share = |shares: Shares| {
-                memory(match key {
-                    Key::Visitor(_) => shares.visitor,
-                    Key::Network(_) if times == 1 => shares.address,
-                    Key::Network(_) => shares.network,
-                })
+            let share = |shares: Shares| match key {
+                Key::Visitor(_) => shares.visitor,
+                Key::Network(_) if times == 1 => shares.address,
+                Key::Network(_) => shares.network,
             };
             Guest {
                 requests: 0,
-                files: share(FILES),
-                answers: share(ANSWERS),
+                files: memory(share(FILES)),
+                answers: memory(share(ANSWERS)),
+                questions: Arc::new(Semaphore::new(share(QUESTIONS))),
             }
         })
     }
@@ -262,7 +275,7 @@ impl Guests {
         self.since = Instant::now();
         self.known.retain(|_, guest| {
             guest.requests = 0;
-            let places = [&guest.files, &guest.answers];
+            let places = [&guest.files, &guest.answers, &guest.questions];
             places.into_iter().any(|it| Arc::strong_count(it) > 1)
         });
     }
@@ -309,6 +322,7 @@ impl Demo {
             files: memory(ALL_FILES),
             large_files: memory(LARGE_FILES),
             answers: memory(ALL_ANSWERS),
+            questions: Arc::new(Semaphore::new(ALL_QUESTIONS)),
             next: AtomicU64::new(0),
             began: (Instant::now(), seconds()),
             _lock: only_ours,
@@ -444,15 +458,23 @@ impl Demo {
         view.look().map(|_| ())
     }
 
-    /// Counts a request. False if there were too many from this address or from those around it. What is
-    /// refused to one address does not count for the others.
-    pub(crate) fn may_ask(&self, address: Option<IpAddr>) -> bool {
-        let mut guests = lock(&self.guests);
-        networks(address).into_iter().all(|(network, times)| {
-            let guest = guests.get(Key::Network(network), times);
-            guest.requests = guest.requests.saturating_add(1);
-            guest.requests <= self.limits.requests_of_one.saturating_mul(times)
-        })
+    /// Counts a request, and gives it a place until its answer begins. `None` if there were too many from
+    /// this address or from those around it, or if too many wait. What is refused to one address does not
+    /// count for the others.
+    pub(crate) fn may_ask(&self, address: Option<IpAddr>) -> Option<Place> {
+        let mut from = Vec::new();
+        {
+            let mut guests = lock(&self.guests);
+            for (network, times) in networks(address) {
+                let guest = guests.get(Key::Network(network), times);
+                guest.requests = guest.requests.saturating_add(1);
+                if guest.requests > self.limits.requests_of_one.saturating_mul(times) {
+                    return None;
+                }
+                from.push(guest.questions.clone());
+            }
+        }
+        Place::take_now(from.into_iter().chain([self.questions.clone()]))
     }
 
     /// Memory for a file of `len` bytes that is sent.

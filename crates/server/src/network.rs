@@ -222,12 +222,12 @@ async fn login(State(accounts): Shared, Small(body): Small) -> Answer {
 /// A place among those of the account, and then one of `shared`. In this order, so that nobody keeps a
 /// place that others need while they wait for their own account.
 ///
-/// The result has to live until the work is done, even if whoever asked hangs up.
+/// The results have to live until the work is done, even if whoever asked hangs up.
 async fn wait_for_place(
     accounts: Arc<Accounts>,
     token: Token,
     shared: Option<&'static Semaphore>,
-) -> Result<impl Send + 'static, Error> {
+) -> Result<(impl Send + 'static, impl Send + 'static), Error> {
     let (_, server) = aside(move || accounts.enter(&token)).await?;
     let own = server.places.clone().acquire_owned().await;
     let shared = match shared {
@@ -370,21 +370,23 @@ pub async fn with_files<T: Send + 'static>(
 }
 
 /// Works with the files of an account, with one of `places` if they are not `None`. `work` gets the
-/// number of the device too. Its place is a part of what this returns.
+/// number of the device too. Its place among those of the account is a part of what this returns.
 async fn with_place<T: Send + 'static>(
     accounts: Arc<Accounts>,
     token: Token,
     places: Option<&'static Semaphore>,
     work: impl FnOnce(i64, &Server) -> Result<T, Error> + Send + 'static,
 ) -> Result<(T, Arc<Server>, impl Send + 'static), Error> {
-    let place = wait_for_place(accounts.clone(), token, places).await?;
+    let (own, shared) = wait_for_place(accounts.clone(), token, places).await?;
     aside(move || {
+        // Others wait for this one.
+        let _shared = shared;
         let (device, server) = accounts.enter(&token)?;
         let result = work(device, &server);
         // It may have been revoked meanwhile, because a disk can hang and verifying files can take
         // hours. Then nothing of this is its business any more.
         accounts.find(&token)?;
-        Ok((result?, server, place))
+        Ok((result?, server, own))
     })
     .await
 }

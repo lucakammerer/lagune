@@ -911,6 +911,46 @@ fn an_upload_that_fails_leaves_its_space_to_others() {
     assert!(second.get(&format!("file/{:032x}", 3)).body == bytes);
 }
 
+/// Each of them needs a little memory, also if it only waits.
+#[test]
+fn an_address_has_only_so_many_requests_at_once() {
+    let (address, _) = start("site-at-once", Limits::default(), Space::default());
+    let slow = Visitor::new(&address, "203.0.113.7");
+    let mut uploads: Vec<_> = (1..=80)
+        .map(|id| start_upload(&slow, id, 1_000_000))
+        .collect();
+    // The last ones are refused at once, and the others go on.
+    let refused_at = |stream: &mut TcpStream| {
+        let mut start = [0; 12];
+        stream
+            .set_read_timeout(Some(Duration::from_millis(50)))
+            .unwrap();
+        stream.read_exact(&mut start).is_ok() && start == *b"HTTP/1.1 429"
+    };
+    let mut refused = 0;
+    wait_until("too many wait", || {
+        uploads.retain_mut(|stream| !refused_at(stream));
+        refused = 80 - uploads.len();
+        refused >= 16
+    });
+    assert_eq!(refused, 16);
+    assert_eq!(slow.get("folders").status, 429);
+    let other = Visitor::new(&address, "203.0.113.8");
+    assert_eq!(other.upload(1, "file", b"bytes"), done());
+    drop(uploads);
+    wait_until("they still count", || slow.get("folders").status == 200);
+
+    // Nobody needs such a long head.
+    let long = "x".repeat(40_000);
+    let mut stream = TcpStream::connect(&address).unwrap();
+    let head = format!("GET / HTTP/1.1\r\nHost: lagune.example\r\nX-Long: {long}\r\n\r\n");
+    // It may hang up before it has all of it.
+    let _ = stream.write_all(head.as_bytes());
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    assert!(!answer.starts_with(b"HTTP/1.1 200"));
+}
+
 /// Somebody opens many connections and never says what they want.
 #[test]
 fn whoever_asks_nothing_is_not_waited_for() {

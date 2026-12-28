@@ -94,7 +94,6 @@ test("the page says what it is and leads to the app", async (t) => {
     "App öffnen /app",
     "App öffnen /app",
     "App öffnen /app",
-    "Luca Kammerer https://lucakammerer.de",
     "Impressum https://lucakammerer.de/impressum",
     "Datenschutz https://lucakammerer.de/datenschutz",
   ]);
@@ -113,7 +112,7 @@ test("the keyboard reaches every link, and skips the menu if asked to", async (t
       return { text: element.innerText.trim(), isSeen: outlineStyle === "solid" && clipPath === "none" };
     });
   const seen: string[] = [];
-  for (let presses = 0; presses < 8; presses += 1) {
+  for (let presses = 0; presses < 7; presses += 1) {
     await page.keyboard.press("Tab");
     const { text, isSeen } = await focused();
     assert.ok(isSeen, `nobody sees that ${text} has the focus`);
@@ -143,7 +142,7 @@ test("every picture of the app has the size that the page keeps free for it", as
         return { name, kept, alt: image?.alt, real: `${image?.naturalWidth} ${image?.naturalHeight}` };
       }),
     );
-    assert.equal(pictures.length, 3);
+    assert.equal(pictures.length, 4);
     for (const { name, kept, real, alt } of pictures) {
       assert.ok(name.endsWith(`-${scheme}.webp`), `${name} is not ${scheme}`);
       assert.equal(kept, real, name);

@@ -4,20 +4,20 @@
 use std::{
     collections::HashMap,
     future::ready,
-    io::{self, ErrorKind, Read},
+    io::{self, Read},
     iter,
     ops::Not,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
     Json, Router,
     body::{Body, BodyDataStream, Bytes},
     extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, Version, header, request::Parts},
-    middleware::{Next, from_fn},
-    response::{IntoResponse, Response},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header, request::Parts},
+    middleware::{Next, from_fn, from_fn_with_state, map_response},
+    response::{IntoResponse, Redirect, Response},
     routing::{MethodRouter, get, post},
 };
 use blake3::{Hash, Hasher};
@@ -25,35 +25,43 @@ use engine::{Content, FileId, Kind, Node, Op, Tree};
 use futures_util::{StreamExt, stream};
 use percent_encoding::percent_decode;
 use protocol::{Cursor, LIMIT, Refusal, Token};
-use rusqlite::{Connection, ErrorCode};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::{runtime::Handle, sync::Semaphore, time::timeout};
+use tokio::{runtime::Handle, time::timeout};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{
-    Accounts, Error, Server,
+    Accounts, Error, Limit, SHORTEST_PASSWORD, Server,
+    demo::{self, Demo},
     history::{self, Detail},
     lock,
     network::{HALF, LISTS, ONE_AT_A_TIME, PATIENCE, SMALL, Shared, aside, with_files},
-    refuse_foreign,
+    refuse_foreign, sign_ins, space,
 };
 
-/// `__Host-` makes browsers refuse it from any other computer, also from one with a similar name.
-const COOKIE: &str = "__Host-token";
+/// The names of the cookie with the session. `__Host-` makes browsers refuse it from any other computer,
+/// also from one with a similar name. The first one is only for whoever sits at the computer of the
+/// server, see [`is_here`].
+const SESSION: &[&str; 2] = &["lagune-token", "__Host-token"];
 
-/// Scripts cannot read it, and it is never sent without TLS or by a page of somebody else.
-const COOKIE_RULES: &str = "Path=/; Secure; HttpOnly; SameSite=Strict";
+/// The browser sends it with everything.
+const SESSION_PATH: &str = "/";
+
+/// The same for a visitor of the demo. It is only for a part of the address, which `__Host-` forbids.
+const VISIT: &[&str; 2] = &["lagune-demo", "__Secure-lagune-demo"];
+const VISIT_PATH: &str = "/demo";
 
 /// Only our own files run, and the browser refuses to make HTML out of a string. What it shows of a
-/// file is a copy in its memory.
+/// file is a copy in its memory. At the end belongs who may put it into a frame.
 const APP_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; \
-    connect-src 'self'; img-src blob:; font-src 'self'; frame-src blob:; base-uri 'none'; \
-    form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; \
-    trusted-types 'none'";
+    connect-src 'self'; img-src 'self' blob:; manifest-src 'self'; frame-src blob:; \
+    base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'; \
+    frame-ancestors";
 
-/// Nothing runs there.
-const SITE_POLICY: &str = "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; \
-    base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+/// It shows the demo in a frame.
+const SITE_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; \
+    frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; \
+    require-trusted-types-for 'script'; trusted-types 'none'";
 
 /// For everything else. If a browser shows a file anyway, it is not in our origin and runs nothing.
 const FILE_POLICY: &str = "default-src 'none'; frame-ancestors 'none'; sandbox";
@@ -61,64 +69,110 @@ const FILE_POLICY: &str = "default-src 'none'; frame-ancestors 'none'; sandbox";
 /// In bytes. Linux allows no longer names, so a device there could never have the file.
 const LONGEST_NAME: usize = 255;
 
-pub fn routes() -> Router<Arc<Accounts>> {
-    let limited = || DefaultBodyLimit::max(LIMIT);
-    Router::new()
-        .route(
-            "/web/login",
-            post(login).layer(DefaultBodyLimit::max(SMALL)),
-        )
-        .route("/web/logout", post(logout))
-        .route("/web/folder/{id}", get(folder))
-        .route("/web/file/{id}", get(file))
-        .route("/web/upload", post(upload))
-        .route("/web/create", post(create).layer(limited()))
-        .route("/web/move", post(relocate).layer(limited()))
-        .route("/web/delete", post(delete).layer(limited()))
-        .route("/web/versions/{id}", get(versions))
-        .route("/web/deleted", get(deleted))
-        .route("/web/recent", get(recent))
-        .route("/web/search", get(search))
-        .route("/web/devices", get(devices))
-        .route("/web/restore", post(restore).layer(limited()))
+/// The app with its page at `base`, which ends with a slash. The app itself does not know where it is.
+pub fn routes(base: &str, accounts: &Arc<Accounts>) -> Router<Arc<Accounts>> {
+    let is_demo = accounts.demo.is_some();
+    // Many strangers at once must not need all the memory. An account can have very long paths.
+    let largest = if is_demo { SMALL } else { LIMIT };
+    let limited = || DefaultBodyLimit::max(largest);
+    let small = || DefaultBodyLimit::max(SMALL);
+    let at = |path: &str| format!("{base}{path}");
+    let mut router = Router::new()
+        .route(&at("web/folder/{id}"), get(folder))
+        .route(&at("web/folders"), get(folders))
+        .route(&at("web/file/{id}"), get(file))
+        .route(&at("web/upload"), post(upload))
+        .route(&at("web/create"), post(create).layer(limited()))
+        .route(&at("web/move"), post(relocate).layer(limited()))
+        .route(&at("web/delete"), post(delete).layer(limited()))
+        .route(&at("web/versions/{id}"), get(versions))
+        .route(&at("web/deleted"), get(deleted))
+        .route(&at("web/recent"), get(recent))
+        .route(&at("web/search"), get(search))
+        .route(&at("web/restore"), post(restore).layer(limited()));
+    if !is_demo {
+        router = router
+            .route(&at("web/login"), post(login).layer(small()))
+            .route(&at("web/logout"), post(logout))
+            .route(&at("web/devices"), get(devices))
+            .route(&at("web/browsers"), get(browsers))
+            .route(&at("web/browsers/out"), post(sign_out).layer(small()))
+            .route(&at("web/password"), post(password).layer(small()));
+    }
+    router = router
         .layer(from_fn(only_for_the_app))
-        .merge(pages())
+        .route(base, get(page));
+    if is_demo {
+        router = router.layer(from_fn_with_state(accounts.clone(), limit_visitors));
+    }
+    let policy = app_policy(is_demo);
+    for &(address, kind, content) in APP {
+        let content = Bytes::from_static(content);
+        router = router.route(&at(address), our_file(kind, &policy, content));
+    }
+    // Where the app was before, or where somebody may have forgotten the slash.
+    let old: &[&str] = if is_demo {
+        &["/demo"]
+    } else {
+        &["/app", "/app/"]
+    };
+    for address in old {
+        let to = Redirect::temporary(base);
+        router = router.route(address, get(move || async move { to }));
+    }
+    if is_demo {
+        router = router.layer(map_response(hide_from_search));
+    }
+    router.layer(from_fn(protect))
+}
+
+fn app_policy(is_demo: bool) -> String {
+    // Otherwise a page could put ours into a frame, to make its visitor click on what they do not see.
+    let frames = if is_demo { "'self'" } else { "'none'" };
+    format!("{APP_POLICY} {frames}")
+}
+
+/// The website.
+pub fn site() -> Router<Arc<Accounts>> {
+    let mut router = Router::new();
+    for &(address, kind, content) in SITE {
+        let content = match str::from_utf8(content) {
+            Ok(page) if kind == "text/html" => with_name(page).into(),
+            _ => Bytes::from_static(content),
+        };
+        router = router.route(address, our_file(kind, SITE_POLICY, content));
+    }
+    let robots = || async { "User-agent: *\nDisallow: /demo/\n" };
+    router
+        .route("/robots.txt", get(robots))
         .layer(from_fn(protect))
 }
 
-/// The address, the type and the bytes of every file of the website and of the app. See `build.rs`.
-const FILES: &[(&str, &str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/files.rs"));
+// The address, the type and the bytes of every file of the app, `APP`, and of the website, `SITE`. The
+// addresses of the first are after that of the app. See `build.rs`.
+include!(concat!(env!("OUT_DIR"), "/files.rs"));
 
-/// What users call all this. It is nowhere else, so that it can be changed.
-const NAME: &str = include_str!("../../../web/name.txt");
+const PAGE: &str = include_str!("../../../web/index.html");
 
-fn pages() -> Router<Arc<Accounts>> {
-    let name = NAME.trim().replace('&', "&amp;").replace('<', "&lt;");
-    let name = name.replace('"', "&quot;");
-    FILES
-        .iter()
-        .fold(Router::new(), |router, &(address, kind, content)| {
-            let content: Bytes = match str::from_utf8(content) {
-                Ok(page) if kind == "text/html" => page.replace("{{name}}", &name).into(),
-                _ => Bytes::from_static(content),
-            };
-            let is_site = address == "/" || address.starts_with("/site/");
-            let policy = if is_site { SITE_POLICY } else { APP_POLICY };
-            router.route(address, page(kind, policy, content))
-        })
+/// In place of `{{name}}` in our pages.
+const NAME: &str = "Lagune";
+
+fn with_name(page: &str) -> String {
+    page.replace("{{name}}", NAME)
 }
 
 /// The browser asks every time whether it still has the newest one, because the address stays the same
 /// after an update.
-fn page(kind: &'static str, policy: &'static str, content: Bytes) -> MethodRouter<Arc<Accounts>> {
+fn our_file(kind: &'static str, policy: &str, content: Bytes) -> MethodRouter<Arc<Accounts>> {
     let tag = format!("\"{}\"", blake3::hash(&content));
+    let policy = policy.to_owned();
     get(move |request: HeaderMap| async move {
         let known = request.get(header::IF_NONE_MATCH);
         // A proxy that compresses it puts something in front of the tag.
         let is_known = known.is_some_and(|it| it.to_str().is_ok_and(|it| it.contains(&tag)));
         let headers = [
             (header::CONTENT_TYPE, kind.into()),
-            (header::CONTENT_SECURITY_POLICY, policy.into()),
+            (header::CONTENT_SECURITY_POLICY, policy),
             (header::CACHE_CONTROL, "no-cache".into()),
             (header::ETAG, tag),
         ];
@@ -128,6 +182,128 @@ fn page(kind: &'static str, policy: &'static str, content: Bytes) -> MethodRoute
             (headers, content).into_response()
         }
     })
+}
+
+/// What the page has with it, so that the first thing that anybody sees are the files.
+#[derive(Default, Serialize)]
+struct Start {
+    demo: bool,
+    /// Nothing from here on if nobody is signed in.
+    account: Option<String>,
+    root: Option<Folder>,
+    folders: Option<Folders>,
+    /// When a visitor of the demo has to begin anew.
+    until: Option<i64>,
+}
+
+/// The page of the app. Any page can lead here, but no other one can read it. If a page of somebody else
+/// does, the browser sends no cookie, so this looks as if nobody were signed in.
+async fn page(State(accounts): Shared, headers: HeaderMap) -> Result<Response, Failure> {
+    let mut cookie = None;
+    let mut start = Start::default();
+    let token = match &accounts.demo {
+        None => {
+            let token = session(&headers);
+            if let Some(token) = token {
+                let same = accounts.clone();
+                let account = aside(move || same.greet(&token)).await;
+                start.account = unless_denied(account)?;
+            }
+            token.filter(|_| start.account.is_some())
+        }
+        Some(demo) => {
+            let known = visitor(demo, &headers);
+            let token = match known {
+                Some(token) => token,
+                None if demo.has_no_place() => return Ok(sorry(StatusCode::SERVICE_UNAVAILABLE)),
+                None => {
+                    let same = accounts.clone();
+                    let new = aside(move || {
+                        let demo = same.demo.as_ref().ok_or(Refusal::Denied)?;
+                        Ok(demo.invite()?)
+                    });
+                    let new = new.await?;
+                    let token = demo.visitor(new.as_bytes()).ok_or(Limit::Over)?;
+                    let [name, rules] = cookie_rules(VISIT, is_here(&headers));
+                    let life = demo.life();
+                    cookie = Some(format!(
+                        "{name}={new}; Path={VISIT_PATH}; {rules}; Max-Age={life}"
+                    ));
+                    token
+                }
+            };
+            start.demo = true;
+            start.account = Some(demo::ACCOUNT.into());
+            start.until = Some(demo.until(&token));
+            Some(token)
+        }
+    };
+    if let Some(token) = token {
+        let look = |_, server: &Server| Ok((list(server, FileId::ROOT)?, list_folders(server)?));
+        let files = with_files(accounts.clone(), token, None, look).await;
+        // Signed out since.
+        match unless_denied(files)? {
+            Some((root, folders)) => (start.root, start.folders) = (Some(root), Some(folders)),
+            None => start = Start::default(),
+        }
+    }
+    let start = serde_json::to_string(&start).map_err(io::Error::from)?;
+    // So a name cannot end the element, whatever it is.
+    let start = start.replace('<', "\\u003c");
+    let headers = [
+        (header::CONTENT_TYPE, "text/html".into()),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            app_policy(accounts.demo.is_some()),
+        ),
+        (header::CACHE_CONTROL, "no-store".into()),
+    ];
+    let page = with_name(PAGE).replacen("{{start}}", &start, 1);
+    let mut response = (headers, page).into_response();
+    if let Some(cookie) = cookie {
+        let cookie = HeaderValue::try_from(cookie).map_err(io::Error::other)?;
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    if accounts.demo.is_some() {
+        // So the website can show the demo as it was left. Nobody else hears anything.
+        let same = HeaderValue::from_static("same-origin");
+        response.headers_mut().insert(header::REFERRER_POLICY, same);
+    }
+    Ok(response)
+}
+
+/// Nothing if the reason is that nobody is signed in.
+fn unless_denied<T>(result: Result<T, Error>) -> Result<Option<T>, Error> {
+    match result {
+        Err(Error::Refused(Refusal::Denied)) => Ok(None),
+        result => result.map(Some),
+    }
+}
+
+/// Instead of the page, so it is for people.
+fn sorry(status: StatusCode) -> Response {
+    let headers = [
+        (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+        (header::RETRY_AFTER, "600"),
+    ];
+    let text = "Gerade sehen sich zu viele die Demo an. Versuch es in ein paar Minuten noch einmal.\n\
+                Too many people are trying the demo right now. Please try again in a few minutes.\n";
+    (status, headers, text).into_response()
+}
+
+/// Around everything of the demo that is not only a file of ours.
+async fn limit_visitors(State(accounts): Shared, request: Request, next: Next) -> Response {
+    let address = sign_ins::address(request.headers());
+    match &accounts.demo {
+        Some(demo) if !demo.may_ask(address) => sorry(StatusCode::TOO_MANY_REQUESTS),
+        _ => next.run(request).await,
+    }
+}
+
+async fn hide_from_search(mut response: Response) -> Response {
+    let noindex = HeaderValue::from_static("noindex");
+    response.headers_mut().insert("x-robots-tag", noindex);
+    response
 }
 
 async fn protect(request: Request, next: Next) -> Response {
@@ -141,12 +317,10 @@ async fn protect(request: Request, next: Next) -> Response {
         let value = HeaderValue::from_static("max-age=31536000");
         headers.insert(header::STRICT_TRANSPORT_SECURITY, value);
     }
-    for (name, value) in [
-        (header::REFERRER_POLICY, "no-referrer"),
-        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
-    ] {
-        headers.insert(name, HeaderValue::from_static(value));
-    }
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
     headers.insert(
         "cross-origin-opener-policy",
         HeaderValue::from_static("same-origin"),
@@ -158,6 +332,7 @@ async fn protect(request: Request, next: Next) -> Response {
     for (name, value) in [
         (header::CACHE_CONTROL, "no-store"),
         (header::CONTENT_SECURITY_POLICY, FILE_POLICY),
+        (header::REFERRER_POLICY, "no-referrer"),
     ] {
         headers
             .entry(name)
@@ -169,7 +344,7 @@ async fn protect(request: Request, next: Next) -> Response {
 /// The browser adds the cookie, whichever page asks. It also says which one that is, and no page can
 /// change what it says.
 async fn only_for_the_app(request: Request, next: Next) -> Response {
-    if is_from_the_app(request.headers()) {
+    if is_from_the_app(request.headers()) || is_link_here(&request) {
         next.run(request).await
     } else {
         StatusCode::FORBIDDEN.into_response()
@@ -177,8 +352,84 @@ async fn only_for_the_app(request: Request, next: Next) -> Response {
 }
 
 pub fn is_from_the_app(headers: &HeaderMap) -> bool {
-    let from = headers.get("sec-fetch-site");
-    from.is_some_and(|from| from == "same-origin")
+    match headers.get("sec-fetch-site") {
+        Some(from) => from == "same-origin",
+        // Safari does not say it without TLS. What no other page can send there is as good.
+        None => {
+            is_here(headers) && (is_own_origin(headers) || headers.contains_key("lagune-account"))
+        }
+    }
+}
+
+/// Whether a browser asks on the computer of the server itself and without TLS. A page of somebody else
+/// that leads there has another name.
+fn is_here(headers: &HeaderMap) -> bool {
+    let host = headers.get(header::HOST).and_then(|it| it.to_str().ok());
+    let host = host.unwrap_or_default();
+    let name = match host.rsplit_once(':') {
+        Some((name, port)) if port.bytes().all(|it| it.is_ascii_digit()) => name,
+        _ => host,
+    };
+    // A proxy may ask with this name for somebody far away.
+    let proxies = ["x-forwarded-for", "x-forwarded-proto", "forwarded", "via"];
+    ["localhost", "127.0.0.1", "[::1]"].contains(&name)
+        && !proxies.iter().any(|it| headers.contains_key(*it))
+}
+
+/// Whether the browser says that a page of this very address asks, without TLS.
+fn is_own_origin(headers: &HeaderMap) -> bool {
+    let [origin, host] = [header::ORIGIN, header::HOST].map(|it| headers.get(it));
+    let origin = origin.and_then(|it| it.as_bytes().strip_prefix(b"http://"));
+    origin.is_some() && origin == host.map(|it| it.as_bytes())
+}
+
+/// A link to a file, from a browser that says nothing about where it is. It changes nothing, and if it is
+/// on the page of another program on this computer, that one still cannot read the answer.
+fn is_link_here(request: &Request) -> bool {
+    let headers = request.headers();
+    let says_nothing =
+        !headers.contains_key("sec-fetch-site") && !headers.contains_key(header::ORIGIN);
+    let is_file = request.uri().path().contains("/file/");
+    is_here(headers) && says_nothing && is_file && request.method() == Method::GET
+}
+
+/// What the browser has sent in the cookies with one of these names, see [`SESSION`].
+fn read_cookies<'a>(
+    headers: &'a HeaderMap,
+    names: &'static [&'static str; 2],
+) -> impl Iterator<Item = &'a [u8]> {
+    let names = if is_here(headers) {
+        &names[..]
+    } else {
+        &names[1..]
+    };
+    names.iter().flat_map(move |name| {
+        let cookies = headers.get_all(header::COOKIE).into_iter();
+        let cookies = cookies.flat_map(|line| line.as_bytes().split(|&byte| byte == b';'));
+        cookies.filter_map(move |it| {
+            it.trim_ascii()
+                .strip_prefix(name.as_bytes())?
+                .strip_prefix(b"=")
+        })
+    })
+}
+
+/// Which of the names, and how the browser has to treat it: no script can read it, no page of somebody
+/// else can make it send it, and without TLS it is sent only if `is_plain`.
+fn cookie_rules(names: &[&'static str; 2], is_plain: bool) -> [&'static str; 2] {
+    match is_plain {
+        true => [names[0], "HttpOnly; SameSite=Strict"],
+        false => [names[1], "Secure; HttpOnly; SameSite=Strict"],
+    }
+}
+
+fn session(headers: &HeaderMap) -> Option<Token> {
+    let mut tokens = read_cookies(headers, SESSION).filter_map(|it| Hash::from_hex(it).ok());
+    tokens.next().map(Token::from)
+}
+
+fn visitor(demo: &Demo, headers: &HeaderMap) -> Option<Token> {
+    read_cookies(headers, VISIT).find_map(|it| demo.visitor(it))
 }
 
 #[derive(Deserialize)]
@@ -199,6 +450,9 @@ async fn json<T: DeserializeOwned>(request: Request) -> Result<T, Response> {
 }
 
 async fn login(State(accounts): Shared, request: Request) -> Result<Response, Failure> {
+    // The origin is that of the page, whatever a proxy makes of the name of this computer.
+    let is_plain = is_here(request.headers()) && is_own_origin(request.headers());
+    let [name, rules] = cookie_rules(SESSION, is_plain);
     let login: Login = match json(request).await {
         Ok(login) => login,
         Err(wrong) => return Ok(wrong),
@@ -209,14 +463,110 @@ async fn login(State(accounts): Shared, request: Request) -> Result<Response, Fa
         accounts.login_browser(&login.name, &login.password, &login.device)
     })
     .await?;
-    let cookie = format!("{COOKIE}={}; {COOKIE_RULES}", Hash::from_bytes(token));
+    let token = Hash::from_bytes(token);
+    let cookie = format!("{name}={token}; Path={SESSION_PATH}; {rules}");
     Ok([(header::SET_COOKIE, cookie)].into_response())
 }
 
-async fn logout(State(accounts): Shared, Session(token): Session) -> Result<Response, Failure> {
+async fn logout(
+    State(accounts): Shared,
+    headers: HeaderMap,
+    Session(token): Session,
+) -> Result<Response, Failure> {
     aside(move || accounts.revoke(&token, accounts.find(&token)?.0)).await?;
-    let cookie = format!("{COOKIE}=; {COOKIE_RULES}; Max-Age=0");
-    Ok([(header::SET_COOKIE, cookie)].into_response())
+    let mut response = StatusCode::OK.into_response();
+    // The browser may still have one from another address of this computer.
+    for is_plain in [false, true] {
+        let [name, rules] = cookie_rules(SESSION, is_plain);
+        let cookies = headers.get_all(header::COOKIE).into_iter();
+        if cookies
+            .filter_map(|it| it.to_str().ok())
+            .any(|it| it.contains(name))
+        {
+            let cookie = format!("{name}=; Path={SESSION_PATH}; {rules}; Max-Age=0");
+            let cookie = HeaderValue::try_from(cookie).map_err(io::Error::other)?;
+            response.headers_mut().append(header::SET_COOKIE, cookie);
+        }
+    }
+    Ok(response)
+}
+
+#[derive(Serialize)]
+struct Browsers {
+    browsers: Vec<Browser>,
+}
+
+#[derive(Serialize)]
+struct Browser {
+    /// As text, because the numbers of a script are not as exact.
+    id: String,
+    name: String,
+    seen: Option<i64>,
+    current: bool,
+}
+
+async fn browsers(
+    State(accounts): Shared,
+    Session(token): Session,
+) -> Result<Json<Browsers>, Failure> {
+    let browsers = aside(move || accounts.browsers(&token)).await?;
+    let browsers = browsers.into_iter().map(|browser| Browser {
+        id: browser.device.to_string(),
+        name: browser.name,
+        seen: browser.time,
+        current: browser.is_current,
+    });
+    Ok(Json(Browsers {
+        browsers: browsers.collect(),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Out {
+    One { id: String },
+    Others { others: bool },
+}
+
+async fn sign_out(
+    State(accounts): Shared,
+    Ask(token, out): Ask<Out>,
+) -> Result<StatusCode, Failure> {
+    let browser = match out {
+        // What is no number is no browser, and one that is not there is signed out already.
+        Out::One { id } => match id.parse() {
+            Ok(id) => Some(id),
+            Err(_) => return Ok(StatusCode::OK),
+        },
+        Out::Others { others: true } => None,
+        Out::Others { others: false } => return Ok(StatusCode::BAD_REQUEST),
+    };
+    aside(move || accounts.sign_out(&token, browser)).await?;
+    Ok(StatusCode::OK)
+}
+
+#[derive(Deserialize)]
+struct Password {
+    old: String,
+    new: String,
+}
+
+async fn password(
+    State(accounts): Shared,
+    Ask(token, ask): Ask<Password>,
+) -> Result<Response, Failure> {
+    if ask.new.chars().count() < SHORTEST_PASSWORD {
+        return Ok(why(StatusCode::BAD_REQUEST, "short"));
+    }
+    let permit = ONE_AT_A_TIME.acquire().await;
+    let is_changed = aside(move || {
+        let _permit = permit;
+        accounts.change_password(&token, &ask.old, &ask.new)
+    });
+    Ok(match is_changed.await? {
+        true => StatusCode::OK.into_response(),
+        false => why(StatusCode::FORBIDDEN, "password"),
+    })
 }
 
 #[derive(Serialize)]
@@ -312,33 +662,80 @@ async fn folder(
     Path(id): Path<String>,
 ) -> Result<Json<Folder>, Failure> {
     let folder = with_files(accounts, token, None, move |_, server| {
-        let id = parse(&id)?;
-        let (tree, end) = server.look()?;
-        let node = |id| Some((id, tree.get(id)?));
-        if id != FileId::ROOT && node(id).is_none_or(|(_, node)| node.kind != Kind::Folder) {
-            return Err(not_found());
+        list(server, parse(&id)?)
+    });
+    Ok(Json(folder.await?))
+}
+
+fn list(server: &Server, id: FileId) -> Result<Folder, Error> {
+    let (tree, end) = server.look()?;
+    let node = |id| Some((id, tree.get(id)?));
+    if id != FileId::ROOT && node(id).is_none_or(|(_, node)| node.kind != Kind::Folder) {
+        return Err(not_found());
+    }
+    let database = lock(&server.details);
+    let entry = |(id, node)| Entry::new(&database, end.seen, id, node);
+    let above = iter::successors(node(id), |(_, child)| node(child.parent));
+    let mut path = above.map(entry).collect::<Result<Vec<_>, _>>()?;
+    path.reverse();
+    let mut left = COUNTED;
+    let entries = tree.children(id).map(|(id, node)| {
+        let mut entry = entry((id, node))?;
+        if entry.folder {
+            entry.files = count_files(&tree, id, &mut left);
         }
-        let database = lock(&server.details);
-        let entry = |(id, node)| Entry::new(&database, end.seen, id, node);
-        let above = iter::successors(node(id), |(_, child)| node(child.parent));
-        let mut path = above.map(entry).collect::<Result<Vec<_>, _>>()?;
-        path.reverse();
-        let mut left = COUNTED;
-        let entries = tree.children(id).map(|(id, node)| {
-            let mut entry = entry((id, node))?;
-            if entry.folder {
-                entry.files = count_files(&tree, id, &mut left);
-            }
-            Ok::<_, Error>(entry)
-        });
-        Ok(Folder {
-            path,
-            entries: entries.collect::<Result<_, _>>()?,
-            seen: write_seen(end),
-        })
+        Ok::<_, Error>(entry)
+    });
+    Ok(Folder {
+        path,
+        entries: entries.collect::<Result<_, _>>()?,
+        seen: write_seen(end),
     })
-    .await?;
-    Ok(Json(folder))
+}
+
+/// How many folders the side bar can have.
+const MOST_FOLDERS: usize = 1_000;
+
+#[derive(Serialize)]
+struct Folders {
+    folders: Vec<Place>,
+    /// Whether there are more.
+    cut: bool,
+}
+
+async fn folders(
+    State(accounts): Shared,
+    Session(token): Session,
+) -> Result<Json<Folders>, Failure> {
+    let folders = with_files(accounts, token, None, |_, server| list_folders(server));
+    Ok(Json(folders.await?))
+}
+
+/// Those that are the nearest to the root come first.
+fn list_folders(server: &Server) -> Result<Folders, Error> {
+    let (tree, _) = server.look()?;
+    let (mut ids, mut looked_into) = (vec![FileId::ROOT], 0);
+    // One more than there can be in the list, so that it is known whether there are more.
+    while let Some(&parent) = ids.get(looked_into)
+        && ids.len() <= MOST_FOLDERS + 1
+    {
+        let children = tree.children(parent);
+        let folders = children.filter(|(_, node)| node.kind == Kind::Folder);
+        ids.extend(folders.map(|(id, _)| id));
+        looked_into += 1;
+    }
+    let folders = ids.iter().skip(1).filter_map(|&id| {
+        let node = tree.get(id)?;
+        Some(Place {
+            id: write_id(id),
+            parent: write_id(node.parent),
+            name: node.name.clone(),
+        })
+    });
+    Ok(Folders {
+        folders: folders.take(MOST_FOLDERS).collect(),
+        cut: ids.len() > MOST_FOLDERS + 1,
+    })
 }
 
 #[derive(Deserialize)]
@@ -347,8 +744,8 @@ struct Wanted {
     version: Option<i64>,
 }
 
-/// Each one keeps a few megabytes until its last byte is sent, for as long as the browser does not read them.
-static DOWNLOADS: Semaphore = Semaphore::const_new(64);
+/// See [`Accounts::downloads`].
+pub const DOWNLOADS: usize = 64;
 
 /// So that one account cannot keep all of [`DOWNLOADS`].
 pub const DOWNLOADS_OF_ONE: usize = 16;
@@ -357,6 +754,7 @@ pub const DOWNLOADS_OF_ONE: usize = 16;
 async fn file(
     State(accounts): Shared,
     Session(token): Session,
+    headers: HeaderMap,
     protocol: Version,
     Path(id): Path<String>,
     Query(Wanted { version }): Query<Wanted>,
@@ -368,10 +766,15 @@ async fn file(
     }
     let same = accounts.clone();
     let (_, server) = aside(move || same.enter(&token)).await?;
+    let own = match &accounts.demo {
+        // The samples are for all visitors.
+        Some(demo) => demo.files(sign_ins::address(&headers)),
+        None => server.downloads.clone(),
+    };
     let places = timeout(PATIENCE, async {
         // In this order for the same reason as in `wait_for_place`.
-        let own = server.downloads.clone().acquire_owned().await;
-        (own, DOWNLOADS.acquire().await)
+        let own = own.acquire_owned().await;
+        (own, accounts.downloads.clone().acquire_owned().await)
     });
     // Nobody can say when one of the others ends: the user may have paused them.
     let Ok(places) = places.await else {
@@ -415,9 +818,9 @@ async fn file(
     Ok((headers, Body::from_stream(chunks)).into_response())
 }
 
-/// Where something new goes. For an upload this is in a header, as JSON that is only ASCII. In the
-/// address, the name would be in the logs of the proxy.
-#[derive(Deserialize)]
+/// Where something new goes, or where a folder is. For an upload this is in a header, as JSON that is
+/// only ASCII. In the address, the name would be in the logs of the proxy.
+#[derive(Deserialize, Serialize)]
 struct Place {
     /// New and random, as on every device.
     id: String,
@@ -440,10 +843,8 @@ enum Uploaded {
     Version(Seen),
 }
 
-/// Each one keeps a thread until its last byte is there, also over a slow line. Everybody else needs
-/// threads too, so there must always be some left. They have none of the places of the devices, which
-/// would wait for them otherwise.
-static UPLOADS: Semaphore = Semaphore::const_new(64);
+/// See [`Accounts::uploads`].
+pub const UPLOADS: usize = 64;
 
 /// So that one account cannot keep all of [`UPLOADS`].
 pub const UPLOADS_OF_ONE: usize = 16;
@@ -479,7 +880,11 @@ async fn upload(
     let len = headers.get(header::CONTENT_LENGTH);
     let len = len.and_then(|len| len.to_str().ok()?.parse().ok());
     // This waits for the journal, so it needs a place as any other question.
-    let work = move |_, server: &Server| foresee(server, &place, len).map(|()| place);
+    let work = move |_, server: &Server| {
+        foresee(server, &place, len)?;
+        server.check_space(len.map_or(0, i64::unsigned_abs))?;
+        Ok(place)
+    };
     let foreseen = with_files(accounts.clone(), token, None, work);
     let place = match foreseen.await {
         Ok(place) => place,
@@ -488,29 +893,54 @@ async fn upload(
             return Err(error.into());
         }
     };
-    // In this order for the same reason as in `wait_for_place`.
-    let own = server.uploads.clone().acquire_owned().await;
-    let shared = UPLOADS.acquire().await;
+    let guest = accounts.demo.as_ref();
+    let guest = guest.map(|demo| demo.files(sign_ins::address(&headers)));
+    let is_demo = guest.is_some();
+    let shared = accounts.uploads.clone();
+    let places = async {
+        // In this order for the same reason as in `wait_for_place`.
+        let own = server.uploads.clone().acquire_owned().await;
+        let guest = match guest {
+            Some(places) => Some(places.acquire_owned().await),
+            None => None,
+        };
+        (own, guest, shared.acquire_owned().await)
+    };
+    let (places, end) = if is_demo {
+        let Ok(places) = timeout(PATIENCE, places).await else {
+            read_the_rest(body);
+            return Err(Error::from(Limit::Busy).into());
+        };
+        (places, Some(Instant::now() + demo::LONGEST_UPLOAD))
+    } else {
+        (places.await, None)
+    };
     aside(move || {
-        let _places = (own, shared);
-        let (mut hasher, mut chunks) = (Hasher::new(), Vec::new());
-        for chunk in storage::chunks(Upload::new(body)) {
-            let chunk = chunk?;
-            // Otherwise a browser that was locked out could go on until the disk is full.
-            accounts.find(&token)?;
-            hasher.update(&chunk);
-            chunks.push(server.store.put(&chunk)?);
-        }
-        let content = Content(hasher.finalize().into());
-        match place {
-            Uploaded::New(place) => {
-                let op = place.create(Kind::File(content))?;
-                server.create(device, op, chunks)
+        let _places = places;
+        let store = || -> Result<(), Error> {
+            let (mut hasher, mut chunks) = (Hasher::new(), Vec::new());
+            for chunk in storage::chunks(Upload::new(body, end)) {
+                let chunk = chunk?;
+                // Otherwise a browser that was locked out could go on until the disk is full.
+                accounts.find(&token)?;
+                hasher.update(&chunk);
+                chunks.push(server.put(&chunk)?);
             }
-            Uploaded::Version(Seen { id, seen }) => {
-                server.replace(device, parse(&id)?, parse_seen(&seen)?, content, chunks)
+            let content = Content(hasher.finalize().into());
+            match place {
+                Uploaded::New(place) => {
+                    let op = place.create(Kind::File(content))?;
+                    server.create(device, op, chunks)
+                }
+                Uploaded::Version(Seen { id, seen }) => {
+                    server.replace(device, parse(&id)?, parse_seen(&seen)?, content, chunks)
+                }
             }
-        }
+        };
+        let result = store();
+        // As in `with_files`. The files of a visitor may be gone, which looks like another error.
+        accounts.find(&token)?;
+        result
     })
     .await?;
     Ok(StatusCode::OK.into_response())
@@ -853,14 +1283,17 @@ struct Upload {
     body: BodyDataStream,
     arrived: Bytes,
     runtime: Handle,
+    /// When it has to be done, if there is a limit.
+    end: Option<Instant>,
 }
 
 impl Upload {
-    fn new(body: Body) -> Self {
+    fn new(body: Body, end: Option<Instant>) -> Self {
         Self {
             body: body.into_data_stream(),
             arrived: Bytes::new(),
             runtime: Handle::current(),
+            end,
         }
     }
 }
@@ -868,7 +1301,13 @@ impl Upload {
 impl Read for Upload {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
         while self.arrived.is_empty() {
-            let next = timeout(SILENCE, self.body.next());
+            let left = self
+                .end
+                .map(|end| end.saturating_duration_since(Instant::now()));
+            let next = timeout(
+                left.map_or(SILENCE, |left| left.min(SILENCE)),
+                self.body.next(),
+            );
             match self.runtime.block_on(next)? {
                 Some(bytes) => self.arrived = bytes.map_err(io::Error::other)?,
                 None => return Ok(0),
@@ -924,16 +1363,21 @@ impl FromRequestParts<Arc<Accounts>> for Session {
         parts: &mut Parts,
         accounts: &Arc<Accounts>,
     ) -> Result<Self, Response> {
-        let cookies = parts.headers.get_all(header::COOKIE);
-        let token = cookies
-            .iter()
-            .flat_map(|cookies| cookies.as_bytes().split(|&byte| byte == b';'))
-            .filter_map(|cookie| cookie.trim_ascii().strip_prefix(COOKIE.as_bytes()))
-            .find_map(|token| Hash::from_hex(token.strip_prefix(b"=")?).ok())
-            .ok_or_else(|| Failure::from(Refusal::Denied).into_response())?;
-        let accounts = accounts.clone();
-        let name = aside(move || accounts.name(token.as_bytes())).await;
-        let name = name.map_err(|error| Failure(error).into_response())?;
+        let refuse = |error: Error| Failure(error).into_response();
+        let (token, name) = match &accounts.demo {
+            Some(demo) => {
+                let token = visitor(demo, &parts.headers);
+                let token = token.ok_or_else(|| refuse(Limit::Over.into()))?;
+                (token, demo::ACCOUNT.into())
+            }
+            None => {
+                let token = session(&parts.headers);
+                let token = token.ok_or_else(|| refuse(Refusal::Denied.into()))?;
+                let accounts = accounts.clone();
+                let name = aside(move || accounts.greet(&token)).await;
+                (token, name.map_err(refuse)?)
+            }
+        };
         // All windows of a browser have one cookie. If somebody else signs in with one of them, the others
         // still show the files of the first, and what is done there must not happen to those of the second.
         let is_same = match parts.headers.get("lagune-account") {
@@ -941,11 +1385,20 @@ impl FromRequestParts<Arc<Accounts>> for Session {
             // A link cannot say it. Then somebody gets their own files.
             None => parts.method.is_safe(),
         };
-        if is_same {
-            Ok(Self(token.into()))
-        } else {
-            Err(why(StatusCode::UNAUTHORIZED, "other_account"))
+        if !is_same {
+            return Err(why(StatusCode::UNAUTHORIZED, "other_account"));
         }
+        // To look around, nobody needs files of their own.
+        if accounts.demo.is_some() && !parts.method.is_safe() {
+            let address = sign_ins::address(&parts.headers);
+            let accounts = accounts.clone();
+            let copied = aside(move || {
+                let demo = accounts.demo.as_ref();
+                demo.map_or(Ok(()), |demo| demo.copy(&token, address))
+            });
+            copied.await.map_err(refuse)?;
+        }
+        Ok(Self(token))
     }
 }
 
@@ -982,6 +1435,12 @@ impl IntoResponse for Failure {
         match self.0 {
             Error::Refused(Refusal::Denied) => StatusCode::UNAUTHORIZED.into_response(),
             Error::Changed => why(StatusCode::CONFLICT, "changed"),
+            Error::Demo(limit) => match limit {
+                Limit::Full => why(StatusCode::INSUFFICIENT_STORAGE, "demo_full"),
+                Limit::Over => why(StatusCode::UNAUTHORIZED, "demo_over"),
+                Limit::Busy => why(StatusCode::SERVICE_UNAVAILABLE, "demo_busy"),
+                Limit::Often => StatusCode::TOO_MANY_REQUESTS.into_response(),
+            },
             Error::Refused(Refusal::Op(error)) => match error {
                 InvalidName => why(StatusCode::BAD_REQUEST, "name"),
                 MoveIntoItself => why(StatusCode::BAD_REQUEST, "itself"),
@@ -993,23 +1452,12 @@ impl IntoResponse for Failure {
             },
             error => {
                 eprintln!("{error:?}");
-                if is_disk_full(&error) {
-                    StatusCode::INSUFFICIENT_STORAGE.into_response()
+                if space::is_full(&error) {
+                    why(StatusCode::INSUFFICIENT_STORAGE, "full")
                 } else {
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
             }
         }
-    }
-}
-
-fn is_disk_full(error: &Error) -> bool {
-    match error {
-        Error::Storage(error) => matches!(
-            error.kind(),
-            ErrorKind::StorageFull | ErrorKind::QuotaExceeded
-        ),
-        Error::Database(error) => error.sqlite_error_code() == Some(ErrorCode::DiskFull),
-        _ => false,
     }
 }

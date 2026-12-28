@@ -1,15 +1,16 @@
 //! How often somebody may try to sign in, for a server that the whole internet can reach through its
-//! proxy.
+//! proxy, and who that is.
 
 use std::{
+    io,
     net::{IpAddr, Ipv6Addr},
-    sync::Mutex,
+    sync::{Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 use axum::{
     extract::Request,
-    http::{HeaderMap, Method, StatusCode, header::RETRY_AFTER},
+    http::{HeaderMap, HeaderName, Method, StatusCode, header::RETRY_AFTER},
     middleware::Next,
     response::{IntoResponse, Response},
 };
@@ -30,7 +31,8 @@ static TRIED: Mutex<Vec<(Option<IpAddr>, Instant)>> = Mutex::new(Vec::new());
 pub async fn limit(request: Request, next: Next) -> Response {
     let is_let_through = match request.uri().path() {
         "/login" => !network::is_from_a_page(request.headers()),
-        "/web/login" => web::is_from_the_app(request.headers()),
+        // Who changes a password has to know the old one, so they could guess it there too.
+        "/web/login" | "/web/password" => web::is_from_the_app(request.headers()),
         _ => false,
     };
     if is_let_through
@@ -61,15 +63,37 @@ fn may_try(
     may
 }
 
+/// The header with the address of whoever asks, if it is not `x-forwarded-for`.
+static HEADER: OnceLock<HeaderName> = OnceLock::new();
+
+/// Another header from now on, for a server behind two proxies: the one next to it only knows the other
+/// one, which has to say who asked it. Whoever gets around that one can make it up.
+pub fn believe(header: &str) -> io::Result<()> {
+    let header = header.parse().map_err(io::Error::other)?;
+    let _ = HEADER.set(header);
+    Ok(())
+}
+
 /// Where the request comes from. The proxy adds that at the end of the header; whatever is before it
-/// can be made up. Those without one count as one address.
-fn address(headers: &HeaderMap) -> Option<IpAddr> {
-    let last = headers.get_all("x-forwarded-for").iter().next_back()?;
-    let last = last.to_str().ok()?.rsplit(',').next()?;
-    let address: IpAddr = last.trim().parse().ok()?;
+/// can be made up. Those without an address count as one.
+pub fn address(headers: &HeaderMap) -> Option<IpAddr> {
+    let default = HeaderName::from_static("x-forwarded-for");
+    last_address(headers, HEADER.get().unwrap_or(&default))
+}
+
+fn last_address(headers: &HeaderMap, header: &HeaderName) -> Option<IpAddr> {
+    let last = headers.get_all(header).iter().next_back()?;
+    let address: IpAddr = last
+        .to_str()
+        .ok()?
+        .rsplit(',')
+        .next()?
+        .trim()
+        .parse()
+        .ok()?;
     Some(match address.to_canonical() {
         // Every connection has at least all of these, so they are one.
-        IpAddr::V6(address) => Ipv6Addr::from_bits(address.to_bits() >> 64 << 64).into(),
+        IpAddr::V6(address) => Ipv6Addr::from_bits((address.to_bits() >> 64) << 64).into(),
         address => address,
     })
 }
@@ -98,6 +122,18 @@ mod tests {
         assert_ne!(from(&["2001:db8:1:2::1"]), from(&["2001:db8:1:3::1"]));
         assert_eq!(from(&[]), None);
         assert_eq!(from(&["203.0.113.7, nonsense"]), None);
+    }
+
+    #[test]
+    fn behind_two_proxies_another_header_counts() {
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "203.0.113.9".parse().unwrap());
+        let other = HeaderName::from_static("cf-connecting-ip");
+        // Without it all count as one, whatever the first one says.
+        assert_eq!(last_address(&headers, &other), None);
+        headers.insert("cf-connecting-ip", "2001:db8:1:2::1".parse().unwrap());
+        let expected = "2001:db8:1:2::".parse().ok();
+        assert_eq!(last_address(&headers, &other), expected);
     }
 
     #[test]

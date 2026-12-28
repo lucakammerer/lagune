@@ -168,6 +168,7 @@ impl Server {
             cursor: now.end(),
             batch,
         };
+        let _reserved = self.reserve(&request.batch)?;
         journal.answer(&request, &sizes)?;
         Ok(())
     }

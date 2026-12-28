@@ -1,6 +1,6 @@
 //! The server over HTTP. See the crate `protocol` for what is said.
 
-use std::{io, pin::pin, sync::Arc, thread, time::Duration};
+use std::{io, net::SocketAddr, path::Path, pin::pin, sync::Arc, thread, time::Duration};
 
 use axum::{
     Router,
@@ -16,12 +16,15 @@ use axum::{
 };
 use blake3::Hash;
 use protocol::{LIMIT, Refusal, Token, decode, encode};
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     net::TcpListener, runtime::Runtime, sync::Semaphore, task::spawn_blocking, time::timeout,
 };
 
-use crate::{Accounts, Error, Request, Server, is_missing, sign_ins, web};
+use crate::{
+    Accounts, Error, Limits, Request, Server, Space, demo::Demo, is_missing, sign_ins, web,
+};
 
 /// What the server reads from anybody.
 pub const SMALL: usize = 64 * 1024;
@@ -51,6 +54,9 @@ type Answer = Result<Response, Error>;
 /// Between two collections of garbage. Each looks at the names of all chunks, and nothing is urgent.
 const PAUSE: Duration = Duration::from_secs(6 * 60 * 60);
 
+/// Between two looks for visitors whose hour is over.
+const SWEEP: Duration = Duration::from_secs(1);
+
 /// Answers devices for ever, and collects garbage meanwhile. Prints the address when it is ready,
 /// because with port 0 the system chooses one. For `days` see
 /// [`Server::collect`](crate::Server::collect).
@@ -68,6 +74,32 @@ pub fn serve_the_internet(
     listen(accounts, address, days, |router| {
         router.layer(from_fn(sign_ins::limit))
     })
+}
+
+/// The website, and the app with made-up files for everybody. There are no accounts and no devices. Calls
+/// `ready` when it listens. Nobody but its proxy may reach it, for the same reason as above.
+pub fn serve_site(
+    folder: &Path,
+    address: &str,
+    limits: Limits,
+    space: Space,
+    ready: impl FnOnce(SocketAddr),
+) -> Result<(), Error> {
+    let demo = Demo::open(folder, limits, Arc::new(space))?;
+    let accounts = Arc::new(Accounts::for_visitors(folder, demo)?);
+    let same = accounts.clone();
+    thread::spawn(move || {
+        while let Some(demo) = &same.demo {
+            thread::sleep(SWEEP);
+            demo.sweep();
+        }
+    });
+    let router = Router::new()
+        .route("/health", when_get(health))
+        .merge(web::site())
+        .merge(web::routes("/demo/", &accounts))
+        .with_state(accounts);
+    run(router, address, ready)
 }
 
 fn listen(
@@ -101,12 +133,27 @@ fn listen(
         .route("/login", post(login).layer(DefaultBodyLimit::max(SMALL)))
         .layer(from_fn(not_for_pages))
         .route("/health", when_get(health))
-        .merge(web::routes())
+        .merge(web::routes("/", &accounts))
         .with_state(accounts);
-    let router = protect(router);
+    run(protect(router), address, |address| {
+        println!("listening on {address}");
+    })
+}
+
+fn run(router: Router, address: &str, ready: impl FnOnce(SocketAddr)) -> Result<(), Error> {
+    // Each connection and each file of a journal needs one. Many systems give a process only 1,024 unless
+    // it asks for more. If they refuse, that is enough for most.
+    let most = getrlimit(Resource::Nofile).maximum;
+    let _ = setrlimit(
+        Resource::Nofile,
+        Rlimit {
+            current: most,
+            maximum: most,
+        },
+    );
     Runtime::new()?.block_on(async {
         let listener = TcpListener::bind(address).await?;
-        println!("listening on {}", listener.local_addr()?);
+        ready(listener.local_addr()?);
         Ok(axum::serve(listener, router).await?)
     })
 }
@@ -176,7 +223,7 @@ async fn sync(State(accounts): Shared, question: Question) -> Answer {
     let same = accounts.clone();
     let work = move |device, server: &Server, (number, cursor, batch)| {
         // Nobody needs this, so it must not keep a device from its files.
-        if let Err(error) = same.hear(device, cursor) {
+        if let Err(error) = same.hear(device, Some(cursor)) {
             eprintln!("{error:?}");
         }
         server.handle(&Request {
@@ -190,7 +237,7 @@ async fn sync(State(accounts): Shared, question: Question) -> Answer {
 }
 
 async fn put(State(accounts): Shared, question: Question) -> Answer {
-    let work = |_, server: &Server, bytes: Vec<u8>| server.store.put(&bytes).map_err(Error::from);
+    let work = |_, server: &Server, bytes: Vec<u8>| server.put(&bytes);
     answer_device(accounts, question, None, work).await
 }
 

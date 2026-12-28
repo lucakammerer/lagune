@@ -1,4 +1,4 @@
-mod demo;
+mod start;
 
 use std::{
     env,
@@ -9,22 +9,33 @@ use std::{
     time::Duration,
 };
 
-use server::{Accounts, Error};
+use server::{Accounts, Error, Limits, SHORTEST_PASSWORD, Space};
 
 const USAGE: &str = "\
-usage: lagune-server create <folder> <account>
-           Reads the password from the standard input.
-       lagune-server serve <folder> <address> [<days>]
+usage: lagune-server start <folder> <address> [<days>]
+           Serves the accounts in the folder. If it is empty, it makes the first one, with the name and
+           the password from LAGUNE_ACCOUNT and LAGUNE_PASSWORD. If only something else is in there, it
+           does not start.
            The address is for example 127.0.0.1:8000. Passwords and files are not encrypted on the
-           way, so let nobody but a proxy with TLS on the same computer reach it. That one must not
-           limit the size of a request or the time until an answer.
+           way, so let nobody but you on this computer or a proxy with TLS reach it. The proxy says who
+           tries to sign in, and must not limit the size of a request or the time until an answer.
            Every version of a file stays for ever, unless you give the number of days after which a
            version that was replaced or deleted may go. It takes 30 days more until it is gone.
-       lagune-server demo <folder> <address> <files>
-           Serves one account with made-up files, see Dockerfile. If the folder is empty, it makes the
-           account first, with the name and the password from LAGUNE_ACCOUNT and LAGUNE_PASSWORD. If
-           only something else is in there, it does not start. Here nobody but the proxy may reach the
-           address, because that one says who tries to sign in.
+           No upload leaves less than LAGUNE_KEEP_FREE_MB free on the disk, or 1024 without it.
+           Who tries to sign in is the last address in x-forwarded-for. Behind two proxies, name the
+           header of the first one in LAGUNE_ADDRESS_HEADER, for example cf-connecting-ip. Whoever
+           reaches the second one past it can make that up.
+       lagune-server create <folder> <account>
+           Adds an account. Reads the password from the standard input.
+       lagune-server password <folder> <account>
+           Reads a new password for it from the standard input, and signs out all its browsers.
+           Computers that sync stay signed in. The server may be running.
+       lagune-server serve <folder> <address> [<days>]
+           Like start, but it makes no account and does not count how often somebody tries to sign in.
+           The accounts are right in this folder, where create puts them.
+       lagune-server site <folder> <address>
+           Serves the website and the demo for everybody. The folder is for the copies of its visitors,
+           and must have no accounts.
        lagune-server health <address>
            Fails if the server there does not answer or cannot read its database.";
 
@@ -32,12 +43,17 @@ fn main() -> ExitCode {
     let args: Vec<_> = env::args().skip(1).collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
     let result = match args[..] {
+        ["start", folder, address] => start(folder, address, None),
+        ["start", folder, address, days] if let Ok(days) = days.parse() => {
+            start(folder, address, Some(days))
+        }
         ["create", folder, name] => create(folder.as_ref(), name),
+        ["password", folder, name] => password(folder.as_ref(), name),
         ["serve", folder, address] => serve(folder, address, None),
         ["serve", folder, address, days] if let Ok(days) = days.parse() => {
             serve(folder, address, Some(days))
         }
-        ["demo", folder, address, files] => demo(folder, address, files),
+        ["site", folder, address] => site(folder, address),
         ["health", address] => health(address),
         _ => {
             eprintln!("{USAGE}");
@@ -57,24 +73,77 @@ fn main() -> ExitCode {
     }
 }
 
+fn start(folder: &str, address: &str, days: Option<u32>) -> Result<(), Error> {
+    let [name, password] = ["ACCOUNT", "PASSWORD"].map(variable);
+    let space = space(folder)?;
+    believe()?;
+    let accounts = start::open(folder.as_ref(), &name, &password)?.with_space(space);
+    server::serve_the_internet(accounts, address, days)
+}
+
 fn serve(folder: &str, address: &str, days: Option<u32>) -> Result<(), Error> {
-    server::serve(Accounts::open(folder.as_ref())?, address, days)
+    let accounts = Accounts::open(folder.as_ref())?.with_space(space(folder)?);
+    server::serve(accounts, address, days)
+}
+
+fn site(folder: &str, address: &str) -> Result<(), Error> {
+    let space = space(folder)?;
+    believe()?;
+    server::serve_site(
+        folder.as_ref(),
+        address,
+        Limits::default(),
+        space,
+        |address| println!("listening on {address}"),
+    )
+}
+
+fn believe() -> io::Result<()> {
+    match &*variable("ADDRESS_HEADER") {
+        "" => Ok(()),
+        header => server::believe(header),
+    }
+}
+
+/// What has to stay free on the disk with `folder`.
+fn space(folder: &str) -> Result<Space, Error> {
+    let megabytes: u64 = match &*variable("KEEP_FREE_MB") {
+        "" => 1024,
+        text => text
+            .parse()
+            .map_err(|_| io::Error::other(format!("LAGUNE_KEEP_FREE_MB is no number: {text}")))?,
+    };
+    let bytes = u64::saturating_mul(megabytes, 1024 * 1024);
+    Ok(Space::new(folder.into(), bytes))
 }
 
 fn create(folder: &Path, name: &str) -> Result<(), Error> {
-    let mut password = String::new();
-    io::stdin().read_line(&mut password)?;
-    let password = password.trim_end_matches(['\r', '\n']);
+    let password = read_password()?;
     if password.is_empty() {
         return Err(io::Error::other("no password").into());
     }
-    Accounts::open(folder)?.create(name, password)
+    Accounts::open(folder)?.create(name, &password)
 }
 
-fn demo(folder: &str, address: &str, files: &str) -> Result<(), Error> {
-    let [name, password] = ["ACCOUNT", "PASSWORD"].map(variable);
-    let accounts = demo::open(folder.as_ref(), files.as_ref(), &name, &password)?;
-    server::serve_the_internet(accounts, address, None)
+fn password(folder: &Path, name: &str) -> Result<(), Error> {
+    let wrong = |message: String| Error::from(io::Error::other(message));
+    let accounts = start::find(folder)?
+        .ok_or_else(|| wrong(format!("there are no accounts in {}", folder.display())))?;
+    let password = read_password()?;
+    if password.chars().count() < SHORTEST_PASSWORD {
+        let message = format!("the password has less than {SHORTEST_PASSWORD} characters");
+        return Err(wrong(message));
+    }
+    match Accounts::open(&accounts)?.set_password(name, &password)? {
+        true => Ok(()),
+        false => Err(wrong(format!("there is no account {name:?}"))),
+    }
+}
+
+fn read_password() -> io::Result<String> {
+    let mut password = String::new();
+    io::stdin().read_line(&mut password)?;
+    Ok(password.trim_end_matches(['\r', '\n']).into())
 }
 
 /// `LAGUNE_` and this name, or with `CLOUD_`, the start it had before, if that is not set.

@@ -2,6 +2,7 @@
 //! no request can reach those of another one, whatever it names.
 
 use std::{
+    cmp::Reverse,
     collections::{HashMap, hash_map::Entry},
     fs::{self, DirBuilder, OpenOptions},
     io::{self, ErrorKind},
@@ -16,8 +17,17 @@ use argon2::{
 };
 use protocol::{Cursor, Refusal, Token};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
+use tokio::sync::Semaphore;
 
-use crate::{Error, Server, history::seconds, lock, open_database, random};
+use crate::{
+    Error, Server, Space,
+    demo::{self, Demo},
+    history::seconds,
+    lock, open_database, random, web,
+};
+
+/// In characters, for everybody who chooses one in the app or for the first start.
+pub const SHORTEST_PASSWORD: usize = 12;
 
 pub struct Accounts {
     folder: PathBuf,
@@ -26,15 +36,26 @@ pub struct Accounts {
     servers: Mutex<HashMap<String, Arc<Server>>>,
     /// What every device has said since the start.
     heard: Mutex<HashMap<i64, Heard>>,
+    space: Arc<Space>,
+    /// With this, there are no accounts at all. The visitors have what is in there.
+    pub(crate) demo: Option<Demo>,
+    /// Each upload keeps a thread until its last byte is there, also over a slow line. Everybody else
+    /// needs threads too, so there must always be some left. They have none of the places of the devices,
+    /// which would wait for them otherwise.
+    pub(crate) uploads: Arc<Semaphore>,
+    /// Each keeps a few megabytes until its last byte is sent, for as long as the browser does not read
+    /// them.
+    pub(crate) downloads: Arc<Semaphore>,
 }
 
-/// From the last `sync` of a device.
+/// From the last `sync` of a device, or the last request of a browser.
 struct Heard {
     time: i64,
     /// The last time that the database knows. A device can ask every second, and each time in there costs
     /// a write.
     noted: i64,
-    cursor: Cursor,
+    /// Nothing from a browser.
+    cursor: Option<Cursor>,
 }
 
 /// How much later than in the database a device can have asked, in seconds.
@@ -47,6 +68,16 @@ pub struct Known {
     pub time: Option<i64>,
     /// How much of the journal it had seen then. `None` if that was before the last start of the server.
     pub cursor: Option<Cursor>,
+}
+
+/// A browser that is signed in.
+pub struct Browser {
+    pub device: i64,
+    pub name: String,
+    /// When it last asked for something, in seconds since 1970. `None` if it never did since this is noted.
+    pub time: Option<i64>,
+    /// Whether it is the one that asks.
+    pub is_current: bool,
 }
 
 const TABLES: &str = "
@@ -65,7 +96,8 @@ const TABLES: &str = "
         token BLOB NOT NULL UNIQUE,
         -- 1 if this is a browser, which syncs nothing.
         is_browser INTEGER NOT NULL DEFAULT 0,
-        -- About when it last asked for changes, in seconds since 1970. NULL if it never did.
+        -- About when it last asked for changes, or a browser for anything, in seconds since 1970. NULL if
+        -- it never did.
         heard INTEGER
     ) STRICT;
     COMMIT;
@@ -105,17 +137,50 @@ impl Accounts {
         {
             close_to_others(&folder.join(id?))?;
         }
-        Ok(Self {
+        let places = [web::UPLOADS, web::DOWNLOADS];
+        Ok(Self::new(folder, database, Arc::default(), None, places))
+    }
+
+    /// Leaves some of the disk free from now on.
+    pub fn with_space(self, space: Space) -> Self {
+        let space = Arc::new(space);
+        Self { space, ..self }
+    }
+
+    /// For the visitors of a demo and for nobody else.
+    pub(crate) fn for_visitors(folder: &Path, demo: Demo) -> Result<Self, Error> {
+        let database = Connection::open_in_memory()?;
+        let places = [demo::UPLOADS, demo::DOWNLOADS];
+        let space = Arc::default();
+        Ok(Self::new(folder, database, space, Some(demo), places))
+    }
+
+    fn new(
+        folder: &Path,
+        database: Connection,
+        space: Arc<Space>,
+        demo: Option<Demo>,
+        places: [usize; 2],
+    ) -> Self {
+        let [uploads, downloads] = places.map(|len| Arc::new(Semaphore::new(len)));
+        Self {
             folder: folder.into(),
             database: database.into(),
             servers: Mutex::default(),
             heard: Mutex::default(),
-        })
+            space,
+            demo,
+            uploads,
+            downloads,
+        }
     }
 
     /// Fails if nobody could sign in, because the disk has lost the list of accounts. With a new
     /// connection, or it would only show what the old one remembers.
     pub(crate) fn check(&self) -> Result<(), Error> {
+        if let Some(demo) = &self.demo {
+            return demo.is_ready();
+        }
         let path = self.folder.join("accounts.sqlite");
         let database = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         Ok(database.query_row("SELECT count(*) FROM accounts", (), |_| Ok(()))?)
@@ -160,6 +225,36 @@ impl Accounts {
         device: &str,
         is_browser: bool,
     ) -> Result<Token, Error> {
+        let Some((account, expected)) = self.verify(name, password)? else {
+            return Err(Refusal::Denied.into());
+        };
+        let token = random()?;
+        // Random and not the next one: the journal still knows the number of a revoked device, and
+        // that of one that a restored backup of the accounts has forgotten.
+        let number = i64::from_ne_bytes(random()?);
+        let heard = is_browser.then(seconds);
+        // Not if somebody has changed the password since it was looked at.
+        let added = lock(&self.database).execute(
+            "INSERT INTO devices SELECT ?1, id, ?3, ?4, ?5, ?6 FROM accounts
+             WHERE id = ?2 AND password = ?7",
+            (
+                number,
+                account,
+                device,
+                key(&token),
+                is_browser,
+                heard,
+                expected,
+            ),
+        )?;
+        match added {
+            1 => Ok(token),
+            _ => Err(Refusal::Denied.into()),
+        }
+    }
+
+    /// The id of the account and what is stored of its password. `None` if one of the two is wrong.
+    fn verify(&self, name: &str, password: &str) -> Result<Option<(String, String)>, Error> {
         let account: Option<(String, String)> = lock(&self.database)
             .query_row(
                 "SELECT id, password FROM accounts WHERE name = ?1",
@@ -167,35 +262,135 @@ impl Accounts {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
-        let Some((account, expected)) = account else {
+        let Some((account, stored)) = account else {
             // Takes as long as a wrong password, so that nobody learns which accounts there are.
             hash(password)?;
-            return Err(Refusal::Denied.into());
+            return Ok(None);
         };
-        let expected = PasswordHash::new(&expected).map_err(io::Error::other)?;
+        let expected = PasswordHash::new(&stored).map_err(io::Error::other)?;
         match Argon2::default().verify_password(password.as_bytes(), &expected) {
-            Err(password_hash::Error::PasswordInvalid) => return Err(Refusal::Denied.into()),
-            result => result.map_err(io::Error::other)?,
+            Err(password_hash::Error::PasswordInvalid) => Ok(None),
+            result => {
+                result.map_err(io::Error::other)?;
+                Ok(Some((account, stored)))
+            }
         }
+    }
 
-        let token = random()?;
-        // Random and not the next one: the journal still knows the number of a revoked device, and
-        // that of one that a restored backup of the accounts has forgotten.
-        let number = i64::from_ne_bytes(random()?);
-        lock(&self.database).execute(
-            "INSERT INTO devices VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-            (number, account, device, key(&token), is_browser),
+    /// For whoever runs the server and has forgotten it. All browsers are signed out. A server that runs
+    /// meanwhile notices it at once. False if there is no such account.
+    pub fn set_password(&self, name: &str, new: &str) -> Result<bool, Error> {
+        let new = hash(new)?.to_string();
+        let mut database = lock(&self.database);
+        let change = database.transaction()?;
+        let account: Option<String> = change
+            .query_row("SELECT id FROM accounts WHERE name = ?1", [name], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        let Some(account) = account else {
+            return Ok(false);
+        };
+        change.execute(
+            "UPDATE accounts SET password = ?2 WHERE id = ?1",
+            (&account, new),
         )?;
-        Ok(token)
+        delete_browsers(&change, &account, None, None)?;
+        change.commit()?;
+        Ok(true)
+    }
+
+    /// The same for somebody who is signed in with `token` and knows the old one. This browser stays, and
+    /// so do all devices that sync. False if the old password is wrong.
+    pub(crate) fn change_password(
+        &self,
+        token: &Token,
+        old: &str,
+        new: &str,
+    ) -> Result<bool, Error> {
+        let (device, server) = self.enter(token)?;
+        let Some((account, stored)) = self.verify(&self.name(token)?, old)? else {
+            return Ok(false);
+        };
+        let new = hash(new)?.to_string();
+        let browsers = {
+            let mut database = lock(&self.database);
+            let change = database.transaction()?;
+            // That took a while, and somebody may have signed out this one, or changed the password too.
+            find(&change, token)?;
+            let changed = change.execute(
+                "UPDATE accounts SET password = ?2 WHERE id = ?1 AND password = ?3",
+                (&account, new, stored),
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            let browsers = delete_browsers(&change, &account, None, Some(device))?;
+            change.commit()?;
+            browsers
+        };
+        self.forget(&server, &browsers)?;
+        Ok(true)
+    }
+
+    /// Every browser of the account, the one that was used last first.
+    pub(crate) fn browsers(&self, token: &Token) -> Result<Vec<Browser>, Error> {
+        let (current, account) = self.find(token)?;
+        let database = lock(&self.database);
+        let mut browsers = database.prepare_cached(
+            "SELECT device, name, heard FROM devices WHERE account = ?1 AND is_browser",
+        )?;
+        let browsers = browsers.query_map([account], |row| {
+            let device = row.get(0)?;
+            Ok(Browser {
+                device,
+                name: row.get(1)?,
+                time: match lock(&self.heard).get(&device) {
+                    Some(heard) => Some(heard.time),
+                    None => row.get(2)?,
+                },
+                is_current: device == current,
+            })
+        })?;
+        let mut browsers = browsers.collect::<Result<Vec<_>, _>>()?;
+        browsers.sort_by_key(|it| (!it.is_current, Reverse(it.time), it.device));
+        Ok(browsers)
+    }
+
+    /// Signs out one browser of the account of `token`, or all others if it is `None`. When this returns,
+    /// their tokens are worth nothing, also for what is under way.
+    pub(crate) fn sign_out(&self, token: &Token, browser: Option<i64>) -> Result<(), Error> {
+        let (_, server) = self.enter(token)?;
+        let browsers = {
+            let database = lock(&self.database);
+            // Asked again for the same reason as in `revoke`.
+            let (current, account) = find(&database, token)?;
+            let kept = browser.is_none().then_some(current);
+            delete_browsers(&database, &account, browser, kept)?
+        };
+        self.forget(&server, &browsers)
+    }
+
+    /// After their tokens are gone.
+    fn forget(&self, server: &Server, devices: &[i64]) -> Result<(), Error> {
+        for device in devices {
+            lock(&self.heard).remove(device);
+            server.retire(*device)?;
+        }
+        Ok(())
     }
 
     /// The number of the device with this token, and the files of its account.
     pub fn enter(&self, token: &Token) -> Result<(i64, Arc<Server>), Error> {
+        if let Some(demo) = &self.demo {
+            return demo.enter(token);
+        }
         let (device, account) = self.find(token)?;
         let server = match lock(&self.servers).entry(account) {
             Entry::Occupied(entry) => entry.get().clone(),
             Entry::Vacant(entry) => {
-                let server = Server::open(&self.folder.join(entry.key()))?;
+                let folder = self.folder.join(entry.key());
+                let server = Server::open_with(&folder, self.space.clone(), None)?;
                 entry.insert(server.into()).clone()
             }
         };
@@ -214,6 +409,9 @@ impl Accounts {
 
     /// The number and the name of every device of the account.
     pub fn devices(&self, token: &Token) -> Result<Vec<(i64, String)>, Error> {
+        if let Some(demo) = &self.demo {
+            return Ok(demo.devices());
+        }
         let (_, account) = self.find(token)?;
         let database = lock(&self.database);
         let mut devices = database
@@ -222,8 +420,9 @@ impl Accounts {
         Ok(devices.collect::<Result<_, _>>()?)
     }
 
-    /// Notes that a device has asked what happened after `cursor`.
-    pub(crate) fn hear(&self, device: i64, cursor: Cursor) -> Result<(), Error> {
+    /// Notes that a device has asked what happened after `cursor`, or that a browser has asked for
+    /// anything.
+    pub(crate) fn hear(&self, device: i64, cursor: Option<Cursor>) -> Result<(), Error> {
         let time = seconds();
         let mut heard = lock(&self.heard);
         let noted = heard.get(&device).map(|heard| heard.noted);
@@ -263,7 +462,7 @@ impl Accounts {
             Ok(Known {
                 name: row.get(1)?,
                 time: heard.map_or(row.get(2)?, |heard| Some(heard.time)),
-                cursor: heard.map(|heard| heard.cursor),
+                cursor: heard.and_then(|heard| heard.cursor),
             })
         })?;
         Ok(devices.collect::<Result<_, _>>()?)
@@ -282,18 +481,31 @@ impl Accounts {
                 (device, account),
             )?;
         }
-        lock(&self.heard).remove(&device);
-        server.retire(device)?;
-        Ok(())
+        self.forget(&server, &[device])
     }
 
-    /// The number of the device and the id of its account.
+    /// The number of the device and the id of its account. The second one is empty for a visitor.
     pub(crate) fn find(&self, token: &Token) -> Result<(i64, String), Error> {
+        if let Some(demo) = &self.demo {
+            demo.check(token)?;
+            return Ok((0, String::new()));
+        }
         find(&lock(&self.database), token)
     }
 
+    /// The name of the account that a browser is signed in to. Notes that it was here.
+    pub(crate) fn greet(&self, token: &Token) -> Result<String, Error> {
+        let name = self.name(token)?;
+        let (device, _) = self.find(token)?;
+        // As for a device, nobody needs this.
+        if let Err(error) = self.hear(device, None) {
+            eprintln!("{error:?}");
+        }
+        Ok(name)
+    }
+
     /// The name of the account that a device belongs to.
-    pub(crate) fn name(&self, token: &Token) -> Result<String, Error> {
+    fn name(&self, token: &Token) -> Result<String, Error> {
         let sql =
             "SELECT accounts.name FROM devices JOIN accounts ON id = account WHERE token = ?1";
         lock(&self.database)
@@ -302,6 +514,21 @@ impl Accounts {
             .optional()?
             .ok_or(Refusal::Denied.into())
     }
+}
+
+/// Which browsers of the account that were: `one` or all, but not `kept`.
+fn delete_browsers(
+    database: &Connection,
+    account: &str,
+    one: Option<i64>,
+    kept: Option<i64>,
+) -> rusqlite::Result<Vec<i64>> {
+    let mut deleted = database.prepare_cached(
+        "DELETE FROM devices WHERE account = ?1 AND is_browser
+         AND (?2 IS NULL OR device = ?2) AND device IS NOT ?3 RETURNING device",
+    )?;
+    let deleted = deleted.query_map((account, one, kept), |row| row.get(0))?;
+    deleted.collect()
 }
 
 /// Changes nothing if it is so already, because it may belong to somebody else then. It may also not

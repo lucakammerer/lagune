@@ -238,6 +238,9 @@ async fn wait_for_place(
 }
 
 async fn sync(State(accounts): Shared, question: Question) -> Answer {
+    if !protocol::is_plausible(&question.1) {
+        return Err(Error::NotUnderstood);
+    }
     let same = accounts.clone();
     let work = move |device, server: &Server, (number, cursor, batch)| {
         // Nobody needs this, so it must not keep a device from its files.

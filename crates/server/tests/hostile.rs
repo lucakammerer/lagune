@@ -115,8 +115,8 @@ fn the_server_does_not_read_more_than_a_question_can_have() {
     bob.put(&[7; 4 * MIB]).unwrap();
 }
 
+/// An operation can have 3 bytes and needs 128 in memory.
 #[test]
-#[ignore = "an operation of 3 bytes needs 128 in memory, see Network in DECISIONS.md"]
 fn a_batch_needs_little_more_memory_than_its_bytes() {
     let (process, ada, _) = start("many-operations");
     let before = peak(&process);

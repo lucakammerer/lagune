@@ -13,6 +13,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 /// this limit: they grow with the number of files, and a list that is refused is refused for ever.
 pub const LIMIT: usize = 5 * 1024 * 1024;
 
+/// How many changes a question to `sync` may always have, and of how many bytes each has to be if there are
+/// more.
+const CHANGES: usize = 100_000;
+const CHANGE: usize = 16;
+
 /// What a device shows instead of the password: `Authorization: Bearer`, then this in hexadecimal.
 pub type Token = [u8; 32];
 
@@ -99,5 +104,17 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     match postcard::take_from_bytes(bytes) {
         Ok((value, [])) => Ok(value),
         _ => Err(io::Error::new(ErrorKind::InvalidData, "not understood")),
+    }
+}
+
+/// Whether a question to `sync` can be from a device. Each change needs 128 bytes in memory, but only 3
+/// here if its id is a low number. The ids of a device are random, so its changes are longer. There is no
+/// limit to how many it sends: if somebody renames a whole row of files to the name of the next one, all of
+/// them have to be in one batch.
+pub fn is_plausible(question: &[u8]) -> bool {
+    // The batch begins with its length, which is encoded like any other number.
+    match postcard::take_from_bytes::<(i64, Cursor, usize)>(question) {
+        Ok(((_, _, changes), batch)) => changes <= CHANGES.max(batch.len() / CHANGE),
+        Err(_) => false,
     }
 }

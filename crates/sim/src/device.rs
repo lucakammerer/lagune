@@ -58,6 +58,9 @@ pub struct Device {
     /// Where something was before it took the place of another one of these. Until the next plan, what is new
     /// there counts as the same file, saved anew.
     stays_before: Vec<(FileId, Stay)>,
+    /// Where the last plan wanted to move what is ignored to make room. If it is in its old place, the engine
+    /// does not know whether it has been there, so what is new there may be the same file, saved anew.
+    making_room: Vec<(FileId, Place)>,
     /// What a conflict keeps here, with a new name or as a copy, or what is in the last place of
     /// something shared, and where. No rule applies to it until its user takes it away from there. The
     /// engine only sees that when it merges, so until then there can be more than one place.
@@ -140,6 +143,7 @@ impl Device {
             shared: BTreeMap::new(),
             stays: BTreeMap::new(),
             stays_before: Vec::new(),
+            making_room: Vec::new(),
             exempt: BTreeMap::new(),
             new_ids: Vec::new(),
             returning: Vec::new(),
@@ -169,6 +173,7 @@ impl Device {
             shared: self.shared.clone(),
             stays: self.stays.clone(),
             stays_before: self.stays_before.clone(),
+            making_room: self.making_room.clone(),
             exempt: self.exempt.clone(),
             others: self.others.clone(),
             ..Self::new(id, self.engine)
@@ -215,7 +220,7 @@ impl Device {
                 folders.insert(path, (id, rules));
             }
         }
-        if !self.stays.is_empty() {
+        if !self.stays.is_empty() || !self.making_room.is_empty() {
             let items = disk.items();
             self.note_replaced_stays(&items);
             let files = items.values().filter(|item| item.bytes.is_some());
@@ -286,6 +291,16 @@ impl Device {
                     };
                     new.push((other, stay));
                 }
+            }
+        }
+        for (id, place) in &self.making_room {
+            if let Some(&other) = ids.get(place).filter(|other| *other != id) {
+                let stay = Stay {
+                    place: place.clone(),
+                    rules: None,
+                    must_stay: false,
+                };
+                new.push((other, stay));
             }
         }
         for (id, stay) in new {
@@ -483,6 +498,7 @@ impl Device {
             let exempt = self.exempt.values_mut().flatten();
             let before = self.stays_before.iter_mut().map(|(_, stay)| stay);
             let places = stay_places(self.stays.values_mut().chain(before)).chain(exempt);
+            let places = places.chain(self.making_room.iter_mut().map(|(_, place)| place));
             for (parent, _) in places.filter(|(parent, _)| *parent == id) {
                 *parent = new;
             }
@@ -566,6 +582,12 @@ impl Device {
             }
             Err(asides) => self.asides = asides.into(),
         }
+        let asides = self.asides.iter().filter(|it| ignored.contains(&it.id));
+        let making_room = asides.filter_map(|aside| match &aside.op {
+            Op::Move { parent, name, .. } => Some((aside.id, (*parent, name.clone()))),
+            _ => None,
+        });
+        self.making_room = making_room.collect();
         let created = self.asides.iter().map(|aside| &aside.op);
         let created = created.chain(&self.downloads);
         let created = created.filter(|op| matches!(op, Op::Create { .. }));
@@ -1031,6 +1053,7 @@ impl Device {
                 let exempt = self.exempt.values_mut().flatten();
                 let before = self.stays_before.iter_mut().map(|(_, stay)| stay);
                 let places = stay_places(self.stays.values_mut().chain(before)).chain(exempt);
+                let places = places.chain(self.making_room.iter_mut().map(|(_, place)| place));
                 for (parent, _) in places.chain(self.shared.values_mut().flatten()) {
                     if *parent == aside.id {
                         *parent = id;

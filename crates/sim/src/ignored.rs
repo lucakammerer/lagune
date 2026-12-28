@@ -1566,6 +1566,52 @@ fn what_just_made_room_stays_ignored_when_it_is_saved_as_a_new_file() {
     }
 }
 
+/// The same if its user gives the old one its name back before the device looks again, or before it starts again
+/// after a kill. Then nothing shows that the new one is in its place, but what was sent cannot be taken back.
+/// If it is killed before `.env` makes room, that looks the same to the device. So the new one stays ignored
+/// then too, until its user moves it.
+#[test]
+fn what_just_made_room_and_went_back_stays_ignored_when_it_is_saved_as_a_new_file() {
+    let cases = [(true, false), (true, true), (false, true)];
+    for ((has_made_room, is_killed), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=old"]);
+        world.catch_up(1).unwrap();
+        add(&mut world, 0, &[".env=shared", ".git/index"]);
+        let (id, bytes) = (FileId(1), Some(index(&[".env"])));
+        world.disks[0].put(".git/index".into(), Entry { id, bytes });
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.devices[1].prepare(&mut world.disks[1]).unwrap();
+        // It stores what it wants to do before it does anything.
+        let mut stored = world.devices[1].stored(1);
+        if has_made_room {
+            world.sync_one(1).unwrap();
+            world.disks[1].relocate(".env (conflict)", ".env");
+        }
+        add(&mut world, 1, &[".env (conflict)=secret"]);
+        if is_killed {
+            stored.restart(&mut world.disks[1]).unwrap();
+            world.devices[1] = stored;
+        }
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        let case = format!("made room {has_made_room}, killed {is_killed}, seed {seed}");
+        assert!(world.disks[1].has(b"old") && world.disks[1].has(b"secret"));
+        for secret in [&b"old"[..], b"secret"] {
+            assert!(!world.kept.contains(secret), "{case}");
+        }
+        world.users.contradicted = true;
+        assert_eq!(world.settle(), Ok(()), "{case}");
+        world.disks[1].relocate(".env (conflict)", "moved");
+        sync(&mut world);
+        assert!(on_server(&world).contains("moved=secret"), "{case}");
+    }
+}
+
 /// The same if its user puts the folder where nobody looks, saves the file there and brings the folder back.
 /// In the root, the name `.git` also gives the folder a new id, because the others still have it.
 #[test]

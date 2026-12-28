@@ -137,7 +137,11 @@ fn a_folder_without_accounts_gets_one() {
     // Also if the journal is missing too.
     let mut journals = 0;
     for account in fs::read_dir(&accounts).unwrap() {
-        for file in fs::read_dir(account.unwrap().path()).unwrap() {
+        let account = account.unwrap().path();
+        if !account.is_dir() {
+            continue;
+        }
+        for file in fs::read_dir(account).unwrap() {
             let path = file.unwrap().path();
             if path.is_file() {
                 journals += usize::from(path.ends_with("journal.sqlite"));

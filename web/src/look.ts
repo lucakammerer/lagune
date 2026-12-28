@@ -359,7 +359,10 @@ export class Look {
       // The viewer of the browser. The policy lets nothing but our own bytes into a frame.
       // Its own buttons would do the same as ours beside it.
       const src = `${url}#toolbar=0&navpanes=0&view=FitH`;
-      return void put("whole", create("iframe", { src, title: words.preview(shown(name)) }));
+      const frame = create("iframe", { src, title: words.preview(shown(name)) });
+      // Chrome draws a dark edge around the page, which is out of sight then. A scrollbar must not be.
+      frame.classList.toggle("edge", "userAgentData" in navigator && !hasWideScrollbars());
+      return void put("whole", frame);
     }
     const image = create("img", { src: url, alt: shown(name) });
     const isFine = await image.decode().then(() => true, () => false);
@@ -368,4 +371,14 @@ export class Look {
     if (isFine) put("pic", image);
     else note(words.damaged);
   }
+}
+
+/** Whether they take a place of their own, as with a mouse on most systems, and do not lie above what is scrolled. */
+function hasWideScrollbars(): boolean {
+  const probe = create("div");
+  probe.style.overflow = "scroll";
+  document.body.append(probe);
+  const isWide = probe.offsetWidth > probe.clientWidth;
+  probe.remove();
+  return isWide;
 }

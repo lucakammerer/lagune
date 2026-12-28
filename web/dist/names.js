@@ -107,7 +107,7 @@ export function size(bytes, language) {
     // On one line with its number.
     return format.format(value).replace("kB", "KB").replaceAll(" ", "\u00a0");
 }
-/** `Today, 18:20`, `Yesterday` and `Dec 23`. With `always`, every one has a time. */
+/** `Today, 18:20`, `Yesterday, 17:12` and `23 December`. With `always`, every one has a time. */
 export function date(seconds, language, always = false, now = new Date()) {
     const date = new Date(seconds * 1000);
     const day = (date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
@@ -119,8 +119,8 @@ export function date(seconds, language, always = false, now = new Date()) {
     const isThisYear = date.getFullYear() === now.getFullYear();
     const text = isNear
         ? words.charAt(0).toUpperCase() + words.slice(1)
-        : format({ day: "numeric", month: "short", ...(isThisYear ? {} : { year: "numeric" }) });
-    return always || days === 0 ? `${text}, ${time}` : text;
+        : format({ day: "numeric", month: "long", ...(isThisYear ? {} : { year: "numeric" }) });
+    return always || isNear ? `${text}, ${time}` : text;
 }
 /** `3 days ago` */
 export function ago(seconds, language, now = new Date()) {

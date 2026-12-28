@@ -1,0 +1,492 @@
+// The files of a list. A row stays the same element as long as it says the same, so that the focus, the
+// pictures and whatever is just done to it stay, and so that a new order can be seen as a movement.
+
+import type { Entry } from "./api.ts";
+import { enter, flip, leave, places, toPixels } from "./motion.ts";
+import { type By, date, size } from "./names.ts";
+import { button, create, drawing, icon, iconButton, newName, type Place, refocus, ring, shown } from "./page.ts";
+import { isImage, showThumb } from "./thumbs.ts";
+import { language, words } from "./words.ts";
+
+/** More rows at once are too slow for the browser. The next ones come when their user gets there. */
+const ROWS = 150;
+
+export type Mode = "list" | "tiles";
+
+export interface Row {
+  /** Says whether it is the same one as before. */
+  id: string;
+  entry: Entry;
+  href: string;
+  /** Of a deleted file. */
+  version?: number;
+  /** The folder it is in, if the list is not one of a folder. */
+  where?: string;
+  /** What it does besides opening. */
+  act: { kind: "menu" } | { kind: "put back" } | { kind: "stop" };
+  /** From 0 to 1, while it is on its way to the server. */
+  sent?: number;
+  /** A file or a folder can be dragged somewhere else. */
+  isMovable?: boolean;
+}
+
+export interface Handlers {
+  /** Without a new address, for example in its own window. */
+  open(row: Row, event: MouseEvent): void;
+  act(row: Row, place: Place): unknown;
+  /** Somebody is about to open it. */
+  expect?(row: Row): void;
+  /** For what is dragged onto a folder. */
+  letDrag?(element: HTMLElement, row: Row): void;
+}
+
+export interface Edit {
+  /** Says what is wrong with the name, or nothing if it has it now. */
+  act(name: string): Promise<string | undefined>;
+  /** The row is a row again. */
+  done(): void;
+  drop(): void;
+}
+
+export interface Sorting {
+  by: By;
+  direction: "up" | "down";
+}
+
+interface Shown {
+  row: Row;
+  element: HTMLElement;
+  link: HTMLAnchorElement;
+  says: string;
+  show: ((part: number) => void) | undefined;
+}
+
+/** All that can be seen of it, besides how much of it has arrived. */
+const saysOf = ({ sent, ...row }: Row) => JSON.stringify([row, sent !== undefined]);
+
+export class List {
+  readonly element = create("div", { role: "table", className: "table" });
+  readonly #head = create("div", { className: "fh", role: "row" });
+  readonly #rows = create("div", { className: "fs", role: "rowgroup" });
+  readonly #ghosts = create("div", { className: "ghosts", ariaHidden: "true" });
+  readonly #more: HTMLButtonElement;
+  #seen: IntersectionObserver | undefined;
+  readonly #handlers: Handlers;
+  #shown = new Map<string, Shown>();
+  #all: Row[] = [];
+  #most = ROWS;
+  #editing: string | undefined;
+
+  constructor(label: string, heads: { by: By; text: string }[], handlers: Handlers, sort?: (by: By) => void) {
+    this.#handlers = handlers;
+    this.element.ariaLabel = label;
+    for (const { by, text } of heads) {
+      const cell = create("div", { role: "columnheader", className: by });
+      cell.append(sort ? button("", text, () => sort(by)) : text);
+      this.#head.append(cell);
+    }
+    this.#head.append(create("div", { role: "columnheader" }, create("span", { className: "sr", textContent: words.actions })));
+    this.#more = button("btn q more", words.showMore, () => this.#showMore());
+    const box = create("div", { className: "box", role: "presentation" }, this.#ghosts, this.#rows);
+    this.element.append(this.#head, box);
+    this.element.addEventListener("keydown", (event) => this.#step(event));
+  }
+
+  /** Which column decides about the order. */
+  mark({ by, direction }: Sorting): void {
+    for (const cell of this.#head.querySelectorAll<HTMLElement>("[role=columnheader]")) {
+      const isOn = cell.classList.contains(by);
+      cell.ariaSort = isOn ? (direction === "up" ? "ascending" : "descending") : null;
+      cell.querySelector("svg")?.remove();
+      const path = direction === "up" ? "M5 15l7-7 7 7" : "M5 9l7 7 7-7";
+      if (isOn) cell.querySelector("button")?.append(drawing("0 0 24 24", "", ["path", { d: path }]));
+    }
+  }
+
+  /** The rows that somebody can see come from where they were. `near` is one that has to be there. */
+  show(rows: Row[], isMoving: boolean, near?: string): void {
+    const focused = this.#focused();
+    const before = isMoving ? this.#places() : new Map<string, DOMRect>();
+    const at = near === undefined ? -1 : rows.findIndex(({ id }) => id === near);
+    this.#most = Math.max(this.#most, at + 1);
+    this.#all = rows;
+    const next = new Map<string, Shown>();
+    for (const row of rows.slice(0, this.#most)) {
+      const old = this.#shown.get(row.id);
+      next.set(row.id, this.#update(row, old));
+    }
+    const order = [...this.#shown.keys()];
+    for (const [id, old] of this.#shown) {
+      if (next.get(id)?.element === old.element) continue;
+      const place = before.get(id);
+      // The new one of the same file takes its place at once.
+      if (place && !next.has(id)) this.#fade(old.element, place);
+      else old.element.remove();
+    }
+    this.#shown = next;
+    let cursor = this.#rows.firstChild;
+    for (const { element } of next.values()) {
+      if (element === cursor) cursor = cursor.nextSibling;
+      else this.#rows.insertBefore(element, cursor);
+    }
+    this.#watch();
+    if (isMoving) {
+      const now = places([...next.values()].map(({ element }) => element));
+      for (const { row, element } of next.values()) {
+        if (!now.has(element)) continue;
+        const place = before.get(row.id);
+        if (place) flip(element, place);
+        else enter(element, { opacity: 0, transform: "scale(.94)" }, { time: 400 });
+      }
+    }
+    if (focused) this.#giveFocus(focused, order);
+  }
+
+  /** For a file that has another name for itself now, because it has arrived. */
+  rename(before: string, now: string): void {
+    const shown = this.#shown.get(before);
+    if (!shown || this.#shown.has(now)) return;
+    this.#shown = new Map([...this.#shown].map(([id, one]) => [id === before ? now : id, one]));
+    shown.element.dataset["id"] = now;
+  }
+
+  progress(id: string, part: number): void {
+    this.#shown.get(id)?.show?.(part);
+  }
+
+  /** Something is being done to it on the server. */
+  busy(id: string, isBusy: boolean): void {
+    this.#shown.get(id)?.element.classList.toggle("busy", isBusy);
+  }
+
+  get isEmpty(): boolean {
+    return this.#all.length === 0;
+  }
+
+  /** Those that are in the document now. */
+  get elements(): HTMLElement[] {
+    return [...this.#shown.values()].map(({ element }) => element);
+  }
+
+  /** The picture of a file, as long as somebody can see it. */
+  thumb(id: string): Element | undefined {
+    const thumb = this.#shown.get(id)?.element.querySelector(".th");
+    const place = thumb?.getBoundingClientRect();
+    return place && place.bottom > 0 && place.top < innerHeight ? (thumb ?? undefined) : undefined;
+  }
+
+  scrollTo(id: string): void {
+    this.#shown.get(id)?.element.scrollIntoView({ block: "nearest" });
+  }
+
+  /** The pictures and the names go from where they are to where they are in the other view. */
+  setMode(mode: Mode, isMoving: boolean): void {
+    const parts = () =>
+      new Map(
+        [...places(this.elements)].map(([element]) => {
+          const [thumb, name] = [element.querySelector(".th"), element.querySelector(".go .cut")];
+          return [element, { thumb, name, from: thumb?.getBoundingClientRect(), text: name?.getBoundingClientRect() }];
+        }),
+      );
+    const before = isMoving ? parts() : undefined;
+    const isTiles = mode === "tiles";
+    this.#rows.classList.toggle("g", isTiles);
+    this.#ghosts.classList.toggle("g", isTiles);
+    this.#head.hidden = isTiles;
+    if (!before) return;
+    for (const [element, { thumb, name, from, text }] of parts()) {
+      const old = before.get(element);
+      if (!old?.from || !old.text) {
+        enter(element, { opacity: 0 }, { time: 300, easing: "ease-out" });
+        continue;
+      }
+      // On the way into a list the small picture is out of the way before the name comes.
+      const time = isTiles ? 520 : 400;
+      const picture = thumb?.firstElementChild?.getBoundingClientRect();
+      if (thumb && from && picture) {
+        enter(thumb, { transform: between(old.from, from, true) }, { time, to: `${toPixels(picture)} scale(1)` });
+      }
+      if (name && text) enter(name, { transform: between(old.text, text, false) }, { time: 520 });
+      for (const other of element.querySelectorAll(".dt, .sz, .where")) {
+        enter(other, { opacity: 0 }, { time: 300, easing: "ease-out", delay: 140 });
+      }
+    }
+  }
+
+  /**
+   * The name becomes a field in its place, until it has worked. Whoever goes somewhere else in the list means the same as with Enter.
+   */
+  edit(id: string, value: string, end: number, { act, done, drop }: Edit): void {
+    const shownRow = this.#shown.get(id);
+    if (!shownRow || this.#editing) return;
+    const { element, link } = shownRow;
+    const input = create("input", { className: "ren", value, autocomplete: "off", ariaLabel: words.name });
+    input.spellcheck = false;
+    const wrong = create("p", { className: "wrong bad", id: newName(), role: "alert" });
+    input.setAttribute("aria-describedby", wrong.id);
+    const place = create("div", { className: "go" });
+    const thumb = link.querySelector(".th");
+    if (thumb) place.append(thumb);
+    place.append(create("div", { className: "edit" }, input, wrong));
+    link.hidden = true;
+    link.before(place);
+    const wasMovable = element.draggable;
+    element.draggable = false;
+    this.#editing = id;
+    let isRunning = false;
+    let isOver = false;
+    const over = () => {
+      const hadFocus = place.contains(document.activeElement);
+      isOver = true;
+      this.#editing = undefined;
+      if (thumb) link.prepend(thumb);
+      link.hidden = false;
+      element.draggable = wasMovable;
+      if (hadFocus) link.focus({ preventScroll: true });
+      place.remove();
+    };
+    const send = async () => {
+      if (isRunning || isOver) return;
+      isRunning = true;
+      input.readOnly = true;
+      const problem = await act(input.value).finally(() => {
+        isRunning = false;
+        input.readOnly = false;
+      });
+      if (isOver) return;
+      if (problem === undefined) {
+        over();
+        return done();
+      }
+      wrong.textContent = problem;
+      input.ariaInvalid = "true";
+    };
+    input.addEventListener("input", () => {
+      wrong.textContent = "";
+      input.ariaInvalid = null;
+    });
+    input.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+      if (event.isComposing) return;
+      if (event.key === "Enter") void send();
+      else if (event.key === "Escape" && !isRunning) {
+        over();
+        drop();
+      }
+    });
+    input.addEventListener("blur", () => {
+      // The whole window is behind another one, and its user comes back to it.
+      if (document.activeElement !== input && element.isConnected) void send();
+    });
+    input.focus({ preventScroll: true });
+    input.setSelectionRange(0, end);
+    element.scrollIntoView({ block: "nearest" });
+  }
+
+  get editing(): string | undefined {
+    return this.#editing;
+  }
+
+  #update(row: Row, old: Shown | undefined): Shown {
+    const says = saysOf(row);
+    if (old && (old.says === says || this.#editing === row.id)) {
+      old.row = row;
+      if (row.sent !== undefined) old.show?.(row.sent);
+      return old;
+    }
+    const made = this.#make(row, says);
+    // Its picture is the same one as before, so nobody sees that the row is new.
+    if (old && isSamePicture(old.row, row)) {
+      const [before, now] = [old.element.querySelector(".th"), made.element.querySelector(".th")];
+      if (before && now) now.replaceWith(before);
+    }
+    return made;
+  }
+
+  #make(row: Row, says: string): Shown {
+    const { entry, where } = row;
+    const name = shown(entry.name);
+    const link = create("a", { className: "go", href: row.href, draggable: false });
+    link.append(thumbOf(row), create("span", { className: "cut", textContent: name }));
+    const names = create("div", { className: "nm", role: "cell" }, link);
+    if (where !== undefined) names.append(create("span", { className: "where cut", textContent: where }));
+    const time = entry.changed === null ? "" : date(entry.changed, language);
+    const bytes = entry.folder
+      ? entry.files === undefined ? "" : words.fileCount(entry.files)
+      : entry.size === null ? "" : size(entry.size, language);
+    const sent = row.sent === undefined ? undefined : ring();
+    sent?.show(row.sent ?? 0);
+    const amount = create("div", { className: "sz", role: "cell" }, sent?.image ?? bytes);
+    const element = create(
+      "div",
+      { className: "f", role: "row" },
+      names,
+      create("div", { className: "dt", role: "cell", textContent: time }),
+      amount,
+      create("div", { className: "mo", role: "cell" }, this.#button(row, name)),
+    );
+    if (sent) element.classList.add("up");
+    element.dataset["id"] = row.id;
+    const made: Shown = { row, element, link, says, show: sent?.show };
+    link.addEventListener("click", (event) => {
+      // It gets a tab or a window of its own.
+      if (event.metaKey || event.ctrlKey || event.shiftKey) return;
+      event.preventDefault();
+      if (row.act.kind !== "stop") this.#handlers.open(made.row, event);
+    });
+    // The whole row can be pressed, not only the name.
+    element.addEventListener("click", (event) => {
+      if (event.target instanceof Element && event.target.closest("a, button, input")) return;
+      if (!link.hidden) link.click();
+    });
+    if (row.act.kind === "menu") {
+      element.addEventListener("contextmenu", (event) => {
+        if (event.target instanceof HTMLInputElement) return;
+        event.preventDefault();
+        // It gets the focus back when the menu is closed.
+        link.focus({ preventScroll: true });
+        this.#handlers.act(made.row, event);
+      });
+    }
+    let waiting: ReturnType<typeof setTimeout> | undefined;
+    element.addEventListener("pointerenter", () => {
+      waiting = setTimeout(() => this.#handlers.expect?.(made.row), 80);
+    });
+    element.addEventListener("pointerleave", () => clearTimeout(waiting));
+    element.addEventListener("pointerdown", () => this.#handlers.expect?.(made.row));
+    if (row.isMovable) this.#handlers.letDrag?.(element, row);
+    return made;
+  }
+
+  #button(row: Row, name: string): HTMLButtonElement {
+    const act = () => this.#handlers.act(this.#shown.get(row.id)?.row ?? row, made);
+    const { kind } = row.act;
+    const made: HTMLButtonElement =
+      kind === "menu"
+        ? iconButton("ib", words.more(name), "more", act)
+        : kind === "put back"
+          ? iconButton("ib always", words.putBackThis(name), "undo", act)
+          : iconButton("ib always", words.stopThis(name), "close", act);
+    if (kind === "menu") made.ariaHasPopup = "menu";
+    if (kind === "put back") made.title = words.putBack;
+    if (kind === "stop") made.title = words.stop;
+    return made;
+  }
+
+  #places(): Map<string, DOMRect> {
+    const found = places(this.elements);
+    return new Map(
+      [...this.#shown].flatMap(([id, { element }]) => {
+        const place = found.get(element);
+        return place ? [[id, place]] : [];
+      }),
+    );
+  }
+
+  /** It stays where it was until nobody sees it any more, below the others that take its place. */
+  #fade(element: HTMLElement, place: DOMRect): void {
+    const box = this.#ghosts.getBoundingClientRect();
+    for (const one of [element, ...element.querySelectorAll<HTMLElement>("[data-id]")]) delete one.dataset["id"];
+    element.classList.remove("moving", "busy");
+    Object.assign(element.style, {
+      left: `${place.left - box.left}px`,
+      top: `${place.top - box.top}px`,
+      width: `${place.width}px`,
+      height: `${place.height}px`,
+    });
+    this.#ghosts.append(element);
+    leave(element, { opacity: 0, transform: "scale(.96)" }, 180);
+  }
+
+  #watch(): void {
+    this.#seen?.disconnect();
+    const isAll = this.#most >= this.#all.length;
+    if (isAll) this.#more.remove();
+    else {
+      if (this.#more.parentNode !== this.element) this.element.append(this.#more);
+      this.#seen ??= new IntersectionObserver(
+        (entries) => {
+          const isThere = entries.some(({ isIntersecting }) => isIntersecting);
+          if (isThere && this.#more !== document.activeElement) this.#showMore();
+        },
+        { root: this.element.closest(".view"), rootMargin: "1000px" },
+      );
+      // Beginning anew, it also says so if the end is still there.
+      this.#seen.observe(this.#more);
+    }
+  }
+
+  #showMore(): void {
+    const from = this.#most;
+    const hadFocus = this.#more === document.activeElement;
+    this.#most += ROWS;
+    for (const row of this.#all.slice(from, this.#most)) {
+      const made = this.#make(row, saysOf(row));
+      this.#shown.set(row.id, made);
+      this.#rows.append(made.element);
+    }
+    this.#watch();
+    if (hadFocus) this.#shown.get(this.#all[from]?.id ?? "")?.link.focus();
+  }
+
+  #focused(): { id: string; isButton: boolean; element: Element } | undefined {
+    const element = document.activeElement;
+    const id = element && this.#rows.contains(element) ? element.closest<HTMLElement>("[data-id]")?.dataset["id"] : undefined;
+    return element && id ? { id, isButton: element.matches(".mo button"), element } : undefined;
+  }
+
+  /** To the same place in the same row, or in the one that is now where that was. */
+  #giveFocus({ id, isButton, element }: { id: string; isButton: boolean; element: Element }, order: string[]): void {
+    if (document.activeElement === element) return;
+    // Somebody may be somewhere else already.
+    if (document.activeElement && document.activeElement !== document.body) return;
+    const at = order.indexOf(id);
+    const near = [id, ...order.slice(at + 1), ...order.slice(0, Math.max(0, at)).reverse()];
+    const next = this.#shown.get(near.find((one) => this.#shown.has(one)) ?? "");
+    const target = isButton ? next?.element.querySelector<HTMLElement>(".mo button") : next?.link;
+    if (target) target.focus({ preventScroll: true });
+    else refocus();
+  }
+
+  #step(event: KeyboardEvent): void {
+    const by = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
+    const { target } = event;
+    if (by === 0 || event.metaKey || event.ctrlKey || event.altKey || !(target instanceof HTMLElement)) return;
+    const row = target.closest<HTMLElement>(".f");
+    if (!row || target instanceof HTMLInputElement) return;
+    const next = by > 0 ? row.nextElementSibling : row.previousElementSibling;
+    event.preventDefault();
+    next?.querySelector<HTMLElement>(target.matches("button") ? ".mo button" : ".go")?.focus();
+  }
+}
+
+const isSamePicture = (a: Row, b: Row) =>
+  a.entry.folder === b.entry.folder &&
+  isImage(a.entry) === isImage(b.entry) &&
+  a.sent === undefined &&
+  a.entry.size === b.entry.size &&
+  a.entry.changed === b.entry.changed;
+
+function between(from: DOMRect, to: DOMRect, isScaled: boolean): string {
+  if (!isScaled) return `translate(${from.left - to.left}px, ${from.top - to.top}px)`;
+  const x = from.left + from.width / 2 - to.left - to.width / 2;
+  const y = from.top + from.height / 2 - to.top - to.height / 2;
+  return `translate(${x}px, ${y}px) scale(${from.width / to.width})`;
+}
+
+function thumbOf({ entry, version, sent }: Row): HTMLElement {
+  const place = create("span", { className: "th" });
+  if (entry.folder) {
+    const back = { d: "M2 7.5A2.5 2.5 0 014.5 5h5.7c.7 0 1.3.3 1.8.8L13.7 7.5h9.8A2.5 2.5 0 0126 10v11a2.5 2.5 0 01-2.5 2.5h-19A2.5 2.5 0 012 21z" };
+    const edge = { d: "M2 11h24", stroke: "#fff", "stroke-opacity": ".35", "stroke-width": "1" };
+    place.append(drawing("0 0 28 28", "fo", ["path", back], ["path", edge]));
+  } else if (isImage(entry)) {
+    const picture = create("span", { className: "ph" });
+    place.append(picture);
+    const { id, name, size, changed } = entry;
+    if (sent === undefined) showThumb(picture, { id, name, size, changed, ...(version === undefined ? {} : { version }) });
+  } else {
+    place.append(create("span", { className: "pg" }, create("i"), create("i"), create("i"), create("i")));
+  }
+  return place;
+}

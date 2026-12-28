@@ -1,0 +1,60 @@
+// The sign-in.
+
+import * as api from "./api.ts";
+import { failure } from "./folder.ts";
+import { create, element, newName } from "./page.ts";
+import { words } from "./words.ts";
+
+const place = element("login", HTMLElement);
+
+export const isSigningIn = () => !place.hidden;
+
+export function hideLogin(): void {
+  place.hidden = true;
+  place.replaceChildren();
+}
+
+/** `enter` shows the app to whoever has signed in, and says whether that has worked. */
+export function showLogin(brand: HTMLElement, message: string, enter: (name: string) => Promise<boolean>): void {
+  const field = (label: string, type: string, autocomplete: AutoFill) => {
+    const input = create("input", { id: newName(), type, autocomplete, required: true, autocapitalize: "none" });
+    return { input, label: create("label", { className: "field" }, label, input) };
+  };
+  const user = field(words.user, "text", "username");
+  const password = field(words.password, "password", "current-password");
+  const wrong = create("p", { className: "wrong bad", id: newName(), role: "alert" });
+  password.input.setAttribute("aria-describedby", wrong.id);
+  const submit = create("button", { className: "btn", textContent: words.signIn });
+  const title = create("h1", { textContent: words.signIn });
+  const form = create("form", {}, title, user.label, password.label, wrong, submit);
+  let isRunning = false;
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    // Every sign-in is kept by the server, so pressing Enter twice must not make two.
+    if (isRunning) return;
+    isRunning = true;
+    submit.ariaDisabled = "true";
+    wrong.textContent = "";
+    password.input.ariaInvalid = null;
+    const name = user.input.value;
+    const why = await failure(() => api.login(name, password.input.value));
+    if (!why) {
+      const hasEntered = await enter(name);
+      if (!hasEntered) wrong.textContent = words.notKept;
+    }
+    isRunning = false;
+    submit.ariaDisabled = null;
+    if (!why) return;
+    const isWrong = why === "signed out";
+    const reason = why === "too often" ? words.why[why] : `${words.notSignedIn} ${words.why[why]}`;
+    wrong.textContent = isWrong ? words.wrongPassword : reason;
+    if (!isWrong) return;
+    password.input.ariaInvalid = "true";
+    password.input.focus();
+    password.input.select();
+  });
+  place.replaceChildren(create("div", { className: "card" }, brand, form));
+  place.hidden = false;
+  wrong.textContent = message;
+  user.input.focus();
+}

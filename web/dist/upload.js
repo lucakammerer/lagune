@@ -66,7 +66,7 @@ export class Queue {
     /** After a failure or a stop. What has arrived without an answer is not there twice. */
     retry(item) {
         // Whoever signs in next may be somebody else.
-        if (item.why === "signed out" || (item.state !== "failed" && item.state !== "stopped"))
+        if (api.isOut(item.why) || (item.state !== "failed" && item.state !== "stopped"))
             return;
         if (item.why === "name")
             return;
@@ -274,9 +274,9 @@ export class Queue {
             error instanceof api.Failed ? error.why : error instanceof Unreadable ? "unreadable" : "server";
         const { why, parent } = item;
         for (const other of this.items) {
-            const isSame = why === "signed out" ||
+            const isSame = api.isOut(why) ||
                 (other.state === "waiting" &&
-                    (why === "offline" || why === "full" || (why === "gone" && other.parent === parent)));
+                    (why === "offline" || why === "full" || why === "demo full" || (why === "gone" && other.parent === parent)));
             if (!isSame || !isOpen(other))
                 continue;
             other.state = "failed";

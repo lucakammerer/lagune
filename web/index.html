@@ -1,28 +1,54 @@
 <!doctype html>
-<html lang="de" data-app="folder" data-name="{{name}}">
+<html lang="de" data-name="{{name}}">
   <head>
     <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="theme-color" content="#eceeee" media="(prefers-color-scheme: light)" />
+    <meta name="theme-color" content="#161818" media="(prefers-color-scheme: dark)" />
     <title>{{name}}</title>
-    <link rel="stylesheet" href="/shared/design.css" />
-    <link rel="stylesheet" href="/app/style.css" />
-    <script type="module" src="/app/app.js"></script>
+    <link rel="icon" href="app/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="app/icon-180.png" />
+    <link rel="manifest" href="app/app.webmanifest" />
+    <link rel="stylesheet" href="app/style.css" />
+    <!-- The first frame is the app with its files: nothing is painted before the script has run, and
+         all of its parts are asked for at once. -->
+    <script type="module" src="app/app.js" blocking="render"></script>
+    <link rel="modulepreload" href="app/actions.js" />
+    <link rel="modulepreload" href="app/api.js" />
+    <link rel="modulepreload" href="app/bar.js" />
+    <link rel="modulepreload" href="app/drag.js" />
+    <link rel="modulepreload" href="app/folder.js" />
+    <link rel="modulepreload" href="app/login.js" />
+    <link rel="modulepreload" href="app/look.js" />
+    <link rel="modulepreload" href="app/motion.js" />
+    <link rel="modulepreload" href="app/names.js" />
+    <link rel="modulepreload" href="app/page.js" />
+    <link rel="modulepreload" href="app/preview.js" />
+    <link rel="modulepreload" href="app/rows.js" />
+    <link rel="modulepreload" href="app/search.js" />
+    <link rel="modulepreload" href="app/settings.js" />
+    <link rel="modulepreload" href="app/side.js" />
+    <link rel="modulepreload" href="app/theme.js" />
+    <link rel="modulepreload" href="app/thumbs.js" />
+    <link rel="modulepreload" href="app/transfer.js" />
+    <link rel="modulepreload" href="app/upload.js" />
+    <link rel="modulepreload" href="app/words.js" />
   </head>
   <body>
     <noscript>Diese Seite braucht JavaScript. This page needs JavaScript.</noscript>
-    <main id="login" class="login" hidden></main>
-    <div id="app" class="app" hidden>
-      <a id="skip" class="btn skip" href="#view"></a>
-      <aside id="side" class="side"></aside>
+    <script type="application/json" id="start">{{start}}</script>
+    <main id="login" hidden></main>
+    <div id="app" hidden>
+      <a id="skip" class="btn" href="#stage"></a>
+      <aside id="side"></aside>
       <div class="main">
-        <nav id="tabs" class="tabs"></nav>
-        <div class="panels">
-          <main id="view" class="panel" tabindex="-1"></main>
-        </div>
+        <header id="bar"></header>
+        <main id="stage"></main>
       </div>
+      <nav id="tabs"></nav>
     </div>
-    <section id="uploads" class="uploads" hidden></section>
+    <section id="uploads" hidden></section>
+    <section id="notes"></section>
     <p id="said" class="sr" role="status"></p>
-    <p id="toast" class="toast" aria-hidden="true" hidden></p>
   </body>
 </html>

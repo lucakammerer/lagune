@@ -68,6 +68,15 @@ fn histories_with_all_files_with_rules_pass() {
     }
 }
 
+/// Users who are faster than the device and do what it has just planned. Smaller seeds do not have them.
+#[test]
+fn histories_with_hasty_users_pass() {
+    let first = 1u64 << 32;
+    for seed in (first..first + 8000).filter(|seed| seed / 2 % 8 == 3) {
+        assert_eq!(check(seed, Engine::default()), Ok(()));
+    }
+}
+
 /// These seeds were found before new files waited for rules, and only without that they still have the
 /// rare histories that they are here for. The real engine has to pass with them too.
 fn check_also_hasty(seed: u64) -> Result<(), String> {

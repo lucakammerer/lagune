@@ -1041,6 +1041,23 @@ impl Device {
         Ok(self.waiting.iter().any(|op| !self.waits_for_rules(op)))
     }
 
+    /// What has to make room, and the path that it should get.
+    pub fn planned_names(&self) -> Vec<(String, String)> {
+        let asides = self.asides.iter();
+        let renames = asides.filter_map(|aside| match &aside.op {
+            Op::Move { id, name, .. } => {
+                let old = path(&self.local, *id);
+                let new = match old.rsplit_once('/') {
+                    Some((above, _)) => format!("{above}/{name}"),
+                    None => name.clone(),
+                };
+                Some((old, new))
+            }
+            _ => None,
+        });
+        renames.collect()
+    }
+
     /// Whether no rule applies to `id` in this place. On a detour it still has the place from before.
     fn is_exempt(&self, id: FileId, place: Option<&Place>) -> bool {
         let places = self.exempt.get(&id);

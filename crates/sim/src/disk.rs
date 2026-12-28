@@ -283,6 +283,16 @@ impl Disk {
         entry.map(|entry| entry.id = new).is_some()
     }
 
+    /// A file with only this rule in the root, unless a folder is there.
+    pub fn write_rule(&mut self, rule: &str, rng: &mut Rand64) {
+        let bytes = Some(rule.into());
+        match self.entries.get_mut(".gitignore") {
+            Some(entry) if entry.bytes.is_some() => entry.bytes = bytes,
+            Some(_) => {}
+            None => self.create(".gitignore".into(), bytes, rng),
+        }
+    }
+
     pub fn relocate(&mut self, from: &str, to: &str) {
         let moved: Vec<_> = self
             .entries

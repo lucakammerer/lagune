@@ -771,7 +771,9 @@ fn after_the_visit_nothing_is_left() {
 
     let over = refused(401, "demo_over");
     let file = format!("file/{:032x}", 1);
-    wait_until("it goes on", || visitor.get(&file).outcome() == over);
+    // Not the file, which would break off if the end came while it is sent.
+    wait_until("it goes on", || visitor.get("folders").outcome() == over);
+    assert_eq!(visitor.get(&file).outcome(), over);
     assert!(now() >= visitor.start["until"].as_i64().unwrap());
     wait_until("the copy stays", || copies(&folder).is_empty());
     upload.write_all(&[7; 500]).unwrap();

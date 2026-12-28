@@ -172,7 +172,7 @@ fn run(
     Runtime::new()?.block_on(async {
         let listener = TcpListener::bind(address).await?;
         ready(listener.local_addr()?);
-        connection::serve(listener, router, head, answer).await
+        Ok(connection::serve(listener, router, head, answer).await?)
     })
 }
 

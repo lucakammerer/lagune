@@ -3,7 +3,7 @@
 import * as api from "./api.js";
 import { placeOf, writeAddress } from "./folder.js";
 import { enter, glide } from "./motion.js";
-import { button, create, element, icon, ring, shown } from "./page.js";
+import { button, create, element, icon, ring, shown, write } from "./page.js";
 import { keyName } from "./settings.js";
 import { sorted } from "./names.js";
 import { language, words } from "./words.js";
@@ -175,7 +175,7 @@ export class Side {
             const isNew = !this.#nodes.has(branch.id);
             const node = this.#nodes.get(branch.id) ?? this.#make(branch);
             nodes.set(branch.id, node);
-            node.text.textContent = shown(branch.name);
+            write(node.text, shown(branch.name));
             node.element.style.setProperty("--level", String(level));
             this.#fold(node, branch, level, nodes, isMoving);
             if (node.element === cursor)

@@ -108,6 +108,9 @@ export const uploaded = () => queue.progress.sent / Math.max(1, queue.progress.a
 /** How many are on their way or wait for an answer. */
 export const uploading = () => queue.items.filter(({ state }) => isMoving({ state }) || state === "asking").length;
 
+/** How many of these are not on their way, because nobody has decided yet. */
+export const asking = () => queue.items.filter(({ state }) => state === "asking").length;
+
 /** Nothing of them stays, except how many have not arrived, until somebody has read that. */
 export function endUploads(): void {
   const { missing, unsure } = queue.end();

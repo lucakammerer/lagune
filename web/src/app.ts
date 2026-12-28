@@ -30,6 +30,7 @@ import {
   shut,
   takeBack,
   warn,
+  write,
 } from "./page.ts";
 import { List, type Mode, type Row, type Sorting } from "./rows.ts";
 import { folderOf, search } from "./search.ts";
@@ -37,7 +38,7 @@ import { deviceLines, isNow, settings } from "./settings.ts";
 import { Side } from "./side.ts";
 import { followTheme } from "./theme.ts";
 import { forgetThumbs, recallThumbs, saveThumbs } from "./thumbs.ts";
-import { endUploads, forgetLost, lose, onUploads, pendingIn, upload, uploaded, uploading } from "./transfer.ts";
+import { asking, endUploads, forgetLost, lose, onUploads, pendingIn, upload, uploaded, uploading } from "./transfer.ts";
 import { language, words } from "./words.ts";
 
 const NAME = document.documentElement.dataset["name"] ?? "";
@@ -45,7 +46,10 @@ const ROOT: Address = { view: "folder", id: api.ROOT };
 /** In milliseconds. What comes sooner does not have to say that it is on its way. */
 const PATIENCE = 300;
 
-const start = api.parseStart(element("start", HTMLElement).textContent);
+const given = element("start", HTMLElement);
+const start = api.parseStart(given.textContent);
+// Names of one account do not stay in the page for the next one.
+given.remove();
 const { isDemo } = start;
 const isFramed = self !== top;
 
@@ -79,7 +83,7 @@ interface View {
   list: List | undefined;
 }
 let view: View | undefined;
-const scrolled = new Map<string, number>();
+const scrolled = new Map<string, { top: number; most: number }>();
 
 // The frame
 
@@ -164,7 +168,9 @@ function titleOf(address: Address): string {
 /** What the server says about the devices, and nothing else. It never says that all is synced. */
 function showStatus(): void {
   const number = uploading();
-  if (number > 0) return side.status(words.uploadingNow(number), "ring", uploaded());
+  const open = asking();
+  if (number > open) return side.status(words.uploadingNow(number - open), "ring", uploaded());
+  if (open > 0) return side.status(words.uploadAsks(open), "up");
   const late = devices.find(({ current, seen }) => current === false && seen !== null && !isNow(seen));
   const text = late?.seen ? words.deviceSeen(shown(late.name), ago(late.seen, language)) : words.devices;
   side.status(text, "device", 0, !isDemo);
@@ -279,21 +285,26 @@ function onPop(): void {
     if (!dialog.querySelector(".ql")) shut(dialog);
   }
   const next = parseAddress(location.hash);
-  if (writeAddress(next) !== writeAddress(address)) arrive(next);
+  if (writeAddress(next) !== writeAddress(address)) arrive(next, true);
   else showBar();
   const waiting = afterReturning;
   afterReturning = [];
   for (const act of waiting) act();
 }
 
-function arrive(next: Address): void {
+/** Whoever goes back or forward was there already, and finds it as it was. */
+function arrive(next: Address, wasThere = false): void {
   const before = address;
   address = next;
   if (view && view.place === placeOf(next)) {
     showBar();
-    return showFile(true);
+    const isHere = !isElsewhere();
+    showFile(true);
+    // It may be another one than the one that was opened first.
+    if (before.file && !next.file && isHere) refocus(before.file);
+    return;
   }
-  if (view) scrolled.set(view.place, view.element.scrollTop);
+  if (view) scrolled.set(view.place, { top: view.element.scrollTop, most: view.list?.most ?? 0 });
   // They are about what was there before.
   say("");
   draft = undefined;
@@ -302,6 +313,7 @@ function arrive(next: Address): void {
   const change = depthOf(next) - depthOf(before);
   side.goTo(next, true);
   void open(change > 0 ? "deeper" : change < 0 ? "higher" : "beside", before);
+  isFresh ||= wasThere;
 }
 
 const depthOf = (address: Address) => (address.view === "folder" ? side.depthOf(address.id) : 0);
@@ -444,7 +456,7 @@ function showScrolled(element: HTMLElement): void {
 function render(isMoving: boolean, near?: string): void {
   if (!view || !isPut()) return;
   rows = rowsOf(address);
-  view.heading.textContent = titleOf(address);
+  write(view.heading, titleOf(address));
   showBar();
   for (const old of view.inside.querySelectorAll(":scope > .none, :scope > .foot")) old.remove();
   const isEmpty = rows.length === 0;
@@ -458,6 +470,7 @@ function render(isMoving: boolean, near?: string): void {
     const isNew = !view.list;
     view.list ??= makeList();
     if (isNew) view.inside.append(view.list.element);
+    if (isFresh) view.list.reach(scrolled.get(view.place)?.most ?? 0);
     view.list.show(rows, isMoving && !isNew, near ?? address.file);
   }
   const { inside } = view;
@@ -471,7 +484,7 @@ function render(isMoving: boolean, near?: string): void {
   }
   if (isFresh) {
     isFresh = false;
-    view.element.scrollTop = scrolled.get(view.place) ?? 0;
+    view.element.scrollTop = scrolled.get(view.place)?.top ?? 0;
   }
   showScrolled(view.element);
 }
@@ -641,6 +654,8 @@ function actOn(row: Row, at: Place): unknown {
   }
   if (act.kind === "put back") return putBack(row.id);
   if (!api.isId(row.id) || row.id === draft?.id) return undefined;
+  // The list below the menu can be another one before something in it is chosen.
+  const { asked, folder } = current;
   const open: Action = { text: words.open, icon: entry.folder ? "folder" : "file", act: () => openRow(row) };
   const load: Action = { text: words.download, icon: "down", act: () => downloadLink(entry.id, entry.name).click() };
   const groups: Action[][] = [[open, ...(entry.folder ? [] : [load])]];
@@ -649,20 +664,19 @@ function actOn(row: Row, at: Place): unknown {
     groups[0]?.push({ text: words.openFolder, icon: "folder", act: () => go({ view: "folder", id: found.parent }) });
   } else {
     groups.push([
-      { text: words.rename, icon: "rename", act: () => view?.list && actions.rename(place, view.list, entry) },
-      { text: words.move, icon: "move", act: () => actions.move(place, entry) },
+      { text: words.rename, icon: "rename", act: () => view?.list && actions.rename(place, view.list, entry, asked) },
+      { text: words.move, icon: "move", act: () => actions.move(place, entry, asked) },
     ]);
   }
   const text = entry.folder ? words.removeFolder : words.remove;
-  groups.push([{ text, icon: "trash", isDangerous: true, act: () => remove(row.id) }]);
+  groups.push([{ text, icon: "trash", isDangerous: true, act: () => remove(row.id, folder) }]);
   openMenu(at, words.more(shown(entry.name)), ...groups);
   return undefined;
 }
 
-function remove(id: string): void {
+function remove(id: string, folder = current.folder): void {
   const found = address.view === "recent" ? recent?.find((file) => file.id === id) : undefined;
   if (found) return void actions.removeFound(place, found);
-  const { folder } = current;
   const entry = folder?.entries.find((one) => one.id === id);
   if (folder && entry) void actions.remove(place, entry, current.id, folder);
 }
@@ -710,7 +724,8 @@ function refresh(why?: api.Why): void {
     put("higher");
     render(false);
     settle("higher", before.id);
-    return;
+    // Whatever was being typed in it is gone too, so nothing else says why.
+    return warn(words.why.gone);
   }
   side.learn(current.id, current.folder);
   render(true);
@@ -807,13 +822,20 @@ const listOf = (address: Address): Address =>
   address.view === "folder" ? { view: "folder", id: address.id } : { view: address.view };
 
 /** Going back closes it, however many files were open there one after the other. */
+/** The browser may have closed the window of a file, and its user may be somewhere else already. */
+function isElsewhere(): boolean {
+  const { activeElement } = document;
+  return activeElement !== document.body && !activeElement?.closest("dialog");
+}
+
 function closeFile(): void {
   const { file } = address;
   if (!file) return;
   address = listOf(address);
+  const isHere = !isElsewhere();
   look?.shut();
   look = undefined;
-  refocus(file);
+  if (isHere) refocus(file);
   const { at, over } = stateNow();
   if (over) {
     isReturning = true;
@@ -1070,6 +1092,7 @@ function setUp(): void {
   element("uploads", HTMLElement).ariaLabel = words.uploads;
   const skip = element("skip", HTMLAnchorElement);
   skip.textContent = words.skip;
+  element("notes", HTMLElement).ariaLabel = words.notes;
   skip.addEventListener("click", (event) => {
     // The address is for the folder.
     event.preventDefault();
@@ -1110,6 +1133,7 @@ function setUp(): void {
 
 setUp();
 if (start.account === undefined) {
+  last = signedIn();
   localStorage.removeItem("account");
   signIn();
 } else {

@@ -11,6 +11,7 @@ const name = (text: string) => `\u2068${text}\u2069`;
 const de = {
   // The frame
   skip: "Zum Inhalt springen",
+  notes: "Meldungen",
   menu: "Menü",
   search: "Suchen",
   allFiles: "Alle Dateien",
@@ -150,7 +151,7 @@ const de = {
       ? "Bei 1 Datei ist nicht sicher, ob sie noch angekommen ist."
       : `Bei ${count(number)} Dateien ist nicht sicher, ob sie noch angekommen sind.`,
   uploadAsks: (number: number) =>
-    number === 1 ? "1 Datei wartet auf deine Antwort." : `${count(number)} Dateien warten auf deine Antwort.`,
+    number === 1 ? "1 Datei wartet auf deine Antwort" : `${count(number)} Dateien warten auf deine Antwort`,
   stop: "Stoppen",
   stopThis: (text: string) => `Hochladen von ${name(text)} stoppen`,
   stopAll: "Alle stoppen",
@@ -246,6 +247,7 @@ type Words = typeof de;
 
 const en: Words = {
   skip: "Skip to content",
+  notes: "Messages",
   menu: "Menu",
   search: "Search",
   allFiles: "All files",
@@ -378,7 +380,7 @@ const en: Words = {
       ? "It is not certain whether 1 file has still arrived."
       : `It is not certain whether ${count(number)} files have still arrived.`,
   uploadAsks: (number) =>
-    number === 1 ? "1 file waits for your answer." : `${count(number)} files wait for your answer.`,
+    number === 1 ? "1 file waits for your answer" : `${count(number)} files wait for your answer`,
   stop: "Stop",
   stopThis: (text) => `Stop uploading ${name(text)}`,
   stopAll: "Stop all",

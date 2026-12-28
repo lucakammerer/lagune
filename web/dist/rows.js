@@ -35,6 +35,14 @@ export class List {
         this.element.append(this.#head, box);
         this.element.addEventListener("keydown", (event) => this.#step(event));
     }
+    /** How many rows are made at most, because somebody has scrolled so far. */
+    get most() {
+        return this.#most;
+    }
+    /** The next time that it shows something. */
+    reach(most) {
+        this.#most = Math.max(this.#most, most);
+    }
     /** Which column decides about the order. */
     mark({ by, direction }) {
         for (const cell of this.#head.querySelectorAll("[role=columnheader]")) {
@@ -71,7 +79,13 @@ export class List {
         }
         this.#shown = next;
         let cursor = this.#rows.firstChild;
-        for (const { element } of next.values()) {
+        for (const [id, { element }] of next) {
+            // A field that is moved loses the focus, so the others go around it.
+            while (id === this.#editing && cursor && cursor !== element) {
+                const other = cursor;
+                cursor = other.nextSibling;
+                this.#rows.append(other);
+            }
             if (element === cursor)
                 cursor = cursor.nextSibling;
             else

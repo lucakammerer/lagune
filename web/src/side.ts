@@ -4,7 +4,7 @@
 import * as api from "./api.ts";
 import { placeOf, type Address, writeAddress } from "./folder.ts";
 import { enter, glide } from "./motion.ts";
-import { button, create, element, type Icon, icon, ring, shown } from "./page.ts";
+import { button, create, element, type Icon, icon, ring, shown, write } from "./page.ts";
 import { keyName } from "./settings.ts";
 import { sorted } from "./names.ts";
 import { language, words } from "./words.ts";
@@ -201,7 +201,7 @@ export class Side {
       const isNew = !this.#nodes.has(branch.id);
       const node = this.#nodes.get(branch.id) ?? this.#make(branch);
       nodes.set(branch.id, node);
-      node.text.textContent = shown(branch.name);
+      write(node.text, shown(branch.name));
       node.element.style.setProperty("--level", String(level));
       this.#fold(node, branch, level, nodes, isMoving);
       if (node.element === cursor) cursor = cursor.nextSibling;

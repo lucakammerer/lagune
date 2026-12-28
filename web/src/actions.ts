@@ -28,11 +28,10 @@ function wrongName(name: string, parent: string): string | undefined {
 }
 
 /**
- * What its user sees when they begin counts until it is done. If another device was faster, they are told
- * and see the new state, and what they see then counts for the next try.
+ * What its user saw when they opened the menu, `asked`, counts until it is done. If another device was
+ * faster, they are told and see the new state, and what they see then counts for the next try.
  */
-function fromNow(current: Current) {
-  let { asked } = current;
+function since(current: Current, asked: Asked) {
   return async (act: (asked: Asked) => Promise<api.Why | undefined>): Promise<api.Why | undefined> => {
     const why = await act(asked);
     if (why === "changed") asked = { ...asked, seen: current.asked.seen };
@@ -40,10 +39,10 @@ function fromNow(current: Current) {
   };
 }
 
-export function rename(place: Place, list: List, entry: api.Entry): void {
+export function rename(place: Place, list: List, entry: api.Entry, asked: Asked): void {
   const { current } = place;
-  const { id } = current;
-  const change = fromNow(current);
+  const { id } = asked;
+  const change = since(current, asked);
   // The end says what kind of file it is, and most people want to keep that.
   const dot = entry.name.lastIndexOf(".");
   const end = !entry.folder && dot > 0 ? dot : entry.name.length;
@@ -66,7 +65,7 @@ export function rename(place: Place, list: List, entry: api.Entry): void {
 export function newFolder(place: Place, list: List, draft: api.Entry, drop: () => void): void {
   const { current } = place;
   const { id } = current;
-  const change = fromNow(current);
+  const change = since(current, current.asked);
   const act = async (name: string) => {
     const wrong = wrongName(name, id);
     if (wrong) return wrong;
@@ -122,7 +121,7 @@ export async function removeFound(place: Place, file: api.Found): Promise<void> 
   if (api.isOut(why)) return;
   if (!folder) return warn(words.why[why ?? "server"]);
   const entry = folder.entries.find(({ id }) => id === file.id);
-  const isSame = entry && entry.changed === file.changed && entry.name === file.name;
+  const isSame = entry && entry.changed === file.changed && entry.size === file.size && entry.name === file.name;
   if (isSame) return remove(place, entry, file.parent, folder);
   // It is not what they have in front of them.
   place.refresh();
@@ -200,10 +199,10 @@ export async function drop(place: Place, entry: api.Entry, into: { id: string; n
 }
 
 /** Its user walks through the folders, one at a time, and says when they are there. */
-export function move(place: Place, entry: api.Entry): void {
+export function move(place: Place, entry: api.Entry, asked: Asked): void {
   const { current } = place;
-  const from = current.id;
-  const change = fromNow(current);
+  const from = asked.id;
+  const change = since(current, asked);
   const way = create("nav", { className: "way", ariaLabel: words.path });
   const list = create("ul", { className: "places", role: "list" });
   const reason = create("p", { className: "reason m", role: "status" });

@@ -194,6 +194,11 @@ export function takeBack(): boolean {
   return true;
 }
 
+/** Nothing changes for anybody who watches if it says that already. */
+export function write(element: Element, text: string): void {
+  if (element.textContent !== text) element.textContent = text;
+}
+
 /** Says that something did not work. That stays until its user has come back and does something. */
 export function warn(text: string): void {
   say(text, undefined, true);
@@ -215,9 +220,12 @@ export function guardPresses(): void {
   new MutationObserver((records) => {
     // These change all the time, and are never where somebody has pressed something else.
     const isElsewhere = ({ target }: MutationRecord) =>
-      target instanceof Element && target.closest("#uploads, #notes, #said, #sync, .th, .sz, .toast");
-    if (!records.every(isElsewhere)) changed = performance.now();
-  }).observe(document.body, { childList: true, subtree: true });
+      target instanceof Element && target.closest("#uploads, #notes, #said, #sync, .th, .sz, .toast, .ghosts");
+    // What is below a window is there as soon as that begins to go, and not only when it is gone.
+    const hasGone = ({ type, addedNodes, removedNodes }: MutationRecord) =>
+      type === "childList" && addedNodes.length === 0 && [...removedNodes].every((one) => one instanceof HTMLDialogElement && one.inert);
+    if (!records.every((record) => isElsewhere(record) || hasGone(record))) changed = performance.now();
+  }).observe(document.body, { childList: true, subtree: true, attributeFilter: ["open"] });
 
   const check = (event: Event, key: string, x = 0, y = 0) => {
     const { target } = event;
@@ -256,6 +264,8 @@ export function guardPresses(): void {
   addEventListener("keydown", (event) => {
     if (!event.isTrusted) return;
     const { key, repeat } = event;
+    // Whoever goes somewhere with the keyboard sees what is there.
+    if (key === "Tab" || key.startsWith("Arrow")) last = undefined;
     if (key === "Enter" && repeat) stop(event);
     else if (key === "Enter" || key === " ") check(event, key);
     else last = undefined;

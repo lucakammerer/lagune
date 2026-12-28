@@ -370,6 +370,8 @@ dialog.leaving { display: block; z-index: 70; pointer-events: none; }
 .ur { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 48px; }
 .ur + .ur { border-top: 1px solid var(--line); }
 .ur > :first-child { min-width: 0; }
+/* Otherwise there would be something to scroll to at the side. */
+.ur .link { margin: 0; }
 
 /* Signing in */
 
@@ -417,19 +419,20 @@ dialog.leaving { display: block; z-index: 70; pointer-events: none; }
   .fs { border-top: 1px solid var(--line); }
   .fs.g { grid-template-columns: 1fr 1fr; border: 0; }
   .g .mo { top: 0; right: 0; }
-  .ren { font-size: 16px; }
+  .ren { height: 44px; font-size: 16px; }
   .ql { width: 100vw; height: 100%; border-radius: 0; }
   .qb { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr) auto; }
   .qi { border-left: 0; border-top: 1px solid var(--line); max-height: 44dvh; }
   .vs button, .vs .thumb { height: 44px; }
   .pp { padding: 30px 26px; }
   .pal { top: 12px; }
+  .pal input { height: 44px; }
   .pal kbd { display: none; }
   .res .thumb, .hit { height: 44px; }
   .menu button { min-height: 44px; }
   .places button, .way button, .link, .toast button { min-height: 44px; }
   .field input { height: 44px; font-size: 16px; }
-  .seg button { height: 40px; }
+  .seg button { height: 44px; }
   .toast { bottom: calc(86px + env(safe-area-inset-bottom)); }
   #uploads { right: 12px; bottom: calc(78px + env(safe-area-inset-bottom)); }
 }

@@ -14,11 +14,10 @@ function wrongName(name, parent) {
     return wrong && words.problem[wrong];
 }
 /**
- * What its user sees when they begin counts until it is done. If another device was faster, they are told
- * and see the new state, and what they see then counts for the next try.
+ * What its user saw when they opened the menu, `asked`, counts until it is done. If another device was
+ * faster, they are told and see the new state, and what they see then counts for the next try.
  */
-function fromNow(current) {
-    let { asked } = current;
+function since(current, asked) {
     return async (act) => {
         const why = await act(asked);
         if (why === "changed")
@@ -26,10 +25,10 @@ function fromNow(current) {
         return why;
     };
 }
-export function rename(place, list, entry) {
+export function rename(place, list, entry, asked) {
     const { current } = place;
-    const { id } = current;
-    const change = fromNow(current);
+    const { id } = asked;
+    const change = since(current, asked);
     // The end says what kind of file it is, and most people want to keep that.
     const dot = entry.name.lastIndexOf(".");
     const end = !entry.folder && dot > 0 ? dot : entry.name.length;
@@ -53,7 +52,7 @@ export function rename(place, list, entry) {
 export function newFolder(place, list, draft, drop) {
     const { current } = place;
     const { id } = current;
-    const change = fromNow(current);
+    const change = since(current, current.asked);
     const act = async (name) => {
         const wrong = wrongName(name, id);
         if (wrong)
@@ -114,7 +113,7 @@ export async function removeFound(place, file) {
     if (!folder)
         return warn(words.why[why ?? "server"]);
     const entry = folder.entries.find(({ id }) => id === file.id);
-    const isSame = entry && entry.changed === file.changed && entry.name === file.name;
+    const isSame = entry && entry.changed === file.changed && entry.size === file.size && entry.name === file.name;
     if (isSame)
         return remove(place, entry, file.parent, folder);
     // It is not what they have in front of them.
@@ -188,10 +187,10 @@ export async function drop(place, entry, into) {
         warn(why === "taken" ? words.takenIn(into.name) : words.why[why]);
 }
 /** Its user walks through the folders, one at a time, and says when they are there. */
-export function move(place, entry) {
+export function move(place, entry, asked) {
     const { current } = place;
-    const from = current.id;
-    const change = fromNow(current);
+    const from = asked.id;
+    const change = since(current, asked);
     const way = create("nav", { className: "way", ariaLabel: words.path });
     const list = create("ul", { className: "places", role: "list" });
     const reason = create("p", { className: "reason m", role: "status" });

@@ -1264,6 +1264,8 @@ dependencies = [
  "engine",
  "futures-util",
  "getrandom 0.4.4",
+ "hyper",
+ "hyper-util",
  "oorandom",
  "peak_alloc",
  "percent-encoding",

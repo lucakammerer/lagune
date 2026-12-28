@@ -4,9 +4,9 @@
 use std::{
     collections::HashMap,
     fs::{self, DirBuilder, File},
-    io,
+    io, iter,
     net::IpAddr,
-    os::unix::fs::DirBuilderExt,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -21,7 +21,15 @@ use protocol::{Batch, Cursor, Token};
 use rusqlite::Connection;
 use tokio::sync::Semaphore;
 
-use crate::{Error, Request, Server, history::seconds, lock, random, space::Space};
+use crate::{
+    Error, Request, Server, connection,
+    history::seconds,
+    lock,
+    places::{Place, memory},
+    random,
+    sign_ins::{Network, networks},
+    space::Space,
+};
 
 /// What everybody together and each of them may do. A test can have others.
 #[derive(Clone, Copy)]
@@ -31,15 +39,20 @@ pub struct Limits {
     /// Of one visitor.
     pub bytes: u64,
     pub changes: i64,
-    /// Of all of them.
+    /// Of all of them. The changes are in memory too.
     pub all_bytes: u64,
+    pub all_changes: i64,
     pub copies: usize,
     /// Of one address.
     pub copies_of_one: usize,
-    /// In [`WHILE`].
+    /// In `window`.
     pub requests_of_one: u32,
-    /// How long somebody may read nothing of what they have asked for. A file keeps its place until then.
+    pub window: Duration,
+    /// How long a whole upload or a whole answer may take. Each needs memory until then, so nobody can
+    /// keep it with a byte now and then.
     pub patience: Duration,
+    /// How long the head of a request may take.
+    pub head: Duration,
 }
 
 impl Default for Limits {
@@ -49,27 +62,60 @@ impl Default for Limits {
             bytes: 20 * 1024 * 1024,
             changes: 2_000,
             all_bytes: 1024 * 1024 * 1024,
+            all_changes: 60_000,
             copies: 200,
             copies_of_one: 10,
             requests_of_one: 3_000,
+            window: Duration::from_secs(10 * 60),
             patience: Duration::from_secs(60),
+            head: connection::HEAD,
         }
     }
 }
 
-pub const WHILE: Duration = Duration::from_secs(10 * 60);
+const MB: usize = 1024 * 1024;
 
-/// How many files are sent or received at once, for all visitors and for one address. Each needs up to
-/// 4 MB of memory in one direction and 8 MB in the other.
-pub const DOWNLOADS: usize = 24;
-pub const UPLOADS: usize = 12;
-const FILES_OF_ONE: usize = 8;
+/// How much memory a file needs at most while it is sent or received: two chunks.
+const FILE: usize = 8 * MB;
 
-/// How long one upload may take, so that nobody keeps a place with a byte now and then.
-pub const LONGEST_UPLOAD: Duration = Duration::from_secs(60);
+/// How much an upload needs at least, because it also keeps one of 512 threads.
+const UPLOAD: usize = MB;
 
-/// So many addresses are remembered at once. Nobody else gets in then.
-const MOST_ADDRESSES: usize = 100_000;
+/// How long an answer that is no file can be. The list of what somebody has deleted grows with every
+/// change.
+pub const LONGEST_ANSWER: usize = MB;
+
+/// In bytes, in that list.
+pub const LONGEST_PATH: usize = 1024;
+
+/// Memory for one visitor, for one address and for a network of many.
+struct Shares {
+    visitor: usize,
+    address: usize,
+    network: usize,
+}
+
+const FILES: Shares = Shares {
+    visitor: 8 * MB,
+    address: 12 * MB,
+    network: 48 * MB,
+};
+
+const ANSWERS: Shares = Shares {
+    visitor: 2 * MB,
+    address: 3 * MB,
+    network: 12 * MB,
+};
+
+/// The same for all visitors together. The program has to do with 512 MB, and 200 copies need 130.
+const ALL_FILES: usize = 96 * MB;
+const ALL_ANSWERS: usize = 32 * MB;
+
+/// For files that need more than [`UPLOAD`]. The others, as all samples, do not wait for them.
+const LARGE_FILES: usize = 72 * MB;
+
+/// So many are remembered at once. After that, everybody begins anew who is doing nothing.
+const MOST_GUESTS: usize = 10_000;
 
 /// About what a copy needs before anything is uploaded: its folders and what belongs to the journal.
 const COPY: u64 = 1_500_000;
@@ -128,9 +174,11 @@ pub struct Demo {
     /// How the samples look to whoever came at some time, the oldest first.
     views: Mutex<Vec<View>>,
     copies: Mutex<HashMap<Token, Arc<Visit>>>,
-    /// By all copies, in bytes.
-    used: Arc<Mutex<u64>>,
+    used: Arc<Mutex<Used>>,
     guests: Mutex<Guests>,
+    files: Arc<Semaphore>,
+    large_files: Arc<Semaphore>,
+    answers: Arc<Semaphore>,
     /// For the name of the next folder.
     next: AtomicU64,
     /// When this began, so that no change of the clock makes a visit longer.
@@ -156,27 +204,67 @@ struct View {
 }
 
 struct Visit {
-    address: Option<IpAddr>,
+    networks: Vec<Network>,
     /// `None` until it is made. Whoever needs it waits for the lock.
     server: Mutex<Option<Arc<Server>>>,
 }
 
+/// Whose request it is.
+#[derive(Clone, Copy)]
+pub struct Who {
+    pub token: Token,
+    /// From [`sign_ins::address`](crate::sign_ins::address). Only for the demo.
+    pub address: Option<IpAddr>,
+}
+
+/// What everybody has asked for since some time ago, and what they are doing now.
 struct Guests {
     since: Instant,
-    known: HashMap<Option<IpAddr>, Guest>,
+    known: HashMap<Key, Guest>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Key {
+    Visitor(Token),
+    Network(Network),
 }
 
 struct Guest {
     requests: u32,
     files: Arc<Semaphore>,
+    answers: Arc<Semaphore>,
 }
 
 impl Guests {
-    fn get(&mut self, address: Option<IpAddr>) -> &mut Guest {
-        self.known.entry(address).or_insert_with(|| Guest {
-            requests: 0,
-            files: Arc::new(Semaphore::new(FILES_OF_ONE)),
+    /// `times` is as in [`networks`].
+    fn get(&mut self, key: Key, times: u32) -> &mut Guest {
+        if self.known.len() >= MOST_GUESTS && !self.known.contains_key(&key) {
+            self.forget();
+        }
+        self.known.entry(key).or_insert_with(|| {
+            let share = |shares: Shares| {
+                memory(match key {
+                    Key::Visitor(_) => shares.visitor,
+                    Key::Network(_) if times == 1 => shares.address,
+                    Key::Network(_) => shares.network,
+                })
+            };
+            Guest {
+                requests: 0,
+                files: share(FILES),
+                answers: share(ANSWERS),
+            }
         })
+    }
+
+    /// Everybody but those who still have a place.
+    fn forget(&mut self) {
+        self.since = Instant::now();
+        self.known.retain(|_, guest| {
+            guest.requests = 0;
+            let places = [&guest.files, &guest.answers];
+            places.into_iter().any(|it| Arc::strong_count(it) > 1)
+        });
     }
 }
 
@@ -218,6 +306,9 @@ impl Demo {
                 since: Instant::now(),
                 known: HashMap::new(),
             }),
+            files: memory(ALL_FILES),
+            large_files: memory(LARGE_FILES),
+            answers: memory(ALL_ANSWERS),
             next: AtomicU64::new(0),
             began: (Instant::now(), seconds()),
             _lock: only_ours,
@@ -281,29 +372,26 @@ impl Demo {
         }
     }
 
-    /// Whether somebody new could not change anything.
-    pub(crate) fn has_no_place(&self) -> bool {
-        lock(&self.copies).len() >= self.limits.copies
-            || *lock(&self.used) + COPY > self.limits.all_bytes
-    }
-
     /// Gives the visitor files of their own, if they have none yet.
-    pub(crate) fn copy(&self, token: &Token, address: Option<IpAddr>) -> Result<(), Error> {
+    pub(crate) fn copy(&self, Who { token, address }: &Who) -> Result<(), Error> {
         let visit = {
             let mut copies = lock(&self.copies);
             let there = copies.get(token).cloned();
             match there {
                 Some(visit) => visit,
                 None => {
-                    let same = copies.values().filter(|visit| visit.address == address);
-                    if same.count() >= self.limits.copies_of_one {
-                        return Err(Limit::Often.into());
+                    let networks = networks(*address);
+                    for (network, times) in &networks {
+                        let same = copies.values().filter(|it| it.networks.contains(network));
+                        if same.count() >= self.limits.copies_of_one * *times as usize {
+                            return Err(Limit::Often.into());
+                        }
                     }
                     if copies.len() >= self.limits.copies {
                         return Err(Limit::Busy.into());
                     }
                     let visit = Arc::new(Visit {
-                        address,
+                        networks: networks.into_iter().map(|(network, _)| network).collect(),
                         server: Mutex::default(),
                     });
                     copies.insert(*token, visit.clone());
@@ -315,13 +403,14 @@ impl Demo {
         // Not before the lock: `sweep` may have been here, and would never come again.
         self.check(token)?;
         if server.is_none() {
-            self.space.check(COPY)?;
-            let quota = Quota::new(self)?;
+            let _reserved = self.space.reserve(COPY)?;
             let database = {
                 let views = lock(&self.views);
                 view_at(&views, start(token))?.database.clone()
             };
-            *server = Some(self.make(&name(token), &database, Some(quota))?);
+            let name = name(token);
+            let quota = Quota::new(self, self.folder.join(&name), database.len())?;
+            *server = Some(self.make(&name, &database, Some(quota))?);
         }
         Ok(())
     }
@@ -355,20 +444,63 @@ impl Demo {
         view.look().map(|_| ())
     }
 
-    /// Counts a request. False if there were too many from this address.
+    /// Counts a request. False if there were too many from this address or from those around it. What is
+    /// refused to one address does not count for the others.
     pub(crate) fn may_ask(&self, address: Option<IpAddr>) -> bool {
         let mut guests = lock(&self.guests);
-        if guests.known.len() >= MOST_ADDRESSES && !guests.known.contains_key(&address) {
-            return false;
-        }
-        let guest = guests.get(address);
-        guest.requests = guest.requests.saturating_add(1);
-        guest.requests <= self.limits.requests_of_one
+        networks(address).into_iter().all(|(network, times)| {
+            let guest = guests.get(Key::Network(network), times);
+            guest.requests = guest.requests.saturating_add(1);
+            guest.requests <= self.limits.requests_of_one.saturating_mul(times)
+        })
     }
 
-    /// The places of an address for files in both directions.
-    pub(crate) fn files(&self, address: Option<IpAddr>) -> Arc<Semaphore> {
-        lock(&self.guests).get(address).files.clone()
+    /// Memory for a file of `len` bytes that is sent.
+    pub(crate) async fn place_for_download(&self, who: &Who, len: u64) -> Option<Place> {
+        let len = usize::try_from(len).map_or(FILE, |len| len.min(FILE));
+        self.place_for_file(who, len).await
+    }
+
+    /// The same for one that is received. Each byte is in memory twice, as part of a chunk and before.
+    pub(crate) async fn place_for_upload(&self, who: &Who, len: Option<u64>) -> Option<Place> {
+        let len = len.and_then(|len| usize::try_from(len).ok()?.checked_mul(2));
+        self.place_for_file(who, len.unwrap_or(FILE).clamp(UPLOAD, FILE))
+            .await
+    }
+
+    async fn place_for_file(&self, who: &Who, len: usize) -> Option<Place> {
+        let own = self.shares(who, |guest| &guest.files);
+        let large = (len > UPLOAD).then(|| self.large_files.clone());
+        let all = own.into_iter().chain(large).chain([self.files.clone()]);
+        Place::memory(all, len, self.patience()).await
+    }
+
+    /// Memory for an answer that is no file, as long as it can be.
+    pub(crate) async fn place_for_answer(&self, who: &Who) -> Option<Place> {
+        let own = self.shares(who, |guest| &guest.answers);
+        let all = own.into_iter().chain([self.answers.clone()]);
+        Place::memory(all, LONGEST_ANSWER, self.patience()).await
+    }
+
+    /// When an upload that begins now has to be done.
+    pub(crate) fn end_of_upload(&self) -> Instant {
+        Instant::now() + self.limits.patience
+    }
+
+    /// So long that all have ended by then who had a place before.
+    fn patience(&self) -> Duration {
+        self.limits.patience + Duration::from_secs(5)
+    }
+
+    /// What `of` says for the visitor, the address and the networks around it, in this order.
+    fn shares(&self, who: &Who, of: fn(&Guest) -> &Arc<Semaphore>) -> Vec<Arc<Semaphore>> {
+        let networks = networks(who.address).into_iter();
+        let networks = networks.map(|(network, times)| (Key::Network(network), times));
+        let mut guests = lock(&self.guests);
+        iter::once((Key::Visitor(who.token), 1))
+            .chain(networks)
+            .map(|(key, times)| of(guests.get(key, times)).clone())
+            .collect()
     }
 
     /// Deletes what nobody needs any more. Has to be called all the time.
@@ -402,13 +534,8 @@ impl Demo {
         }
         {
             let mut guests = lock(&self.guests);
-            if guests.since.elapsed() >= WHILE {
-                guests.since = Instant::now();
-                guests.known.retain(|_, guest| {
-                    guest.requests = 0;
-                    // Somebody still has a place.
-                    Arc::strong_count(&guest.files) > 1
-                });
+            if guests.since.elapsed() >= self.limits.window {
+                guests.forget();
             }
         }
         if let Err(error) = self.remove_discarded() {
@@ -633,26 +760,49 @@ fn close(database: Connection) -> rusqlite::Result<()> {
     database.close().map_err(|(_, error)| error)
 }
 
+/// What all visitors have used up.
+#[derive(Default)]
+struct Used {
+    /// On the disk.
+    bytes: u64,
+    changes: i64,
+}
+
 /// What a visitor has used up. What they delete does not come back, because the versions stay.
 pub struct Quota {
     limits: Limits,
+    /// Of the copy.
+    folder: PathBuf,
+    /// How long the file of the journal was at first.
+    len: u64,
     /// How many entries the samples have.
     first: i64,
-    own: Mutex<u64>,
-    all: Arc<Mutex<u64>>,
+    own: Mutex<Own>,
+    all: Arc<Mutex<Used>>,
+}
+
+#[derive(Default)]
+struct Own {
+    chunks: u64,
+    /// By how much its files have grown. That is more than what is in it, above all if somebody reads
+    /// while it is written.
+    journal: u64,
+    changes: i64,
 }
 
 impl Quota {
-    fn new(demo: &Demo) -> Result<Arc<Self>, Error> {
+    fn new(demo: &Demo, folder: PathBuf, len: usize) -> Result<Arc<Self>, Error> {
         let counts = demo.samples.devices.iter().map(|(.., count)| count);
         let first = counts.sum();
         let mut all = lock(&demo.used);
-        if *all + COPY > demo.limits.all_bytes {
+        if all.bytes + COPY > demo.limits.all_bytes {
             return Err(Limit::Busy.into());
         }
-        *all += COPY;
+        all.bytes += COPY;
         Ok(Arc::new(Self {
             limits: demo.limits,
+            folder,
+            len: u64::try_from(len).unwrap_or(u64::MAX),
             first,
             own: Mutex::default(),
             all: demo.used.clone(),
@@ -661,37 +811,108 @@ impl Quota {
 
     /// Fails if a file of `bytes` cannot fit.
     pub(crate) fn check(&self, bytes: u64) -> Result<(), Error> {
-        if lock(&self.own).saturating_add(bytes) > self.limits.bytes {
+        let own = lock(&self.own);
+        let after = (own.chunks + own.journal).saturating_add(bytes);
+        if after > self.limits.bytes {
             return Err(Limit::Full.into());
         }
         Ok(())
     }
 
+    /// For a chunk.
     pub(crate) fn take(&self, bytes: u64) -> Result<(), Error> {
         // Two changes at once wait for each other here.
         let mut all = lock(&self.all);
         self.check(bytes)?;
-        if *all + bytes > self.limits.all_bytes {
+        if all.bytes + bytes > self.limits.all_bytes {
             return Err(Limit::Busy.into());
         }
-        *all += bytes;
-        *lock(&self.own) += bytes;
+        all.bytes += bytes;
+        lock(&self.own).chunks += bytes;
         Ok(())
     }
 
-    /// Before `len` entries are added to a journal that has `seen`.
-    pub(crate) fn add(&self, seen: i64, len: usize) -> Result<(), Error> {
-        let len = u64::try_from(len).unwrap_or(u64::MAX);
-        let after = seen.saturating_add_unsigned(len);
-        if after > self.first + self.limits.changes {
+    /// After [`Self::take`], if the chunk is not there any more.
+    pub(crate) fn give_back(&self, bytes: u64) {
+        let mut all = lock(&self.all);
+        all.bytes -= bytes;
+        lock(&self.own).chunks -= bytes;
+    }
+
+    /// Fails if `len` more entries are too many for a journal that has `seen`.
+    pub(crate) fn check_entries(&self, seen: i64, len: usize) -> Result<(), Error> {
+        let bytes = u64::try_from(len).unwrap_or(u64::MAX).saturating_mul(ENTRY);
+        let len = i64::try_from(len).unwrap_or(i64::MAX);
+        if seen.saturating_add(len) > self.first + self.limits.changes {
             return Err(Limit::Full.into());
         }
-        self.take(len.saturating_mul(ENTRY))
+        let all = lock(&self.all);
+        self.check(bytes)?;
+        if all.changes.saturating_add(len) > self.limits.all_changes
+            || all.bytes.saturating_add(bytes) > self.limits.all_bytes
+        {
+            return Err(Limit::Busy.into());
+        }
+        Ok(())
+    }
+
+    /// Counts what the journal really needs, now that it has `entries`.
+    pub(crate) fn measure(&self, entries: i64) {
+        let names = ["journal.sqlite", "journal.sqlite-wal", "journal.sqlite-shm"];
+        let files = names.map(|name| fs::metadata(self.folder.join(name)));
+        // The visit is over, and what is left of it has another name.
+        if files[0].is_err() {
+            return;
+        }
+        let bytes: u64 = files.iter().flatten().map(|file| file.blocks() * 512).sum();
+        let mut all = lock(&self.all);
+        let mut own = lock(&self.own);
+        let before = (own.journal, own.changes);
+        own.journal = bytes.saturating_sub(self.len);
+        own.changes = entries - self.first;
+        all.bytes = all.bytes - before.0 + own.journal;
+        all.changes = all.changes - before.1 + own.changes;
     }
 }
 
 impl Drop for Quota {
     fn drop(&mut self) {
-        *lock(&self.all) -= COPY + *lock(&self.own);
+        let mut all = lock(&self.all);
+        let own = lock(&self.own);
+        all.bytes -= COPY + own.chunks + own.journal;
+        all.changes -= own.changes;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whoever has a /32 has more addresses than there is memory. Nobody else may notice that.
+    #[test]
+    fn many_addresses_shut_nobody_out() {
+        let mut guests = Guests {
+            since: Instant::now(),
+            known: HashMap::new(),
+        };
+        let key = |number: usize| {
+            let address = u32::try_from(number).unwrap();
+            Key::Network((Some(IpAddr::V4(address.into())), 32))
+        };
+        let used = guests.get(key(0), 1).files.clone();
+        let place = used.clone().try_acquire_owned().unwrap();
+        drop(used);
+        let left = guests.get(key(0), 1).files.available_permits();
+        for number in 1..=3 * MOST_GUESTS {
+            let guest = guests.get(key(number), 1);
+            assert_eq!(guest.requests, 0);
+            guest.requests += 1;
+            assert!(guests.known.len() <= MOST_GUESTS);
+        }
+        // A place that somebody has does not come back like this.
+        assert_eq!(guests.get(key(0), 1).files.available_permits(), left);
+        drop(place);
+        guests.forget();
+        assert!(guests.known.is_empty());
     }
 }

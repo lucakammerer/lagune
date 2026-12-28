@@ -9,7 +9,9 @@ use std::{
     mem,
     path::{Path, PathBuf},
     process::{self, Command},
+    sync::Arc,
     thread,
+    time::{Duration, Instant},
 };
 
 use blake3::Hash;
@@ -17,8 +19,8 @@ use engine::{Content, FileId, Kind, Op};
 use oorandom::Rand64;
 use protocol::{Batch, Cursor, RESTORED, Refusal};
 
-use super::KEPT;
-use crate::{Error, Request, Server, history, lock};
+use super::{Held, KEPT, Sending};
+use crate::{Error, Request, Server, Space, history, lock};
 #[path = "../../tests/common/lock.rs"]
 mod opening;
 
@@ -29,8 +31,12 @@ const CHUNKS: [&[u8]; 6] = [b"a", b"b", b"c", b"d", b"e", b"f"];
 const NAMES: [&str; 3] = ["x", "y", "z"];
 
 fn open(folder: &Path) -> Server {
+    open_with(folder, Arc::default())
+}
+
+fn open_with(folder: &Path, space: Arc<Space>) -> Server {
     let open = || {
-        Server::open(folder).map_err(|error| match error {
+        Server::open_with(folder, space.clone(), None).map_err(|error| match error {
             Error::Storage(error) => error,
             other => panic!("{other:?}"),
         })
@@ -80,13 +86,32 @@ fn edit(chunk: &[u8]) -> Op {
 enum Next {
     #[default]
     Nothing,
-    Put(Vec<Hash>, Batch),
-    Hold(Batch),
-    Verify(Held, Batch),
-    Answer(Held, Result<(), Error>, Batch),
+    Put(Vec<Hash>, Sending, Batch),
+    Hold(Sending, Batch),
+    Verify(Held, Sending, Batch),
+    Answer(Held, Result<(), Error>, Sending, Batch),
+    /// The upload has failed, and these are the steps of `Server::give_up`.
+    Fail(Sending),
+    Mark(Vec<(Hash, u64)>),
+    Spare(Vec<(Hash, u64)>),
+    Remove(Vec<(Hash, u64)>),
 }
 
-type Held = std::sync::Arc<Vec<Hash>>;
+impl Next {
+    /// What a browser is sending. It cannot send anything twice, so all of it has to stay.
+    fn sent(&self) -> Vec<Hash> {
+        match self {
+            Self::Put(_, sending, _)
+            | Self::Hold(sending, _)
+            | Self::Verify(_, sending, _)
+            | Self::Answer(_, _, sending, _) => {
+                let held = sending.held.as_ref();
+                held.map_or(Vec::new(), |held| lock(held).clone())
+            }
+            _ => Vec::new(),
+        }
+    }
+}
 
 #[derive(Default)]
 enum Collection {
@@ -109,8 +134,10 @@ struct World {
     number: i64,
     devices: [Next; DEVICES],
     collection: Collection,
-    /// How many chunks were removed, and how many files arrived.
+    /// How many chunks were removed by the collection and after uploads that failed, and how many files
+    /// arrived.
     removed: usize,
+    given_up: usize,
     accepted: usize,
 }
 
@@ -127,6 +154,7 @@ impl World {
             devices: Default::default(),
             collection: Collection::default(),
             removed: 0,
+            given_up: 0,
             accepted: 0,
         }
     }
@@ -190,31 +218,41 @@ impl World {
 
     fn step_of_device(&mut self, device: usize) {
         self.devices[device] = match mem::take(&mut self.devices[device]) {
-            Next::Nothing => Next::Hold(self.change()),
-            Next::Put(mut missing, batch) => match missing.pop() {
-                // It gives up, and what it has sent is garbage.
-                Some(_) if self.pick(8) == 0 => Next::Nothing,
+            // A browser sends everything without a question.
+            Next::Nothing if self.pick(2) == 0 => {
+                let batch = self.change();
+                let chunks = batch[0].1.iter().rev().copied().collect();
+                Next::Put(chunks, self.server().begin(None).unwrap(), batch)
+            }
+            Next::Nothing => Next::Hold(Sending::default(), self.change()),
+            Next::Put(mut missing, mut sending, batch) => match missing.pop() {
+                // The disk is full, or the browser is gone.
+                Some(_) if self.pick(8) == 0 => Next::Fail(sending),
+                // A device gives up, and what it has sent is garbage.
+                Some(_) if sending.held.is_none() && self.pick(8) == 0 => Next::Nothing,
                 Some(hash) => {
                     let mut chunks = CHUNKS.iter();
                     let chunk = chunks.find(|chunk| blake3::hash(chunk) == hash);
-                    self.server().store.put(chunk.unwrap()).unwrap();
-                    Next::Put(missing, batch)
+                    self.server().put(chunk.unwrap(), &mut sending).unwrap();
+                    Next::Put(missing, sending, batch)
                 }
-                None => Next::Hold(batch),
+                None => Next::Hold(sending, batch),
             },
             // What `Server::handle` does.
-            Next::Hold(batch) => Next::Verify(self.server().hold(&batch), batch),
-            Next::Verify(held, batch) => Next::Answer(
+            Next::Hold(sending, batch) => Next::Verify(self.server().hold(&batch), sending, batch),
+            Next::Verify(held, sending, batch) => Next::Answer(
                 held,
                 self.server()
                     .verify(&batch, device as i64 + 1, i64::MAX)
                     .map(|_| ()),
+                sending,
                 batch,
             ),
-            Next::Answer(_held, Err(Error::Refused(Refusal::Missing(missing))), batch) => {
-                Next::Put(missing, batch)
+            Next::Answer(_, Err(Error::Refused(Refusal::Missing(missing))), sending, batch) => {
+                assert!(sending.held.is_none(), "a browser lost {missing:?}");
+                Next::Put(missing, sending, batch)
             }
-            Next::Answer(_held, verified, batch) => {
+            Next::Answer(_held, verified, sending, batch) => {
                 verified.unwrap();
                 self.number += 1;
                 let request = Request {
@@ -225,13 +263,29 @@ impl World {
                 };
                 let answer = lock(&self.server().journal).answer(&request, &[]);
                 match answer {
-                    Ok(_) => self.accepted += 1,
+                    Ok(_) => {
+                        self.accepted += 1;
+                        Next::Nothing
+                    }
                     // Another device was faster.
-                    Err(Error::Refused(Refusal::Op(_))) => {}
+                    Err(Error::Refused(Refusal::Op(_))) => Next::Fail(sending),
                     Err(error) => panic!("{error:?}"),
                 }
-                Next::Nothing
             }
+            Next::Fail(Sending { held, new, .. }) => {
+                drop(held);
+                Next::Mark(new)
+            }
+            Next::Mark(new) => Next::Spare(self.server().mark(new)),
+            Next::Spare(marked) => Next::Remove(self.server().spare(marked).unwrap()),
+            Next::Remove(mut chunks) => match chunks.pop() {
+                Some((chunk, _)) => {
+                    let removed = self.server().remove(&chunk, |uses| &mut uses.given_up);
+                    self.given_up += usize::from(removed.unwrap());
+                    Next::Remove(chunks)
+                }
+                None => Next::Nothing,
+            },
         };
     }
 
@@ -245,7 +299,8 @@ impl World {
             }
             Collection::Condemned(mut chunks) => match chunks.pop() {
                 Some(chunk) => {
-                    self.removed += usize::from(self.server().remove(&chunk).unwrap());
+                    let removed = self.server().remove(&chunk, |uses| &mut uses.doomed);
+                    self.removed += usize::from(removed.unwrap());
                     Collection::Condemned(chunks)
                 }
                 None => Collection::Nothing,
@@ -324,6 +379,75 @@ impl World {
     }
 }
 
+/// The place of a chunk, with a pipe: whoever reads it waits until somebody writes.
+fn make_slow(folder: &Path, chunk: &[u8]) -> PathBuf {
+    let name = blake3::hash(chunk).to_string();
+    let slow = folder.join(&name[..2]).join(&name);
+    let _ = fs::remove_file(&slow);
+    let made = Command::new("mkfifo").arg(&slow).status().unwrap();
+    assert!(made.success());
+    slow
+}
+
+/// Others see how much is free on the disk before its bytes are there.
+#[test]
+fn a_chunk_has_its_space_while_it_is_written() {
+    let folder = empty_folder("reserved");
+    let space = Arc::new(Space::measured(1, || Ok(1_000_001)));
+    let server = Arc::new(open_with(&folder, space.clone()));
+    let bytes = vec![7; 600_000];
+    let slow = make_slow(&folder, &bytes);
+    let (same, chunk) = (server.clone(), bytes.clone());
+    // Not in a scope, which would wait for ever if this test failed.
+    let put = thread::spawn(move || same.put_one(1, &chunk));
+    let wrong = || {
+        let mut slow = File::options().write(true).open(&slow).unwrap();
+        slow.write_all(b"damaged").unwrap();
+    };
+    // It looks whether the chunk is there, and then once more before it writes.
+    wrong();
+    let start = Instant::now();
+    while space.reserve(600_000).is_ok() {
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "it is not reserved"
+        );
+        thread::sleep(Duration::from_millis(1));
+    }
+    thread::sleep(Duration::from_millis(100));
+    assert!(space.reserve(600_000).is_err());
+    wrong();
+    put.join().unwrap().unwrap();
+    assert!(is_there(&server, &bytes));
+    assert!(space.reserve(600_000).is_ok());
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// What is there needs no space, and what a device has announced belongs to it.
+#[test]
+fn a_device_gets_the_space_that_it_asked_for() {
+    let folder = empty_folder("room");
+    let space = Arc::new(Space::measured(1, || Ok(1_000_001)));
+    let server = open_with(&folder, space);
+    let full = |result: Result<(), Error>| matches!(result, Err(Error::Refused(Refusal::Full)));
+    assert!(full(server.make_room(1, 2_000_000)));
+    server.put_one(1, &[1; 1000]).unwrap();
+    server.make_room(1, 700_000).unwrap();
+    assert!(full(server.put_one(2, &[2; 500_000]).map(|_| ())));
+    assert!(server.put_one(2, &[2; 100_000]).is_ok());
+    // Another try begins anew. If it fails, all goes that came for the file.
+    server.make_room(1, 800_000).unwrap();
+    server.put_one(1, &[3; 1000]).unwrap();
+    assert!(full(server.make_room(1, 2_000_000)));
+    assert!(!is_there(&server, &[1; 1000]) && !is_there(&server, &[3; 1000]));
+    // What another device has sent stays, and it is there however full the disk is.
+    server.make_room(1, 900_000).unwrap();
+    assert!(server.put_one(2, &[2; 100_000]).is_ok());
+    assert!(is_there(&server, &[2; 100_000]));
+    drop(server);
+    fs::remove_dir_all(folder).unwrap();
+}
+
 /// While `change` reads the chunk `bytes`, everything goes that nobody needs. `now` is in seconds since 1970.
 fn collect_during(
     server: &Server,
@@ -331,12 +455,7 @@ fn collect_during(
     now: i64,
     change: impl FnOnce() -> Result<(), Error> + Send,
 ) {
-    // The server waits for its bytes until somebody writes them.
-    let name = blake3::hash(b"bytes").to_string();
-    let slow = folder.join(&name[..2]).join(&name);
-    let _ = fs::remove_file(&slow);
-    let made = Command::new("mkfifo").arg(&slow).status().unwrap();
-    assert!(made.success());
+    let slow = make_slow(folder, b"bytes");
     thread::scope(|scope| {
         let answer = scope.spawn(change);
         // Waits until the server reads it.
@@ -382,14 +501,15 @@ fn collection_never_removes_a_reachable_chunk() {
 }
 
 fn simulate(folder: &Path, days: Option<u32>) {
-    let (mut removed, mut accepted) = (0, 0);
+    let (mut removed, mut given_up, mut accepted) = (0, 0, 0);
     for seed in 0..60 {
         let account = folder.join(seed.to_string());
         fs::create_dir(&account).unwrap();
         let mut world = World::new(&account, seed, days);
-        for step in 0..300 {
+        for step in 0..400 {
             world.step();
-            for chunk in world.reachable() {
+            let sent = world.devices.iter().flat_map(Next::sent);
+            for chunk in world.reachable().into_iter().chain(sent) {
                 let read = world.server().store.get(&chunk);
                 assert!(read.is_ok(), "seed {seed}, step {step}: {read:?}");
             }
@@ -404,12 +524,95 @@ fn simulate(folder: &Path, days: Option<u32>) {
         let left = world.server().store.list().unwrap();
         assert_eq!(left, world.reachable(), "seed {seed}");
         removed += world.removed;
+        given_up += world.given_up;
         accepted += world.accepted;
         fs::remove_dir_all(account).unwrap();
     }
     // Otherwise the histories show nothing.
     assert!(removed > 100, "{removed} chunks were removed");
+    assert!(given_up > 100, "{given_up} chunks went with their upload");
     assert!(accepted > 1000, "{accepted} changes were accepted");
+}
+
+/// What somebody needs stays, however they come to it, and in every order of the steps.
+#[test]
+fn an_upload_that_fails_takes_only_its_own_chunks_with_it() {
+    let folder = empty_folder("given-up");
+    let mut world = World::new(&folder, 0, None);
+    let fail = |world: &World, chunk: &[u8]| {
+        let mut sending = world.server().begin(Some(1)).unwrap();
+        world.server().put(chunk, &mut sending).unwrap();
+        sending
+    };
+
+    // Nobody needs it.
+    let mut sending = fail(&world, b"a");
+    assert!(is_there(world.server(), b"a"));
+    world.server().give_up(&mut sending).unwrap();
+    assert!(!is_there(world.server(), b"a"));
+
+    // It is in a version: before the upload, and since a moment ago.
+    world.send(create(b"b"), b"b");
+    let mut sending = fail(&world, b"b");
+    world.server().give_up(&mut sending).unwrap();
+    assert!(is_there(world.server(), b"b"));
+    let mut sending = fail(&world, b"c");
+    world.send(edit(b"c"), b"c");
+    world.server().give_up(&mut sending).unwrap();
+    assert!(is_there(world.server(), b"c"));
+
+    // Another upload has it too. When that one fails, it goes.
+    let [mut first, mut second] = [(); 2].map(|()| {
+        let mut sending = world.server().begin(None).unwrap();
+        world.server().put(b"d", &mut sending).unwrap();
+        // As if both had looked before one of them wrote it.
+        sending.new = vec![(blake3::hash(b"d"), 4096)];
+        sending
+    });
+    world.server().give_up(&mut first).unwrap();
+    assert!(is_there(world.server(), b"d"));
+    world.server().give_up(&mut second).unwrap();
+    assert!(!is_there(world.server(), b"d"));
+
+    // Somebody needs it between two of the steps.
+    for steps in 1..3 {
+        let sending = fail(&world, b"e");
+        drop(sending.held);
+        let mut marked = world.server().mark(sending.new);
+        if steps == 2 {
+            marked = world.server().spare(marked).unwrap();
+        }
+        assert_eq!(marked.len(), 1);
+        let batch = vec![(edit(b"e"), vec![blake3::hash(b"e")])];
+        let held = world.server().hold(&batch);
+        if steps == 1 {
+            marked = world.server().spare(marked).unwrap();
+        }
+        for (chunk, _) in marked {
+            let removed = world.server().remove(&chunk, |uses| &mut uses.given_up);
+            assert!(!removed.unwrap());
+        }
+        assert!(is_there(world.server(), b"e"));
+        drop(held);
+        // The same as garbage, so that the next round begins without it.
+        world.server().store.remove(&blake3::hash(b"e")).unwrap();
+    }
+
+    // Whoever gives up may not have looked yet when the collection comes to a chunk that was marked.
+    world.server().store.put(b"f").unwrap();
+    world.server().collect(0, None).unwrap();
+    let chunks = world.server().store.list().unwrap();
+    let doomed = world.server().condemn(chunks, KEPT, None).unwrap();
+    assert_eq!(doomed, [blake3::hash(b"f")]);
+    world.send(edit(b"f"), b"f");
+    let marked = world.server().mark(vec![(blake3::hash(b"f"), 4096)]);
+    assert_eq!(marked.len(), 1);
+    let removed = world.server().remove(&doomed[0], |uses| &mut uses.doomed);
+    assert!(!removed.unwrap());
+    assert!(world.server().spare(marked).unwrap().is_empty());
+    assert!(is_there(world.server(), b"f"));
+    drop(world);
+    fs::remove_dir_all(folder).unwrap();
 }
 
 /// If the clock was at its beginning for a while, as after a power failure, what was replaced then

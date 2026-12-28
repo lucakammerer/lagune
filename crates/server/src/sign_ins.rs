@@ -98,9 +98,40 @@ fn last_address(headers: &HeaderMap, header: &HeaderName) -> Option<IpAddr> {
     })
 }
 
+/// The first one of some addresses, and how many bits of it all of them have.
+pub type Network = (Option<IpAddr>, u32);
+
+/// The networks that an [`address`] is in, the smallest first, and how many times as much as one address
+/// each of them may have. Whoever has an address of version 6 often has thousands of networks of the size
+/// that counts as one address, and some companies even give a whole /48 to everybody.
+pub fn networks(address: Option<IpAddr>) -> Vec<(Network, u32)> {
+    match address {
+        Some(IpAddr::V6(address)) => [(64, 1), (48, 4), (32, 16)]
+            .map(|(bits, times)| {
+                let rest = 128 - bits;
+                let first = Ipv6Addr::from_bits((address.to_bits() >> rest) << rest);
+                ((Some(first.into()), bits), times)
+            })
+            .into(),
+        _ => vec![((address, 32), 1)],
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn networks_of_one_line_have_a_limit_together() {
+        let networks = |address| networks(from(&[address]));
+        let [one, same, other] = ["2001:db8:1:2::1", "2001:db8:1:3::1", "2001:db8:2:2::1"];
+        let [one, same, other] = [one, same, other].map(networks);
+        assert_ne!(one[0], same[0]);
+        assert_eq!(one[1..], same[1..]);
+        assert_ne!(one[1], other[1]);
+        assert_eq!(one[2], other[2]);
+        assert_eq!(networks("203.0.113.7").len(), 1);
+    }
 
     fn from(lines: &[&'static str]) -> Option<IpAddr> {
         let mut headers = HeaderMap::new();

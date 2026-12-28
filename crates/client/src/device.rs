@@ -823,6 +823,7 @@ impl Device {
     fn send_ops(&mut self, ops: Vec<Op>) -> Result<bool, Error> {
         let mut batch = Batch::new();
         let mut files = Vec::new();
+        let mut lens = HashMap::new();
         for op in ops {
             let mut hashes = Vec::new();
             if let Some(content) = op.content() {
@@ -831,12 +832,13 @@ impl Device {
                     let Some(file) = self.folder.read(id)? else {
                         return Ok(None);
                     };
-                    Ok(cut(&file, content)?.map(|hashes| (file, hashes)))
+                    Ok(cut(&file, content)?.map(|chunks| (file, chunks)))
                 };
                 match read() {
                     Ok(Some((file, chunks))) => {
                         files.push((id, file));
-                        hashes = chunks;
+                        hashes = chunks.iter().map(|(hash, _)| *hash).collect();
+                        lens.extend(chunks);
                     }
                     Ok(None) => return self.scan_again(id),
                     Err(error) => return Ok(self.leave_out(id, Error::Disk(error))),
@@ -853,6 +855,16 @@ impl Device {
             }
             (result, _) => return result,
         };
+        // One alone is refused before anything of it is stored.
+        if missing.len() > 1
+            && let Some((id, _)) = files.first()
+        {
+            let len = missing.iter().filter_map(|hash| lens.get(hash)).sum();
+            // Whatever else went wrong, the next question shows it, or the server is an older one.
+            if let Err(error @ Error::Refused(Refusal::Full)) = self.server.room(len) {
+                return Ok(self.leave_out(*id, error));
+            }
+        }
         for (id, file) in &mut files {
             let result = file.rewind().map_err(Error::Disk);
             // A file can have the same one many times.
@@ -1018,16 +1030,16 @@ fn put(
     Ok(())
 }
 
-/// The chunks of a file, unless it has another content by now.
-fn cut(file: &File, content: Content) -> io::Result<Option<Vec<Hash>>> {
+/// The chunks of a file and how long they are, unless it has another content by now.
+fn cut(file: &File, content: Content) -> io::Result<Option<Vec<(Hash, u64)>>> {
     let mut hasher = Hasher::new();
-    let mut hashes = Vec::new();
+    let mut chunks = Vec::new();
     for chunk in storage::chunks(file) {
         let chunk = chunk?;
         hasher.update(&chunk);
-        hashes.push(blake3::hash(&chunk));
+        chunks.push((blake3::hash(&chunk), chunk.len() as u64));
     }
-    Ok((hasher.finalize() == content.0).then_some(hashes))
+    Ok((hasher.finalize() == content.0).then_some(chunks))
 }
 
 /// Where each chunk of a file begins, and how long it is.

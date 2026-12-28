@@ -4,7 +4,7 @@
 use std::{
     collections::HashMap,
     future::ready,
-    io::{self, Read},
+    io::{self, ErrorKind, Read, Write},
     iter,
     ops::Not,
     sync::Arc,
@@ -27,29 +27,32 @@ use percent_encoding::percent_decode;
 use protocol::{Cursor, LIMIT, Refusal, Token};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use tokio::{runtime::Handle, time::timeout};
+use tokio::{runtime::Handle, sync::Semaphore, time::timeout};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     Accounts, Error, Limit, SHORTEST_PASSWORD, Server,
-    demo::{self, Demo},
+    demo::{self, Demo, Who},
+    garbage::Sending,
     history::{self, Detail},
     lock,
-    network::{HALF, LISTS, ONE_AT_A_TIME, PATIENCE, SMALL, Shared, aside, with_files},
+    network::{HALF, LISTS, ONE_AT_A_TIME, PATIENCE, SMALL, Shared, aside, tell, with_files},
+    places::{Place as Reserved, within},
     refuse_foreign, sign_ins, space,
 };
 
 /// The names of the cookie with the session. `__Host-` makes browsers refuse it from any other computer,
-/// also from one with a similar name. The first one is only for whoever sits at the computer of the
-/// server, see [`is_here`].
+/// also from one with a similar name, and from a page in a folder. The first one is only for whoever sits
+/// at the computer of the server, see [`is_here`].
 const SESSION: &[&str; 2] = &["lagune-token", "__Host-token"];
 
-/// The browser sends it with everything.
-const SESSION_PATH: &str = "/";
+/// The browser sends it with everything, but not if a page of somebody else has begun the request.
+const SESSION_SITE: &str = "SameSite=Strict";
 
-/// The same for a visitor of the demo. It is only for a part of the address, which `__Host-` forbids.
-const VISIT: &[&str; 2] = &["lagune-demo", "__Secure-lagune-demo"];
-const VISIT_PATH: &str = "/demo";
+/// The same for a visitor of the demo. Whoever follows a link to it from elsewhere finds their files
+/// again. Only the page itself can be reached like this, see [`only_for_the_app`].
+const VISIT: &[&str; 2] = &["lagune-demo", "__Host-lagune-demo"];
+const VISIT_SITE: &str = "SameSite=Lax";
 
 /// Only our own files run, and the browser refuses to make HTML out of a string. What it shows of a
 /// file is a copy in its memory. At the end belongs who may put it into a frame.
@@ -201,6 +204,7 @@ struct Start {
 /// The page of the app. Any page can lead here, but no other one can read it. If a page of somebody else
 /// does, the browser sends no cookie, so this looks as if nobody were signed in.
 async fn page(State(accounts): Shared, headers: HeaderMap) -> Result<Response, Failure> {
+    let is_demo = accounts.demo.is_some();
     let mut cookie = None;
     let mut start = Start::default();
     let token = match &accounts.demo {
@@ -217,7 +221,6 @@ async fn page(State(accounts): Shared, headers: HeaderMap) -> Result<Response, F
             let known = visitor(demo, &headers);
             let token = match known {
                 Some(token) => token,
-                None if demo.has_no_place() => return Ok(sorry(StatusCode::SERVICE_UNAVAILABLE)),
                 None => {
                     let same = accounts.clone();
                     let new = aside(move || {
@@ -229,7 +232,7 @@ async fn page(State(accounts): Shared, headers: HeaderMap) -> Result<Response, F
                     let [name, rules] = cookie_rules(VISIT, is_here(&headers));
                     let life = demo.life();
                     cookie = Some(format!(
-                        "{name}={new}; Path={VISIT_PATH}; {rules}; Max-Age={life}"
+                        "{name}={new}; Path=/; {rules}; {VISIT_SITE}; Max-Age={life}"
                     ));
                     token
                 }
@@ -240,38 +243,135 @@ async fn page(State(accounts): Shared, headers: HeaderMap) -> Result<Response, F
             Some(token)
         }
     };
+    let mut page = None;
     if let Some(token) = token {
-        let look = |_, server: &Server| Ok((list(server, FileId::ROOT)?, list_folders(server)?));
-        let files = with_files(accounts.clone(), token, None, look).await;
-        // Signed out since.
-        match unless_denied(files)? {
-            Some((root, folders)) => (start.root, start.folders) = (Some(root), Some(folders)),
-            None => start = Start::default(),
+        let address = sign_ins::address(&headers);
+        let write = move |_, server: &Server| {
+            start.root = Some(list(server, FileId::ROOT)?);
+            start.folders = Some(list_folders(server)?);
+            write_page(&start, is_demo)
+        };
+        let written = tell(accounts.clone(), Who { token, address }, None, write).await;
+        if is_demo && matches!(written, Err(Error::Busy)) {
+            return Ok(sorry(StatusCode::SERVICE_UNAVAILABLE));
         }
+        page = unless_denied(written)?;
     }
-    let start = serde_json::to_string(&start).map_err(io::Error::from)?;
-    // So a name cannot end the element, whatever it is.
-    let start = start.replace('<', "\\u003c");
+    let page = match page {
+        Some(page) => page,
+        // Nobody is signed in, or not any more.
+        None => write_page(&Start::default(), is_demo)?.into(),
+    };
     let headers = [
         (header::CONTENT_TYPE, "text/html".into()),
-        (
-            header::CONTENT_SECURITY_POLICY,
-            app_policy(accounts.demo.is_some()),
-        ),
+        (header::CONTENT_SECURITY_POLICY, app_policy(is_demo)),
         (header::CACHE_CONTROL, "no-store".into()),
     ];
-    let page = with_name(PAGE).replacen("{{start}}", &start, 1);
     let mut response = (headers, page).into_response();
     if let Some(cookie) = cookie {
         let cookie = HeaderValue::try_from(cookie).map_err(io::Error::other)?;
         response.headers_mut().append(header::SET_COOKIE, cookie);
     }
-    if accounts.demo.is_some() {
+    if is_demo {
         // So the website can show the demo as it was left. Nobody else hears anything.
         let same = HeaderValue::from_static("same-origin");
         response.headers_mut().insert(header::REFERRER_POLICY, same);
     }
     Ok(response)
+}
+
+fn write_page(start: &Start, is_demo: bool) -> Result<Vec<u8>, Error> {
+    let page = with_name(PAGE);
+    let (before, after) = page.split_once("{{start}}").unwrap_or_default();
+    let mut answer = Answer::new(is_demo);
+    let mut write = || {
+        answer.write_all(before.as_bytes())?;
+        serde_json::to_writer(InPage(&mut answer), start)?;
+        answer.write_all(after.as_bytes())
+    };
+    let written = write();
+    answer.finish(written)
+}
+
+fn write_json(value: &impl Serialize, is_demo: bool) -> Result<Vec<u8>, Error> {
+    let mut answer = Answer::new(is_demo);
+    let written = serde_json::to_writer(&mut answer, value);
+    answer.finish(written.map_err(io::Error::from))
+}
+
+/// Stops when it gets too long for the demo. How long it is would be known only when it is too late.
+struct Answer {
+    bytes: Vec<u8>,
+    longest: usize,
+}
+
+impl Answer {
+    fn new(is_demo: bool) -> Self {
+        Self {
+            bytes: Vec::new(),
+            longest: if is_demo {
+                demo::LONGEST_ANSWER
+            } else {
+                usize::MAX
+            },
+        }
+    }
+
+    fn finish(self, written: io::Result<()>) -> Result<Vec<u8>, Error> {
+        match written {
+            Ok(()) => Ok(self.bytes),
+            Err(error) if error.kind() == ErrorKind::FileTooLarge => Err(Limit::Full.into()),
+            Err(error) => Err(error.into()),
+        }
+    }
+}
+
+impl Write for Answer {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if bytes.len() > self.longest - self.bytes.len() {
+            return Err(ErrorKind::FileTooLarge.into());
+        }
+        self.bytes.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// JSON inside of a page. A name cannot end the element, whatever it is.
+struct InPage<'a>(&'a mut Answer);
+
+impl Write for InPage<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        for (number, part) in bytes.split(|byte| *byte == b'<').enumerate() {
+            if number > 0 {
+                self.0.write_all(b"\\u003c")?;
+            }
+            self.0.write_all(part)?;
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// [`tell`] for the app.
+async fn tell_app<T: Serialize>(
+    accounts: Arc<Accounts>,
+    who: Who,
+    places: Option<&'static Semaphore>,
+    work: impl FnOnce(i64, &Server) -> Result<T, Error> + Send + 'static,
+) -> Result<Response, Failure> {
+    let is_demo = accounts.demo.is_some();
+    let answer = tell(accounts, who, places, move |device, server| {
+        write_json(&work(device, server)?, is_demo)
+    });
+    let kind = [(header::CONTENT_TYPE, "application/json")];
+    Ok((kind, answer.await?).into_response())
 }
 
 /// Nothing if the reason is that nobody is signed in.
@@ -395,7 +495,12 @@ fn is_link_here(request: &Request) -> bool {
     is_here(headers) && says_nothing && is_file && request.method() == Method::GET
 }
 
-/// What the browser has sent in the cookies with one of these names, see [`SESSION`].
+/// What the browser has sent in the cookies with these names, see [`SESSION`].
+///
+/// If it sends two with the same name, nobody knows which one is ours, and neither counts. Browsers never
+/// have two that begin with `__Host-`. Of the others, another program on this computer could have set one,
+/// and whoever took the first or the one that is valid would let that program choose whose files somebody
+/// sees and adds to.
 fn read_cookies<'a>(
     headers: &'a HeaderMap,
     names: &'static [&'static str; 2],
@@ -405,23 +510,25 @@ fn read_cookies<'a>(
     } else {
         &names[1..]
     };
-    names.iter().flat_map(move |name| {
+    names.iter().filter_map(move |name| {
         let cookies = headers.get_all(header::COOKIE).into_iter();
         let cookies = cookies.flat_map(|line| line.as_bytes().split(|&byte| byte == b';'));
-        cookies.filter_map(move |it| {
+        let mut values = cookies.filter_map(move |it| {
             it.trim_ascii()
                 .strip_prefix(name.as_bytes())?
                 .strip_prefix(b"=")
-        })
+        });
+        let value = values.next()?;
+        values.all(|other| other == value).then_some(value)
     })
 }
 
-/// Which of the names, and how the browser has to treat it: no script can read it, no page of somebody
-/// else can make it send it, and without TLS it is sent only if `is_plain`.
+/// Which of the names, and how the browser has to treat it: no script can read it, and without TLS it is
+/// sent only if `is_plain`.
 fn cookie_rules(names: &[&'static str; 2], is_plain: bool) -> [&'static str; 2] {
     match is_plain {
-        true => [names[0], "HttpOnly; SameSite=Strict"],
-        false => [names[1], "Secure; HttpOnly; SameSite=Strict"],
+        true => [names[0], "HttpOnly"],
+        false => [names[1], "Secure; HttpOnly"],
     }
 }
 
@@ -466,15 +573,16 @@ async fn login(State(accounts): Shared, request: Request) -> Result<Response, Fa
     })
     .await?;
     let token = Hash::from_bytes(token);
-    let cookie = format!("{name}={token}; Path={SESSION_PATH}; {rules}");
+    let cookie = format!("{name}={token}; Path=/; {rules}; {SESSION_SITE}");
     Ok([(header::SET_COOKIE, cookie)].into_response())
 }
 
 async fn logout(
     State(accounts): Shared,
     headers: HeaderMap,
-    Session(token): Session,
+    Session(who): Session,
 ) -> Result<Response, Failure> {
+    let token = who.token;
     aside(move || accounts.revoke(&token, accounts.find(&token)?.0)).await?;
     let mut response = StatusCode::OK.into_response();
     // The browser may still have one from another address of this computer.
@@ -485,7 +593,7 @@ async fn logout(
             .filter_map(|it| it.to_str().ok())
             .any(|it| it.contains(name))
         {
-            let cookie = format!("{name}=; Path={SESSION_PATH}; {rules}; Max-Age=0");
+            let cookie = format!("{name}=; Path=/; {rules}; {SESSION_SITE}; Max-Age=0");
             let cookie = HeaderValue::try_from(cookie).map_err(io::Error::other)?;
             response.headers_mut().append(header::SET_COOKIE, cookie);
         }
@@ -509,9 +617,9 @@ struct Browser {
 
 async fn browsers(
     State(accounts): Shared,
-    Session(token): Session,
+    Session(who): Session,
 ) -> Result<Json<Browsers>, Failure> {
-    let browsers = aside(move || accounts.browsers(&token)).await?;
+    let browsers = aside(move || accounts.browsers(&who.token)).await?;
     let browsers = browsers.into_iter().map(|browser| Browser {
         id: browser.device.to_string(),
         name: browser.name,
@@ -530,10 +638,7 @@ enum Out {
     Others { others: bool },
 }
 
-async fn sign_out(
-    State(accounts): Shared,
-    Ask(token, out): Ask<Out>,
-) -> Result<StatusCode, Failure> {
+async fn sign_out(State(accounts): Shared, Ask(who, out): Ask<Out>) -> Result<StatusCode, Failure> {
     let browser = match out {
         // What is no number is no browser, and one that is not there is signed out already.
         Out::One { id } => match id.parse() {
@@ -543,7 +648,7 @@ async fn sign_out(
         Out::Others { others: true } => None,
         Out::Others { others: false } => return Ok(StatusCode::BAD_REQUEST),
     };
-    aside(move || accounts.sign_out(&token, browser)).await?;
+    aside(move || accounts.sign_out(&who.token, browser)).await?;
     Ok(StatusCode::OK)
 }
 
@@ -555,7 +660,7 @@ struct Password {
 
 async fn password(
     State(accounts): Shared,
-    Ask(token, ask): Ask<Password>,
+    Ask(who, ask): Ask<Password>,
 ) -> Result<Response, Failure> {
     if ask.new.chars().count() < SHORTEST_PASSWORD {
         return Ok(why(StatusCode::BAD_REQUEST, "short"));
@@ -563,7 +668,7 @@ async fn password(
     let permit = ONE_AT_A_TIME.acquire().await;
     let is_changed = aside(move || {
         let _permit = permit;
-        accounts.change_password(&token, &ask.old, &ask.new)
+        accounts.change_password(&who.token, &ask.old, &ask.new)
     });
     Ok(match is_changed.await? {
         true => StatusCode::OK.into_response(),
@@ -660,13 +765,11 @@ impl Entry {
 
 async fn folder(
     State(accounts): Shared,
-    Session(token): Session,
+    Session(who): Session,
     Path(id): Path<String>,
-) -> Result<Json<Folder>, Failure> {
-    let folder = with_files(accounts, token, None, move |_, server| {
-        list(server, parse(&id)?)
-    });
-    Ok(Json(folder.await?))
+) -> Result<Response, Failure> {
+    let work = move |_, server: &Server| list(server, parse(&id)?);
+    tell_app(accounts, who, None, work).await
 }
 
 fn list(server: &Server, id: FileId) -> Result<Folder, Error> {
@@ -705,12 +808,8 @@ struct Folders {
     cut: bool,
 }
 
-async fn folders(
-    State(accounts): Shared,
-    Session(token): Session,
-) -> Result<Json<Folders>, Failure> {
-    let folders = with_files(accounts, token, None, |_, server| list_folders(server));
-    Ok(Json(folders.await?))
+async fn folders(State(accounts): Shared, Session(who): Session) -> Result<Response, Failure> {
+    tell_app(accounts, who, None, |_, server| list_folders(server)).await
 }
 
 /// Those that are the nearest to the root come first.
@@ -755,8 +854,7 @@ pub const DOWNLOADS_OF_ONE: usize = 16;
 /// If a chunk is damaged, the answer breaks off, so the browser never takes it for the whole file.
 async fn file(
     State(accounts): Shared,
-    Session(token): Session,
-    headers: HeaderMap,
+    Session(who): Session,
     protocol: Version,
     Path(id): Path<String>,
     Query(Wanted { version }): Query<Wanted>,
@@ -766,23 +864,10 @@ async fn file(
     if protocol < Version::HTTP_11 {
         return Ok(StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response());
     }
+    let token = who.token;
     let same = accounts.clone();
     let (_, server) = aside(move || same.enter(&token)).await?;
-    let own = match &accounts.demo {
-        // The samples are for all visitors.
-        Some(demo) => demo.files(sign_ins::address(&headers)),
-        None => server.downloads.clone(),
-    };
-    let places = timeout(PATIENCE, async {
-        // In this order for the same reason as in `wait_for_place`.
-        let own = own.acquire_owned().await;
-        (own, accounts.downloads.clone().acquire_owned().await)
-    });
-    // Nobody can say when one of the others ends: the user may have paused them.
-    let Ok(places) = places.await else {
-        return Ok(why(StatusCode::SERVICE_UNAVAILABLE, "busy"));
-    };
-    let chunks = with_files(accounts.clone(), token, None, move |_, server| {
+    let find = with_files(accounts.clone(), token, None, move |_, server| {
         let id = parse(&id)?;
         let content = match version {
             // It says which file it is of. That can be another one, which was at the same path before.
@@ -792,24 +877,38 @@ async fn file(
                 _ => None,
             },
         };
-        match server.chunks(content.ok_or_else(not_found)?)? {
-            Some(chunks) => Ok(chunks),
+        let content = content.ok_or_else(not_found)?;
+        match server.chunks(content)? {
+            Some(chunks) => Ok((chunks, server.size(content)?)),
             // An old one may be gone.
             None if version.is_some() => Err(not_found()),
             None => Err(io::Error::other("the journal has no chunks for it").into()),
         }
-    })
-    .await?;
+    });
+    let (chunks, size) = find.await?;
+    // Nobody can say when one of the others ends: the user may have paused them.
+    let place = match &accounts.demo {
+        Some(demo) => {
+            demo.place_for_download(&who, size.unwrap_or(u64::MAX))
+                .await
+        }
+        None => {
+            // In this order for the same reason as in `wait_for_place`.
+            let places = [server.downloads.clone(), accounts.downloads.clone()];
+            Reserved::take(places, 1, PATIENCE).await
+        }
+    };
+    let place = Arc::new(place.ok_or(Error::Busy)?);
     let chunks = stream::iter(chunks).then(move |hash| {
-        // They are given back with the stream, also if the browser hangs up.
-        let _places = &places;
+        let place = place.clone();
         // This also notices if somebody has locked out the browser since the last one.
         let read = move |_, server: &Server| Ok(server.store.get(&hash)?);
         let chunk = with_files(accounts.clone(), token, None, read);
-        async {
-            chunk
-                .await
-                .map_err(|error| io::Error::other(format!("{error:?}")))
+        async move {
+            match chunk.await {
+                Ok(chunk) => Ok(within(&place, chunk)),
+                Err(error) => Err(io::Error::other(format!("{error:?}"))),
+            }
         }
     });
     // Never the real type: only the app decides what is shown, and how.
@@ -861,8 +960,8 @@ async fn upload(
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Failure> {
-    let token = match session {
-        Ok(Session(token)) => token,
+    let who = match session {
+        Ok(Session(who)) => who,
         Err(refused) => {
             read_the_rest(body);
             return Ok(refused);
@@ -877,57 +976,51 @@ async fn upload(
     if let Uploaded::New(place) = &place {
         check_len(&place.name)?;
     }
+    let token = who.token;
     let same = accounts.clone();
     let (device, server) = aside(move || same.enter(&token)).await?;
     let len = headers.get(header::CONTENT_LENGTH);
-    let len = len.and_then(|len| len.to_str().ok()?.parse().ok());
+    let len: Option<i64> = len.and_then(|len| len.to_str().ok()?.parse().ok());
+    let bytes = len.map(i64::unsigned_abs);
     // This waits for the journal, so it needs a place as any other question.
     let work = move |_, server: &Server| {
         foresee(server, &place, len)?;
-        server.check_space(len.map_or(0, i64::unsigned_abs))?;
-        Ok(place)
+        Ok((place, server.begin(bytes)?))
     };
     let foreseen = with_files(accounts.clone(), token, None, work);
-    let place = match foreseen.await {
-        Ok(place) => place,
+    let (place, mut sending) = match foreseen.await {
+        Ok(foreseen) => foreseen,
         Err(error) => {
             read_the_rest(body);
             return Err(error.into());
         }
     };
-    let guest = accounts.demo.as_ref();
-    let guest = guest.map(|demo| demo.files(sign_ins::address(&headers)));
-    let is_demo = guest.is_some();
-    let shared = accounts.uploads.clone();
-    let places = async {
-        // In this order for the same reason as in `wait_for_place`.
-        let own = server.uploads.clone().acquire_owned().await;
-        let guest = match guest {
-            Some(places) => Some(places.acquire_owned().await),
-            None => None,
-        };
-        (own, guest, shared.acquire_owned().await)
+    let reserved = match &accounts.demo {
+        Some(demo) => demo.place_for_upload(&who, bytes).await,
+        None => {
+            // In this order for the same reason as in `wait_for_place`. They wait as long as they have to.
+            let places = [server.uploads.clone(), accounts.uploads.clone()];
+            Reserved::take(places, 1, Duration::MAX).await
+        }
     };
-    let (places, end) = if is_demo {
-        let Ok(places) = timeout(PATIENCE, places).await else {
-            read_the_rest(body);
-            return Err(Error::from(Limit::Busy).into());
-        };
-        (places, Some(Instant::now() + demo::LONGEST_UPLOAD))
-    } else {
-        (places.await, None)
+    let Some(reserved) = reserved else {
+        read_the_rest(body);
+        return Err(Error::from(Limit::Busy).into());
     };
+    let end = accounts.demo.as_ref().map(Demo::end_of_upload);
     aside(move || {
-        let _places = places;
-        let store = || -> Result<(), Error> {
+        let _reserved = reserved;
+        let store = |sending: &mut Sending| -> Result<(), Error> {
             let (mut hasher, mut chunks) = (Hasher::new(), Vec::new());
             for chunk in storage::chunks(Upload::new(body, end)) {
                 let chunk = chunk?;
                 // Otherwise a browser that was locked out could go on until the disk is full.
                 accounts.find(&token)?;
                 hasher.update(&chunk);
-                chunks.push(server.put(&chunk)?);
+                chunks.push(server.put(&chunk, sending)?);
             }
+            // What is left of it is for the journal.
+            sending.reserved = None;
             let content = Content(hasher.finalize().into());
             match place {
                 Uploaded::New(place) => {
@@ -939,7 +1032,10 @@ async fn upload(
                 }
             }
         };
-        let result = store();
+        let result = store(&mut sending);
+        if let Err(error) = &result {
+            server.give_up_after(error, &mut sending);
+        }
         // As in `with_files`. The files of a visitor may be gone, which looks like another error.
         accounts.find(&token)?;
         result
@@ -997,13 +1093,13 @@ fn foresee(server: &Server, place: &Uploaded, len: Option<i64>) -> Result<(), Er
     Err(Refusal::Op(refused).into())
 }
 
-async fn create(State(accounts): Shared, Ask(token, place): Ask<Place>) -> Result<(), Failure> {
+async fn create(State(accounts): Shared, Ask(who, place): Ask<Place>) -> Result<(), Failure> {
     check_len(&place.name)?;
     let work = move |device, server: &Server| {
         let op = place.create(Kind::Folder)?;
         server.create(device, op, Vec::new())
     };
-    Ok(with_files(accounts, token, None, work).await?)
+    Ok(with_files(accounts, who.token, None, work).await?)
 }
 
 #[derive(Deserialize)]
@@ -1013,21 +1109,21 @@ struct Move {
     seen: String,
 }
 
-async fn relocate(State(accounts): Shared, Ask(token, ask): Ask<Move>) -> Result<(), Failure> {
+async fn relocate(State(accounts): Shared, Ask(who, ask): Ask<Move>) -> Result<(), Failure> {
     let Place { id, parent, name } = ask.place;
     check_len(&name)?;
     let work = move |device, server: &Server| {
         let (id, parent, seen) = (parse(&id)?, parse(&parent)?, parse_seen(&ask.seen)?);
         server.relocate(device, id, parent, name, seen)
     };
-    Ok(with_files(accounts, token, None, work).await?)
+    Ok(with_files(accounts, who.token, None, work).await?)
 }
 
-async fn delete(State(accounts): Shared, Ask(token, ask): Ask<Seen>) -> Result<(), Failure> {
+async fn delete(State(accounts): Shared, Ask(who, ask): Ask<Seen>) -> Result<(), Failure> {
     let work = move |device, server: &Server| {
         server.delete(device, parse(&ask.id)?, parse_seen(&ask.seen)?)
     };
-    Ok(with_files(accounts, token, None, work).await?)
+    Ok(with_files(accounts, who.token, None, work).await?)
 }
 
 #[derive(Serialize)]
@@ -1049,11 +1145,11 @@ struct OldVersion {
 
 async fn versions(
     State(accounts): Shared,
-    Session(token): Session,
+    Session(who): Session,
     Path(id): Path<String>,
-) -> Result<Json<Versions>, Failure> {
+) -> Result<Response, Failure> {
     let same = accounts.clone();
-    let versions = with_files(accounts, token, Some(&LISTS), move |_, server| {
+    let work = move |_, server: &Server| {
         let id = parse(&id)?;
         // Before the versions: nobody has seen what comes in between, even if it is in the list.
         let (tree, end) = server.look()?;
@@ -1061,7 +1157,7 @@ async fn versions(
             return Err(not_found());
         }
         let path = tree.names(id).join("/");
-        let names = names_of_devices(&same, &token)?;
+        let names = names_of_devices(&same, &who.token)?;
         let mut versions = Vec::new();
         for version in server.versions(&path)? {
             let detail = history::of_entry(&lock(&server.details), version.number)?;
@@ -1078,9 +1174,8 @@ async fn versions(
             path,
             versions,
         })
-    })
-    .await?;
-    Ok(Json(versions))
+    };
+    tell_app(accounts, who, Some(&LISTS), work).await
 }
 
 #[derive(Serialize)]
@@ -1103,17 +1198,18 @@ struct DeletedFile {
     device: Option<String>,
 }
 
-async fn deleted(
-    State(accounts): Shared,
-    Session(token): Session,
-) -> Result<Json<DeletedFiles>, Failure> {
+async fn deleted(State(accounts): Shared, Session(who): Session) -> Result<Response, Failure> {
     let same = accounts.clone();
-    let files = with_files(accounts, token, Some(&LISTS), move |_, server| {
-        let names = names_of_devices(&same, &token)?;
+    let longest = match accounts.demo {
+        Some(_) => demo::LONGEST_PATH,
+        None => LONGEST_PATH,
+    };
+    let work = move |_, server: &Server| {
+        let names = names_of_devices(&same, &who.token)?;
         let mut files = Vec::new();
         // In this order for the same reason as in `versions`.
         let (_, end) = server.look()?;
-        let read = |database: &_| history::deleted(database, LONGEST_PATH);
+        let read = |database: &_| history::deleted(database, longest);
         let (deleted, left_out) = server.read_history(read)?;
         for file in deleted {
             let ago = |age: u64| history::seconds().saturating_sub_unsigned(age);
@@ -1130,9 +1226,8 @@ async fn deleted(
             files,
             left_out: (left_out > 0).then_some(left_out),
         })
-    })
-    .await?;
-    Ok(Json(files))
+    };
+    tell_app(accounts, who, Some(&LISTS), work).await
 }
 
 /// How many files a list from everywhere has at most.
@@ -1143,8 +1238,8 @@ struct Recent {
     files: Vec<Found>,
 }
 
-async fn recent(State(accounts): Shared, Session(token): Session) -> Result<Json<Recent>, Failure> {
-    let recent = with_files(accounts, token, Some(&LISTS), |_, server| {
+async fn recent(State(accounts): Shared, Session(who): Session) -> Result<Response, Failure> {
+    let work = |_, server: &Server| {
         let (tree, end) = server.look()?;
         // Among many deleted files it may have to look far back.
         let database = lock(&server.history);
@@ -1153,9 +1248,8 @@ async fn recent(State(accounts): Shared, Session(token): Session) -> Result<Json
         Ok(Recent {
             files: ids.into_iter().map(found).collect::<Result<_, _>>()?,
         })
-    })
-    .await?;
-    Ok(Json(recent))
+    };
+    tell_app(accounts, who, Some(&LISTS), work).await
 }
 
 #[derive(Deserialize)]
@@ -1171,10 +1265,10 @@ struct Results {
 /// Those that begin with the text come first.
 async fn search(
     State(accounts): Shared,
-    Session(token): Session,
+    Session(who): Session,
     Query(Search { q }): Query<Search>,
-) -> Result<Json<Results>, Failure> {
-    let results = with_files(accounts, token, Some(&LISTS), move |_, server| {
+) -> Result<Response, Failure> {
+    let work = move |_, server: &Server| {
         let text = fold(&q);
         let (tree, end) = server.look()?;
         let mut matches = Vec::new();
@@ -1191,9 +1285,8 @@ async fn search(
         Ok(Results {
             found: matches.into_iter().map(found).collect::<Result<_, _>>()?,
         })
-    })
-    .await?;
-    Ok(Json(results))
+    };
+    tell_app(accounts, who, Some(&LISTS), work).await
 }
 
 /// The same for names that differ only in upper and lower case, or in how a letter like `ä` is written:
@@ -1220,15 +1313,12 @@ struct Device {
     current: Option<bool>,
 }
 
-async fn devices(
-    State(accounts): Shared,
-    Session(token): Session,
-) -> Result<Json<Devices>, Failure> {
+async fn devices(State(accounts): Shared, Session(who): Session) -> Result<Response, Failure> {
     let same = accounts.clone();
-    let devices = with_files(accounts, token, None, move |_, server| {
+    let work = move |_, server: &Server| {
         // In this order, or a device could look late that has heard of something newer.
         let (_, end) = server.look()?;
-        let devices = same.known(&token)?.into_iter().map(|device| Device {
+        let devices = same.known(&who.token)?.into_iter().map(|device| Device {
             name: device.name,
             seen: device.time,
             current: device
@@ -1238,9 +1328,8 @@ async fn devices(
         Ok(Devices {
             devices: devices.collect(),
         })
-    })
-    .await?;
-    Ok(Json(devices))
+    };
+    tell_app(accounts, who, None, work).await
 }
 
 /// Without those that were revoked or have signed out.
@@ -1264,10 +1353,10 @@ struct Restored {
 
 async fn restore(
     State(accounts): Shared,
-    Ask(token, ask): Ask<Restore>,
+    Ask(who, ask): Ask<Restore>,
 ) -> Result<Json<Restored>, Failure> {
     // It verifies a file too.
-    let restored = with_files(accounts, token, Some(&HALF), move |device, server| {
+    let restored = with_files(accounts, who.token, Some(&HALF), move |device, server| {
         let seen = parse_seen(&ask.seen)?;
         server.restore_unless_changed(device, &ask.path, ask.version, Some(seen))?;
         let id = history::find(&server.look()?.0, &ask.path);
@@ -1356,7 +1445,7 @@ fn not_found() -> Error {
 
 /// The token from the cookie. The routes of the devices do not look at cookies, and these here look
 /// at nothing else.
-struct Session(Token);
+struct Session(Who);
 
 impl FromRequestParts<Arc<Accounts>> for Session {
     type Rejection = Response;
@@ -1390,30 +1479,31 @@ impl FromRequestParts<Arc<Accounts>> for Session {
         if !is_same {
             return Err(why(StatusCode::UNAUTHORIZED, "other_account"));
         }
+        let address = sign_ins::address(&parts.headers);
+        let who = Who { token, address };
         // To look around, nobody needs files of their own.
         if accounts.demo.is_some() && !parts.method.is_safe() {
-            let address = sign_ins::address(&parts.headers);
             let accounts = accounts.clone();
             let copied = aside(move || {
                 let demo = accounts.demo.as_ref();
-                demo.map_or(Ok(()), |demo| demo.copy(&token, address))
+                demo.map_or(Ok(()), |demo| demo.copy(&who))
             });
             copied.await.map_err(refuse)?;
         }
-        Ok(Self(token))
+        Ok(Self(who))
     }
 }
 
 /// The token from the cookie, and what the app asks. The token is checked before the body is read.
-struct Ask<T>(Token, T);
+struct Ask<T>(Who, T);
 
 impl<T: DeserializeOwned + Send> FromRequest<Arc<Accounts>> for Ask<T> {
     type Rejection = Response;
 
     async fn from_request(request: Request, accounts: &Arc<Accounts>) -> Result<Self, Response> {
         let (mut parts, body) = request.into_parts();
-        let Session(token) = Session::from_request_parts(&mut parts, accounts).await?;
-        Ok(Self(token, json(Request::from_parts(parts, body)).await?))
+        let Session(who) = Session::from_request_parts(&mut parts, accounts).await?;
+        Ok(Self(who, json(Request::from_parts(parts, body)).await?))
     }
 }
 
@@ -1437,6 +1527,7 @@ impl IntoResponse for Failure {
         match self.0 {
             Error::Refused(Refusal::Denied) => StatusCode::UNAUTHORIZED.into_response(),
             Error::Changed => why(StatusCode::CONFLICT, "changed"),
+            Error::Busy => why(StatusCode::SERVICE_UNAVAILABLE, "busy"),
             Error::Demo(limit) => match limit {
                 Limit::Full => why(StatusCode::INSUFFICIENT_STORAGE, "demo_full"),
                 Limit::Over => why(StatusCode::UNAUTHORIZED, "demo_over"),

@@ -1,0 +1,168 @@
+<!doctype html>
+<!-- make.ts writes index.html and en.html from page.html: [[German||English]] -->
+<html lang="[[de||en]]">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>[[Lagune: Dateien auf dem eigenen Server||Lagune: files on your own server]]</title>
+    <meta
+      name="description"
+      content="[[Lagune hält einen Ordner auf deinen Linux-Rechnern gleich und hebt ältere Versionen auf. Quelloffen, auf deinem eigenen Server.||Lagune keeps a folder the same on your Linux computers and keeps older versions. Open source, on your own server.]]"
+    />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="canonical" href="https://lagune.lucakammerer.de/[[||en]]" />
+    <link rel="alternate" hreflang="de" href="https://lagune.lucakammerer.de/" />
+    <link rel="alternate" hreflang="en" href="https://lagune.lucakammerer.de/en" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content="https://lagune.lucakammerer.de/[[||en]]" />
+    <meta property="og:title" content="Lagune" />
+    <meta property="og:description" content="[[Dateien auf dem eigenen Server||Files on your own server]]" />
+    <meta property="og:image" content="https://lagune.lucakammerer.de/site/social.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta property="og:image:alt" content="[[Das Zeichen von Lagune, ein offener Ring||The mark of Lagune, an open ring]]" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="/site/icon.svg" type="image/svg+xml" />
+    <link rel="apple-touch-icon" href="/site/icon-180.png" />
+    <link rel="stylesheet" href="/site/site.css" />
+    <script src="/site/theme.js"></script>
+    <link rel="expect" href="#end" blocking="render" />
+  </head>
+  <body>
+    <a class="skip" href="#main">[[Zum Inhalt||Skip to content]]</a>
+    <header class="w top">
+      <a class="name" href="[[/||/en]]">
+        <span class="mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 5.6A8.5 8.5 0 1020 9.7" /></svg></span>
+        Lagune
+      </a>
+      <nav aria-label="[[Hauptmenü||Main menu]]">
+        <a class="wide" href="#[[installieren||install]]">[[Installieren||Install]]</a>
+        <a href="https://github.com/lucakammerer/lagune">GitHub</a>
+        <a data-open href="/demo/">Demo</a>
+      </nav>
+    </header>
+    <main id="main" tabindex="-1">
+      <section class="w lead">
+        <h1>[[Dateien auf dem eigenen Server||Files on your own server]]</h1>
+        <div>
+          <p>
+            [[Lagune hält einen Ordner auf deinen Linux-Rechnern gleich, auch wenn sie zwischendurch offline waren, und hebt ältere Versionen auf. Überall sonst öffnest du ihn im Browser.||Lagune keeps a folder the same on your Linux computers, even if they were offline in between, and keeps older versions. Everywhere else you open it in the browser.]]
+          </p>
+          <div class="go">
+            <a class="btn big" data-open href="/demo/">[[Demo öffnen||Open the demo]]</a>
+            <a class="btn big quiet" href="#[[installieren||install]]">[[Selbst hosten||Host it yourself]]</a>
+          </div>
+        </div>
+      </section>
+      <section class="stage" aria-label="Demo">
+        <div class="hold">
+          <div class="window" id="window">
+            <iframe title="[[Lagune, Demo zum Ausprobieren||Lagune, a demo to try]]"></iframe>
+            <a class="cover" data-open href="/demo/" tabindex="-1" aria-hidden="true"></a>
+          </div>
+          <div class="cap">
+            <span class="mouse">[[Das ist die echte App mit Beispieldaten. Klick hinein.||This is the real app with sample files. Click into it.]]</span>
+            <span class="touch">[[Das ist die echte App mit Beispieldaten. Tippen öffnet sie.||This is the real app with sample files. A tap opens it.]]</span>
+            <a data-open href="/demo/">[[Im Vollbild öffnen||Open full screen]]</a>
+          </div>
+        </div>
+      </section>
+      <div class="w">
+        <section class="row">
+          <div>
+            <h2>[[Ältere Versionen bleiben||Older versions stay]]</h2>
+            <p>
+              [[Überschrieben oder gelöscht? Du wählst die Version von vorhin und holst sie zurück. Die neuere bleibt trotzdem erhalten.||Overwritten or deleted? You choose the version from before and bring it back. The newer one is still kept.]]
+            </p>
+          </div>
+          <div class="box tall">
+            <div class="sheet" id="versions" data-now="[[Gerade eben||Just now]]" data-current="[[Aktuell||Current]]">
+              <div class="path">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h8.5l4 4v13H6z" /></svg>
+                Studium / Zusammenfassung.pdf
+                <button class="again script" type="button" hidden>[[Von vorn||Start over]]</button>
+              </div>
+              <ol class="versions" aria-live="polite">
+                <li><b>[[Heute||Today]]</b><span>[[Kapitel 1 bis 5||Chapters 1 to 5]]</span><em>[[Aktuell||Current]]</em></li>
+                <li><b>[[Gestern||Yesterday]]</b><span>[[Kapitel 1 bis 4||Chapters 1 to 4]]</span><button class="script" type="button">[[Zurückholen||Bring back]]</button></li>
+                <li><b>[[Vor 6 Tagen||6 days ago]]</b><span>[[Kapitel 1 und 2||Chapters 1 and 2]]</span><button class="script" type="button">[[Zurückholen||Bring back]]</button></li>
+              </ol>
+            </div>
+          </div>
+        </section>
+        <section class="row">
+          <div>
+            <h2>[[Zwei Änderungen, zwei Dateien||Two changes, two files]]</h2>
+            <p>
+              [[Du änderst dieselbe Datei auf zwei Geräten, bevor sie sich abgleichen konnten. Lagune überschreibt keine der beiden und legt die zweite daneben.||You change the same file on two devices before they could sync. Lagune overwrites neither of them and puts the second one beside the first.]]
+            </p>
+          </div>
+          <div class="box" id="conflict" data-again="[[Nochmal von vorn||Start over]]">
+            <div class="two" aria-live="polite">
+              <div class="device">
+                <h3>PC</h3>
+                <ul>
+                  <li><i></i><span>Mitschrift Woche 8.md<small>[[mit Beispiel||with an example]]</small></span></li>
+                  <li class="late"><i></i><span>Mitschrift Woche 8 (conflict).md<small>[[mit Erklärung||with an explanation]]</small></span></li>
+                </ul>
+              </div>
+              <div class="device">
+                <h3>Laptop</h3>
+                <ul>
+                  <li class="late"><i></i><span>Mitschrift Woche 8.md<small>[[mit Beispiel||with an example]]</small></span></li>
+                  <li><i></i><span><span data-before="Mitschrift Woche 8.md">Mitschrift Woche 8 (conflict).md</span><small>[[mit Erklärung||with an explanation]]</small></span></li>
+                </ul>
+              </div>
+            </div>
+            <button class="btn quiet script" type="button">[[Abgleichen||Sync]]</button>
+          </div>
+        </section>
+        <section class="row">
+          <div>
+            <h2>[[Was es schon gibt||What there is already]]</h2>
+            <p>
+              [[Lagune ist jung. Der Server, die Web-App und das Programm für die Kommandozeile laufen. An den Apps für die einzelnen Systeme wird noch gearbeitet.||Lagune is young. The server, the web app and the program for the command line work. Apps for the other systems are still to come.]]
+            </p>
+          </div>
+          <table>
+            <tbody>
+              <tr><th scope="row">Server</th><td>[[fertig||ready]]</td></tr>
+              <tr><th scope="row">[[Web-App||Web app]]</th><td>[[fertig||ready]]</td></tr>
+              <tr><th scope="row">[[Kommandozeile für Linux||Command line for Linux]]</th><td>[[fertig||ready]]</td></tr>
+              <tr><th scope="row">[[Freigabelinks||Share links]]</th><td>[[geplant||planned]]</td></tr>
+              <tr><th scope="row">macOS, Windows</th><td>[[geplant||planned]]</td></tr>
+              <tr><th scope="row">iPhone, Android</th><td>[[geplant||planned]]</td></tr>
+            </tbody>
+          </table>
+        </section>
+        <section class="install" id="[[installieren||install]]">
+          <h2>[[Auf dem eigenen Server starten||Start it on your own server]]</h2>
+          <p>
+            [[Du brauchst Docker. Setz deinen Namen und ein eigenes Passwort mit mindestens 12 Zeichen ein. Danach läuft Lagune unter||You need Docker. Put in your name and a password of your own with at least 12 characters. Lagune then runs at]]
+            <code>localhost:8000</code>.
+          </p>
+          <div class="command">
+            <button class="script" type="button" data-copy="[[Kopiert||Copied]]" data-failed="[[Bitte markieren||Please select it]]">[[Kopieren||Copy]]</button>
+            <pre tabindex="0" aria-label="[[Befehl zum Installieren||Command to install]]">docker run -d --name lagune -p 127.0.0.1:8000:8000 \
+  -v lagune:/data \
+  -e LAGUNE_ACCOUNT=du \
+  -e LAGUNE_PASSWORD=dein-passwort \
+  ghcr.io/lucakammerer/lagune</pre>
+          </div>
+        </section>
+      </div>
+    </main>
+    <footer>
+      <div class="w">
+        <span>[[Lagune ist quelloffen und kostenlos.||Lagune is open source and free.]]</span>
+        <a href="https://github.com/lucakammerer/lagune">GitHub</a>
+        <a href="https://lucakammerer.de">Luca Kammerer</a>
+        <a href="https://lucakammerer.de/impressum"[[|| hreflang="de"]]>[[Impressum||Legal notice (German)]]</a>
+        <a href="/datenschutz"[[|| hreflang="de"]]>[[Datenschutz||Privacy (German)]]</a>
+        <a href="[[/en||/]]" hreflang="[[en||de]]" lang="[[en||de]]">[[English||Deutsch]]</a>
+      </div>
+    </footer>
+    <script src="/site/site.js"></script>
+    <i id="end" hidden></i>
+  </body>
+</html>

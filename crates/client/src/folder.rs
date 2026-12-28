@@ -10,8 +10,7 @@ use std::{
     fmt::{self, Display, Formatter},
     fs::File,
     io::{self, ErrorKind, Read, Seek},
-    iter,
-    mem,
+    iter, mem,
     os::{
         fd::{AsFd, OwnedFd},
         unix::ffi::OsStrExt,

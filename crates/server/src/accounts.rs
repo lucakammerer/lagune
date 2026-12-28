@@ -291,6 +291,17 @@ impl Accounts {
     pub(crate) fn find(&self, token: &Token) -> Result<(i64, String), Error> {
         find(&lock(&self.database), token)
     }
+
+    /// The name of the account that a device belongs to.
+    pub(crate) fn name(&self, token: &Token) -> Result<String, Error> {
+        let sql =
+            "SELECT accounts.name FROM devices JOIN accounts ON id = account WHERE token = ?1";
+        lock(&self.database)
+            .prepare_cached(sql)?
+            .query_row([key(token)], |row| row.get(0))
+            .optional()?
+            .ok_or(Refusal::Denied.into())
+    }
 }
 
 /// Changes nothing if it is so already, because it may belong to somebody else then. It may also not

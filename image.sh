@@ -40,7 +40,7 @@ YAML
 compose() { docker compose -f compose.yaml -f "$work/proxy.yaml" "$@"; }
 trap 'code=$?; [ $code = 0 ] || compose logs --tail 40 || true; compose down -v > /dev/null 2>&1; rm -r "$work"' EXIT
 
-ask() { curl -sk --max-time 60 -H 'sec-fetch-site: same-origin' -b "$work/cookies" "$@"; }
+ask() { curl -sk --max-time 60 -H 'sec-fetch-site: same-origin' -H 'cloud-account: ada' -b "$work/cookies" "$@"; }
 status() { ask -o /dev/null -w '%{http_code}' "$@"; }
 sign_in() {
   jq -n --arg password "$1" '{name: "ada", password: $password, device: "Test"}' |

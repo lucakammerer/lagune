@@ -23,6 +23,7 @@ use axum::{
 use blake3::{Hash, Hasher};
 use engine::{Content, FileId, Kind, Node, Op, Tree};
 use futures_util::{StreamExt, stream};
+use percent_encoding::percent_decode;
 use protocol::{Cursor, LIMIT, Refusal, Token};
 use rusqlite::{Connection, ErrorCode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -453,10 +454,17 @@ const SILENCE: Duration = Duration::from_secs(30);
 
 async fn upload(
     State(accounts): Shared,
-    Session(token): Session,
+    session: Result<Session, Response>,
     headers: HeaderMap,
     body: Body,
 ) -> Result<Response, Failure> {
+    let token = match session {
+        Ok(Session(token)) => token,
+        Err(refused) => {
+            read_the_rest(body);
+            return Ok(refused);
+        }
+    };
     let place = headers.get("cloud-file");
     let Some(place) =
         place.and_then(|place| serde_json::from_slice::<Uploaded>(place.as_bytes()).ok())
@@ -475,9 +483,7 @@ async fn upload(
     let place = match foreseen.await {
         Ok(place) => place,
         Err(error) => {
-            // Some browsers only look at an answer after all is sent, and lose it if the server hangs up.
-            let rest = body.into_data_stream().take_while(|it| ready(it.is_ok()));
-            tokio::spawn(timeout(PATIENCE, rest.for_each(|_| ready(()))));
+            read_the_rest(body);
             return Err(error.into());
         }
     };
@@ -507,6 +513,12 @@ async fn upload(
     })
     .await?;
     Ok(StatusCode::OK.into_response())
+}
+
+/// Some browsers only look at an answer after all is sent, and lose it if the server hangs up.
+fn read_the_rest(body: Body) {
+    let rest = body.into_data_stream().take_while(|it| ready(it.is_ok()));
+    tokio::spawn(timeout(PATIENCE, rest.for_each(|_| ready(()))));
 }
 
 impl Place {
@@ -905,22 +917,34 @@ fn not_found() -> Error {
 struct Session(Token);
 
 impl FromRequestParts<Arc<Accounts>> for Session {
-    type Rejection = Failure;
+    type Rejection = Response;
 
     async fn from_request_parts(
         parts: &mut Parts,
         accounts: &Arc<Accounts>,
-    ) -> Result<Self, Failure> {
+    ) -> Result<Self, Response> {
         let cookies = parts.headers.get_all(header::COOKIE);
         let token = cookies
             .iter()
             .flat_map(|cookies| cookies.as_bytes().split(|&byte| byte == b';'))
             .filter_map(|cookie| cookie.trim_ascii().strip_prefix(COOKIE.as_bytes()))
             .find_map(|token| Hash::from_hex(token.strip_prefix(b"=")?).ok())
-            .ok_or(Refusal::Denied)?;
+            .ok_or_else(|| Failure::from(Refusal::Denied).into_response())?;
         let accounts = accounts.clone();
-        aside(move || accounts.find(token.as_bytes())).await?;
-        Ok(Self(token.into()))
+        let name = aside(move || accounts.name(token.as_bytes())).await;
+        let name = name.map_err(|error| Failure(error).into_response())?;
+        // All windows of a browser have one cookie. If somebody else signs in with one of them, the others
+        // still show the files of the first, and what is done there must not happen to those of the second.
+        let is_same = match parts.headers.get("cloud-account") {
+            Some(account) => percent_decode(account.as_bytes()).eq(name.bytes()),
+            // A link cannot say it. Then somebody gets their own files.
+            None => parts.method.is_safe(),
+        };
+        if is_same {
+            Ok(Self(token.into()))
+        } else {
+            Err(why(StatusCode::UNAUTHORIZED, "other_account"))
+        }
     }
 }
 
@@ -932,8 +956,7 @@ impl<T: DeserializeOwned + Send> FromRequest<Arc<Accounts>> for Ask<T> {
 
     async fn from_request(request: Request, accounts: &Arc<Accounts>) -> Result<Self, Response> {
         let (mut parts, body) = request.into_parts();
-        let session = Session::from_request_parts(&mut parts, accounts).await;
-        let Session(token) = session.map_err(IntoResponse::into_response)?;
+        let Session(token) = Session::from_request_parts(&mut parts, accounts).await?;
         Ok(Self(token, json(Request::from_parts(parts, body)).await?))
     }
 }

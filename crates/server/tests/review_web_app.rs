@@ -50,6 +50,7 @@ fn raw(address: &str, head: &str, body: &[u8]) -> (u16, String, Vec<u8>) {
 struct Browser {
     address: String,
     cookie: String,
+    account: String,
 }
 
 fn login_body(name: &str, password: &str) -> Vec<u8> {
@@ -75,13 +76,18 @@ impl Browser {
         let (status, cookie) = sign_in(&process.address, name, PASSWORD, "");
         assert_eq!(status, 200);
         let address = process.address.clone();
-        Self { address, cookie }
+        let account = name.into();
+        Self {
+            address,
+            cookie,
+            account,
+        }
     }
 
     fn head(&self, ask: &str) -> String {
         format!(
-            "{ask} HTTP/1.1\r\nsec-fetch-site: same-origin\r\ncookie: {}",
-            self.cookie
+            "{ask} HTTP/1.1\r\nsec-fetch-site: same-origin\r\ncookie: {}\r\ncloud-account: {}",
+            self.cookie, self.account
         )
     }
 
@@ -648,6 +654,7 @@ fn what_is_possible_with_a_full_disk() {
         let browser = Browser {
             address: address.into(),
             cookie: browser.cookie.clone(),
+            account: browser.account.clone(),
         };
         let read = browser.get(&format!("file/{:032x}", 1));
         println!("read: {} {:?}", read.0, String::from_utf8_lossy(&read.1));

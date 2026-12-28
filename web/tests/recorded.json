@@ -179,6 +179,7 @@
     },
     "ask": "GET /web/folder/00000000000000000000000000000000",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -199,6 +200,7 @@
     },
     "ask": "GET /web/folder/00000000000000000000000000000001",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -219,6 +221,7 @@
     },
     "ask": "GET /web/folder/00000000000000000000000000000002",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -239,6 +242,7 @@
     },
     "ask": "GET /web/folder/0000000000000000000000000000000a",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -258,6 +262,7 @@
     },
     "ask": "GET /web/folder/00000000000000000000000000000063",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -279,6 +284,7 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000003",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -300,6 +306,7 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000004",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -321,6 +328,7 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000005",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -342,6 +350,7 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000006",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -363,6 +372,7 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000007",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -384,6 +394,7 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000008",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -405,6 +416,7 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000009",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -426,6 +438,7 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000010",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -445,6 +458,7 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000063",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -465,6 +479,7 @@
     "ask": "POST /web/upload",
     "body": "first\n",
     "headers": {
+      "cloud-account": "ada",
       "cloud-file": "{\"id\":\"01010101010101010101010101010101\",\"parent\":\"00000000000000000000000000000001\",\"name\":\"neu \\\"\\u00e4\\\" \\ud83d\\ude00.txt\"}",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
@@ -487,6 +502,7 @@
     "ask": "POST /web/upload",
     "body": "second\n",
     "headers": {
+      "cloud-account": "ada",
       "cloud-file": "{\"id\":\"02020202020202020202020202020202\",\"parent\":\"00000000000000000000000000000001\",\"name\":\"neu \\\"\\u00e4\\\" \\ud83d\\ude00.txt\"}",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
@@ -509,6 +525,7 @@
     "ask": "POST /web/upload",
     "body": "first\n",
     "headers": {
+      "cloud-account": "ada",
       "cloud-file": "{\"id\":\"01010101010101010101010101010101\",\"parent\":\"00000000000000000000000000000000\",\"name\":\"hello.txt\"}",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
@@ -530,6 +547,7 @@
     "ask": "POST /web/upload",
     "body": "first\n",
     "headers": {
+      "cloud-account": "ada",
       "cloud-file": "{\"id\":\"01010101010101010101010101010101\",\"parent\":\"00000000000000000000000000000001\",\"name\":\"neu \\\"\\u00e4\\\" \\ud83d\\ude00.txt\"}",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
@@ -551,6 +569,7 @@
     },
     "ask": "GET /web/folder/00000000000000000000000000000001",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -572,6 +591,7 @@
     },
     "ask": "GET /web/file/01010101010101010101010101010101",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -593,6 +613,7 @@
     "ask": "POST /web/logout",
     "body": "",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -612,6 +633,7 @@
     },
     "ask": "GET /web/folder/00000000000000000000000000000000",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -649,6 +671,7 @@
     },
     "ask": "GET /web/folder/00000000000000000000000000000001",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -668,6 +691,7 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000003",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -688,6 +712,7 @@
     "ask": "POST /web/logout",
     "body": "",
     "headers": {
+      "cloud-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
@@ -708,6 +733,7 @@
     "ask": "POST /web/upload",
     "body": "first\n",
     "headers": {
+      "cloud-account": "ada",
       "cloud-file": "{\"id\":\"01010101010101010101010101010101\",\"parent\":\"00000000000000000000000000000001\",\"name\":\"neu \\\"\\u00e4\\\" \\ud83d\\ude00.txt\"}",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"

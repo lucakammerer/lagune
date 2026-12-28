@@ -13,7 +13,7 @@ export class Tabs {
             const { tabs, shown } = Object(JSON.parse(saved ?? "null"));
             for (const { address, name } of Array.isArray(tabs) ? tabs.map(Object) : []) {
                 if (typeof address === "string" && typeof name === "string")
-                    this.#add(address, name);
+                    this.add(address, name);
             }
             if (Number.isSafeInteger(shown))
                 on = shown;
@@ -21,14 +21,14 @@ export class Tabs {
         catch {
             // Somebody has changed it by hand.
         }
-        this.on = this.all[on] ?? this.all[0] ?? this.#add(home);
+        this.on = this.all[on] ?? this.all[0] ?? this.add(home);
     }
     toString() {
         const tabs = this.all.map(({ address, name }) => ({ address, name }));
         return JSON.stringify({ tabs, shown: this.all.indexOf(this.on) });
     }
     open(address = this.#home) {
-        this.on = this.#add(address);
+        this.on = this.add(address);
         return this.on;
     }
     /** Shows the next one if it was shown. There is always at least one. */
@@ -39,7 +39,11 @@ export class Tabs {
         this.all.splice(index, 1);
         if (this.on !== tab)
             return;
-        this.on = this.all[index] ?? this.all[index - 1] ?? this.#add(this.#home);
+        this.on = this.all[index] ?? this.all[index - 1] ?? this.add(this.#home);
+    }
+    closeOthers(tab) {
+        this.all = [tab];
+        this.on = tab;
     }
     /** By so many places to the right, or to the left if it is less than nothing. */
     move(tab, by) {
@@ -50,7 +54,8 @@ export class Tabs {
         this.all.splice(index, 1);
         this.all.splice(to, 0, tab);
     }
-    #add(address, name = "") {
+    /** Behind the one that is shown. */
+    add(address, name = "") {
         const tab = { key: 1 + Math.max(0, ...this.all.map(({ key }) => key)), address, name };
         this.all.push(tab);
         return tab;

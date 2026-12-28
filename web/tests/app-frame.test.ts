@@ -2,6 +2,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { Page } from "playwright-core";
 import { choose, file, focused, heading, names, open, openIn, pick, row, said, SHOTS, signIn, tabTo, text } from "./chrome.ts";
 import { NAME, newId, PASSWORD } from "./server.ts";
 
@@ -44,10 +45,18 @@ test("signing in, looking, going back and signing out", async (t) => {
   assert.doesNotMatch(await page.locator("body").innerHTML(), /Studium|MacBook/);
 });
 
+const tabNames = (page: Page) => page.getByRole("tab").allTextContents();
+const tab = (page: Page, name: string) => page.getByRole("tab", { name, exact: true });
+/** The one that is shown, which is also the only one that Tab reaches. */
+async function shownTab(page: Page): Promise<string | null> {
+  const on = page.locator("[role=tab][aria-selected=true]");
+  assert.equal(await page.locator("[role=tab][tabindex='0']").textContent(), await on.textContent());
+  return on.textContent();
+}
+
 test("tabs open, close, move and stay after a reload", async (t) => {
   const { page } = await openIn(t, "Studium");
-  const tabs = page.getByRole("navigation", { name: "Tabs" });
-  const all = () => tabs.getByRole("listitem").allTextContents();
+  const all = () => tabNames(page);
   await page.getByRole("button", { name: "Neuer Tab" }).click();
   await heading(page, "Dateien").waitFor();
   await file(page, "Fotos 0 Dateien").click();
@@ -57,29 +66,141 @@ test("tabs open, close, move and stay after a reload", async (t) => {
   await heading(page, "Fotos").waitFor();
   assert.deepEqual(await all(), ["Studium", "Fotos"]);
 
-  await tabs.getByRole("button", { name: "Fotos", exact: true }).focus();
-  await page.keyboard.press("Control+Shift+ArrowLeft");
-  assert.deepEqual(await all(), ["Fotos", "Studium"]);
-  assert.equal(await focused(page), "Fotos");
-  await tabs.getByRole("listitem").first().dragTo(tabs.getByRole("listitem").nth(1));
-  assert.deepEqual(await all(), ["Studium", "Fotos"]);
-  await tabs.getByRole("button", { name: "Studium", exact: true }).click({ button: "right" });
+  await tab(page, "Studium").click({ button: "right" });
   await page.getByRole("menuitem", { name: "Nach rechts" }).click();
   assert.deepEqual(await all(), ["Fotos", "Studium"]);
 
-  await tabs.getByRole("button", { name: "Studium", exact: true }).click();
+  await tab(page, "Studium").click();
   await heading(page, "Studium").waitFor();
+  await page.waitForFunction(() => document.activeElement?.id === "heading");
   // Back is the tab from before, as it was.
   await page.goBack();
   await heading(page, "Fotos").waitFor();
-  await tabs.getByRole("button", { name: /^Tab .?Fotos.? schließen/ }).click();
+  await page.locator(".tab.on .shut").click();
   await heading(page, "Studium").waitFor();
   assert.deepEqual(await all(), ["Studium"]);
   // The last one can only go back to the start, and there is nothing to close there.
-  const shut = tabs.getByRole("button", { name: /schließen$/ });
+  const shut = page.locator(".tab .shut");
   await shut.click();
   await heading(page, "Dateien").waitFor();
   assert.equal(await shut.count(), 0);
+});
+
+test("the keys of the tabs work while the focus is in their row, and it stays there", async (t) => {
+  const { page } = await openIn(t);
+  for (const name of ["Studium", "Fotos", "Leer"]) await file(page, new RegExp(`^${name}`)).click({ modifiers: ["ControlOrMeta"] });
+  const all = ["Dateien", "Studium", "Fotos", "Leer"];
+  assert.deepEqual(await tabNames(page), all);
+  const press = async (key: string, shows: string, order: string[], focus = shows) => {
+    await page.keyboard.press(key);
+    await heading(page, shows).waitFor();
+    assert.deepEqual(await tabNames(page), order, key);
+    assert.equal(await shownTab(page), shows, key);
+    // Also when all of it is loaded.
+    await page.waitForTimeout(100);
+    assert.equal(await page.locator("[role=tab]:focus").textContent(), focus, key);
+  };
+  await tab(page, "Dateien").focus();
+  await press("ArrowRight", "Studium", all);
+  await press("ArrowLeft", "Dateien", all);
+  await press("ArrowLeft", "Leer", all);
+  await press("ArrowRight", "Dateien", all);
+  // The second one does not wait until the first one is loaded.
+  await page.keyboard.press("ArrowRight");
+  await press("ArrowRight", "Fotos", all);
+  await press("Shift+ArrowLeft", "Fotos", ["Dateien", "Fotos", "Studium", "Leer"]);
+  await press("Alt+ArrowRight", "Fotos", all);
+  await press("Shift+ArrowRight", "Fotos", ["Dateien", "Studium", "Leer", "Fotos"]);
+  await press("Shift+ArrowRight", "Fotos", ["Dateien", "Studium", "Leer", "Fotos"]);
+  // Not the one that is shown.
+  await tab(page, "Studium").focus();
+  await press("Shift+ArrowLeft", "Fotos", ["Studium", "Dateien", "Leer", "Fotos"], "Studium");
+  await press("Enter", "Studium", ["Studium", "Dateien", "Leer", "Fotos"]);
+  await tab(page, "Leer").focus();
+  await press("Space", "Leer", ["Studium", "Dateien", "Leer", "Fotos"]);
+  await press("Delete", "Fotos", ["Studium", "Dateien", "Fotos"]);
+  await press("Backspace", "Dateien", ["Studium", "Dateien"]);
+  await page.keyboard.down("Delete");
+  await page.keyboard.down("Delete");
+  await heading(page, "Studium").waitFor();
+  assert.deepEqual(await tabNames(page), ["Studium"], "one press closes one of them");
+  await page.keyboard.up("Delete");
+
+  // Elsewhere they do nothing to the tabs.
+  await file(page, "Noten.csv").focus();
+  for (const key of ["Backspace", "Delete", "ArrowLeft"]) await page.keyboard.press(key);
+  assert.deepEqual(await tabNames(page), ["Studium"]);
+  await heading(page, "Studium").waitFor();
+});
+
+test("a link gets a tab behind this one with Cmd, Ctrl or the middle button", async (t) => {
+  const { page } = await openIn(t, "Studium/Lineare Algebra");
+  await choose(page, "Blatt 1.pdf", "Ältere Versionen");
+  const { length } = page.context().pages();
+  const side = page.getByRole("complementary", { name: "Menü" });
+  await page.getByRole("navigation", { name: "Pfad" }).getByRole("link", { name: "Studium" }).click({ button: "middle" });
+  await side.getByRole("link", { name: "Papierkorb" }).click({ modifiers: ["ControlOrMeta"] });
+  await file(page, "Blatt 2.pdf").click({ modifiers: ["ControlOrMeta"] });
+  assert.deepEqual(await tabNames(page), ["Lineare Algebra", "Studium", "Papierkorb", "Lineare Algebra"]);
+  assert.equal(await shownTab(page), "Lineare Algebra");
+  await page.getByRole("complementary", { name: "Blatt 1.pdf" }).waitFor();
+  assert.equal(page.context().pages().length, length, "the browser opens nothing of its own");
+  await page.getByRole("tab").nth(3).click();
+  await page.getByRole("complementary", { name: "Blatt 2.pdf" }).waitFor();
+  await tab(page, "Studium").click();
+  await heading(page, "Studium").waitFor();
+  await file(page, "Übungsblätter 3 Dateien").click({ button: "middle" });
+  assert.deepEqual((await tabNames(page)).at(-1), "Übungsblätter");
+  await tab(page, "Papierkorb").click({ button: "middle" });
+  assert.deepEqual(await tabNames(page), ["Lineare Algebra", "Studium", "Lineare Algebra", "Übungsblätter"]);
+
+  await tab(page, "Übungsblätter").click({ button: "right" });
+  const menu = page.getByRole("menuitem");
+  assert.deepEqual(await menu.allTextContents(), ["Schließen", "Andere schließen", "Nach links"]);
+  await menu.filter({ hasText: "Andere" }).click();
+  await heading(page, "Übungsblätter").waitFor();
+  assert.deepEqual(await tabNames(page), ["Übungsblätter"]);
+
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.getByRole("combobox").fill("fotos");
+  await page.getByRole("option", { name: "Fotos" }).waitFor();
+  await page.keyboard.press("ControlOrMeta+Enter");
+  await heading(page, "Fotos").waitFor();
+  assert.deepEqual(await tabNames(page), ["Übungsblätter", "Fotos"]);
+  await page.keyboard.press("ControlOrMeta+k");
+  await page.getByRole("combobox").fill("leer");
+  await page.getByRole("option", { name: "Leer" }).waitFor();
+  await page.keyboard.press("Enter");
+  await heading(page, "Leer").waitFor();
+  assert.deepEqual(await tabNames(page), ["Übungsblätter", "Leer"]);
+});
+
+test("a tab is dropped on the side of another one that has the line", async (t) => {
+  const { page } = await openIn(t);
+  for (const name of ["Studium", "Fotos", "Leer"]) await file(page, new RegExp(`^${name}`)).click({ modifiers: ["ControlOrMeta"] });
+  const drag = async (name: string, to: string, side: "before" | "after") => {
+    const [from, target] = [await tab(page, name).boundingBox(), await tab(page, to).boundingBox()];
+    assert.ok(from && target);
+    await page.mouse.move(from.x + 20, from.y + 10);
+    await page.mouse.down();
+    const x = target.x + (side === "before" ? 4 : target.width - 4);
+    // A real mouse says all the time where it is, this one only when it moves.
+    for (const y of [10, 11]) await page.mouse.move(x, target.y + y, { steps: 5 });
+    await page.locator(`.tab.${side}`).filter({ hasText: to }).waitFor();
+    assert.equal(await page.locator(".tab.before, .tab.after").count(), 1);
+    if (name === "Studium") await page.locator(".tabs").screenshot({ path: `${SHOTS}tab-line.png` });
+    await page.mouse.up();
+    await page.waitForFunction(() => !document.querySelector(".tab.before, .tab.after"));
+    return tabNames(page);
+  };
+  assert.deepEqual(await drag("Studium", "Leer", "before"), ["Dateien", "Fotos", "Studium", "Leer"]);
+  assert.deepEqual(await drag("Dateien", "Leer", "after"), ["Fotos", "Studium", "Leer", "Dateien"]);
+  assert.deepEqual(await drag("Leer", "Fotos", "before"), ["Leer", "Fotos", "Studium", "Dateien"]);
+  assert.deepEqual(await drag("Dateien", "Leer", "after"), ["Leer", "Dateien", "Fotos", "Studium"]);
+  assert.deepEqual(await drag("Fotos", "Fotos", "after"), ["Leer", "Dateien", "Fotos", "Studium"]);
+  await page.reload();
+  await heading(page, "Dateien").waitFor();
+  assert.deepEqual(await tabNames(page), ["Leer", "Dateien", "Fotos", "Studium"]);
 });
 
 test("recent, pinned, search and settings", async (t) => {

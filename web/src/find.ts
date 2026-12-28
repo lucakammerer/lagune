@@ -17,7 +17,8 @@ function inOrder(found: api.Found[], text: string): api.Found[] {
   return [...all.filter(begins), ...all.filter((one) => !begins(one))];
 }
 
-export function search(go: (address: string) => void): void {
+/** `isNew` if the hit gets a tab of its own, with Cmd or Ctrl. */
+export function search(go: (address: string, isNew: boolean) => void): void {
   let asking = new AbortController();
   let hits: HTMLElement[] = [];
   let at = 0;
@@ -73,9 +74,9 @@ export function search(go: (address: string) => void): void {
         ? writeAddress({ view: "folder", id: entry.id })
         : writeAddress({ view: "folder", id: entry.parent, file: entry.id });
       hit.ariaSelected = "false";
-      hit.addEventListener("click", () => {
+      hit.addEventListener("click", ({ metaKey, ctrlKey }) => {
         dialog.close();
-        go(address);
+        go(address, metaKey || ctrlKey);
       });
       return hit;
     });
@@ -91,7 +92,8 @@ export function search(go: (address: string) => void): void {
 
   input.addEventListener("input", () => void ask(input.value));
   input.addEventListener("keydown", (event) => {
-    if (event.key === "Enter") hits[at]?.click();
+    const { metaKey, ctrlKey } = event;
+    if (event.key === "Enter") hits[at]?.dispatchEvent(new MouseEvent("click", { metaKey, ctrlKey }));
     else if (event.key === "ArrowDown") mark(Math.min(at + 1, hits.length - 1));
     else if (event.key === "ArrowUp") mark(Math.max(at - 1, 0));
     // Alone, the browser would only empty the field at first.

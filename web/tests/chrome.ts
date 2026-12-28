@@ -116,7 +116,8 @@ export async function openIn(t: TestContext, path = "", options: BrowserContextO
 
 export const heading = (page: Page, name: string) => page.getByRole("heading", { level: 1, name, exact: true });
 export const row = (page: Page, name: string) => page.locator("tr, .g3 > li").filter({ hasText: name });
-export const file = (page: Page, name: string) => page.locator("#view").getByRole("link", { name, exact: true });
+export const file = (page: Page, name: string | RegExp) =>
+  page.locator("#view").getByRole("link", { name, exact: true });
 
 /** Opens the menu of a row, and presses what stands in it. */
 export async function choose(page: Page, name: string, action: string): Promise<void> {

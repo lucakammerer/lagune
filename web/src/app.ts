@@ -318,83 +318,123 @@ function openSide(): void {
 }
 
 function openSearch(): void {
-  if (!app.hidden && !document.querySelector("dialog[open]")) search(go);
+  if (!app.hidden && !document.querySelector("dialog[open]")) {
+    search((address, isNew) => (isNew ? openTab(address) : go(address)));
+  }
 }
 
 // The tabs
 
-function showTabs(focus?: Tab): void {
+const idOf = (tab: Tab) => `tab-${tab.key}`;
+const isInTabs = () => document.activeElement?.role === "tab";
+
+/** The row is one stop for the keyboard, and the focus stays in it while its keys are used. */
+function showTabs(focus = tabs.all.find((tab) => idOf(tab) === document.activeElement?.id)): void {
   const rows = tabs.all.map((tab) => {
     const isOn = tab === tabs.on;
     const { view } = parseAddress(tab.address);
     const image = view === "deleted" ? "trash" : view === "recent" ? "clock" : "folder";
     const name = tab.name || words.files;
     const select = button("", "", (event) => {
+      if (tab !== tabs.on) {
+        // With a mouse, what comes next is in the view, for example scrolling it with the keyboard.
+        if (event.detail > 0) select.blur();
+        selectTab(tab);
       // Without a mouse there is no other way to its menu.
-      if (tab === tabs.on && "pointerType" in event && event.pointerType === "touch") tabMenu(tab, select);
-      else selectTab(tab);
+      } else if ("pointerType" in event && event.pointerType === "touch") tabMenu(tab, select);
     }, image);
     select.append(create("span", { className: "cut", textContent: name }));
-    if (isOn) select.ariaCurrent = "page";
-    select.setAttribute("aria-keyshortcuts", "Control+Shift+ArrowLeft Control+Shift+ArrowRight Delete");
-    const row = create("li", { className: isOn ? "tab on" : "tab", draggable: true }, select);
-    if (canClose(tab)) row.append(iconButton("shut", words.closeTab(name), "close", () => closeTab(tab)));
+    select.id = idOf(tab);
+    select.role = "tab";
+    select.ariaSelected = String(isOn);
+    select.tabIndex = isOn ? 0 : -1;
+    select.setAttribute("aria-keyshortcuts", "Delete Shift+ArrowLeft Shift+ArrowRight");
+    const row = create("div", { className: isOn ? "tab on" : "tab", role: "presentation", draggable: true }, select);
+    if (canClose(tab)) {
+      const shut = iconButton("shut", words.closeTab(name), "close", () => closeTab(tab));
+      // Only for a mouse or a finger: nothing but tabs may be in a list of tabs, and Delete does the same.
+      shut.tabIndex = -1;
+      shut.ariaHidden = "true";
+      row.append(shut);
+    }
     row.addEventListener("contextmenu", (event) => {
       event.preventDefault();
       tabMenu(tab, event);
     });
     row.addEventListener("keydown", (event) => {
+      if (event.ctrlKey || event.metaKey) return;
       const by = event.key === "ArrowLeft" ? -1 : event.key === "ArrowRight" ? 1 : 0;
-      if (by !== 0 && event.ctrlKey && event.shiftKey) moveTab(tab, by);
-      else if (event.key === "Delete") closeTab(tab);
-      else return;
+      if (by !== 0 && (event.shiftKey || event.altKey)) moveTab(tab, by);
+      else if (by !== 0) selectTab(tabs.all.at((tabs.all.indexOf(tab) + by) % tabs.all.length) ?? tab);
+      else if (event.key !== "Delete" && event.key !== "Backspace") return;
+      // Whoever holds it does not want to lose all of them.
+      else if (!event.repeat) closeTab(tab);
       event.preventDefault();
     });
-    row.addEventListener("dragstart", (event) => {
-      event.dataTransfer?.setData("text/x-tab", String(tab.key));
-      row.classList.add("drag");
-    });
-    row.addEventListener("dragend", () => showTabs());
-    row.addEventListener("dragover", (event) => {
-      if (event.dataTransfer?.types.includes("text/x-tab")) event.preventDefault();
-    });
-    row.addEventListener("drop", (event) => {
-      const key = Number(event.dataTransfer?.getData("text/x-tab"));
-      const dragged = tabs.all.find((other) => other.key === key);
-      if (!dragged) return;
-      event.preventDefault();
-      moveTab(dragged, tabs.all.indexOf(tab) - tabs.all.indexOf(dragged));
-    });
+    letDragTab(row, tab);
     // The middle button, as in a browser.
     row.addEventListener("auxclick", (event) => {
       if (event.button === 1) closeTab(tab);
     });
-    if (tab === focus) queueMicrotask(() => select.focus());
-    if (isOn) queueMicrotask(() => row.scrollIntoView({ block: "nearest", inline: "nearest" }));
     return row;
   });
   strip.replaceChildren(
     iconButton("menu-open", words.openMenu, "menu", openSide),
-    create("ul", { className: "tab-list", role: "list" }, ...rows),
-    iconButton("tab-new", words.newTab, "plus", () => {
-      tabs.open();
-      go(tabs.on.address);
-    }),
+    create("div", { className: "tab-list", role: "tablist", ariaLabel: words.tabs }, ...rows),
+    iconButton("tab-new", words.newTab, "plus", () => openTab()),
   );
+  rows[tabs.all.indexOf(tabs.on)]?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  if (focus) document.getElementById(idOf(focus))?.focus();
+}
+
+const DRAGGED_TAB = "text/x-tab";
+
+/** To the side of another one on which the pointer is, which has a line there meanwhile. */
+function letDragTab(row: HTMLElement, tab: Tab): void {
+  const isAfter = ({ clientX }: DragEvent) => {
+    const { left, width } = row.getBoundingClientRect();
+    return clientX > left + width / 2;
+  };
+  row.addEventListener("dragstart", (event) => event.dataTransfer?.setData(DRAGGED_TAB, String(tab.key)));
+  // Takes the line away, wherever it was dropped.
+  row.addEventListener("dragend", () => showTabs());
+  row.addEventListener("dragover", (event) => {
+    if (!event.dataTransfer?.types.includes(DRAGGED_TAB)) return;
+    event.preventDefault();
+    for (const other of strip.querySelectorAll(".tab")) other.classList.remove("before", "after");
+    row.classList.add(isAfter(event) ? "after" : "before");
+  });
+  row.addEventListener("drop", (event) => {
+    const key = Number(event.dataTransfer?.getData(DRAGGED_TAB));
+    const dragged = tabs.all.find((other) => other.key === key);
+    if (!dragged) return;
+    event.preventDefault();
+    if (dragged === tab) return;
+    const others = tabs.all.filter((other) => other !== dragged);
+    moveTab(dragged, others.indexOf(tab) + Number(isAfter(event)) - tabs.all.indexOf(dragged));
+  });
 }
 
 /** The last one that shows the start has nothing to give way to. */
 const canClose = (tab: Tab) => tabs.all.length > 1 || tab.address !== HOME;
 
 function tabMenu(tab: Tab, place: Place): void {
+  if (!canClose(tab)) return;
   const at = tabs.all.indexOf(tab);
+  const closing: Action[] = [{ text: words.close, icon: "close", act: () => closeTab(tab) }];
+  if (tabs.all.length > 1) {
+    closing.push({
+      text: words.closeOthers,
+      icon: "close",
+      act: () => changeTabs(() => tabs.closeOthers(tab)),
+    });
+  }
   const moves: Action[] = [];
   if (at > 0) moves.push({ text: words.moveLeft, icon: "left", act: () => moveTab(tab, -1) });
   if (at < tabs.all.length - 1) {
     moves.push({ text: words.moveRight, icon: "right", act: () => moveTab(tab, 1) });
   }
-  const close: Action = { text: words.close, icon: "close", act: () => closeTab(tab) };
-  if (canClose(tab)) openMenu(place, tab.name || words.files, moves, [close]);
+  openMenu(place, tab.name || words.files, closing, moves);
 }
 
 function moveTab(tab: Tab, by: number): void {
@@ -403,21 +443,41 @@ function moveTab(tab: Tab, by: number): void {
   showTabs(tab);
 }
 
-function selectTab(tab: Tab): void {
-  if (tab === tabs.on) return;
-  tabs.on = tab;
-  go(tab.address);
+/** Shows what is there after `act`, which may be another tab. */
+function changeTabs(act: () => void): void {
+  const before = tabs.on;
+  const hadFocus = isInTabs();
+  act();
+  const isSame = tabs.on === before;
+  // At once, because the next key belongs to the next tab.
+  showTabs(hadFocus || isSame ? tabs.on : undefined);
+  if (isSame) remember();
+  else go(tabs.on.address);
 }
 
+const selectTab = (tab: Tab) => changeTabs(() => (tabs.on = tab));
+
 function closeTab(tab: Tab): void {
-  if (!canClose(tab)) return;
-  const wasOn = tab === tabs.on;
-  tabs.close(tab);
-  if (wasOn) go(tabs.on.address);
-  else {
-    remember();
-    showTabs(tabs.on);
-  }
+  if (canClose(tab)) changeTabs(() => tabs.close(tab));
+}
+
+function openTab(address?: string): void {
+  tabs.open(address);
+  go(tabs.on.address);
+}
+
+/** With Cmd, Ctrl or the middle button, a link gets a tab of its own behind this one, as in a browser. */
+function openBehind(event: MouseEvent): void {
+  if (event.button !== 1 && !event.metaKey && !event.ctrlKey) return;
+  if (!(event.target instanceof Element)) return;
+  const link = event.target.closest('a[href^="#"]:not(.skip)');
+  if (!link) return;
+  event.preventDefault();
+  // A file opens beside this list. Everything else has the name of its place.
+  const name = link.matches(".name") ? tabs.on.name : (link.querySelector("b, .cut") ?? link).textContent;
+  tabs.add(link.getAttribute("href") ?? HOME, name);
+  remember();
+  showTabs();
 }
 
 // Going somewhere
@@ -545,7 +605,7 @@ async function show(isSame = false, isQuiet = false): Promise<void> {
   else render();
   tabs.on.name = why ? tabs.on.name : (view.querySelector("h1")?.textContent ?? "");
   showFrame();
-  if (!isSame || isFirst) {
+  if ((!isSame || isFirst) && !isInTabs()) {
     // A screen reader says where its user is now: in the open file, in its row if it was closed, or
     // at the beginning.
     const isHere = view.dataset["place"] === placeBefore;
@@ -779,7 +839,7 @@ function fileLink(entry: api.Entry, address: string, isOpen: boolean): HTMLEleme
   link.append(create("span", { textContent: shown(entry.name) }));
   if (isOpen) link.ariaCurrent = "true";
   link.addEventListener("click", (event) => {
-    // The browser opens it in a window of its own.
+    // It gets a tab or a window of its own.
     if (event.metaKey || event.ctrlKey || event.shiftKey) return;
     event.preventDefault();
     openFile(address);
@@ -980,17 +1040,13 @@ function folderMenu(entry: api.Entry, place: Place): void {
     remember();
     showSide();
   };
-  const openTab = () => {
-    tabs.open(address);
-    go(address);
-  };
   const [first = [], last = []] = changes(entry);
   openMenu(
     place,
     words.more(shown(entry.name)),
     [
       { text: words.open, icon: "folder", act: () => go(address) },
-      { text: words.openInTab, icon: "plus", act: openTab },
+      { text: words.openInTab, icon: "plus", act: () => openTab(address) },
       { text: isPinned ? words.unpin : words.pin, icon: "pin", act: pin },
     ],
     first,
@@ -1165,7 +1221,7 @@ function setUp(): void {
   });
   // The name of a file gets the focus so that a screen reader says it. The frame around it is only for
   // whoever uses the keyboard. The browser also shows it after a reload, when it cannot know yet.
-  const useKeys = (isOn: boolean) => document.documentElement.classList.toggle("keys", isOn);
+  const useKeys = (isOn: boolean) => document.documentElement.classList.toggle("by-keys", isOn);
   document.addEventListener("pointerdown", () => useKeys(false), { capture: true });
   document.addEventListener("keydown", ({ key, target }) => {
     // That of a phone types too.
@@ -1181,6 +1237,7 @@ function setUp(): void {
     event.preventDefault();
     openSearch();
   });
+  for (const type of ["click", "auxclick"] as const) document.addEventListener(type, openBehind);
   addEventListener("popstate", arrive);
   addEventListener("focus", lookAgain);
   // Going back from another page can bring this one back as it was.

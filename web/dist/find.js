@@ -14,6 +14,7 @@ function inOrder(found, text) {
     const all = sorted(found.toSorted((a, b) => (a.path < b.path ? -1 : 1)), "name", "up", language);
     return [...all.filter(begins), ...all.filter((one) => !begins(one))];
 }
+/** `isNew` if the hit gets a tab of its own, with Cmd or Ctrl. */
 export function search(go) {
     let asking = new AbortController();
     let hits = [];
@@ -70,9 +71,9 @@ export function search(go) {
                 ? writeAddress({ view: "folder", id: entry.id })
                 : writeAddress({ view: "folder", id: entry.parent, file: entry.id });
             hit.ariaSelected = "false";
-            hit.addEventListener("click", () => {
+            hit.addEventListener("click", ({ metaKey, ctrlKey }) => {
                 dialog.close();
-                go(address);
+                go(address, metaKey || ctrlKey);
             });
             return hit;
         });
@@ -87,8 +88,9 @@ export function search(go) {
     };
     input.addEventListener("input", () => void ask(input.value));
     input.addEventListener("keydown", (event) => {
+        const { metaKey, ctrlKey } = event;
         if (event.key === "Enter")
-            hits[at]?.click();
+            hits[at]?.dispatchEvent(new MouseEvent("click", { metaKey, ctrlKey }));
         else if (event.key === "ArrowDown")
             mark(Math.min(at + 1, hits.length - 1));
         else if (event.key === "ArrowUp")

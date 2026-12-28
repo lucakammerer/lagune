@@ -22,13 +22,13 @@ export class Tabs {
     try {
       const { tabs, shown } = Object(JSON.parse(saved ?? "null"));
       for (const { address, name } of Array.isArray(tabs) ? tabs.map(Object) : []) {
-        if (typeof address === "string" && typeof name === "string") this.#add(address, name);
+        if (typeof address === "string" && typeof name === "string") this.add(address, name);
       }
       if (Number.isSafeInteger(shown)) on = shown;
     } catch {
       // Somebody has changed it by hand.
     }
-    this.on = this.all[on] ?? this.all[0] ?? this.#add(home);
+    this.on = this.all[on] ?? this.all[0] ?? this.add(home);
   }
 
   toString(): string {
@@ -37,7 +37,7 @@ export class Tabs {
   }
 
   open(address = this.#home): Tab {
-    this.on = this.#add(address);
+    this.on = this.add(address);
     return this.on;
   }
 
@@ -47,7 +47,12 @@ export class Tabs {
     if (index < 0) return;
     this.all.splice(index, 1);
     if (this.on !== tab) return;
-    this.on = this.all[index] ?? this.all[index - 1] ?? this.#add(this.#home);
+    this.on = this.all[index] ?? this.all[index - 1] ?? this.add(this.#home);
+  }
+
+  closeOthers(tab: Tab): void {
+    this.all = [tab];
+    this.on = tab;
   }
 
   /** By so many places to the right, or to the left if it is less than nothing. */
@@ -59,7 +64,8 @@ export class Tabs {
     this.all.splice(to, 0, tab);
   }
 
-  #add(address: string, name = ""): Tab {
+  /** Behind the one that is shown. */
+  add(address: string, name = ""): Tab {
     const tab = { key: 1 + Math.max(0, ...this.all.map(({ key }) => key)), address, name };
     this.all.push(tab);
     return tab;

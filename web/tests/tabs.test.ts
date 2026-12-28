@@ -23,6 +23,11 @@ test("tabs open, close and move, and there is always one", () => {
   assert.equal(names(tabs), "[home]");
   const keys = [tabs.open(), tabs.open()].map(({ key }) => key);
   assert.equal(new Set(keys).size, 2);
+  const c = tabs.add("c", "C");
+  assert.equal(names(tabs), "home home [home] c", "behind the one that is shown");
+  assert.equal(c.name, "C");
+  tabs.closeOthers(c);
+  assert.equal(names(tabs), "[c]");
 });
 
 test("tabs are the same after a reload, and nothing wrong gets in", () => {

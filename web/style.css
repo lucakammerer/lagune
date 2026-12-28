@@ -5,7 +5,7 @@
 button, a { -webkit-user-drag: none; }
 .plain { list-style: none; margin: 0; padding: 0; }
 /* It has the focus only so that a screen reader says it. */
-h1:focus, .dialog h2:focus, .panel:focus, :root:not(.keys) .insp h3:focus { outline: none; }
+h1:focus, .dialog h2:focus, .panel:focus, :root:not(.by-keys) .insp h3:focus { outline: none; }
 .skip { position: fixed; z-index: 40; top: 8px; left: 8px; }
 .skip:not(:focus) { clip-path: inset(50%); }
 /* Not below the app, where it would make the page a little higher than the window. */
@@ -33,7 +33,6 @@ h1:focus, .dialog h2:focus, .panel:focus, :root:not(.keys) .insp h3:focus { outl
 .still > div { display: grid; min-width: 0; }
 .still > div small { margin: 0; }
 .sheet-close { position: absolute; top: 10px; right: 10px; width: 44px; height: 44px; display: grid; place-items: center; border-radius: 9px; }
-.tab-list { display: contents; list-style: none; }
 .tab { cursor: default; }
 /* So that the button does not lie on the name. */
 .tab:has(.shut) > :first-child { padding-right: 32px; }
@@ -202,8 +201,6 @@ h1:focus, .dialog h2:focus, .panel:focus, :root:not(.keys) .insp h3:focus { outl
   .versions .row > .m:last-child:not(.link) { margin-top: -10px; }
   .insp-head .more { margin-right: -8px; }
   .tab:has(.shut) > :first-child { padding-right: 12px; }
-  .tab.on:not(:has(.shut)) { padding-right: 0; }
   /* Nobody sees it there, so a finger must not find it. The tab that is shown has one. */
   .tab:not(.on) .shut { display: none; }
-  .search kbd { display: none; }
 }

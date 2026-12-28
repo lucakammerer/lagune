@@ -932,7 +932,7 @@ function signIn(message = "") {
         // Nobody is sent to a folder of somebody else.
         if (last !== undefined && last !== name)
             history.replaceState(null, "", writeAddress(ROOT));
-        await begin(name);
+        await begin(name, "signed in");
         return !isSigningIn();
     });
 }
@@ -1009,7 +1009,8 @@ function recallDemo() {
     }
 }
 /** Shows the app to `name`. With what the page has brought along, that is done before the first frame. */
-async function begin(name, isFirst = false) {
+async function begin(name, how) {
+    const isFirst = how === "at once";
     api.workAs(name);
     address = parseAddress(location.hash);
     const { at, over } = stateNow();
@@ -1022,6 +1023,14 @@ async function begin(name, isFirst = false) {
         });
         if (api.isOut(why) || api.account !== name)
             return;
+    }
+    // The address may still be that of a folder of somebody else, if this page has never heard of them.
+    if (how === "signed in" && address.view === "folder" && branches && !branches.cut) {
+        const { id } = address;
+        if (id !== api.ROOT && !branches.folders.some((folder) => folder.id === id)) {
+            address = ROOT;
+            history.replaceState({ at, over: false }, "", writeAddress(ROOT));
+        }
     }
     makeFrame();
     side.recall();
@@ -1125,7 +1134,7 @@ const known = signedIn();
 if (start.account !== undefined) {
     if (!isDemo)
         localStorage.setItem("account", start.account);
-    void begin(start.account, true);
+    void begin(start.account, "at once");
 }
 else if (known !== undefined) {
     // Whoever comes by a link on another site is not known to the server until this page asks itself.

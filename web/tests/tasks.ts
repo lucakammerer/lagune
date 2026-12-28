@@ -95,8 +95,11 @@ export function keyboard(page: Page): Hand {
   };
 }
 
-/** Every main task, one after the other. `Studium` is there, and `see` can look at what is on the screen. */
-export async function doAll(page: Page, hand: Hand, see: (what: string) => Promise<void> = async () => {}): Promise<void> {
+/**
+ * Every main task, one after the other. `Studium` is there, and `see` can look at what is on the screen.
+ * `name` is for the file, and nothing else is called like that.
+ */
+export async function doAll(page: Page, hand: Hand, see: (what: string) => Promise<void> = async () => {}, name = "Probe"): Promise<void> {
   const { press, menu } = hand;
   const type = async (name: string) => {
     await field(page).waitFor();
@@ -128,16 +131,16 @@ export async function doAll(page: Page, hand: Hand, see: (what: string) => Promi
   await said(page, "1 Datei hochgeladen.");
 
   await menu("Klausur.txt", "Umbenennen");
-  await type("Probe.txt");
-  await said(page, "Umbenannt in Probe.txt.");
-  await hand.move("Probe.txt", "Klausuren");
-  await said(page, "Probe.txt liegt jetzt in Klausuren.");
-  await file(page, "Probe.txt").waitFor({ state: "detached" });
+  await type(`${name}.txt`);
+  await said(page, `Umbenannt in ${name}.txt.`);
+  await hand.move(`${name}.txt`, "Klausuren");
+  await said(page, `${name}.txt liegt jetzt in Klausuren.`);
+  await file(page, `${name}.txt`).waitFor({ state: "detached" });
 
   await press("link", "Klausuren");
   await heading(page, "Klausuren").waitFor();
-  await press("link", "Probe.txt");
-  const window = look(page, "Probe.txt");
+  await press("link", `${name}.txt`);
+  const window = look(page, `${name}.txt`);
   await window.locator(".sheet").getByText("zwei").waitFor();
   const versions = window.locator(".vl button, .vs button, button[aria-pressed]");
   await versions.nth(1).waitFor();
@@ -152,34 +155,34 @@ export async function doAll(page: Page, hand: Hand, see: (what: string) => Promi
   await hand.close();
   await gone();
 
-  const [download] = await Promise.all([page.waitForEvent("download"), menu("Probe.txt", "Herunterladen")]);
-  assert.equal(download.suggestedFilename(), "Probe.txt");
+  const [download] = await Promise.all([page.waitForEvent("download"), menu(`${name}.txt`, "Herunterladen")]);
+  assert.equal(download.suggestedFilename(), `${name}.txt`);
   assert.equal(await readFile(await download.path(), "utf8"), "eins");
 
-  await menu("Probe.txt", "In den Papierkorb");
-  await said(page, "Probe.txt liegt im Papierkorb.");
-  await file(page, "Probe.txt").waitFor({ state: "detached" });
+  await menu(`${name}.txt`, "In den Papierkorb");
+  await said(page, `${name}.txt liegt im Papierkorb.`);
+  await file(page, `${name}.txt`).waitFor({ state: "detached" });
   await hand.takeBack();
-  await file(page, "Probe.txt").waitFor();
-  await menu("Probe.txt", "In den Papierkorb");
+  await file(page, `${name}.txt`).waitFor();
+  await menu(`${name}.txt`, "In den Papierkorb");
   await page.getByText("Noch keine Dateien").waitFor();
   await press("link", "Papierkorb");
   await heading(page, "Papierkorb").waitFor();
-  await row(page, "Probe.txt").waitFor();
+  await row(page, `${name}.txt`).waitFor();
   await see("trash");
-  await press("button", /^.?Probe\.txt.? zurücklegen$/);
-  await said(page, "Probe.txt liegt wieder am alten Platz.");
+  await press("button", new RegExp(`^.?${name}\\.txt.? zurücklegen$`));
+  await said(page, `${name}.txt liegt wieder am alten Platz.`);
   await press("link", "Zuletzt");
   await heading(page, "Zuletzt").waitFor();
-  await row(page, "Probe.txt").getByText("Klausuren").waitFor({ state: isPhone(page) ? "attached" : "visible" });
+  await row(page, `${name}.txt`).getByText("Klausuren").waitFor({ state: isPhone(page) ? "attached" : "visible" });
   await see("recent");
 
   await press("button", "Suchen");
-  await page.keyboard.type("probe");
+  await page.keyboard.type(name.toLowerCase());
   await dialogs(page).getByText("Zuletzt", { exact: true }).waitFor({ state: "detached" });
-  await page.getByRole("option", { name: /Probe\.txt/ }).waitFor();
+  await page.getByRole("option", { name: new RegExp(`${name}\\.txt`) }).waitFor();
   await see("search");
-  await press("option", /Probe\.txt/);
+  await press("option", new RegExp(`${name}\\.txt`));
   await window.locator(".sheet").getByText("eins").waitFor();
   await heading(page, "Klausuren").waitFor();
   await hand.close();

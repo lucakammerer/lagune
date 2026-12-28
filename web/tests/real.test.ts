@@ -86,7 +86,7 @@ for (const [device, options] of [["desk", {}], ["phone", PHONE]] as const) {
       const studium = await studiumOn(url ?? "", `${device} ${way}`);
       await page.goto(`${url}/#${studium}`);
       await heading(page, `${device} ${way}`).waitFor();
-      await doAll(page, hand(page));
+      await doAll(page, hand(page), undefined, `Probe ${device} ${way}`);
     });
   }
 }

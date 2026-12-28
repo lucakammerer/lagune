@@ -384,6 +384,22 @@ test("nothing scrolls sideways", async (t) => {
   }
 });
 
+test("nothing sticks out of its card", async (t) => {
+  const page = await open(t);
+  for (const width of [320, 360, 390, 620, 821, 1440]) {
+    await page.setViewportSize({ width, height: 800 });
+    const out = await page.locator(".card").evaluateAll((cards) =>
+      cards.flatMap((card) => {
+        const { left, right } = card.getBoundingClientRect();
+        return [...card.querySelectorAll(".art, .art *")]
+          .filter((it) => it.getBoundingClientRect().left < left || it.getBoundingClientRect().right > right)
+          .map((it) => it.outerHTML.slice(0, 80));
+      }),
+    );
+    assert.deepEqual(out, [], `at ${width} px`);
+  }
+});
+
 test("the keyboard reaches everything, and it can be seen where it is", async (t) => {
   const page = await open(t);
   const all = await page

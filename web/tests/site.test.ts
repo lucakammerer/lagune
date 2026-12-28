@@ -33,6 +33,7 @@ const TYPES: Record<string, string> = {
   ".js": "text/javascript",
   ".svg": "image/svg+xml",
   ".png": "image/png",
+  ".webp": "image/webp",
   ".ico": "image/x-icon",
   ".xml": "application/xml",
 };
@@ -272,7 +273,9 @@ test("the window has the shape of the browser, and grows to the app at the same 
     const page = await open(t, "/", options);
     const { width, height } = options.viewport;
     const box = await page.locator(".window").boundingBox();
-    assert.ok(box && Math.abs(box.width / box.height - width / height) < 0.01, JSON.stringify(box));
+    // On a phone it is the upper part: as high as the screen it would be all there is.
+    const shape = options === finger ? 1 / 1.16 : width / height;
+    assert.ok(box && Math.abs(box.width / box.height - shape) < 0.01, JSON.stringify(box));
     const inner = await page.frames()[1]?.evaluate(() => [innerWidth, innerHeight]);
     assert.deepEqual(inner, [width, height]);
 
@@ -284,7 +287,7 @@ test("the window has the shape of the browser, and grows to the app at the same 
     });
     await page.frames()[1]?.evaluate(() => (location.hash = "somewhere"));
     if (options === finger) await page.touchscreen.tap(box.x + box.width / 2, box.y + 60);
-    else await page.getByRole("link", { name: "Demo öffnen" }).click();
+    else await page.locator(".lead").getByRole("link", { name: "Demo öffnen" }).click();
     await page.waitForURL(`${address}/demo/#somewhere`);
     await page.locator("[data-grows=true]").waitFor({ state: "attached" });
 
@@ -364,7 +367,7 @@ test("nothing scrolls sideways", async (t) => {
 test("the keyboard reaches everything, and it can be seen where it is", async (t) => {
   const page = await open(t);
   const all = await page
-    .locator("a, button, pre, iframe")
+    .locator("a, button, summary, pre, iframe")
     .evaluateAll((all) => all.filter((it) => it.checkVisibility() && (it as HTMLElement).tabIndex >= 0).length);
   const seen = new Set<string>();
   for (let presses = 0; presses < all + 3; presses += 1) {
@@ -393,7 +396,7 @@ test("without scripts everything can be read, and nothing is there that does not
   for (const path of ["/", "/en"]) {
     const page = await open(t, path, { javaScriptEnabled: false });
     assert.equal(await page.locator("button:visible, iframe:visible").count(), 0);
-    assert.equal(await page.locator("h2:visible").count(), 4);
+    assert.equal(await page.locator("h2:visible").count(), 5);
     assert.equal(await page.locator(".device li:visible").count(), 4);
     assert.ok(await page.locator("pre").isVisible());
   }
@@ -407,12 +410,20 @@ for (const [name, viewport] of [["1440", WIDE], ["390", PHONE]] as const) {
         const page = await open(t, path, { viewport, colorScheme });
         const look = async () => {
           await page.waitForFunction(() => document.getAnimations().length === 0);
+          // The bar stays at the top of the screen, and axe cannot judge what is under it.
+          await page.evaluate(() => scrollTo({ top: 0, behavior: "instant" }));
           await page.evaluate(AXE);
           return page.evaluate(async () => {
             const { axe } = window as unknown as { axe: typeof import("axe-core") };
             const { violations, incomplete } = await axe.run({ exclude: ["iframe"] });
-            const unsure = incomplete.filter(({ id }) => id === "color-contrast");
-            return [...violations, ...unsure].flatMap(({ id, nodes }) => nodes.map((it) => `${id}: ${it.html}`));
+            const all = [...violations, ...incomplete.filter(({ id }) => id === "color-contrast")];
+            // axe cannot judge what stands on a picture. The next test does.
+            const isOnPicture = (target: unknown) => !!document.querySelector(String(target))?.closest(".scene, .top");
+            return all.flatMap(({ id, nodes }) =>
+              nodes
+                .filter(({ target }) => id !== "color-contrast" || !isOnPicture(target[0]))
+                .map((it) => `${id}: ${it.html}`),
+            );
           });
         };
         assert.deepEqual(await look(), [], path);
@@ -428,3 +439,91 @@ for (const [name, viewport] of [["1440", WIDE], ["390", PHONE]] as const) {
     });
   }
 }
+
+test("everything on the picture can be read, by day and in the evening", async (t) => {
+  // For the picture of the page, which the page itself would not let us look into.
+  const lens = await browser.newPage();
+  t.after(() => lens.close());
+  for (const viewport of [WIDE, PHONE, { width: 1920, height: 1080 }]) {
+    for (const colorScheme of ["light", "dark"] as const) {
+      const page = await open(t, "/", { viewport, colorScheme });
+      for (const text of await page.locator(".scene :is(h1, h2, p, .btn), .top a").filter({ visible: true }).all()) {
+        await text.scrollIntoViewIfNeeded();
+        // The colour of the text, and then the same place without it.
+        await page.evaluate(() => (document.adoptedStyleSheets = []));
+        const { ink, limit, what } = await text.evaluate((it) => {
+          const { color, fontSize } = getComputedStyle(it);
+          return { ink: color, limit: parseFloat(fontSize) >= 24 ? 3 : 4.5, what: (it as HTMLElement).innerText };
+        });
+        await page.evaluate(() => {
+          const sheet = new CSSStyleSheet();
+          sheet.replaceSync("* { color: transparent !important; transition: none !important; } .mark { visibility: hidden; }");
+          document.adoptedStyleSheets = [sheet];
+        });
+        // Only as wide as the words are.
+        const clip = await text.evaluate((it) => {
+          const range = document.createRange();
+          range.selectNodeContents(it);
+          const { x, y, width, height } = range.getBoundingClientRect();
+          return { x, y, width, height };
+        });
+        const shot = await page.screenshot({ clip });
+        const worst = await lens.evaluate(
+          async ([data, ink]) => {
+            const image = new Image();
+            image.src = `data:image/png;base64,${data}`;
+            await image.decode();
+            const { width, height } = image;
+            const context = new OffscreenCanvas(width, height).getContext("2d") as OffscreenCanvasRenderingContext2D;
+            context.drawImage(image, 0, 0);
+            const { data: dots } = context.getImageData(0, 0, width, height);
+            const light = (rgb: number[]) => {
+              const [r = 0, g = 0, b = 0] = rgb.map((it) => (it <= 10 ? it / 3294.6 : ((it / 255 + 0.055) / 1.055) ** 2.4));
+              return 0.2126 * r + 0.7152 * g + 0.0722 * b + 0.05;
+            };
+            const own = light((ink ?? "").match(/[\d.]+/g)?.slice(0, 3).map(Number) ?? []);
+            let worst = 21;
+            for (let at = 0; at < dots.length; at += 4) {
+              const other = light([...dots.slice(at, at + 3)]);
+              worst = Math.min(worst, Math.max(own, other) / Math.min(own, other));
+            }
+            return worst;
+          },
+          [shot.toString("base64"), ink],
+        );
+        assert.ok(worst >= limit, `${worst.toFixed(2)} for ${what} at ${viewport.width}, ${colorScheme}`);
+      }
+    }
+  }
+});
+
+test("the water moves, and stands still for whoever wants less motion", async (t) => {
+  const page = await open(t);
+  // Without a graphics card there is only the picture.
+  const canvas = page.locator(".scene canvas").first();
+  if (await canvas.count()) {
+    await canvas.and(page.locator("[data-ready]")).waitFor();
+    const clip = { x: 20, y: 600, width: 120, height: 200 };
+    const before = await page.screenshot({ clip });
+    await page.waitForTimeout(400);
+    assert.ok(!before.equals(await page.screenshot({ clip })));
+  }
+  const still = await open(t, "/", { reducedMotion: "reduce" });
+  assert.equal(await still.locator(".scene canvas:visible").count(), 0);
+  await still.locator("[data-play]").last().scrollIntoViewIfNeeded();
+  assert.equal(await still.locator(".run").count(), 0);
+});
+
+test("a small scene plays once when it comes into view, and again under the mouse", async (t) => {
+  const page = await open(t);
+  const card = page.locator("[data-play]").first();
+  const isPlaying = () => card.evaluate((it) => it.getAnimations({ subtree: true }).length > 0);
+  assert.ok(!(await isPlaying()));
+  await card.scrollIntoViewIfNeeded();
+  await card.and(page.locator(".run")).waitFor();
+  assert.ok(await isPlaying());
+  await card.evaluate((it) => it.getAnimations({ subtree: true }).forEach((one) => one.finish()));
+  await page.mouse.move(0, 0);
+  await card.hover();
+  assert.ok(await isPlaying());
+});

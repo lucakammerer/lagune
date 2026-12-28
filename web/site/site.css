@@ -127,6 +127,8 @@ th, td { padding: 13px 4px; border-bottom: 1px solid var(--line); text-align: le
 td { text-align: right; color: var(--mute); }
 
 .install { padding: 88px 0 96px; }
+.install p a { text-decoration: underline; text-underline-offset: 3px; }
+.command + p { margin-top: 20px; }
 .install p { max-width: 680px; margin-top: 12px; color: var(--mute); text-wrap: pretty; }
 .command { position: relative; margin-top: 26px; border-radius: 16px; background: #1c1d1f; color: #eee; box-shadow: 0 0 0 1px light-dark(transparent, rgb(255 255 255 / 0.1)); }
 .command pre { margin: 0; padding: 24px 26px; overflow: auto; border-radius: 16px; font-size: 14px; line-height: 1.75; }
@@ -154,7 +156,8 @@ footer a:hover { color: var(--ink); }
   :root { --round: 22px; }
   body { font-size: 16px; }
   .w, .text { padding-left: 20px; padding-right: 20px; }
-  .top nav { gap: 18px; }
+  .top nav { gap: 12px; }
+  .top nav a { min-width: 44px; text-align: center; }
   .top .wide { display: none; }
   .lead { grid-template-columns: minmax(0, 1fr); padding-top: 38px; padding-bottom: 34px; }
   .lead p { font-size: 17px; }

@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Page } from "playwright-core";
-import { choose, dialogs, file, heading, openDemo, pick, row, text, undo } from "./chrome.ts";
+import { choose, dialogs, file, heading, openDemo, openSettings, PHONE, pick, row, text, undo } from "./chrome.ts";
 
 const button = (page: Page, name: string) => dialogs(page).getByRole("button", { name, exact: true });
 
@@ -39,6 +39,8 @@ test("in the window of the website it has no way out, and grows with what is on 
   const frame = page.frameLocator("iframe");
   await frame.getByRole("heading", { level: 1, name: "Dateien" }).waitFor();
   assert.equal(await frame.getByRole("link", { name: "Demo beenden" }).count(), 0);
+  // Its place is free, so that nothing moves when the window becomes the whole page.
+  assert.equal(await frame.locator("#side .unseen").evaluate((it) => it.getBoundingClientRect().height > 20), true);
   await frame.locator("#stage").getByRole("link", { name: "Studium", exact: true }).click();
   await frame.getByRole("heading", { level: 1, name: "Studium" }).waitFor();
   await frame.locator("#stage").getByRole("link", { name: "Noten.csv", exact: true }).waitFor();
@@ -88,7 +90,7 @@ test("a demo with no room or no place says which of them, and what is on the scr
     [507, "demo_full", "In der Demo ist Platz für 20 MB. Der ist aufgebraucht."],
     [507, "full", "Der Speicher des Servers ist voll."],
     [503, "demo_busy", "Gerade nutzen zu viele Leute die Demo."],
-    [429, undefined, "Das waren zu viele Versuche."],
+    [429, undefined, "Von deinem Anschluss aus wird die Demo gerade zu viel genutzt."],
   ] as const) {
     server.answer = status;
     server.why = why;
@@ -104,4 +106,91 @@ test("a demo with no room or no place says which of them, and what is on the scr
   await choose(page, "Noten.csv", "In den Papierkorb");
   await undo(page).click();
   await file(page, "Noten.csv").waitFor();
+});
+
+test("in the window of the website the keys are for the website, until somebody presses something in it", async (t) => {
+  const { page, server } = await openDemo(t);
+  await page.goto(`${server.url}/`);
+  const frame = page.frameLocator("iframe");
+  await frame.getByRole("heading", { level: 1, name: "Dateien" }).waitFor();
+  await page.waitForTimeout(500);
+  assert.equal(await page.evaluate(() => document.activeElement?.localName), "body");
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement?.className), "skip");
+  const top = () => page.evaluate(() => scrollY);
+  for (const key of ["Space", "PageDown"]) {
+    const before = await top();
+    // On the link that skips to the content, a space does nothing but scroll.
+    await page.keyboard.press(key);
+    await page.waitForFunction((before) => scrollY > before + 100, before);
+    await page.waitForTimeout(300);
+  }
+  await page.evaluate(() => scrollTo(0, 0));
+  await frame.locator("#stage").getByRole("link", { name: "Studium", exact: true }).click();
+  await frame.getByRole("heading", { level: 1, name: "Studium" }).and(frame.locator(":focus")).waitFor();
+});
+
+test("on a phone the settings lead out of the demo, and an empty folder says what can be pressed there", async (t) => {
+  const { page, server } = await openDemo(t, PHONE);
+  await file(page, "Leer").click();
+  await page.getByText("Tipp oben auf den Pfeil, um Dateien hochzuladen.").waitFor();
+  await openSettings(page);
+  await dialogs(page).getByRole("link", { name: "Demo beenden" }).click();
+  await page.waitForURL(`${server.url}/`);
+});
+
+test("the demo is in the language of the website, and the way back leads to the same one", async (t) => {
+  const { page, server } = await openDemo(t);
+  await page.goto(`${server.url}/en`);
+  await page.frameLocator("iframe").getByRole("heading", { level: 1, name: "Files" }).waitFor();
+  await page.getByRole("link", { name: "Open the demo" }).click();
+  await heading(page, "Files").waitFor();
+  await file(page, "Studium").click();
+  await heading(page, "Studium").waitFor();
+  await page.reload();
+  await page.getByRole("link", { name: "Leave the demo" }).click();
+  await page.waitForURL(`${server.url}/en`);
+  assert.equal(await page.evaluate(() => localStorage.getItem("language")), null, "nobody has chosen anything");
+  // What somebody has chosen counts more, and takes the website with it.
+  await page.goto(`${server.url}/demo/?lang=en`);
+  await page.getByRole("button", { name: "Settings" }).click();
+  await dialogs(page).getByRole("button", { name: "Deutsch" }).click();
+  await page.getByRole("link", { name: "Demo beenden" }).click();
+  await page.waitForURL(`${server.url}/`);
+  await page.getByRole("link", { name: "English" }).click();
+  await page.waitForURL(`${server.url}/en`);
+  await page.frameLocator("iframe").getByRole("heading", { level: 1, name: "Files" }).waitFor();
+});
+
+test("the language that is chosen in the window is that of the whole website, which stays where it was", async (t) => {
+  const { page, server } = await openDemo(t);
+  await page.goto(`${server.url}/`);
+  const frame = page.frameLocator("iframe");
+  await frame.locator("#stage").getByRole("link", { name: "Studium", exact: true }).click();
+  await frame.getByRole("heading", { level: 1, name: "Studium" }).waitFor();
+  await page.evaluate(() => scrollTo(0, 300));
+  await frame.getByRole("button", { name: "Einstellungen" }).click();
+  await frame.getByRole("button", { name: "English" }).click();
+  await page.waitForURL(`${server.url}/en`);
+  await frame.getByRole("button", { name: "Settings" }).waitFor();
+  await frame.getByRole("heading", { level: 1, name: "Studium" }).waitFor();
+  assert.equal(await page.evaluate(() => scrollY), 300);
+});
+
+test("whoever leaves the demo is where they were on the website", async (t) => {
+  for (const options of [{}, PHONE]) {
+    const { page, server } = await openDemo(t, options);
+    await page.goto(`${server.url}/`);
+    await page.evaluate(() => scrollTo(0, 420));
+    await page.locator("[data-open]").filter({ hasText: "Im Vollbild" }).click();
+    await heading(page, "Dateien").waitFor();
+    if (options === PHONE) await openSettings(page);
+    await page.getByRole("link", { name: "Demo beenden" }).click();
+    await page.waitForURL(`${server.url}/`);
+    assert.ok(Math.abs((await page.evaluate(() => scrollY)) - 420) < 2);
+    // Only once: another visit begins at the top.
+    await page.goto(`${server.url}/datenschutz`);
+    await page.goto(`${server.url}/`);
+    assert.equal(await page.evaluate(() => scrollY), 0);
+  }
 });

@@ -259,8 +259,12 @@ export function settle(dialog) {
             button.disabled = false;
     }, SETTLE);
 }
+/** In a frame, the keys belong to the page around it until somebody has pressed something in here. */
+export const hasKeys = () => self === top || document.hasFocus();
 /** If what had the focus is gone. `near` is the row that it was in, or nothing. */
 export function refocus(near) {
+    if (!hasKeys())
+        return;
     const view = document.querySelector("#stage > .view:not(.gone)");
     const row = near && view?.querySelector(`[data-id="${near}"] .go`);
     (row || view?.querySelector("h1") || document.querySelector("#login input"))?.focus({
@@ -281,8 +285,10 @@ export function openDialog(dialog, from) {
     });
     dialog.addEventListener("close", () => {
         // The browser can close it by itself, and then nothing of it is left to see.
-        if (!closing.has(dialog))
+        if (!closing.has(dialog)) {
+            keepToast(dialog);
             dialog.remove();
+        }
         if (document.querySelector("dialog[open]"))
             return;
         // Somebody may be somewhere else already, and must not be taken back.
@@ -298,6 +304,11 @@ export function openDialog(dialog, from) {
         enter(scrim, { opacity: 0 }, { time: 240, easing: "ease-out" });
     const [isFrom, isMenu] = [from?.() !== undefined, dialog.matches(".menu")];
     enter(content, start(), isFrom ? { time: 500, easing: "sm", fade: 90 } : { time: isMenu ? 300 : 380, fade: 70 });
+}
+/** There can be another window below the one that is closed. */
+function keepToast(closed) {
+    if (toast && closed.contains(toast.element))
+        highest().append(toast.element);
 }
 const ends = new WeakMap();
 function partsOf(dialog) {
@@ -320,12 +331,11 @@ export function shut(dialog) {
         return;
     const [content, scrim] = partsOf(dialog);
     const to = ends.get(dialog)?.() ?? { opacity: 0 };
-    if (toast && dialog.contains(toast.element))
-        element("notes", HTMLElement).append(toast.element);
     closing.add(dialog);
     dialog.classList.add("leaving");
     dialog.inert = true;
     dialog.close();
+    keepToast(dialog);
     const isMenu = content === dialog;
     const isBack = /translate/.test(to.transform ?? "");
     if (scrim)

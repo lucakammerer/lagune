@@ -38,7 +38,7 @@
       <nav aria-label="Main menu">
         <a class="wide" href="#install">Install</a>
         <a href="https://github.com/lucakammerer/lagune">GitHub</a>
-        <a data-open href="/demo/">Demo</a>
+        <a data-open href="/demo/?lang=en">Demo</a>
       </nav>
     </header>
     <main id="main" tabindex="-1">
@@ -49,7 +49,7 @@
             Lagune keeps a folder the same on your Linux computers, even if they were offline in between, and keeps older versions. Everywhere else you open it in the browser.
           </p>
           <div class="go">
-            <a class="btn big" data-open href="/demo/">Open the demo</a>
+            <a class="btn big" data-open href="/demo/?lang=en">Open the demo</a>
             <a class="btn big quiet" href="#install">Host it yourself</a>
           </div>
         </div>
@@ -58,12 +58,12 @@
         <div class="hold">
           <div class="window" id="window">
             <iframe title="Lagune, a demo to try"></iframe>
-            <a class="cover" data-open href="/demo/" tabindex="-1" aria-hidden="true"></a>
+            <a class="cover" data-open href="/demo/?lang=en" tabindex="-1" aria-hidden="true"></a>
           </div>
           <div class="cap">
             <span class="mouse">This is the real app with sample files. Click into it.</span>
             <span class="touch">This is the real app with sample files. A tap opens it.</span>
-            <a data-open href="/demo/">Open full screen</a>
+            <a data-open href="/demo/?lang=en">Open full screen</a>
           </div>
         </div>
       </section>
@@ -145,10 +145,14 @@
             <button class="script" type="button" data-copy="Copied" data-failed="Please select it">Copy</button>
             <pre tabindex="0" aria-label="Command to install">docker run -d --name lagune -p 127.0.0.1:8000:8000 \
   -v lagune:/data \
-  -e LAGUNE_ACCOUNT=du \
-  -e LAGUNE_PASSWORD=dein-passwort \
+  -e LAGUNE_ACCOUNT=you \
+  -e LAGUNE_PASSWORD=your-password \
   ghcr.io/lucakammerer/lagune</pre>
           </div>
+          <p>
+            Then you connect your Linux computers.
+            <a href="https://github.com/lucakammerer/lagune#sync-a-folder">The commands for that are on GitHub</a>.
+          </p>
         </section>
       </div>
     </main>

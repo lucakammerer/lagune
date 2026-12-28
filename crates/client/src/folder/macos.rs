@@ -49,6 +49,9 @@ const MARKER: &str = "flush-";
 /// time, and the scan has to look without them.
 const FLUSHES: usize = 10;
 
+/// How long the device does without events after a flush has failed. Each one can take ten seconds until then.
+const DEAF: Duration = Duration::from_secs(600);
+
 /// There is no event as long as a program that writes to a file has it open. So all are looked at now and
 /// then. That takes some microseconds for each, and never more than about a hundredth of a processor.
 pub(super) const PAUSE_PER_FILE: Option<Duration> = Some(Duration::from_millis(1));
@@ -191,6 +194,8 @@ pub(super) struct Events {
     is_behind: Cell<bool>,
     /// How often the stream was flushed since there was nothing to read.
     flushes: usize,
+    /// When a flush failed for the last time.
+    failed: Option<Instant>,
 }
 
 impl Events {
@@ -200,6 +205,7 @@ impl Events {
             waiting: Vec::new(),
             is_behind: Cell::new(true),
             flushes: 0,
+            failed: None,
         }
     }
 
@@ -226,7 +232,8 @@ impl Events {
     /// and it starts with the synced folder itself. False if there is none.
     pub fn watch(&mut self, folder: &OwnedFd, id: FileId, only_looks: bool) -> bool {
         // A flush creates a file.
-        if id == FileId::ROOT && self.stream.is_none() && !only_looks {
+        let is_possible = !only_looks && self.failed.is_none_or(|time| time.elapsed() >= DEAF);
+        if id == FileId::ROOT && self.stream.is_none() && is_possible {
             self.stream = start(folder).ok();
         }
         self.stream.is_some()
@@ -239,8 +246,11 @@ impl Events {
         if let Some(stream) = &self.stream {
             let mut is_lost = false;
             if self.is_behind.replace(false) {
-                is_lost = self.flushes == FLUSHES || stream.flush().is_err();
+                is_lost = self.flushes == FLUSHES;
                 self.flushes += 1;
+                if !is_lost && stream.flush().is_err() {
+                    (is_lost, self.failed) = (true, Some(Instant::now()));
+                }
             }
             let heard = stream.wait(Duration::ZERO);
             self.note(&heard, found);
@@ -260,7 +270,7 @@ impl Events {
         self.is_behind.set(true);
     }
 
-    /// Everything has to be read, and the stream starts again with that.
+    /// Everything has to be read, and usually the stream starts again with that.
     fn lose(&mut self) {
         self.stream = None;
         self.waiting.push(Event::Dropped);

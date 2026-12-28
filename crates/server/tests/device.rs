@@ -1120,6 +1120,33 @@ fn names_that_are_one_here_are_left_out_and_not_deleted() {
     assert_eq!(first.files().len(), 1 + 6 * pairs.len());
 }
 
+/// A flush of the events fails here because it cannot create its file. Then nobody knows whether there are new
+/// rules, but that must not hold up everything for ever.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_device_syncs_although_it_hears_no_events() {
+    let (process, folder) = start("deaf");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("old", "old");
+    first.sync();
+    let unfinished = first.path(".cloud-unfinished");
+    set_mode(&unfinished, 0o500);
+    first.write("new", "new");
+    first.sync();
+    fs::rename(first.path("old"), first.path("moved")).unwrap();
+    first.sync();
+    fs::remove_file(first.path("moved")).unwrap();
+    first.sync();
+    set_mode(&unfinished, 0o700);
+    let journal = Observer::new(&process).journal();
+    let [_, new, moved, deleted] = &journal[..] else {
+        panic!("{journal:?}");
+    };
+    assert!(matches!(new, Op::Create { .. }), "{new:?}");
+    assert!(matches!(moved, Op::Move { .. }), "{moved:?}");
+    assert!(matches!(deleted, Op::Delete { .. }), "{deleted:?}");
+}
+
 #[cfg(target_os = "macos")]
 #[test]
 fn a_name_can_get_another_spelling() {

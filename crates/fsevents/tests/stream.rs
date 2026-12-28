@@ -118,6 +118,25 @@ fn after_a_flush_everything_is_there_and_nothing_about_it() {
     }
 }
 
+/// It can be from a program that was killed when the ids were higher, and somebody deletes it.
+#[test]
+fn a_marker_of_somebody_else_does_not_end_a_flush() {
+    let path = folder("other-marker");
+    let stream = start(&path, now());
+    let other = format!("marker{}", u64::MAX);
+    fs::write(path.join(other), "").unwrap();
+    stream.flush().unwrap();
+    for number in 0..100 {
+        fs::write(path.join(number.to_string()), "").unwrap();
+    }
+    stream.flush().unwrap();
+    let events = stream.wait(Duration::ZERO);
+    for number in 0..100 {
+        let path = PathBuf::from(number.to_string());
+        assert!(events.iter().any(|event| event.path == path), "{number}");
+    }
+}
+
 /// So a scan can find such a change only when it looks at the file for another reason.
 #[test]
 fn what_is_written_is_reported_when_the_file_is_closed() {

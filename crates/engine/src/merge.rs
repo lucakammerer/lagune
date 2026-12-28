@@ -688,10 +688,14 @@ impl Synced {
                 && let Some(parent) = local.folder_now(exception.parent, last_place, is_synced)
                 && let Some(new) = local.tree.at(parent, &exception.name)
             {
+                // Its user may have given it the old place back. Or its folder is where nobody looks, and what
+                // has the place of that one now is another one, with something of the same name in it.
+                let is_left = match node(id) {
+                    Some(node) => !is_waiting(node),
+                    None => parent == exception.parent,
+                };
                 let mut exception = exception.clone();
                 exception.parent = parent;
-                // It may also have been there already, and its user gave it the old place back.
-                let is_left = node(id).is_none_or(|node| !is_waiting(node));
                 replaced.push((is_left.then_some(id), new, exception));
             }
         }

@@ -1797,6 +1797,35 @@ fn what_went_back_stays_ignored_beside_what_has_its_conflict_name() {
     }
 }
 
+/// `web/.env` stays ignored without a rule. Its user swaps `web` with a folder in `.git`, where nobody looks, and
+/// in which something has the same name. That stays ignored too now, but `web` is not the other one made again,
+/// so its `.env` still does so when `web` is somewhere else.
+#[test]
+fn what_stays_ignored_does_so_after_its_folder_was_swapped_with_a_hidden_one() {
+    for (goes_back, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &["web/x=0", "web/.gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=secret", ".git/web/.env=other"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove("web/.gitignore");
+        sync(&mut world);
+        world.disks[1].swap("web", ".git/web");
+        sync(&mut world);
+        if goes_back {
+            world.disks[1].swap("web", ".git/web");
+        } else {
+            world.disks[1].relocate(".git/web", "back");
+        }
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        for secret in [&b"secret"[..], b"other"] {
+            assert!(!world.kept.contains(secret), "{goes_back}, seed {seed}");
+        }
+    }
+}
+
 /// The same if its user puts the folder where nobody looks, saves the file there and brings the folder back.
 /// In the root, the name `.git` also gives the folder a new id, because the others still have it.
 #[test]

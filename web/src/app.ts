@@ -560,6 +560,7 @@ function sortBy(by: By): void {
 function sortAs(next: Sorting): void {
   sorting = next;
   view?.list?.mark(sorting);
+  view?.list?.forgetFar();
   render(true);
 }
 

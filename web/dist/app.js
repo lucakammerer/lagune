@@ -525,6 +525,7 @@ function sortBy(by) {
 function sortAs(next) {
     sorting = next;
     view?.list?.mark(sorting);
+    view?.list?.forgetFar();
     render(true);
 }
 function setMode(next) {

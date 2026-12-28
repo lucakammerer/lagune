@@ -350,18 +350,23 @@ test("10,000 files in a folder do not freeze the app", async (t) => {
   }));
   await measure("open");
   assert.equal(await page.locator(`${VIEW} .fs .go`).first().textContent(), "file 1.txt");
-  await page.locator(VIEW).evaluate(async (view) => {
-    for (let steps = 0; steps < 20; steps += 1) {
-      view.scrollTop = view.scrollHeight;
-      await new Promise((resolve) => setTimeout(resolve, 50));
-    }
-  });
-  const rows = await page.locator(`${VIEW} .fs .f`).count();
-  assert.ok(rows > 1000, `${rows} rows`);
+  const toTheEnd = async () => {
+    await page.locator(VIEW).evaluate(async (view) => {
+      for (let steps = 0; steps < 20; steps += 1) {
+        view.scrollTop = view.scrollHeight;
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+    });
+    const rows = await page.locator(`${VIEW} .fs .f`).count();
+    assert.ok(rows > 1000, `${rows} rows`);
+  };
+  await toTheEnd();
   await measure("scroll");
   await page.getByRole("button", { name: "Geändert" }).click();
   await file(page, "file 10000.txt").waitFor();
   await measure("sort");
+  await toTheEnd();
+  await measure("scroll again");
   await page.getByRole("button", { name: "Kacheln" }).click();
   await still(page);
   await measure("tiles");

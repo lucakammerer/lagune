@@ -43,6 +43,16 @@ export class List {
     reach(most) {
         this.#most = Math.max(this.#most, most);
     }
+    /** In another order the rows far below the window are not worth making anew. They come again when somebody gets there. */
+    forgetFar() {
+        let seen = 0;
+        for (const { element } of this.#shown.values()) {
+            if (element.getBoundingClientRect().top >= innerHeight)
+                break;
+            seen += 1;
+        }
+        this.#most = Math.min(this.#most, seen + ROWS);
+    }
     /** Which column decides about the order. */
     mark({ by, direction }) {
         for (const cell of this.#head.querySelectorAll("[role=columnheader]")) {

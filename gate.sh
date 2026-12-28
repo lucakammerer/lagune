@@ -35,10 +35,8 @@ mac() {
   PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p engine -p fsevents -p protocol -p storage
 }
 # The same for what depends on the disk with the files of the tests.
-mac_client() {
-  PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p client -p sim
-  PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p server --test device --test device_kills
-}
+mac_client() { PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p client -p sim; }
+mac_device() { PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p server --test device --test device_kills; }
 # The app and the website, in the installed Google Chrome.
 web() {
   [ -e web/node_modules ] || npm --prefix web ci --ignore-scripts
@@ -63,6 +61,6 @@ real() {
 
 case ${1:-all} in
   all) lint; crates; server; kills; network; sim; seeds; web; real ;;
-  lint | crates | server | kills | network | sim | seeds | web | real | mac | mac_client) "$1" ;;
-  *) echo "usage: ./gate.sh [lint | crates | server | kills | network | sim | seeds | web | real | mac | mac_client]" >&2; exit 1 ;;
+  lint | crates | server | kills | network | sim | seeds | web | real | mac | mac_client | mac_device) "$1" ;;
+  *) echo "usage: ./gate.sh [lint | crates | server | kills | network | sim | seeds | web | real | mac | mac_client | mac_device]" >&2; exit 1 ;;
 esac

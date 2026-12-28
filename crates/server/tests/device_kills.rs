@@ -226,7 +226,11 @@ fn command(trace: &Path, fault: &str, device: &str) -> Command {
         return command;
     }
     let calls = format!("{},?sendto", strace::WRITES);
-    let args = if fault.is_empty() { vec![] } else { vec!["-e", fault] };
+    let args = if fault.is_empty() {
+        vec![]
+    } else {
+        vec!["-e", fault]
+    };
     strace::command(trace, &calls, &args, DEVICE, device.as_ref())
 }
 

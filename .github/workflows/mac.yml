@@ -17,7 +17,7 @@ jobs:
   mac:
     if: github.event.repository.private == false
     runs-on: macos-15
-    timeout-minutes: 45
+    timeout-minutes: 25
     env:
       CARGO_INCREMENTAL: 0
       CARGO_PROFILE_DEV_DEBUG: 0
@@ -41,22 +41,40 @@ jobs:
           path: target/release/lagune-server
           retention-days: 5
       # Git takes a and A in its rules for the same where the file system does, and the engine never does.
-      - name: Keep the files of the tests where a and A are two names
-        run: |
-          hdiutil create -quiet -type SPARSE -fs 'Case-sensitive APFS' -size 2g -volname tests "$RUNNER_TEMP/tests"
-          mkdir -p target/tmp
-          hdiutil attach -quiet -nobrowse -mountpoint target/tmp "$RUNNER_TEMP/tests.sparseimage"
+      - run: .github/mac-disk.sh 'Case-sensitive APFS'
       - run: ./gate.sh mac
-      - run: ./gate.sh mac_client
-        if: success() || failure()
-      - name: The same on the disk that every Mac has, where a and A are one name
-        if: success() || failure()
-        run: |
-          hdiutil detach -quiet target/tmp
-          ./gate.sh mac_client
       - name: Build it for a Mac with an Intel processor
         if: success() || failure()
         run: |
           rustup target add x86_64-apple-darwin
           cargo build --locked -p client -p server --target x86_64-apple-darwin
       - run: cargo clean --workspace && cargo clean --workspace --release
+
+  client:
+    if: github.event.repository.private == false
+    strategy:
+      fail-fast: false
+      matrix:
+        # Every Mac has the first one, where a and A are one name.
+        disk: [APFS, Case-sensitive APFS]
+        part: [mac_client, mac_device]
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/debug
+          key: mac-client-${{ hashFiles('.github/workflows/mac.yml', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
+          restore-keys: mac-client-${{ hashFiles('.github/workflows/mac.yml', 'rust-toolchain.toml') }}-
+      - run: .github/mac-disk.sh '${{ matrix.disk }}'
+      - run: ./gate.sh ${{ matrix.part }}
+      - run: cargo clean --workspace

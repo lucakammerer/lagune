@@ -126,6 +126,8 @@ impl Reason {
 }
 
 impl Stamp {
+    // On Linux the nanoseconds have no sign.
+    #[allow(clippy::unnecessary_cast)]
     fn of(stat: &Stat) -> Self {
         Self {
             inode: stat.st_ino,

@@ -2,9 +2,9 @@
 // it has worked.
 
 import * as api from "./api.ts";
-import { type Current, failure, whyNotInto } from "./folder.ts";
+import { type Asked, type Current, failure, whyNotInto } from "./folder.ts";
 import { problem, sorted, visible } from "./names.ts";
-import { ask, button, create, icon, newName, say, shown } from "./page.ts";
+import { ask, button, create, icon, newName, say, shown, warn } from "./page.ts";
 import { language, words } from "./words.ts";
 
 /** Shows what is there now, or the sign-in if that is why nothing was done. */
@@ -17,9 +17,27 @@ async function result(
   done: string,
 ): Promise<string | undefined> {
   render(why);
+  // Then the sign-in says so.
+  if (why === "signed out") return undefined;
   if (why) return words.why[why];
   say(done);
   return undefined;
+}
+
+/**
+ * What its user sees when a question is opened counts until it is answered. If another device was faster,
+ * they are told and see the new state, and what they see then counts for the next try.
+ */
+function fromNow(current: Current) {
+  let { asked } = current;
+  return async (
+    act: (asked: Asked) => Promise<api.Why | undefined>,
+    signal: AbortSignal,
+  ): Promise<api.Why | undefined> => {
+    const why = await act({ ...asked, signal });
+    if (why === "changed") asked = { ...asked, seen: current.asked.seen };
+    return why;
+  };
 }
 
 /** A name in which nobody sees anything is no name for somebody who types it. */
@@ -37,16 +55,19 @@ function nameField(label: string, value: string): { field: HTMLElement; input: H
 
 export function newFolder(current: Current, render: Render): void {
   const { field, input } = nameField(words.name, "");
+  const { id } = current;
+  const change = fromNow(current);
   ask({
     title: words.newFolder,
     content: [field],
     action: words.create,
-    act: async () => {
+    act: async (signal) => {
       const name = input.value;
-      const wrong = wrongName(name, current.id);
+      const wrong = wrongName(name, id);
       input.focus();
       if (wrong) return wrong;
-      return result(await current.createFolder(name), render, words.created(shown(name)));
+      const why = await change((asked) => current.createFolder(name, asked), signal);
+      return result(why, render, words.created(shown(name)));
     },
   });
   input.focus();
@@ -55,17 +76,19 @@ export function newFolder(current: Current, render: Render): void {
 export function rename(current: Current, entry: api.Entry, render: Render): void {
   const { field, input } = nameField(words.newName, entry.name);
   const { id } = current;
+  const change = fromNow(current);
   ask({
     title: words.renameTitle(shown(entry.name)),
     content: [field],
     action: words.rename,
-    act: async () => {
+    act: async (signal) => {
       const name = input.value;
       if (name === entry.name) return undefined;
       const wrong = wrongName(name, id);
       input.focus();
       if (wrong) return wrong;
-      return result(await current.move(entry, id, name), render, words.renamed(shown(name)));
+      const why = await change((asked) => current.move(entry, id, name, asked), signal);
+      return result(why, render, words.renamed(shown(name)));
     },
   });
   input.focus();
@@ -76,17 +99,22 @@ export function rename(current: Current, entry: api.Entry, render: Render): void
 
 export function remove(current: Current, entry: api.Entry, render: Render): void {
   const name = shown(entry.name);
+  const change = fromNow(current);
+  // The trash only has files.
+  const isEmpty = entry.files === 0;
   ask({
     title: words.removeTitle(name),
-    text: entry.folder ? words.removeFolder : words.removeFile,
+    text: !entry.folder ? words.removeFile : isEmpty ? words.removeEmpty : words.removeFolder,
     action: words.remove,
     isDangerous: true,
-    act: async () => {
-      const why = await current.remove(entry);
+    act: async (signal) => {
+      const why = await change((asked) => current.remove(entry, asked), signal);
       // Nobody should delete by pressing the same button again what they have not seen.
-      if (why !== "changed" && why !== "gone") return result(why, render, words.removed(name));
+      if (why !== "changed" && why !== "gone") {
+        return result(why, render, entry.folder ? words.removedFolder(name) : words.removed(name));
+      }
       render(why);
-      say(words.why[why]);
+      warn(words.why[why]);
       return undefined;
     },
   });
@@ -103,7 +131,8 @@ export async function moveInto(
   const name = shown(folder.name);
   render(why);
   if (why === "signed out") return;
-  say(why === "taken" ? words.takenIn(name) : why ? words.why[why] : words.moved(shown(entry.name), name));
+  if (why) warn(why === "taken" ? words.takenIn(name) : words.why[why]);
+  else say(words.moved(shown(entry.name), name));
 }
 
 /** Its user walks through the folders, one at a time, and says when they are there. */
@@ -114,15 +143,17 @@ export function move(current: Current, entry: api.Entry, render: Render): void {
   const reason = create("p", { className: "m fine reason", role: "status" });
   let into: { id: string; folder: api.Folder } | undefined;
   let loading = new AbortController();
+  const change = fromNow(current);
 
   const { submit, wrong, dialog } = ask({
     title: words.moveTitle(shown(entry.name)),
     content: [way, list, reason],
     action: words.moveHere,
-    act: async () => {
+    act: async (signal) => {
       if (!into || whyNotInto(entry, from, into)) return "";
+      const { id } = into;
       const folder = shown(into.folder.path.at(-1)?.name ?? words.files);
-      const why = await current.move(entry, into.id, entry.name);
+      const why = await change((asked) => current.move(entry, id, entry.name, asked), signal);
       return result(why, render, words.moved(shown(entry.name), folder));
     },
   });

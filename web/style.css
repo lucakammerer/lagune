@@ -5,7 +5,7 @@
 button, a { -webkit-user-drag: none; }
 .plain { list-style: none; margin: 0; padding: 0; }
 /* It has the focus only so that a screen reader says it. */
-h1:focus, .panel:focus, :root:not(.keys) .insp h3:focus { outline: none; }
+h1:focus, .dialog h2:focus, .panel:focus, :root:not(.keys) .insp h3:focus { outline: none; }
 .skip { position: fixed; z-index: 40; top: 8px; left: 8px; }
 .skip:not(:focus) { clip-path: inset(50%); }
 /* Not below the app, where it would make the page a little higher than the window. */
@@ -73,7 +73,9 @@ h1:focus, .panel:focus, :root:not(.keys) .insp h3:focus { outline: none; }
 .files .place { padding-left: 29px; overflow-wrap: anywhere; }
 .sort { padding: 0; border-radius: 6px; }
 .sort:hover { color: var(--ink); }
-.sort span { margin-left: 5px; }
+/* The second one is not read aloud, but not every browser knows it. */
+[aria-sort] .sort::after { margin-left: 5px; content: "↑"; content: "↑" / ""; }
+[aria-sort="descending"] .sort::after { content: "↓"; content: "↓" / ""; }
 .table + .btn { margin-top: 14px; }
 .when { display: none; }
 .missing { margin-top: 14px; }

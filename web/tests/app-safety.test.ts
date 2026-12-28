@@ -5,56 +5,99 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { test } from "node:test";
 import axe from "axe-core";
-import { choose, file, heading, open, openIn, row, SHOTS, signIn } from "./chrome.ts";
+import type { Page } from "playwright-core";
+import { choose, file, heading, open, openIn, pick, row, SHOTS, signIn, signOut } from "./chrome.ts";
 import { NAME, newId, PASSWORD } from "./server.ts";
+
+/** Roles, names, contrast and whatever else can be found by looking at the page. */
+async function check(page: Page, what: string): Promise<void> {
+  await page.evaluate(axe.source);
+  const found = await page.evaluate(async () => {
+    const { violations } = await (window as unknown as { axe: typeof axe }).axe.run(document, {
+      runOnly: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"],
+    });
+    return violations.map(({ id, nodes }) => `${id}: ${nodes.map(({ html }) => html).join(" ")}`);
+  });
+  assert.deepEqual(found, [], what);
+}
 
 test("a screen reader finds a role and a name for everything", async (t) => {
   const { page } = await openIn(t, "Studium");
-  const check = async (what: string) => {
-    await page.evaluate(axe.source);
-    const found = await page.evaluate(async () => {
-      const { violations } = await (window as unknown as { axe: typeof axe }).axe.run(document, {
-        runOnly: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa", "best-practice"],
-      });
-      return violations.map(({ id, nodes }) => `${id}: ${nodes.map(({ html }) => html).join(" ")}`);
-    });
-    assert.deepEqual(found, [], what);
-  };
   for (const colorScheme of ["light", "dark"] as const) {
     await page.emulateMedia({ colorScheme });
-    await check(`folder, ${colorScheme}`);
+    await check(page, `folder, ${colorScheme}`);
   }
   await page.emulateMedia({ colorScheme: "light" });
   await file(page, "Mitschrift Woche 9.md").click();
   await page.getByText("Eigenvektor").waitFor();
-  await check("file");
+  await check(page, "file");
   await page.getByRole("button", { name: "Ansehen" }).click();
   await page.getByRole("dialog").getByText("Eigenvektor").waitFor();
-  await check("preview");
+  await check(page, "preview");
   await page.keyboard.press("Escape");
   await row(page, "Noten.csv").getByRole("button").click();
-  await check("menu");
+  await check(page, "menu");
   await page.getByRole("menuitem", { name: "Verschieben" }).click();
   await page.getByText("Hier liegt es schon.").waitFor();
-  await check("move");
+  await check(page, "move");
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Suchen" }).click();
   await page.getByRole("combobox").fill("blatt");
   await page.getByRole("option").first().waitFor();
-  await check("search");
+  await check(page, "search");
   await page.keyboard.press("Escape");
   await page.getByRole("button", { name: "Einstellungen" }).click();
-  await check("settings");
+  await check(page, "settings");
   await page.keyboard.press("Escape");
   for (const name of ["Zuletzt", "Papierkorb"]) {
     await page.getByRole("link", { name }).click();
     await heading(page, name).waitFor();
-    await check(name);
+    await check(page, name);
   }
   await page.getByRole("button", { name: "Einstellungen" }).click();
   await page.getByRole("button", { name: "Abmelden" }).click();
   await page.getByRole("heading", { name: "Anmelden" }).waitFor();
-  await check("sign-in");
+  await check(page, "sign-in");
+});
+
+test("questions, errors and lists have roles, names and contrast in both colours", async (t) => {
+  const { page, server } = await openIn(t, "Studium");
+  const dialog = page.getByRole("dialog");
+  for (const colorScheme of ["light", "dark"] as const) {
+    await page.emulateMedia({ colorScheme });
+    await pick(page, ["Noten.csv", "x"], ["Zusammenfassung.pdf", "x"]);
+    await dialog.locator("button:enabled", { hasText: "Neue Version" }).waitFor();
+    await check(page, `${colorScheme} question`);
+    await dialog.getByRole("checkbox").check();
+    server.answer = 507;
+    await dialog.getByRole("button", { name: "Neue Version" }).click();
+    await page.getByText("Der Speicher des Servers ist voll.").first().waitFor();
+    await check(page, `${colorScheme} failed uploads`);
+    await page.locator("#uploads").getByRole("button", { name: "Schließen" }).click();
+    server.answer = undefined;
+    await choose(page, "Noten.csv", "Löschen");
+    await check(page, `${colorScheme} delete`);
+    await page.keyboard.press("Escape");
+    await choose(page, "Noten.csv", "Umbenennen");
+    await page.getByLabel("Neuer Name").fill("");
+    await page.keyboard.press("Enter");
+    await page.getByText("Gib einen Namen ein.").waitFor();
+    await check(page, `${colorScheme} rename`);
+    await page.keyboard.press("Escape");
+    await page.getByRole("button", { name: "Einstellungen" }).click();
+    await check(page, `${colorScheme} settings`);
+    await page.keyboard.press("Escape");
+    for (const name of ["Zuletzt", "Papierkorb"]) {
+      await page.getByRole("link", { name }).click();
+      await heading(page, name).waitFor();
+      await check(page, `${colorScheme} ${name}`);
+    }
+    await page.goBack();
+    await page.goBack();
+    await heading(page, "Studium").waitFor();
+  }
+  await signOut(page);
+  await check(page, "dark sign-in");
 });
 
 test("the app works on a phone", async (t) => {

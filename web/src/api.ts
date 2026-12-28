@@ -89,6 +89,7 @@ export type Target = Place | { id: string; seen: string };
  * - `busy`: so many files are being loaded that the server begins with no other one.
  * - `full`: the disk of the server.
  * - `offline`: no answer came. What was asked for may have been done all the same.
+ * - `outdated`: this page is older than the server, which asks for more than it knows.
  * - `server`: it could not do it, or it said something that nobody understands.
  */
 export type Why =
@@ -101,6 +102,7 @@ export type Why =
   | "busy"
   | "full"
   | "offline"
+  | "outdated"
   | "server";
 
 export class Failed extends Error {
@@ -434,6 +436,8 @@ export function whyOf(status: number, body: string): Why {
       return "gone";
     case 409:
       return /"changed"/.test(body) ? "changed" : "taken";
+    case 422:
+      return "outdated";
     case 429:
       return "too often";
     case 503:

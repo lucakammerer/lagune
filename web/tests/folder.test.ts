@@ -102,6 +102,42 @@ test("if another device was faster, nothing is done before its user has seen tha
   assert.deepEqual(names(current), []);
 });
 
+test("a question counts for what was there when it was opened", async (t) => {
+  const { server, current } = await open(t);
+  const old = only(current);
+  const { asked } = current;
+  server.ada.put("laptop", { id: file, parent: id, name: "a.txt", bytes: Buffer.from("second") });
+  // The list below the question is loaded anew, for example because an upload has arrived.
+  await current.open(id);
+  assert.equal(await current.remove(old, asked), "changed");
+  assert.equal(await current.move(old, id, "b.txt", asked), "changed");
+  assert.deepEqual(names(current), ["a.txt"]);
+});
+
+test("nothing is sent again if nobody waits for it any more", async (t) => {
+  const { server, current } = await open(t);
+  for (const act of [
+    (signal: AbortSignal) => current.remove(only(current), { ...current.asked, signal }),
+    (signal: AbortSignal) => current.move(only(current), id, "b.txt", { ...current.asked, signal }),
+    (signal: AbortSignal) => current.createFolder("new", { ...current.asked, signal }),
+  ]) {
+    server.lose = "b";
+    const closing = new AbortController();
+    const change = act(closing.signal);
+    while (server.lose) await new Promise((resolve) => setTimeout(resolve, 5));
+    closing.abort();
+    assert.equal(await change, "offline");
+    assert.deepEqual(names(current), ["a.txt"]);
+  }
+});
+
+test("what is gone before the first try was deleted by somebody else", async (t) => {
+  const { server, current } = await open(t);
+  const old = only(current);
+  server.ada.delete("laptop", file);
+  assert.equal(await current.remove(old), "gone");
+});
+
 test("a name that is taken shows what has it", async (t) => {
   const { server, current } = await open(t);
   server.ada.put("laptop", { id: newId(), parent: id, name: "b.txt", bytes: Buffer.from("new") });

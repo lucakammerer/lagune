@@ -137,7 +137,7 @@ export function settings(signOut: () => void): void {
     ["light", words.light],
     ["dark", words.dark],
   ];
-  const dialog = create(
+  const dialog: HTMLDialogElement = create(
     "dialog",
     { className: "dialog" },
     title,

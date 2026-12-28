@@ -212,6 +212,11 @@ test("an upload ends with signing out, and nothing goes to who signs in next", a
   await page.getByText("0 von 2 hochgeladen").waitFor();
   await page.getByRole("button", { name: "Einstellungen" }).click();
   await page.getByRole("button", { name: "Abmelden" }).click();
+  // As closing the page does.
+  const dialog = page.getByRole("dialog");
+  await dialog.getByText("2 Dateien sind noch nicht hochgeladen.").waitFor();
+  await page.screenshot({ path: `${SHOTS}sign-out.png` });
+  await dialog.getByRole("button", { name: "Abmelden" }).click();
   await page.getByRole("heading", { name: "Anmelden" }).waitFor();
   await signIn(page);
   release();

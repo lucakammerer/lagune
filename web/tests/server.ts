@@ -219,6 +219,8 @@ export interface Server {
   lose: string;
   /** Before the disk is full, or everything breaks. */
   answer: number | undefined;
+  /** Every request is sent on to this page, as something in front of the server may do. */
+  elsewhere: string | undefined;
   /** Too many downloads are open. */
   isBusy: boolean;
   /** So many deleted files are missing in the list. */
@@ -372,6 +374,10 @@ export async function start(): Promise<Server> {
       response.end(type === "text/html" ? bytes.toString().replaceAll("{{name}}", NAME) : bytes);
       return;
     }
+    if (server.elsewhere) {
+      response.writeHead(303, { location: server.elsewhere }).end();
+      return;
+    }
     const isChange = request.method === "POST" && !/log(in|out)$/.test(url.pathname);
     const lost = isChange ? server.lose[0] : undefined;
     if (isChange) server.lose = server.lose.slice(1);
@@ -446,6 +452,7 @@ export async function start(): Promise<Server> {
     log: [],
     lose: "",
     answer: undefined,
+    elsewhere: undefined,
     isBusy: false,
     leftOut: 0,
     devices: [],

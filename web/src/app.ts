@@ -11,10 +11,12 @@ import { applyTheme, search, settings } from "./find.ts";
 import { ago, type By, date, size, sorted } from "./names.ts";
 import {
   type Action,
+  ask,
   button,
   closeOutside,
   create,
   element,
+  guardPresses,
   icon,
   type Icon,
   iconButton,
@@ -25,9 +27,10 @@ import {
   type Place,
   say,
   shown,
+  warn,
 } from "./page.ts";
 import { type Tab, Tabs } from "./tabs.ts";
-import { endUploads, forgetLost, isUploading, lose, onArrival, upload } from "./transfer.ts";
+import { endUploads, forgetLost, lose, onArrival, upload, uploading } from "./transfer.ts";
 import { language, words } from "./words.ts";
 
 /** More rows at once are too slow for the browser. The next ones come when their user gets there. */
@@ -216,11 +219,24 @@ function showLogin(message = ""): void {
   user.input.focus();
 }
 
+/** What is still on its way would be lost, as when the page is closed. */
+function wantSignOut(): void {
+  const number = uploading();
+  if (number === 0) return void signOut();
+  ask({
+    title: words.signOutTitle,
+    text: words.signOutText(number),
+    action: words.signOut,
+    isDangerous: true,
+    act: async () => void (await signOut()),
+  });
+}
+
 async function signOut(): Promise<void> {
   const why = await failure(() => api.logout());
   // Then `follow` has done the rest.
   if (why === "signed out") return;
-  if (why) return say(`${words.stillSignedIn} ${words.why[why]}`);
+  if (why) return warn(`${words.stillSignedIn} ${words.why[why]}`);
   leave();
   showLogin();
   // The next one here must not be sent to a folder of somebody else.
@@ -273,7 +289,7 @@ function showSide(): void {
   if (known.length > 0) {
     parts.push(label(words.devices), create("ul", { className: "plain", role: "list" }, ...known));
   }
-  const open = button("nav", words.settings, () => settings(() => void signOut()), "settings");
+  const open = button("nav", words.settings, () => settings(wantSignOut), "settings");
   // The sidebar is made anew while its user may be in it.
   const all = () => [...side.querySelectorAll<HTMLElement>("a, button")];
   const at = all().findIndex((one) => one === document.activeElement);
@@ -524,7 +540,7 @@ async function show(isSame = false, isQuiet = false): Promise<void> {
   login.hidden = true;
   login.replaceChildren();
   app.hidden = false;
-  if (why && isSame && !isQuiet) return say(words.why[why]);
+  if (why && isSame && !isQuiet) return warn(words.why[why]);
   if (why) showNothing(why);
   else render();
   tabs.on.name = why ? tabs.on.name : (view.querySelector("h1")?.textContent ?? "");
@@ -817,7 +833,9 @@ function showFolder(open: string | undefined, near = open): void {
       restore: async (path, version, seen) => {
         const why = await current.restore(path, version, seen);
         refresh(why);
-        if (why !== "signed out") say(why ? words.why[why] : words.restored(shown(chosen.name)));
+        if (why === "signed out") return;
+        if (why) warn(words.why[why]);
+        else say(words.restored(shown(chosen.name)));
       },
     });
   }
@@ -835,6 +853,8 @@ function openColumn(note: HTMLElement, file: api.Entry, handlers: Handlers): voi
 function refresh(why?: api.Why): void {
   if (why === "signed out") return;
   const address = parseAddress(tabs.on.address);
+  // What comes next shows it anyway, and the address is already the one of that.
+  if (address.view === "folder" && current.isLeaving) return;
   if (address.view !== "folder" || !current.folder) {
     if (address.view !== "folder") void show(true);
     return;
@@ -872,10 +892,7 @@ function sortHeads(): HTMLElement[] {
       void showDevices();
     });
     const head = create("th", { className: by, scope: "col" }, sort);
-    if (isOn) {
-      head.ariaSort = sorting.direction === "up" ? "ascending" : "descending";
-      sort.append(create("span", { ariaHidden: "true", textContent: sorting.direction === "up" ? "↑" : "↓" }));
-    }
+    if (isOn) head.ariaSort = sorting.direction === "up" ? "ascending" : "descending";
     return head;
   });
 }
@@ -1040,7 +1057,8 @@ async function restore(path: string, version: number, seen: string, name: string
   const why = await failure(() => api.restore(path, version, seen));
   if (why === "signed out") return;
   await show(true);
-  say(why ? words.why[why] : words.restored(shown(name)));
+  if (why) warn(words.why[why]);
+  else say(words.restored(shown(name)));
 }
 
 function showTrash({ files, leftOut, seen }: api.Trash): void {
@@ -1058,7 +1076,7 @@ function showTrash({ files, leftOut, seen }: api.Trash): void {
       await restore(file.path, file.version, seen, name);
       if (!next()) document.getElementById("heading")?.focus();
     };
-    const back = button("btn alt again", words.restore, () => void again());
+    const back = button("btn alt again", words.restore, again);
     back.ariaLabel = words.restoreThis(shown(name));
     // The version alone says which file it is, because a deleted one has no id any more.
     const { version, size, changed, device } = file;
@@ -1117,6 +1135,7 @@ let leaving: ReturnType<typeof setTimeout> | undefined;
 function setUp(): void {
   document.documentElement.lang = language;
   applyTheme();
+  guardPresses();
   strip.ariaLabel = words.tabs;
   side.ariaLabel = words.menu;
   const skip = element("skip", HTMLAnchorElement);
@@ -1175,7 +1194,7 @@ function setUp(): void {
   api.onSignedOut(() => follow(true));
   document.addEventListener("visibilitychange", lookAgain);
   addEventListener("beforeunload", (event) => {
-    if (isUploading()) event.preventDefault();
+    if (uploading() > 0) event.preventDefault();
   });
   onArrival((parents) => {
     const address = parseAddress(tabs.on.address);

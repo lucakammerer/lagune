@@ -115,6 +115,7 @@ test("every refusal has a word", () => {
     [409, `{"error":"changed"}`, "changed"],
     // As the server answers today.
     [409, "", "taken"],
+    [422, "", "outdated"],
     [429, "", "too often"],
     [502, "<html>", "offline"],
     [507, "", "full"],

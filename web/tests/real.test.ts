@@ -82,7 +82,7 @@ test("the app works with the real server", { skip: !url }, async (t) => {
   await heading(page, "Dateien").waitFor();
   await choose(page, "Übung", "Löschen");
   await dialog.getByRole("button", { name: "Löschen" }).click();
-  await said(page, "Übung ist im Papierkorb.");
+  await said(page, "Übung gelöscht.");
 
   await page.getByRole("link", { name: "Papierkorb" }).click();
   await heading(page, "Papierkorb").waitFor();
@@ -167,7 +167,7 @@ test("the keyboard alone is enough, in all sizes and colours", { skip: !url }, a
   await keyboard.press("Enter");
   await tabTo(page, "button", "Löschen");
   await keyboard.press("Enter");
-  await said(page, "Klausuren ist im Papierkorb.");
+  await said(page, "Klausuren gelöscht.");
 
   await keyboard.press("Control+k");
   await keyboard.type("mitschrift");
@@ -175,15 +175,20 @@ test("the keyboard alone is enough, in all sizes and colours", { skip: !url }, a
   await keyboard.press("Enter");
   await page.getByRole("complementary", { name: "Mitschrift Woche 9.md" }).getByText("Eigenvektor").waitFor();
 
+  const press = async (name: string | RegExp) => {
+    await tabTo(page, "button", name);
+    await keyboard.press("Enter");
+  };
   const views: [string, () => Promise<unknown>][] = [
     ["file", async () => {}],
-    ["look", () => page.getByRole("button", { name: "Ansehen" }).press("Enter")],
+    ["look", () => press("Ansehen")],
     ["folder", async () => {
       await keyboard.press("Escape");
-      await page.getByRole("button", { name: "Schließen", exact: true }).press("Enter");
+      await page.getByRole("dialog").waitFor({ state: "detached" });
+      await press("Schließen");
       await file(page, "Tafelbild.png").waitFor();
     }],
-    ["menu", () => row(page, "Tafelbild.png").getByRole("button").press("Enter")],
+    ["menu", () => press(/^Aktionen für .Tafelbild\.png/)],
     ["search", async () => {
       await keyboard.press("Escape");
       await keyboard.press("Control+k");

@@ -2,7 +2,7 @@
 
 import type { Folder } from "./api.ts";
 import { date, size } from "./names.ts";
-import { button, create, element, newName, openDialog, say, shown } from "./page.ts";
+import { button, create, element, newName, openDialog, say, settle, shown } from "./page.ts";
 import { type Choice, type Item, Queue } from "./upload.ts";
 import { language, words } from "./words.ts";
 
@@ -53,7 +53,8 @@ export function upload(files: Iterable<File>, parent: string, folder: Folder): v
   queue.add(files, parent, folder);
 }
 
-export const isUploading = () => queue.isBusy;
+/** How many are on their way or wait for an answer. */
+export const uploading = () => queue.items.filter(({ state }) => isMoving({ state }) || state === "asking").length;
 
 /** Nothing of them stays, except how many have not arrived, until somebody has read that. */
 export function endUploads(): void {
@@ -71,7 +72,7 @@ export function forgetLost(): void {
   lose(-lost.missing, -lost.unsure);
 }
 
-const isMoving = ({ state }: Item) => state === "waiting" || state === "sending";
+const isMoving = ({ state }: Pick<Item, "state">) => state === "waiting" || state === "sending";
 
 function update(): void {
   isPlanned = false;
@@ -185,7 +186,7 @@ function decide(item: Item): void {
   const { there } = item;
   if (!there) return;
   const others = queue.items.filter((other) => other !== item && other.state === "asking");
-  const heading = create("h2", { id: newName(), textContent: words.takenTitle(shown(item.file.name)) });
+  const heading = create("h2", { id: newName(), tabIndex: -1, textContent: words.takenTitle(shown(item.file.name)) });
   const facts = (label: string, bytes: number | null, seconds: number | null) => {
     const known = [
       bytes === null ? there.folder && words.folder : size(bytes, language),
@@ -228,4 +229,7 @@ function decide(item: Item): void {
   dialog.setAttribute("aria-labelledby", heading.id);
   dialog.addEventListener("cancel", () => postponed.add(item));
   openDialog(dialog);
+  // No answer has the focus, so that nobody gives one who only wanted to finish the last question.
+  heading.focus();
+  settle(dialog);
 }

@@ -28,6 +28,8 @@ const de = {
   moveRight: "Nach rechts",
   close: "Schließen",
   cancel: "Abbrechen",
+  stillRunning: "Wird noch ausgeführt.",
+  notDone: (reason: string) => `Das hat nicht geklappt. ${reason}`,
   noName: "Name ohne sichtbare Zeichen",
 
   // Signing in
@@ -90,6 +92,7 @@ const de = {
   renamed: (text: string) => `Umbenannt in ${name(text)}.`,
   moved: (text: string, folder: string) => `${name(text)} nach ${name(folder)} verschoben.`,
   removed: (text: string) => `${name(text)} ist im Papierkorb.`,
+  removedFolder: (text: string) => `${name(text)} gelöscht.`,
   restored: (text: string) => `${name(text)} wiederhergestellt.`,
   renameTitle: (text: string) => `${name(text)} umbenennen`,
   newName: "Neuer Name",
@@ -97,6 +100,7 @@ const de = {
   removeFile: "Du kannst die Datei im Papierkorb wiederherstellen.",
   removeFolder:
     "Der Ordner wird mit allem darin gelöscht. Die Dateien kannst du im Papierkorb wiederherstellen.",
+  removeEmpty: "In diesem Ordner sind keine Dateien. Er lässt sich nicht wiederherstellen.",
   moveTitle: (text: string) => `${name(text)} verschieben`,
   moveHere: "Hierher verschieben",
   backTo: (folder: string) => `Zurück zu ${name(folder)}`,
@@ -167,6 +171,11 @@ const de = {
   light: "Hell",
   dark: "Dunkel",
   signOut: "Abmelden",
+  signOutTitle: "Trotzdem abmelden?",
+  signOutText: (number: number) =>
+    number === 1
+      ? "1 Datei ist noch nicht hochgeladen. Das Hochladen wird dann beendet."
+      : `${count(number)} Dateien sind noch nicht hochgeladen. Das Hochladen wird dann beendet.`,
 
   // What went wrong
   why: {
@@ -179,6 +188,7 @@ const de = {
     busy: "Gerade werden zu viele Dateien geladen. Versuch es gleich noch einmal.",
     full: "Der Speicher des Servers ist voll.",
     offline: "Keine Verbindung zum Server.",
+    outdated: "Die App wurde aktualisiert. Lade diese Seite neu.",
     server: "Der Server hat ein Problem.",
   } satisfies Record<Why, string>,
   unreadable: "Das ist ein Ordner oder eine Datei, die sich nicht lesen lässt.",
@@ -212,6 +222,8 @@ const en: Words = {
   moveRight: "Move right",
   close: "Close",
   cancel: "Cancel",
+  stillRunning: "This is still being done.",
+  notDone: (reason) => `That did not work. ${reason}`,
   noName: "Name without visible characters",
 
   signIn: "Sign in",
@@ -271,6 +283,7 @@ const en: Words = {
   renamed: (text) => `Renamed to ${name(text)}.`,
   moved: (text, folder) => `${name(text)} was moved to ${name(folder)}.`,
   removed: (text) => `${name(text)} is in the trash.`,
+  removedFolder: (text) => `${name(text)} was deleted.`,
   restored: (text) => `${name(text)} was restored.`,
   renameTitle: (text) => `Rename ${name(text)}`,
   newName: "New name",
@@ -278,6 +291,7 @@ const en: Words = {
   removeFile: "You can restore the file from the trash.",
   removeFolder:
     "The folder is deleted with everything in it. You can restore the files from the trash.",
+  removeEmpty: "There are no files in this folder. It cannot be restored.",
   moveTitle: (text) => `Move ${name(text)}`,
   moveHere: "Move here",
   backTo: (folder) => `Back to ${name(folder)}`,
@@ -344,6 +358,11 @@ const en: Words = {
   light: "Light",
   dark: "Dark",
   signOut: "Sign out",
+  signOutTitle: "Sign out all the same?",
+  signOutText: (number) =>
+    number === 1
+      ? "1 file is not uploaded yet. The upload ends then."
+      : `${count(number)} files are not uploaded yet. The upload ends then.`,
 
   why: {
     name: "The server does not accept this name.",
@@ -355,6 +374,7 @@ const en: Words = {
     busy: "Too many files are being loaded right now. Try again in a moment.",
     full: "The storage of the server is full.",
     offline: "No connection to the server.",
+    outdated: "The app was updated. Reload this page.",
     server: "The server has a problem.",
   },
   unreadable: "This is a folder, or a file that cannot be read.",

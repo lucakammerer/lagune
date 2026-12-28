@@ -75,6 +75,27 @@ test("an upload says how far it is, and stops at once", async (t) => {
   assert.deepEqual([...server.ada.tree.values()].map(({ name }) => name), ["small"]);
 });
 
+test("only the server itself can say that an upload has arrived", async (t) => {
+  const { page, server } = await open(t);
+  const send = () =>
+    page.evaluate(async (root) => {
+      const target = { id: api.newId(), parent: root, name: "a" };
+      const { signal } = new AbortController();
+      return api.upload(target, new File(["x"], "a"), signal).then(() => "arrived", ({ why }) => why);
+    }, ROOT);
+  for (const [answer, why] of [[507, "full"], [500, "server"], [503, "offline"], [201, "server"]] as const) {
+    server.answer = answer;
+    assert.equal(await send(), why, String(answer));
+  }
+  server.answer = undefined;
+  // That page is there, and says 200.
+  server.elsewhere = "/bare";
+  assert.equal(await send(), "offline");
+  server.elsewhere = undefined;
+  assert.equal(server.ada.tree.size, 0);
+  assert.equal(await send(), "arrived");
+});
+
 test("an upload whose answer was lost is there once, with its name", async (t) => {
   const { page, server } = await open(t);
   server.lose = "a";

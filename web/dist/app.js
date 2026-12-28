@@ -8,9 +8,9 @@ import { downloadLink, fileColumn, fileIcon, look } from "./file.js";
 import { crumbs, Current, failure, parseAddress, writeAddress } from "./folder.js";
 import { applyTheme, search, settings } from "./find.js";
 import { ago, date, size, sorted } from "./names.js";
-import { button, closeOutside, create, element, icon, iconButton, keepFocus, newName, openDialog, openMenu, say, shown, } from "./page.js";
+import { ask, button, closeOutside, create, element, guardPresses, icon, iconButton, keepFocus, newName, openDialog, openMenu, say, shown, warn, } from "./page.js";
 import { Tabs } from "./tabs.js";
-import { endUploads, forgetLost, isUploading, lose, onArrival, upload } from "./transfer.js";
+import { endUploads, forgetLost, lose, onArrival, upload, uploading } from "./transfer.js";
 import { language, words } from "./words.js";
 /** More rows at once are too slow for the browser. The next ones come when their user gets there. */
 const ROWS = 150;
@@ -184,13 +184,26 @@ function showLogin(message = "") {
     wrong.textContent = message;
     user.input.focus();
 }
+/** What is still on its way would be lost, as when the page is closed. */
+function wantSignOut() {
+    const number = uploading();
+    if (number === 0)
+        return void signOut();
+    ask({
+        title: words.signOutTitle,
+        text: words.signOutText(number),
+        action: words.signOut,
+        isDangerous: true,
+        act: async () => void (await signOut()),
+    });
+}
 async function signOut() {
     const why = await failure(() => api.logout());
     // Then `follow` has done the rest.
     if (why === "signed out")
         return;
     if (why)
-        return say(`${words.stillSignedIn} ${words.why[why]}`);
+        return warn(`${words.stillSignedIn} ${words.why[why]}`);
     leave();
     showLogin();
     // The next one here must not be sent to a folder of somebody else.
@@ -242,7 +255,7 @@ function showSide() {
     if (known.length > 0) {
         parts.push(label(words.devices), create("ul", { className: "plain", role: "list" }, ...known));
     }
-    const open = button("nav", words.settings, () => settings(() => void signOut()), "settings");
+    const open = button("nav", words.settings, () => settings(wantSignOut), "settings");
     // The sidebar is made anew while its user may be in it.
     const all = () => [...side.querySelectorAll("a, button")];
     const at = all().findIndex((one) => one === document.activeElement);
@@ -510,7 +523,7 @@ async function show(isSame = false, isQuiet = false) {
     login.replaceChildren();
     app.hidden = false;
     if (why && isSame && !isQuiet)
-        return say(words.why[why]);
+        return warn(words.why[why]);
     if (why)
         showNothing(why);
     else
@@ -796,8 +809,12 @@ function showFolder(open, near = open) {
             restore: async (path, version, seen) => {
                 const why = await current.restore(path, version, seen);
                 refresh(why);
-                if (why !== "signed out")
-                    say(why ? words.why[why] : words.restored(shown(chosen.name)));
+                if (why === "signed out")
+                    return;
+                if (why)
+                    warn(words.why[why]);
+                else
+                    say(words.restored(shown(chosen.name)));
             },
         });
     }
@@ -815,6 +832,9 @@ function refresh(why) {
     if (why === "signed out")
         return;
     const address = parseAddress(tabs.on.address);
+    // What comes next shows it anyway, and the address is already the one of that.
+    if (address.view === "folder" && current.isLeaving)
+        return;
     if (address.view !== "folder" || !current.folder) {
         if (address.view !== "folder")
             void show(true);
@@ -852,10 +872,8 @@ function sortHeads() {
             void showDevices();
         });
         const head = create("th", { className: by, scope: "col" }, sort);
-        if (isOn) {
+        if (isOn)
             head.ariaSort = sorting.direction === "up" ? "ascending" : "descending";
-            sort.append(create("span", { ariaHidden: "true", textContent: sorting.direction === "up" ? "↑" : "↓" }));
-        }
         return head;
     });
 }
@@ -986,7 +1004,10 @@ async function restore(path, version, seen, name) {
     if (why === "signed out")
         return;
     await show(true);
-    say(why ? words.why[why] : words.restored(shown(name)));
+    if (why)
+        warn(words.why[why]);
+    else
+        say(words.restored(shown(name)));
 }
 function showTrash({ files, leftOut, seen }) {
     const missing = leftOut > 0 ? [create("p", { className: "m missing", textContent: words.leftOut(leftOut) })] : [];
@@ -1004,7 +1025,7 @@ function showTrash({ files, leftOut, seen }) {
             if (!next())
                 document.getElementById("heading")?.focus();
         };
-        const back = button("btn alt again", words.restore, () => void again());
+        const back = button("btn alt again", words.restore, again);
         back.ariaLabel = words.restoreThis(shown(name));
         // The version alone says which file it is, because a deleted one has no id any more.
         const { version, size, changed, device } = file;
@@ -1055,6 +1076,7 @@ let leaving;
 function setUp() {
     document.documentElement.lang = language;
     applyTheme();
+    guardPresses();
     strip.ariaLabel = words.tabs;
     side.ariaLabel = words.menu;
     const skip = element("skip", HTMLAnchorElement);
@@ -1121,7 +1143,7 @@ function setUp() {
     api.onSignedOut(() => follow(true));
     document.addEventListener("visibilitychange", lookAgain);
     addEventListener("beforeunload", (event) => {
-        if (isUploading())
+        if (uploading() > 0)
             event.preventDefault();
     });
     onArrival((parents) => {

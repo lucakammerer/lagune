@@ -301,6 +301,8 @@ export function whyOf(status, body) {
             return "gone";
         case 409:
             return /"changed"/.test(body) ? "changed" : "taken";
+        case 422:
+            return "outdated";
         case 429:
             return "too often";
         case 503:

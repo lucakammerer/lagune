@@ -47,6 +47,16 @@ export function whyNotInto(
   return isTaken ? "taken" : undefined;
 }
 
+/**
+ * What somebody has in front of them when they ask for a change. The folder may be another one or have
+ * something new in it before they say yes. After `signal`, they do not wait for it any more.
+ */
+export interface Asked {
+  id: string;
+  seen: string;
+  signal?: AbortSignal;
+}
+
 /** Until a broken connection may be back. */
 const PAUSE = 1000;
 
@@ -87,33 +97,43 @@ export class Current {
     this.folder = undefined;
   }
 
-  createFolder(name: string): Promise<api.Why | undefined> {
-    const place = { id: api.newId(), parent: this.id, name };
-    return this.#change(() => api.createFolder(place));
+  /** As it is on the screen now. */
+  get asked(): Asked {
+    return { id: this.id, seen: this.folder?.seen ?? "" };
+  }
+
+  /** Whether its user is on their way to another one. */
+  get isLeaving(): boolean {
+    return this.#wanted !== this.id;
+  }
+
+  createFolder(name: string, asked = this.asked): Promise<api.Why | undefined> {
+    const place = { id: api.newId(), parent: asked.id, name };
+    return this.#change(() => api.createFolder(place), asked);
   }
 
   /** Renames, moves, or both. */
-  move(entry: api.Entry, parent: string, name: string): Promise<api.Why | undefined> {
-    return this.#change((seen) => api.move({ id: entry.id, parent, name }, seen));
+  move(entry: api.Entry, parent: string, name: string, asked = this.asked): Promise<api.Why | undefined> {
+    return this.#change(() => api.move({ id: entry.id, parent, name }, asked.seen), asked);
   }
 
-  async remove(entry: api.Entry): Promise<api.Why | undefined> {
+  async remove(entry: api.Entry, asked = this.asked): Promise<api.Why | undefined> {
     let isRepeated = false;
-    return this.#change(async (seen) => {
+    return this.#change(async () => {
       try {
-        await api.remove(entry.id, seen);
+        await api.remove(entry.id, asked.seen);
       } catch (error) {
         // Then the first try has arrived, and only its answer was lost.
         if (isRepeated && error instanceof api.Failed && error.why === "gone") return;
         isRepeated = true;
         throw error;
       }
-    });
+    }, asked);
   }
 
   /** `seen` is that of the list it was chosen from. */
   restore(path: string, version: number, seen: string): Promise<api.Why | undefined> {
-    return this.#change(() => api.restore(path, version, seen));
+    return this.#change(() => api.restore(path, version, seen), this.asked);
   }
 
   /**
@@ -122,17 +142,17 @@ export class Current {
    * before they decide again. If the folder itself is gone, this is the next one above, so `id` can
    * be another one afterwards.
    */
-  async #change(act: (seen: string) => Promise<void>): Promise<api.Why | undefined> {
+  async #change(act: () => Promise<void>, asked: Asked): Promise<api.Why | undefined> {
     const { id, folder } = this;
     const { signal } = this.#session;
     if (!folder) throw new Error("no folder is shown");
-    let why = await failure(() => act(folder.seen));
+    let why = await failure(act);
     if (why === "offline") {
       // Nobody knows whether it was done. The same request twice does no harm.
       await new Promise((resolve) => setTimeout(resolve, PAUSE));
       // The next one to sign in here may be somebody else.
       if (signal.aborted) return "signed out";
-      why = await failure(() => act(folder.seen));
+      if (!asked.signal?.aborted) why = await failure(act);
     }
     // Whoever has gone elsewhere meanwhile stays there.
     if (!signal.aborted && why !== "signed out" && this.#wanted === id) await this.#reload();

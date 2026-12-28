@@ -1,6 +1,6 @@
 // The small window with the files that are on their way, and the question if a name is taken.
 import { date, size } from "./names.js";
-import { button, create, element, newName, openDialog, say, shown } from "./page.js";
+import { button, create, element, newName, openDialog, say, settle, shown } from "./page.js";
 import { Queue } from "./upload.js";
 import { language, words } from "./words.js";
 /** More rows at once help nobody. The number above counts all of them. */
@@ -44,7 +44,8 @@ export function onArrival(callback) {
 export function upload(files, parent, folder) {
     queue.add(files, parent, folder);
 }
-export const isUploading = () => queue.isBusy;
+/** How many are on their way or wait for an answer. */
+export const uploading = () => queue.items.filter(({ state }) => isMoving({ state }) || state === "asking").length;
 /** Nothing of them stays, except how many have not arrived, until somebody has read that. */
 export function endUploads() {
     const { missing, unsure } = queue.end();
@@ -169,7 +170,7 @@ function decide(item) {
     if (!there)
         return;
     const others = queue.items.filter((other) => other !== item && other.state === "asking");
-    const heading = create("h2", { id: newName(), textContent: words.takenTitle(shown(item.file.name)) });
+    const heading = create("h2", { id: newName(), tabIndex: -1, textContent: words.takenTitle(shown(item.file.name)) });
     const facts = (label, bytes, seconds) => {
         const known = [
             bytes === null ? there.folder && words.folder : size(bytes, language),
@@ -196,4 +197,7 @@ function decide(item) {
     dialog.setAttribute("aria-labelledby", heading.id);
     dialog.addEventListener("cancel", () => postponed.add(item));
     openDialog(dialog);
+    // No answer has the focus, so that nobody gives one who only wanted to finish the last question.
+    heading.focus();
+    settle(dialog);
 }

@@ -99,7 +99,7 @@ async function showVersions(
     const open = button("version", time, () => look(file, version.current ? undefined : { version, time, restore }));
     const row = create("li", { className: "row" }, open);
     if (!version.current) {
-      const again = button("link m", words.restore, () => void restore());
+      const again = button("link m", words.restore, restore);
       again.ariaLabel = words.restoreThis(time);
       row.append(again);
     }

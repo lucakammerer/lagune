@@ -56,8 +56,23 @@ export function icon(name, className = "") {
     svg.append(path);
     return svg;
 }
+/** If `act` takes its time and gives a promise, the button does nothing until that is done. */
 export function button(className, text, act, image) {
-    const created = create("button", { type: "button", className, onclick: act });
+    let isRunning = false;
+    const onclick = async (event) => {
+        if (isRunning)
+            return;
+        isRunning = true;
+        try {
+            const done = act(event);
+            if (done instanceof Promise)
+                await done;
+        }
+        finally {
+            isRunning = false;
+        }
+    };
+    const created = create("button", { type: "button", className, onclick });
     if (image)
         created.append(icon(image));
     created.append(text);
@@ -74,14 +89,109 @@ export function shown(name) {
     return visible(name) ?? words.noName;
 }
 let hiding;
+let saying;
 /** Says that something worked. A screen reader reads it, wherever the focus is. */
-export function say(text) {
+export function say(text, stays = false) {
     const toast = element("toast", HTMLElement);
-    element("said", HTMLElement).textContent = text;
+    const said = element("said", HTMLElement);
     toast.textContent = text;
     toast.hidden = text === "";
+    // Beside an open dialog nothing is read, and most of them close now.
+    said.textContent = "";
+    clearTimeout(saying);
+    if (text)
+        saying = setTimeout(() => (said.textContent = text), 100);
     clearTimeout(hiding);
-    hiding = setTimeout(() => (toast.hidden = true), 5000);
+    const hide = () => {
+        if (toast.textContent === text)
+            toast.hidden = true;
+    };
+    hiding = setTimeout(() => {
+        if (!stays)
+            return hide();
+        for (const type of ["pointerdown", "keydown"])
+            addEventListener(type, hide, { once: true });
+    }, 5000);
+}
+/** Says that something did not work. That stays until its user has come back and does something. */
+export function warn(text) {
+    say(text, true);
+}
+/** In milliseconds. Nobody has read anything and decided in a shorter time. */
+const SETTLE = 500;
+/**
+ * One press only does something to what was there when it began. The list or the dialog can be another
+ * one before the second half of a double click comes, or while somebody still holds Enter. So a press
+ * at the same place as the last one is ignored if something else has just come there. All presses go
+ * through here before the app hears of them.
+ */
+export function guardPresses() {
+    let last;
+    let changed = -Infinity;
+    let isIgnored = false;
+    new MutationObserver((records) => {
+        // These change all the time, and are never where somebody has pressed something else.
+        const isElsewhere = ({ target }) => target instanceof Element && target.closest("#uploads, #toast, #said");
+        if (!records.every(isElsewhere))
+            changed = performance.now();
+    }).observe(document.body, { childList: true, subtree: true });
+    const check = (event, key, x = 0, y = 0) => {
+        const { target } = event;
+        isIgnored = false;
+        // Whoever has closed a menu by pressing beside it has seen what is there.
+        if (!(target instanceof Element) || target instanceof HTMLDialogElement) {
+            last = undefined;
+            return;
+        }
+        const on = target.closest("a, button, input, label, tr") ?? target;
+        // The list may be made anew with the same rows.
+        const name = `${on.closest("[data-id]")?.dataset["id"]} ${on.ariaLabel ?? on.textContent}`;
+        const dialog = on.closest("dialog");
+        const isSamePlace = last?.key === key && Math.hypot(last.x - x, last.y - y) < 10;
+        const isSame = last?.on === on || (last?.name === name && last.dialog === dialog);
+        isIgnored = isSamePlace && !isSame && performance.now() - changed < SETTLE;
+        if (isIgnored)
+            stop(event);
+        else
+            last = { key, x, y, on, name, dialog };
+    };
+    const stop = (event) => {
+        event.preventDefault();
+        event.stopImmediatePropagation();
+    };
+    // Only what comes from its user, and not what the app does itself.
+    addEventListener("pointerdown", (event) => {
+        if (event.isTrusted)
+            check(event, "", event.clientX, event.clientY);
+    }, { capture: true });
+    // Whoever has dragged something comes back to the place on purpose.
+    addEventListener("dragstart", () => (last = undefined), { capture: true });
+    addEventListener("click", (event) => {
+        // That of a key has no place, and has been here already.
+        if (event.isTrusted && event.detail > 0 && isIgnored)
+            stop(event);
+    }, { capture: true });
+    addEventListener("keydown", (event) => {
+        if (!event.isTrusted)
+            return;
+        const { key, repeat } = event;
+        if (key === "Enter" && repeat)
+            stop(event);
+        else if (key === "Enter" || key === " ")
+            check(event, key);
+        else
+            last = undefined;
+    }, { capture: true });
+}
+/** For a question that comes by itself, maybe just when somebody presses something else. */
+export function settle(dialog) {
+    const buttons = dialog.querySelectorAll("button");
+    for (const button of buttons)
+        button.disabled = true;
+    setTimeout(() => {
+        for (const button of buttons)
+            button.disabled = false;
+    }, SETTLE);
 }
 /**
  * For a list that will be made anew. The result gives the focus back to where `from` was: the same
@@ -149,7 +259,8 @@ export function newName() {
 }
 /**
  * A question with one thing to do. `act` says what went wrong, and then the dialog stays with
- * everything that was typed, or nothing if it is done.
+ * everything that was typed, or nothing if it is done. What is on its way cannot be taken back, but
+ * after `signal` nothing more should be sent.
  */
 export function ask(question) {
     const title = create("h2", { id: newName(), textContent: question.title });
@@ -158,7 +269,10 @@ export function ask(question) {
         className: question.isDangerous ? "btn del" : "btn",
         textContent: question.action,
     });
-    const cancel = button("btn alt", words.cancel, () => dialog.close());
+    const cancel = button("btn alt", words.cancel, () => {
+        tell();
+        dialog.close();
+    });
     const form = create("form", { noValidate: true }, title);
     if (question.text)
         form.append(create("p", { textContent: question.text }));
@@ -168,21 +282,32 @@ export function ask(question) {
     // What was wrong with the last name says nothing about the next one.
     form.addEventListener("input", () => (wrong.textContent = ""));
     let isRunning = false;
+    const tell = () => {
+        if (isRunning)
+            say(words.stillRunning);
+    };
+    dialog.addEventListener("cancel", tell);
+    const closing = new AbortController();
+    dialog.addEventListener("close", () => closing.abort());
     form.addEventListener("submit", async (event) => {
         event.preventDefault();
         if (isRunning)
             return;
         isRunning = true;
         submit.ariaDisabled = "true";
+        cancel.textContent = words.close;
         wrong.textContent = "";
-        const problem = await question.act().finally(() => {
+        const problem = await question.act(closing.signal).finally(() => {
             isRunning = false;
             submit.ariaDisabled = null;
+            cancel.textContent = words.cancel;
         });
         if (problem === undefined)
             dialog.close();
-        else
+        else if (dialog.open)
             wrong.textContent = problem;
+        else
+            warn(words.notDone(problem));
     });
     openDialog(dialog);
     return { dialog, submit, wrong };

@@ -38,10 +38,12 @@ pub struct Limits {
     pub life: i64,
     /// Of one visitor.
     pub bytes: u64,
-    pub changes: i64,
+    pub changes: u64,
     /// Of all of them. The changes are in memory too.
     pub all_bytes: u64,
-    pub all_changes: i64,
+    pub all_changes: u64,
+    /// How much of these two is for one address. No line may take so much that others have none.
+    pub percent_of_one: u64,
     pub copies: usize,
     /// Of one address.
     pub copies_of_one: usize,
@@ -63,6 +65,7 @@ impl Default for Limits {
             changes: 2_000,
             all_bytes: 1024 * 1024 * 1024,
             all_changes: 60_000,
+            percent_of_one: 10,
             copies: 200,
             copies_of_one: 10,
             requests_of_one: 3_000,
@@ -187,7 +190,7 @@ pub struct Demo {
     /// How the samples look to whoever came at some time, the oldest first.
     views: Mutex<Vec<View>>,
     copies: Mutex<HashMap<Token, Arc<Visit>>>,
-    used: Arc<Mutex<Used>>,
+    used: Arc<Mutex<Total>>,
     guests: Mutex<Guests>,
     files: Arc<Semaphore>,
     large_files: Arc<Semaphore>,
@@ -438,7 +441,8 @@ impl Demo {
                 view_at(&views, start(token))?.database.clone()
             };
             let name = name(token);
-            let quota = Quota::new(self, self.folder.join(&name), database.len())?;
+            let folder = self.folder.join(&name);
+            let quota = Quota::new(self, folder, database.len(), networks(*address))?;
             *server = Some(self.make(&name, &database, Some(quota))?);
         }
         Ok(())
@@ -792,12 +796,64 @@ fn close(database: Connection) -> rusqlite::Result<()> {
     database.close().map_err(|(_, error)| error)
 }
 
-/// What all visitors have used up.
-#[derive(Default)]
+/// What somebody has used up.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Used {
     /// On the disk.
     bytes: u64,
-    changes: i64,
+    changes: u64,
+}
+
+impl Used {
+    /// Whether there is still so much `more` in `percent` of what all visitors may have.
+    fn has(self, more: Self, limits: &Limits, percent: u64) -> bool {
+        let fits = |used: u64, more, all: u64| {
+            used.saturating_add(more) <= all.saturating_mul(percent) / 100
+        };
+        fits(self.bytes, more.bytes, limits.all_bytes)
+            && fits(self.changes, more.changes, limits.all_changes)
+    }
+
+    fn replace(&mut self, before: Self, after: Self) {
+        self.bytes = self.bytes - before.bytes + after.bytes;
+        self.changes = self.changes - before.changes + after.changes;
+    }
+}
+
+/// What the visitors who are there now have used up together.
+#[derive(Default)]
+struct Total {
+    all: Used,
+    networks: HashMap<Network, Used>,
+}
+
+impl Total {
+    /// Fails if somebody in `networks` cannot have so much `more`. Those around an address have two and four
+    /// times as much as itself. As many times as for copies would be more than there is.
+    fn check(&self, networks: &[(Network, u32)], more: Used, limits: &Limits) -> Result<(), Error> {
+        for (network, times) in networks {
+            let used = self.networks.get(network).copied().unwrap_or_default();
+            let percent = limits.percent_of_one * u64::from(times.isqrt());
+            if !used.has(more, limits, percent) {
+                return Err(Limit::Often.into());
+            }
+        }
+        if !self.all.has(more, limits, 100) {
+            return Err(Limit::Busy.into());
+        }
+        Ok(())
+    }
+
+    fn replace(&mut self, networks: &[(Network, u32)], before: Used, after: Used) {
+        self.all.replace(before, after);
+        for (network, _) in networks {
+            let used = self.networks.entry(*network).or_default();
+            used.replace(before, after);
+            if *used == Used::default() {
+                self.networks.remove(network);
+            }
+        }
+    }
 }
 
 /// What a visitor has used up. What they delete does not come back, because the versions stay.
@@ -809,8 +865,10 @@ pub struct Quota {
     len: u64,
     /// How many entries the samples have.
     first: i64,
+    /// Where the visitor comes from.
+    networks: Vec<(Network, u32)>,
     own: Mutex<Own>,
-    all: Arc<Mutex<Used>>,
+    all: Arc<Mutex<Total>>,
 }
 
 #[derive(Default)]
@@ -819,79 +877,98 @@ struct Own {
     /// By how much its files have grown. That is more than what is in it, above all if somebody reads
     /// while it is written.
     journal: u64,
-    changes: i64,
+    changes: u64,
+}
+
+impl Own {
+    fn used(&self) -> Used {
+        Used {
+            bytes: COPY + self.chunks + self.journal,
+            changes: self.changes,
+        }
+    }
 }
 
 impl Quota {
-    fn new(demo: &Demo, folder: PathBuf, len: usize) -> Result<Arc<Self>, Error> {
+    fn new(
+        demo: &Demo,
+        folder: PathBuf,
+        len: usize,
+        networks: Vec<(Network, u32)>,
+    ) -> Result<Arc<Self>, Error> {
         let counts = demo.samples.devices.iter().map(|(.., count)| count);
         let first = counts.sum();
+        let own = Own::default();
         let mut all = lock(&demo.used);
-        if all.bytes + COPY > demo.limits.all_bytes {
-            return Err(Limit::Busy.into());
-        }
-        all.bytes += COPY;
+        all.check(&networks, own.used(), &demo.limits)?;
+        all.replace(&networks, Used::default(), own.used());
         Ok(Arc::new(Self {
             limits: demo.limits,
             folder,
             len: u64::try_from(len).unwrap_or(u64::MAX),
             first,
-            own: Mutex::default(),
+            networks,
+            own: Mutex::new(own),
             all: demo.used.clone(),
         }))
     }
 
     /// Fails if a file of `bytes` cannot fit.
     pub(crate) fn check(&self, bytes: u64) -> Result<(), Error> {
-        self.check_up_to(self.limits.bytes, bytes)
+        self.check_in(&lock(&self.all), self.limits.bytes, bytes, 0)
     }
 
-    fn check_up_to(&self, limit: u64, bytes: u64) -> Result<(), Error> {
+    /// Fails if there is not so much more in `limit`, which is for the bytes of this visitor, in what all may
+    /// have, or in the part of it for where they come from.
+    fn check_in(&self, all: &Total, limit: u64, bytes: u64, changes: u64) -> Result<(), Error> {
         let own = lock(&self.own);
         let after = (own.chunks + own.journal).saturating_add(bytes);
         if after > limit {
             return Err(Limit::Full.into());
         }
-        Ok(())
+        all.check(&self.networks, Used { bytes, changes }, &self.limits)
     }
 
     /// For a chunk.
     pub(crate) fn take(&self, bytes: u64) -> Result<(), Error> {
         // Two changes at once wait for each other here.
         let mut all = lock(&self.all);
-        self.check(bytes)?;
-        if all.bytes + bytes > self.limits.all_bytes {
-            return Err(Limit::Busy.into());
-        }
-        all.bytes += bytes;
-        lock(&self.own).chunks += bytes;
+        self.check_in(&all, self.limits.bytes, bytes, 0)?;
+        self.count(&mut all, |own| own.chunks += bytes);
         Ok(())
     }
 
     /// After [`Self::take`], if the chunk is not there any more.
     pub(crate) fn give_back(&self, bytes: u64) {
-        let mut all = lock(&self.all);
-        all.bytes -= bytes;
-        lock(&self.own).chunks -= bytes;
+        self.count(&mut lock(&self.all), |own| own.chunks -= bytes);
+    }
+
+    fn count(&self, all: &mut Total, change: impl FnOnce(&mut Own)) {
+        let mut own = lock(&self.own);
+        let before = own.used();
+        change(&mut own);
+        all.replace(&self.networks, before, own.used());
     }
 
     /// Fails if `len` more entries are too many for a journal that has `seen`. To undo a deletion, a visitor
     /// has as many again, which is enough for everything that they can have deleted.
     pub(crate) fn check_entries(&self, seen: i64, len: usize, is_undo: bool) -> Result<(), Error> {
-        let bytes = u64::try_from(len).unwrap_or(u64::MAX).saturating_mul(ENTRY);
-        let len = i64::try_from(len).unwrap_or(i64::MAX);
+        let changes = u64::try_from(len).unwrap_or(u64::MAX);
         let more = if is_undo { self.limits.changes } else { 0 };
-        if seen.saturating_add(len) > self.first + self.limits.changes + more {
+        let after = self.changes(seen).saturating_add(changes);
+        if after > self.limits.changes + more {
             return Err(Limit::Full.into());
         }
-        let all = lock(&self.all);
-        self.check_up_to(self.limits.bytes + more.unsigned_abs() * ENTRY, bytes)?;
-        if all.changes.saturating_add(len) > self.limits.all_changes
-            || all.bytes.saturating_add(bytes) > self.limits.all_bytes
-        {
-            return Err(Limit::Busy.into());
-        }
-        Ok(())
+        let (limit, bytes) = (
+            self.limits.bytes + more * ENTRY,
+            changes.saturating_mul(ENTRY),
+        );
+        self.check_in(&lock(&self.all), limit, bytes, changes)
+    }
+
+    /// How many of the `entries` in the journal are not from the samples.
+    fn changes(&self, entries: i64) -> u64 {
+        u64::try_from(entries - self.first).unwrap_or(0)
     }
 
     /// Counts what the journal really needs, now that it has `entries`.
@@ -903,22 +980,17 @@ impl Quota {
             return;
         }
         let bytes: u64 = files.iter().flatten().map(|file| file.blocks() * 512).sum();
-        let mut all = lock(&self.all);
-        let mut own = lock(&self.own);
-        let before = (own.journal, own.changes);
-        own.journal = bytes.saturating_sub(self.len);
-        own.changes = entries - self.first;
-        all.bytes = all.bytes - before.0 + own.journal;
-        all.changes = all.changes - before.1 + own.changes;
+        self.count(&mut lock(&self.all), |own| {
+            own.journal = bytes.saturating_sub(self.len);
+            own.changes = self.changes(entries);
+        });
     }
 }
 
 impl Drop for Quota {
     fn drop(&mut self) {
-        let mut all = lock(&self.all);
-        let own = lock(&self.own);
-        all.bytes -= COPY + own.chunks + own.journal;
-        all.changes -= own.changes;
+        let used = lock(&self.own).used();
+        lock(&self.all).replace(&self.networks, used, Used::default());
     }
 }
 

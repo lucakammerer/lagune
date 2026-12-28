@@ -105,7 +105,7 @@ impl Next {
             | Self::Verify(_, sending, _)
             | Self::Answer(_, _, sending, _) => {
                 let held = sending.held.as_ref();
-                held.map_or(Vec::new(), |held| lock(held).clone())
+                held.map_or(Vec::new(), |held| lock(held).chunks.clone())
             }
             _ => Vec::new(),
         }

@@ -386,7 +386,7 @@ test("nothing scrolls sideways", async (t) => {
   }
 });
 
-test("nothing sticks out of its card", async (t) => {
+test("nothing sticks out of its card, and the cards leave no hole", async (t) => {
   const page = await open(t);
   for (const width of [320, 360, 390, 620, 821, 1440]) {
     await page.setViewportSize({ width, height: 800 });
@@ -399,6 +399,12 @@ test("nothing sticks out of its card", async (t) => {
       }),
     );
     assert.deepEqual(out, [], `at ${width} px`);
+    const holes = await page.locator(".cards").evaluate((grid) => {
+      const boxes = [...grid.children].map((it) => it.getBoundingClientRect());
+      const last = boxes.filter(({ top, left }) => !boxes.some((it) => it.top === top && it.left > left));
+      return last.filter(({ right }) => Math.abs(right - grid.getBoundingClientRect().right) > 1).length;
+    });
+    assert.equal(holes, 0, `at ${width} px`);
   }
 });
 

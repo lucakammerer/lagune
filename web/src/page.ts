@@ -294,8 +294,9 @@ async function run(back: Undo): Promise<void> {
   else if (kind === "done") say(text);
   else if (kind === "over" || !isLast) warn(text);
   else {
-    tell(text);
-    offer = show(text, 10_000, { act: button("", words.again, takeBack), isWaiting: true });
+    const says = words.notTakenBack(text);
+    tell(says);
+    offer = show(says, 10_000, { act: button("", words.again, takeBack), isWaiting: true });
   }
 }
 

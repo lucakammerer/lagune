@@ -124,7 +124,7 @@ test("a deletion that cannot be taken back now can be tried again, and says that
   server.answer = 507;
   server.why = "full";
   await undo(page).click();
-  await said(page, "Der Speicher des Servers ist voll.");
+  await said(page, "Nicht zurückgenommen. Der Speicher des Servers ist voll.");
   assert.ok(!names(server).includes("Studium"));
   await page.getByRole("link", { name: "Zuletzt" }).click();
   await heading(page, "Zuletzt").waitFor();
@@ -165,7 +165,7 @@ test("a file whose folder is gone too comes back in a new one, and that is said"
   await undo(page).waitFor();
   server.ada.delete("Server", ids["Studium"] ?? "");
   await undo(page).click();
-  await said(page, "Noten.csv liegt jetzt in Studium.");
+  await said(page, "Noten.csv liegt wieder in Studium. Was sonst in diesem Ordner war, liegt noch im Papierkorb.");
   const folder = [...server.ada.tree.values()].find(({ name }) => name === "Studium");
   assert.deepEqual(names(server, folder?.id), ["Noten.csv"]);
 });
@@ -203,4 +203,21 @@ test("whoever signs in next cannot take back what somebody else has done", async
   await page.waitForTimeout(500);
   assert.ok(!names(server).includes("Studium"));
   assert.ok(!server.log.some((line) => line.includes("undelete")));
+});
+
+test("in the wrong order too, everybody hears where things are, and nothing is lost", async (t) => {
+  const { page, server } = await openIn(t);
+  const files = () => [...server.ada.tree.values()].filter(({ bytes }) => bytes).map(({ name }) => name).sort();
+  const before = files();
+  await choose(page, "Studium", "In den Papierkorb");
+  await undo(page).waitFor();
+  await page.getByRole("link", { name: "Papierkorb" }).click();
+  await page.getByRole("button", { name: /^Dateien in .Studium. zeigen$/ }).click();
+  await row(page, "Noten.csv").getByRole("button", { name: /^.Noten\.csv. zurücklegen$/ }).click();
+  await said(page, "Noten.csv liegt wieder in Studium. Was sonst in diesem Ordner war, liegt noch im Papierkorb.");
+  await row(page, "Noten.csv").waitFor({ state: "detached" });
+  // The name of the folder is taken by the one that was made for the file.
+  await row(page, "Studium").first().getByRole("button", { name: /^.Studium. zurücklegen$/ }).click();
+  await said(page, "Studium ist wieder da, heißt jetzt aber Studium (2), weil der Name vergeben war.");
+  assert.deepEqual(files(), [...before, "Noten.csv"].sort(), "the one that came back alone is there twice");
 });

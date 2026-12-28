@@ -162,7 +162,9 @@ async function undelete(
     return outcome && { ...outcome, kind: "done" };
   }
   if (isSame) return came(place, undefined, words.restored(shown(name)), parent);
-  return came(place, undefined, words.restoredIn(shown(name), wayOf(back.path)));
+  const way = wayOf(back.path);
+  const says = back.made > 0 ? words.restoredAlone(shown(name), way) : words.restoredIn(shown(name), way);
+  return came(place, undefined, says);
 }
 
 /** For a file from a list that is not its folder. */
@@ -277,8 +279,8 @@ export function move(place: Place, entry: api.Entry, asked: Asked): void {
   void open(from);
 }
 
-/** `seen` is that of the list it was chosen from. */
-export async function putBack(place: Place, file: api.Deleted, seen: string): Promise<void> {
+/** Only this file, also if it went with a folder. */
+export async function putBack(place: Place, file: api.Deleted, { folders, seen }: api.Trash): Promise<void> {
   const name = shown(file.path.split("/").at(-1) ?? "");
   place.busy(String(file.version), true);
   const why = await place.current.all(() => api.restore(file.path, file.version, seen));
@@ -286,7 +288,10 @@ export async function putBack(place: Place, file: api.Deleted, seen: string): Pr
   if (api.isOut(why)) return;
   place.refresh(why);
   if (why) warn(words.why[why]);
-  else did(words.restored(name));
+  else {
+    const isAlone = file.folder !== undefined && (folders[file.folder]?.files ?? 0) > 1;
+    did(isAlone ? words.restoredAlone(name, wayOf(file.path)) : words.restored(name));
+  }
 }
 
 /** A folder with all that went with it. */

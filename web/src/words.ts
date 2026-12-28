@@ -34,6 +34,7 @@ const de = {
   close: "Schließen",
   cancel: "Abbrechen",
   undo: "Rückgängig",
+  notTakenBack: (reason: string) => `Nicht zurückgenommen. ${reason}`,
   takingBack: "Wird zurückgenommen",
   stillRunning: "Wird noch ausgeführt.",
   notDone: (reason: string) => `Das hat nicht geklappt. ${reason}`,
@@ -119,6 +120,9 @@ const de = {
   restoredAs: (text: string, now: string) =>
     `${name(text)} ist wieder da, heißt jetzt aber ${name(now)}, weil der Name vergeben war.`,
   restoredIn: (text: string, way: string) => `${name(text)} liegt jetzt in ${name(way)}.`,
+  /** The folder it was in is gone too, and came back without the rest. */
+  restoredAlone: (text: string, way: string) =>
+    `${name(text)} liegt wieder in ${name(way)}. Was sonst in diesem Ordner war, liegt noch im Papierkorb.`,
   contentGone: (text: string, missing: number) =>
     `${name(text)} kann nicht ganz zurückkommen, weil der Server ${
       missing === 1 ? "eine Datei darin" : `${count(missing)} Dateien darin`
@@ -296,6 +300,7 @@ const en: Words = {
   close: "Close",
   cancel: "Cancel",
   undo: "Undo",
+  notTakenBack: (reason) => `Not taken back. ${reason}`,
   takingBack: "Taking it back",
   stillRunning: "This is still being done.",
   notDone: (reason) => `That did not work. ${reason}`,
@@ -377,6 +382,7 @@ const en: Words = {
   restored: (text) => `${name(text)} is back in its old place.`,
   restoredAs: (text, now) => `${name(text)} is back, but its name is ${name(now)} now, because the old one was taken.`,
   restoredIn: (text, way) => `${name(text)} is in ${name(way)} now.`,
+  restoredAlone: (text, way) => `${name(text)} is back in ${name(way)}. What else was in that folder is still in the trash.`,
   contentGone: (text, missing) =>
     `${name(text)} cannot come back whole, because the server does not have ${
       missing === 1 ? "one file" : `${count(missing)} files`

@@ -120,10 +120,9 @@ function titleOf(address) {
 function showStatus() {
     const number = uploading();
     const open = asking();
+    // Those that wait for an answer have a window of their own, which says so.
     if (number > open)
         return side.status(words.uploadingNow(number - open), "ring", uploaded());
-    if (open > 0)
-        return side.status(words.uploadAsks(open), "up");
     const late = devices.find(({ current, seen }) => current === false && seen !== null && !isNow(seen));
     const text = late?.seen ? words.deviceSeen(shown(late.name), ago(late.seen, language)) : words.devices;
     side.status(text, "device", 0, !isDemo);
@@ -700,7 +699,7 @@ function remove(id, folder = current.folder) {
 }
 function putBack(id) {
     const file = trash?.files.find(({ version }) => String(version) === id);
-    return trash && file && actions.putBack(place, file, trash.seen);
+    return trash && file && actions.putBack(place, file, trash);
 }
 async function newFolder() {
     // The folder may still be on its way.

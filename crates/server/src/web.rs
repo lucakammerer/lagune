@@ -3,8 +3,10 @@
 
 use std::{
     collections::HashMap,
+    future::ready,
     io::{self, ErrorKind, Read},
     iter,
+    ops::Not,
     sync::Arc,
     time::Duration,
 };
@@ -14,7 +16,7 @@ use axum::{
     body::{Body, BodyDataStream, Bytes},
     extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode, Version, header, request::Parts},
-    middleware::{Next, from_fn, map_response},
+    middleware::{Next, from_fn},
     response::{IntoResponse, Response},
     routing::{MethodRouter, get, post},
 };
@@ -32,6 +34,7 @@ use crate::{
     history::{self, Detail},
     lock,
     network::{HALF, LISTS, ONE_AT_A_TIME, PATIENCE, SMALL, Shared, aside, with_files},
+    refuse_foreign,
 };
 
 /// `__Host-` makes browsers refuse it from any other computer, also from one with a similar name.
@@ -79,7 +82,7 @@ pub fn routes() -> Router<Arc<Accounts>> {
         .route("/web/restore", post(restore).layer(limited()))
         .layer(from_fn(only_for_the_app))
         .merge(pages())
-        .layer(map_response(protect))
+        .layer(from_fn(protect))
 }
 
 /// The address, the type and the bytes of every file of the website and of the app. See `build.rs`.
@@ -126,8 +129,17 @@ fn page(kind: &'static str, policy: &'static str, content: Bytes) -> MethodRoute
     })
 }
 
-async fn protect(mut response: Response) -> Response {
+async fn protect(request: Request, next: Next) -> Response {
+    let proxy = request.headers().get("x-forwarded-proto");
+    let has_tls = proxy.is_some_and(|it| it == "https");
+    let mut response = next.run(request).await;
     let headers = response.headers_mut();
+    if has_tls {
+        // For a year the browser never asks without TLS again, where anybody on the way could answer. Not
+        // for the names below this one, because they belong to others.
+        let value = HeaderValue::from_static("max-age=31536000");
+        headers.insert(header::STRICT_TRANSPORT_SECURITY, value);
+    }
     for (name, value) in [
         (header::REFERRER_POLICY, "no-referrer"),
         (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
@@ -156,12 +168,16 @@ async fn protect(mut response: Response) -> Response {
 /// The browser adds the cookie, whichever page asks. It also says which one that is, and no page can
 /// change what it says.
 async fn only_for_the_app(request: Request, next: Next) -> Response {
-    let from = request.headers().get("sec-fetch-site");
-    if from.is_some_and(|from| from == "same-origin") {
+    if is_from_the_app(request.headers()) {
         next.run(request).await
     } else {
         StatusCode::FORBIDDEN.into_response()
     }
+}
+
+pub fn is_from_the_app(headers: &HeaderMap) -> bool {
+    let from = headers.get("sec-fetch-site");
+    from.is_some_and(|from| from == "same-origin")
 }
 
 #[derive(Deserialize)]
@@ -241,6 +257,10 @@ fn count_files(tree: &Tree, folder: FileId, left: &mut usize) -> Option<usize> {
     Some(files)
 }
 
+/// In bytes, in a list. Folders can be in each other without an end, but no program on Linux can open a
+/// longer path.
+const LONGEST_PATH: usize = 4096;
+
 /// With the place where it is, for a list of files from everywhere.
 #[derive(Serialize)]
 struct Found {
@@ -248,15 +268,24 @@ struct Found {
     entry: Entry,
     parent: String,
     path: String,
+    /// Whether `path` has only the last names, because it would be longer than [`LONGEST_PATH`].
+    #[serde(skip_serializing_if = "Not::not")]
+    cut: bool,
 }
 
 impl Found {
     fn new(database: &Connection, seen: i64, tree: &Tree, id: FileId) -> Result<Self, Error> {
         let node = tree.get(id).ok_or_else(not_found)?;
+        let (path, is_whole) = history::path(tree, id, LONGEST_PATH);
         Ok(Self {
             entry: Entry::new(database, seen, id, node)?,
             parent: write_id(node.parent),
-            path: tree.names(id).join("/"),
+            path: if is_whole {
+                path
+            } else {
+                format!("…/{path}")
+            },
+            cut: !is_whole,
         })
     }
 }
@@ -304,7 +333,7 @@ async fn folder(
         Ok(Folder {
             path,
             entries: entries.collect::<Result<_, _>>()?,
-            seen: format!("{}-{}", end.seen, end.check),
+            seen: write_seen(end),
         })
     })
     .await?;
@@ -316,6 +345,12 @@ struct Wanted {
     /// The current one if this is not there.
     version: Option<i64>,
 }
+
+/// Each one keeps a few megabytes until its last byte is sent, for as long as the browser does not read them.
+static DOWNLOADS: Semaphore = Semaphore::const_new(64);
+
+/// So that one account cannot keep all of [`DOWNLOADS`].
+pub const DOWNLOADS_OF_ONE: usize = 16;
 
 /// If a chunk is damaged, the answer breaks off, so the browser never takes it for the whole file.
 async fn file(
@@ -330,6 +365,17 @@ async fn file(
     if protocol < Version::HTTP_11 {
         return Ok(StatusCode::HTTP_VERSION_NOT_SUPPORTED.into_response());
     }
+    let same = accounts.clone();
+    let (_, server) = aside(move || same.enter(&token)).await?;
+    let places = timeout(PATIENCE, async {
+        // In this order for the same reason as in `wait_for_place`.
+        let own = server.downloads.clone().acquire_owned().await;
+        (own, DOWNLOADS.acquire().await)
+    });
+    // Nobody can say when one of the others ends: the user may have paused them.
+    let Ok(places) = places.await else {
+        return Ok(why(StatusCode::SERVICE_UNAVAILABLE, "busy"));
+    };
     let chunks = with_files(accounts.clone(), token, None, move |_, server| {
         let id = parse(&id)?;
         let content = match version {
@@ -349,6 +395,8 @@ async fn file(
     })
     .await?;
     let chunks = stream::iter(chunks).then(move |hash| {
+        // They are given back with the stream, also if the browser hangs up.
+        let _places = &places;
         // This also notices if somebody has locked out the browser since the last one.
         let read = move |_, server: &Server| Ok(server.store.get(&hash)?);
         let chunk = with_files(accounts.clone(), token, None, read);
@@ -420,6 +468,19 @@ async fn upload(
     }
     let same = accounts.clone();
     let (device, server) = aside(move || same.enter(&token)).await?;
+    let len = headers.get(header::CONTENT_LENGTH);
+    let len = len.and_then(|len| len.to_str().ok()?.parse().ok());
+    let same = server.clone();
+    let foreseen = aside(move || foresee(&same, &place, len).map(|()| place));
+    let place = match foreseen.await {
+        Ok(place) => place,
+        Err(error) => {
+            // Some browsers only look at an answer after all is sent, and lose it if the server hangs up.
+            let rest = body.into_data_stream().take_while(|it| ready(it.is_ok()));
+            tokio::spawn(timeout(PATIENCE, rest.for_each(|_| ready(()))));
+            return Err(error.into());
+        }
+    };
     // In this order for the same reason as in `wait_for_place`.
     let own = server.uploads.clone().acquire_owned().await;
     let shared = UPLOADS.acquire().await;
@@ -449,19 +510,51 @@ async fn upload(
 }
 
 impl Place {
-    fn create(self, kind: Kind) -> Result<Op, Error> {
+    fn create(&self, kind: Kind) -> Result<Op, Error> {
         Ok(Op::Create {
             id: parse(&self.id)?,
             parent: parse(&self.parent)?,
-            name: self.name,
+            name: self.name.clone(),
             kind,
         })
     }
 }
 
+/// Fails if an upload of `len` bytes will be refused in the end, so that nobody waits for hours before they
+/// hear that a name is taken. Only a courtesy: what counts is the check when all is there.
+fn foresee(server: &Server, place: &Uploaded, len: Option<i64>) -> Result<(), Error> {
+    // Nobody knows the content yet, and no check looks at it.
+    let content = Content([0; 32]);
+    let op = match place {
+        Uploaded::New(place) => place.create(Kind::File(content))?,
+        Uploaded::Version(Seen { id, .. }) => Op::Edit {
+            id: parse(id)?,
+            content,
+        },
+    };
+    refuse_foreign(&op)?;
+    let (tree, end) = server.look()?;
+    let Err(refused) = tree.check(&op) else {
+        return Ok(());
+    };
+    // A second try for a file that is there is no error, see [`Server::create`].
+    if let Op::Create { parent, name, .. } = &op
+        && let Some(there) = tree.at(*parent, name)
+        && tree
+            .get(there)
+            .is_some_and(|node| node.kind != Kind::Folder)
+    {
+        let size = history::last_change(&lock(&server.details), there, end.seen)?.size;
+        if size.is_none() || len.is_none() || size == len {
+            return Ok(());
+        }
+    }
+    Err(Refusal::Op(refused).into())
+}
+
 async fn create(State(accounts): Shared, Ask(token, place): Ask<Place>) -> Result<(), Failure> {
     check_len(&place.name)?;
-    let work = |device, server: &Server| {
+    let work = move |device, server: &Server| {
         let op = place.create(Kind::Folder)?;
         server.create(device, op, Vec::new())
     };
@@ -494,6 +587,8 @@ async fn delete(State(accounts): Shared, Ask(token, ask): Ask<Seen>) -> Result<(
 
 #[derive(Serialize)]
 struct Versions {
+    /// As in [`Folder`].
+    seen: String,
     path: String,
     versions: Vec<OldVersion>,
 }
@@ -515,7 +610,8 @@ async fn versions(
     let same = accounts.clone();
     let versions = with_files(accounts, token, Some(&LISTS), move |_, server| {
         let id = parse(&id)?;
-        let (tree, _) = server.look()?;
+        // Before the versions: nobody has seen what comes in between, even if it is in the list.
+        let (tree, end) = server.look()?;
         if tree.get(id).is_none_or(|node| node.kind == Kind::Folder) {
             return Err(not_found());
         }
@@ -532,7 +628,11 @@ async fn versions(
                 current: version.is_current,
             });
         }
-        Ok(Versions { path, versions })
+        Ok(Versions {
+            seen: write_seen(end),
+            path,
+            versions,
+        })
     })
     .await?;
     Ok(Json(versions))
@@ -540,7 +640,12 @@ async fn versions(
 
 #[derive(Serialize)]
 struct DeletedFiles {
+    /// As in [`Folder`].
+    seen: String,
     files: Vec<DeletedFile>,
+    /// How many are not in the list, because their path is longer than [`LONGEST_PATH`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    left_out: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -561,7 +666,11 @@ async fn deleted(
     let files = with_files(accounts, token, Some(&LISTS), move |_, server| {
         let names = names_of_devices(&same, &token)?;
         let mut files = Vec::new();
-        for file in server.deleted()? {
+        // In this order for the same reason as in `versions`.
+        let (_, end) = server.look()?;
+        let read = |database: &_| history::deleted(database, LONGEST_PATH);
+        let (deleted, left_out) = server.read_history(read)?;
+        for file in deleted {
             let ago = |age: u64| history::seconds().saturating_sub_unsigned(age);
             files.push(DeletedFile {
                 size: history::of_entry(&lock(&server.details), file.version)?.size,
@@ -571,7 +680,11 @@ async fn deleted(
                 device: names.get(&file.device).cloned(),
             });
         }
-        Ok(DeletedFiles { files })
+        Ok(DeletedFiles {
+            seen: write_seen(end),
+            files,
+            left_out: (left_out > 0).then_some(left_out),
+        })
     })
     .await?;
     Ok(Json(files))
@@ -694,6 +807,8 @@ fn names_of_devices(accounts: &Accounts, token: &Token) -> Result<HashMap<i64, S
 struct Restore {
     path: String,
     version: i64,
+    /// Of the list that its user has looked at.
+    seen: String,
 }
 
 #[derive(Serialize)]
@@ -708,7 +823,8 @@ async fn restore(
 ) -> Result<Json<Restored>, Failure> {
     // It verifies a file too.
     let restored = with_files(accounts, token, Some(&HALF), move |device, server| {
-        server.restore(device, &ask.path, ask.version)?;
+        let seen = parse_seen(&ask.seen)?;
+        server.restore_unless_changed(device, &ask.path, ask.version, Some(seen))?;
         let id = history::find(&server.look()?.0, &ask.path);
         Ok(Restored {
             id: id.map(write_id),
@@ -762,7 +878,11 @@ fn write_id(id: FileId) -> String {
     format!("{:032x}", id.0)
 }
 
-/// What is not from [`Folder::seen`] is something that nobody has ever seen.
+fn write_seen(end: Cursor) -> String {
+    format!("{}-{}", end.seen, end.check)
+}
+
+/// What is not from [`write_seen`] is something that nobody has ever seen.
 fn parse_seen(seen: &str) -> Result<Cursor, Error> {
     let (seen, check) = seen.split_once('-').ok_or(Error::Changed)?;
     Ok(Cursor {
@@ -818,6 +938,10 @@ impl<T: DeserializeOwned + Send> FromRequest<Arc<Accounts>> for Ask<T> {
     }
 }
 
+fn why(status: StatusCode, error: &str) -> Response {
+    (status, Json(serde_json::json!({ "error": error }))).into_response()
+}
+
 /// Unlike to a device, a refusal is a status, because a browser would save anything else as the file.
 struct Failure(Error);
 
@@ -831,8 +955,6 @@ impl IntoResponse for Failure {
     fn into_response(self) -> Response {
         use engine::Error::{IdTaken, InvalidName, MoveIntoItself, NameTaken, NotAFile, NotFound};
         use engine::Error::{NotEmpty, ParentNotAFolder, ParentNotFound};
-        let why =
-            |status, error| (status, Json(serde_json::json!({ "error": error }))).into_response();
         match self.0 {
             Error::Refused(Refusal::Denied) => StatusCode::UNAUTHORIZED.into_response(),
             Error::Changed => why(StatusCode::CONFLICT, "changed"),

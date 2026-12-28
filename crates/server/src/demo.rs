@@ -3,7 +3,7 @@
 
 use std::{
     collections::HashMap,
-    fs,
+    fs::{self, File},
     io::{self, ErrorKind},
     path::{Path, PathBuf},
 };
@@ -19,8 +19,13 @@ const SHORTEST: usize = 16;
 /// How many hours before the first start each device sent its changes. Seven minutes lie between two.
 const HOURS: [i64; 3] = [147, 53, 26];
 
+/// Only this program makes something with these names. The first one is locked as long as it fills the
+/// second one.
+const LOCK: &str = ".demo-lock";
+const UNFINISHED: &str = ".demo-unfinished";
+
 /// The accounts in `folder`. If there are none yet, one with this name and password, and with `files`.
-/// Otherwise nothing changes, not even the password.
+/// Otherwise nothing changes, not even the password. Fails if there is anything else in the folder.
 pub fn open(folder: &Path, files: &Path, name: &str, password: &str) -> Result<Accounts, Error> {
     if name.is_empty() {
         return Err(io::Error::other("CLOUD_ACCOUNT is missing: the name of the account").into());
@@ -31,15 +36,27 @@ pub fn open(folder: &Path, files: &Path, name: &str, password: &str) -> Result<A
     }
     let accounts = folder.join("cloud");
     if !accounts.try_exists()? {
-        // It gets its name when everything is in it, so nobody ever sees half of the files.
-        let new = folder.join("new");
-        match fs::remove_dir_all(&new) {
-            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
-            _ => fs::create_dir(&new)?,
+        for path in sorted(folder)? {
+            // Another start can be at it, and have finished by now.
+            if ![&folder.join(LOCK), &folder.join(UNFINISHED), &accounts].contains(&&path) {
+                let message = format!("{} is not from this program", path.display());
+                return Err(io::Error::other(message).into());
+            }
         }
-        fill(&new, files, name, password)?;
-        fs::rename(&new, &accounts)?;
-        storage::sync_folder(folder)?;
+        // The system releases it if the process is killed.
+        let lock = File::create(folder.join(LOCK))?;
+        lock.lock()?;
+        if !accounts.try_exists()? {
+            // It gets its name when everything is in it, so nobody ever sees half of the files.
+            let new = folder.join(UNFINISHED);
+            match fs::remove_dir_all(&new) {
+                Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
+                _ => fs::create_dir(&new)?,
+            }
+            fill(&new, files, name, password)?;
+            fs::rename(&new, &accounts)?;
+            storage::sync_folder(folder)?;
+        }
     }
     Accounts::open(&accounts)
 }

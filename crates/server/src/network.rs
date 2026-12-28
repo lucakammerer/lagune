@@ -7,7 +7,7 @@ use axum::{
     body::{Bytes, HttpBody},
     extract::{self, DefaultBodyLimit, FromRequest, State},
     http::{
-        StatusCode,
+        HeaderMap, StatusCode,
         header::{AUTHORIZATION, CONNECTION, ORIGIN},
     },
     middleware::{Next, from_fn},
@@ -125,11 +125,15 @@ async fn health(State(accounts): Shared) -> Response {
 /// answers. So nothing here is for browsers. They always say from which page such a request comes, and
 /// our program never does.
 async fn not_for_pages(request: extract::Request, next: Next) -> Response {
-    if request.headers().contains_key(ORIGIN) {
+    if is_from_a_page(request.headers()) {
         StatusCode::FORBIDDEN.into_response()
     } else {
         next.run(request).await
     }
+}
+
+pub fn is_from_a_page(headers: &HeaderMap) -> bool {
+    headers.contains_key(ORIGIN)
 }
 
 /// Hashing a password needs a lot of memory, so that guessing is slow. Many at once would need all of

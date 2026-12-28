@@ -38,8 +38,9 @@ fn run(mut command: Command) -> Output {
 fn the_first_start_makes_an_account_with_a_history() {
     let folder = empty_folder("demo");
     // As if the server had been killed during its first start.
-    fs::create_dir(folder.join("new")).unwrap();
-    fs::write(folder.join("new/accounts.sqlite"), "half").unwrap();
+    let unfinished = folder.join(".demo-unfinished");
+    fs::create_dir(&unfinished).unwrap();
+    fs::write(unfinished.join("accounts.sqlite"), "half").unwrap();
     drop(Process::spawn(demo(&folder, PASSWORD)));
 
     let look = |password| {

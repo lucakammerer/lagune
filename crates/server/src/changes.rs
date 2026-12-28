@@ -28,7 +28,7 @@ impl Now<'_> {
     }
 
     /// Fails if another device has done anything to one of `ids` that the browser had not seen.
-    fn is_seen(&self, ids: &[FileId], seen: Cursor, device: i64) -> Result<(), Error> {
+    pub fn is_seen(&self, ids: &[FileId], seen: Cursor, device: i64) -> Result<(), Error> {
         let known = usize::try_from(seen.seen);
         // Otherwise the server was restored from a backup since, so nobody knows what was seen.
         if known.ok().and_then(|known| self.cursors.get(known)) != Some(&seen) {

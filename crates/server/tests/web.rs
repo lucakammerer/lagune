@@ -1303,8 +1303,9 @@ fn a_file_has_versions_and_comes_back() {
         assert_eq!(browser.get(&format!("versions/{id:032x}")).status, 404);
     }
 
+    let seen = &versions["seen"];
     let restore = |path: &str, version: i64| {
-        let ask = json!({ "path": path, "version": version });
+        let ask = json!({ "path": path, "version": version, "seen": seen });
         browser.post("restore", &ask)
     };
     // Twice, because the first answer may have been lost.
@@ -1316,7 +1317,174 @@ fn a_file_has_versions_and_comes_back() {
     assert_eq!(restore("folder/file", 9), refused(404, ""));
     assert_eq!(restore("other", 2), refused(404, ""));
 
-    assert_eq!(browser.json("deleted"), json!({ "files": [] }));
+    assert_eq!(browser.json("deleted")["files"], json!([]));
+}
+
+/// Nothing is replaced that its user has not seen, and nothing else is in the way.
+#[test]
+fn a_restore_says_what_is_in_its_way() {
+    let folder = empty_folder("restore");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"old");
+    laptop.put(b"new");
+    laptop.change(&vec![file(1, 0, "a", b"old"), edit(1, b"new")]);
+    let restore = |version: i64, seen: &Value| {
+        let ask = json!({ "path": "a", "version": version, "seen": seen });
+        browser.post("restore", &ask)
+    };
+    let look = |id: u128| browser.json(&format!("versions/{id:032x}"))["seen"].clone();
+    let first = &look(1);
+    // The second time the answer to the first one was lost.
+    assert_eq!(restore(1, first), done());
+    assert_eq!(restore(1, first), done());
+    assert_eq!(laptop.journal().len(), 3);
+    // A restoration is by nobody in particular, so it could be from another browser.
+    assert_eq!(restore(2, first), refused(409, "changed"));
+    assert_eq!(restore(2, &look(1)), done());
+    // What this browser did itself is nothing new to its user.
+    let seen = &look(1);
+    assert_eq!(browser.upload(&after(seen, 1), b"mine"), done());
+    assert_eq!(restore(1, seen), done());
+    assert_eq!(laptop.journal().len(), 6);
+
+    // Nothing is there any more, so nothing is replaced.
+    laptop.change(&vec![(Op::Delete { id: FileId(1) }, Vec::new())]);
+    assert_eq!(restore(2, first), done());
+    let id = laptop.tree().at(FileId::ROOT, "a").unwrap();
+    assert_ne!(id, FileId(1));
+    laptop.change(&vec![
+        (Op::Delete { id }, Vec::new()),
+        new_folder(2, 0, "a"),
+    ]);
+    assert_eq!(restore(2, &browser.seen()), refused(409, "taken"));
+
+    let nonsense = json!("9-0");
+    assert_eq!(restore(2, &nonsense), refused(409, "changed"));
+    let without = json!({ "path": "a", "version": 2 });
+    assert_eq!(browser.post("restore", &without).0, 422);
+}
+
+/// Whoever sends a large file over a slow line would hear it hours later.
+#[test]
+fn an_upload_in_vain_is_refused_before_its_bytes_come() {
+    let folder = empty_folder("in-vain");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    assert_eq!(browser.post("create", &at(1, 0, "folder")), done());
+    assert_eq!(browser.upload(&at(2, 0, "taken"), b"bytes"), done());
+    let start = |place: &Value, len| {
+        let place = place.to_string();
+        let stream = start_upload(&process.address, &browser.cookie, &place, len).unwrap();
+        let patience = Some(Duration::from_secs(20));
+        stream.set_read_timeout(patience).unwrap();
+        stream
+    };
+    let status = |mut stream: TcpStream| {
+        let mut start = [0; 12];
+        stream.read_exact(&mut start).unwrap();
+        String::from_utf8(start.into()).unwrap()
+    };
+    for (place, expected) in [
+        (at(9, 0, "taken"), "HTTP/1.1 409"),
+        (at(9, 0, "folder"), "HTTP/1.1 409"),
+        (at(2, 1, "id is taken"), "HTTP/1.1 409"),
+        (at(9, 0, ".git"), "HTTP/1.1 400"),
+        (at(9, 8, "in no folder"), "HTTP/1.1 404"),
+        (after(&browser.seen(), 8), "HTTP/1.1 404"),
+    ] {
+        assert_eq!(status(start(&place, 1_000_000_000)), expected, "{place}");
+    }
+    // Some browsers send all of it before they look.
+    let large = vec![0; 20_000_000];
+    assert_eq!(
+        browser.upload(&at(9, 0, "taken"), &large),
+        refused(409, "taken")
+    );
+    // With as many bytes it can be the same file, and then it is no error.
+    for (bytes, expected) in [(b"bytes", "HTTP/1.1 200"), (b"other", "HTTP/1.1 409")] {
+        let mut stream = start(&at(9, 0, "taken"), 5);
+        stream.write_all(bytes).unwrap();
+        assert_eq!(status(stream), expected);
+    }
+}
+
+/// So the browser never asks without TLS again. On this computer there is none.
+#[test]
+fn only_a_visitor_with_tls_is_told_to_keep_it() {
+    let folder = empty_folder("tls");
+    let process = Process::start(&folder);
+    for what in ["GET /", "GET /app", "GET /web/deleted"] {
+        let answer = |proxy| ask(&process, what, &[APP, ("x-forwarded-proto", proxy)], b"");
+        let header = "strict-transport-security";
+        assert_eq!(answer("https").headers[header], "max-age=31536000");
+        assert!(!answer("http").headers.contains_key(header));
+    }
+}
+
+/// A list with every path would need more memory than the server has. But nobody may take it for all.
+#[test]
+fn a_list_says_what_it_leaves_out() {
+    let folder = empty_folder("deep");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"bytes");
+    let name = "d".repeat(255);
+    let mut batch = Batch::new();
+    for level in 1..=30 {
+        batch.push(new_folder(level, level - 1, &name));
+        batch.push(file(100 + level, level, "file", b"bytes"));
+    }
+    laptop.change(&batch);
+    for (what, list) in [("recent", "files"), ("search?q=file", "found")] {
+        let answer = browser.json(what);
+        let found = answer[list].as_array().unwrap();
+        assert_eq!(found.len(), 30);
+        for file in found {
+            let level = u128::from_str_radix(file["parent"].as_str().unwrap(), 16).unwrap();
+            let path = file["path"].as_str().unwrap();
+            let whole = format!("{}file", format!("{name}/").repeat(level as usize));
+            if level <= 15 {
+                assert_eq!((path, file.get("cut")), (&*whole, None));
+            } else {
+                assert_eq!(file["cut"], true);
+                let end = path.strip_prefix("…/").unwrap();
+                assert!(end.len() <= 4096 && whole.ends_with(&format!("/{end}")));
+            }
+        }
+    }
+    assert_eq!(browser.json("deleted").get("left_out"), None);
+    assert_eq!(browser.post("delete", &after(&browser.seen(), 1)), done());
+    let deleted = browser.json("deleted");
+    assert_eq!(deleted["files"].as_array().unwrap().len(), 15);
+    assert_eq!(deleted["left_out"], 15);
+    // A device gets all of them.
+    assert_eq!(laptop.remote.deleted().unwrap().len(), 30);
+}
+
+/// Everybody would wait for it otherwise, each time somebody opens the folder above.
+#[test]
+fn too_many_files_are_not_counted() {
+    let folder = empty_folder("count");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let mut laptop = Laptop::new(&process, "ada");
+    let mut batch = vec![new_folder(1, 0, "few"), new_folder(2, 0, "many")];
+    batch.extend((0..200_001).map(|number| {
+        let parent = if number < 10 { 1 } else { 2 };
+        let (op, _) = file(10 + number, parent, &number.to_string(), b"");
+        (op, Vec::new())
+    }));
+    laptop.change(&batch);
+    let listed = Browser::new(&process, "ada").folder(0);
+    assert_eq!(listed["entries"][0]["files"], 10);
+    assert_eq!(listed["entries"][1]["name"], "many");
+    assert_eq!(listed["entries"][1].get("files"), None);
 }
 
 /// What was deleted is in the list, with whoever did it, and can be brought back.
@@ -1339,6 +1507,7 @@ fn deleted_files_come_back() {
     assert_eq!(browser.post("delete", &after(&browser.seen(), 1)), done());
 
     let deleted = browser.json("deleted");
+    let seen = &deleted["seen"];
     let files = deleted["files"].as_array().unwrap().iter();
     let files: Vec<_> = files
         .map(|it| {
@@ -1354,7 +1523,7 @@ fn deleted_files_come_back() {
         ]
     );
 
-    let ask = json!({ "path": "folder/a", "version": 2 }).to_string();
+    let ask = json!({ "path": "folder/a", "version": 2, "seen": seen }).to_string();
     let headers = [
         APP,
         ("cookie", &*browser.cookie),
@@ -1405,7 +1574,7 @@ fn nobody_reaches_the_files_of_others() {
         }
     }
     assert_eq!(bob.get(&format!("file/{:032x}?version=2", 2)).status, 404);
-    assert_eq!(bob.json("deleted"), json!({ "files": [] }));
+    assert_eq!(bob.json("deleted")["files"], json!([]));
     // Also with what Ada has seen.
     for seen in [seen, &ada.seen()] {
         assert_eq!(bob.post("delete", &after(seen, 1)).0, 404);
@@ -1414,7 +1583,7 @@ fn nobody_reaches_the_files_of_others() {
     }
     assert_eq!(bob.post("create", &at(3, 1, "in there")).0, 404);
     assert_eq!(bob.upload(&at(3, 1, "in there"), b"bytes").0, 404);
-    let restore = json!({ "path": "folder/file", "version": 2 });
+    let restore = json!({ "path": "folder/file", "version": 2, "seen": seen });
     assert_eq!(bob.post("restore", &restore).0, 404);
     assert_eq!(laptop.journal(), journal);
     assert_eq!(Laptop::new(&process, "bob").journal(), []);

@@ -30,8 +30,11 @@ jobs:
           docker tag "$name:test" "$name:$version"
           docker push "$name:$version"
           docker logout ghcr.io
-          if docker manifest inspect "$name:$version" > /dev/null 2>&1; then
+          if answer=$(docker manifest inspect "$name:$version" 2>&1); then
             echo "::error::Everybody can load the image. Make the package private."
+            exit 1
+          elif ! grep -qiE 'denied|unauthorized' <<< "$answer"; then
+            echo "::error::Nobody knows whether everybody can load the image: $answer"
             exit 1
           fi
           echo "CLOUD_VERSION is \`$version\`" >> "$GITHUB_STEP_SUMMARY"

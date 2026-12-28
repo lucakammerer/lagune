@@ -11,8 +11,9 @@ pub const NO_DEFER: u32 = 0x02;
 pub const WATCH_ROOT: u32 = 0x04;
 pub const FILE_EVENTS: u32 = 0x10;
 
-/// `MustScanSubDirs`, and who dropped the events: `UserDropped` and `KernelDropped`.
-pub const DROPPED: u32 = 0x01 | 0x02 | 0x04;
+pub const MUST_SCAN: u32 = 0x01;
+/// `UserDropped` and `KernelDropped`.
+pub const DROPPED: u32 = 0x02 | 0x04;
 pub const IDS_WRAPPED: u32 = 0x08;
 pub const HISTORY_DONE: u32 = 0x10;
 pub const ROOT_CHANGED: u32 = 0x20;

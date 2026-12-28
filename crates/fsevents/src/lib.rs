@@ -163,7 +163,8 @@ impl Stream {
 
     /// Takes all events that are there. If there are none, it waits for one, but not longer than `timeout`.
     pub fn wait(&self, timeout: Duration) -> Vec<Event> {
-        mem::take(&mut self.wait_while(timeout, |state| state.events.is_empty()).events)
+        let mut state = self.wait_while(timeout, |state| state.events.is_empty());
+        mem::take(&mut state.events)
     }
 
     /// Afterwards [`Stream::wait`] has everything that happened before. If it fails, nobody knows that, and
@@ -255,13 +256,15 @@ impl Shared {
         let id = Some(id).filter(|&id| id != 0 && flags & sys::HISTORY_DONE == 0);
         for (flag, kind) in [
             (sys::IDS_WRAPPED, Kind::IdsWrapped),
-            (sys::DROPPED, Kind::Rescan),
+            (sys::MUST_SCAN | sys::DROPPED, Kind::Rescan),
             (sys::ROOT_CHANGED, Kind::RootChanged),
             (sys::MOUNT, Kind::Mount),
             (sys::HISTORY_DONE, Kind::HistoryDone),
         ] {
             if flags & flag != 0 {
-                let path = below.unwrap_or(Path::new("")).into();
+                // Whoever dropped events does not know where.
+                let path = below.filter(|_| flags & sys::DROPPED == 0);
+                let path = path.unwrap_or(Path::new("")).into();
                 self.push(&mut state.events, Event { path, id, kind });
             }
         }

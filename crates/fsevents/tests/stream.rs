@@ -185,8 +185,8 @@ fn the_watched_folder_moves() {
 
 fn hdiutil(arguments: &[&str], path: &Path) {
     let mut command = Command::new("hdiutil");
-    let status = command.args(arguments).arg("-quiet").arg(path).status();
-    assert!(status.unwrap().success());
+    let output = command.args(arguments).arg(path).output().unwrap();
+    assert!(output.status.success(), "{arguments:?}: {output:?}");
 }
 
 /// Unmounts it also if the test fails.

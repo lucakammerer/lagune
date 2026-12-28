@@ -322,9 +322,11 @@ export function guardPresses(): void {
     // These change all the time, and are never where somebody has pressed something else.
     const isElsewhere = ({ target }: MutationRecord) =>
       target instanceof Element && target.closest("#uploads, #notes, #sync, .th, .sz, .ghosts");
-    // What is below a window is there as soon as that begins to go, and not only when it is gone.
+    // What is below a window or an old view is there as soon as that begins to go, and not only when it is gone.
+    const isGone = (one: Node) =>
+      one instanceof HTMLDialogElement ? one.inert : one instanceof Element && one.matches(".view.gone");
     const hasGone = ({ type, addedNodes, removedNodes }: MutationRecord) =>
-      type === "childList" && addedNodes.length === 0 && [...removedNodes].every((one) => one instanceof HTMLDialogElement && one.inert);
+      type === "childList" && addedNodes.length === 0 && [...removedNodes].every(isGone);
     if (!records.every((record) => isElsewhere(record) || hasGone(record))) changed = performance.now();
   }).observe(document.body, { childList: true, subtree: true, attributeFilter: ["open"] });
 

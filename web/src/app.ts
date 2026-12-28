@@ -99,7 +99,7 @@ let bar: Bar;
 
 function brand(tag: "a" | "div"): HTMLElement {
   const mark = create("span", { className: "mark" }, icon("mark"));
-  const made = create(tag, { className: "brand" }, mark, create("b", { textContent: NAME }));
+  const made = create(tag, { className: "brand" }, mark, create("span", { textContent: NAME }));
   if (made instanceof HTMLAnchorElement) {
     made.href = writeAddress(ROOT);
     made.addEventListener("click", (event) => {

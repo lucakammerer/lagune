@@ -143,7 +143,8 @@ export class Files {
   undelete(which: string, name?: string, parent?: string): object {
     const gone = this.deletions.find(({ deletion }) => deletion === which);
     const [first] = gone?.nodes ?? [];
-    if (!gone || !first) throw new Refusal(404);
+    // The server was restored from a backup, and has never heard of it.
+    if (!gone || !first) throw new Refusal(409, "changed");
     let made = 0;
     const answer = () => {
       const { id, parent, name } = this.get(gone.back);

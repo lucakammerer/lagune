@@ -243,7 +243,7 @@ test("a whole deletion comes back at once, where it was", async () => {
   assert.deepEqual((await look(back.id)).entries.map(({ name }) => name).sort(), ["a", "b", "empty"]);
   assert.deepEqual((await look(above)).entries.map(({ id }) => id).sort(), [other, back.id].sort());
   assert.ok(!(await trash()).folders.some((one) => one.deletion === deletion));
-  assert.equal(await post(here, "undelete", { deletion: "0-0" }), "404");
+  assert.equal(await post(here, "undelete", { deletion: "0-0" }), "409 changed");
 });
 
 test("all folders come at once, without files", async () => {

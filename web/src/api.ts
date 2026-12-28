@@ -504,17 +504,19 @@ export function parseVersions(value: unknown): Versions {
 }
 
 export function parseDeleted(value: unknown): Trash {
-  const files = list(Object(value).files).map((value) => {
-    const { path, version, size, changed, device, folder } = Object(value);
-    if (typeof path !== "string" || !Number.isSafeInteger(version)) throw unknown();
-    const file = { path, version, size: count(size), changed: count(changed), device: text(device) };
-    const index = count(folder);
-    return index === null ? file : { ...file, folder: index };
-  });
   const folders = list(Object(value).folders).map((value) => {
     const { deletion, path, files, changed, device } = Object(value);
     if (typeof deletion !== "string" || typeof path !== "string") throw unknown();
     return { deletion, path, files: count(files) ?? 0, changed: count(changed), device: text(device) };
+  });
+  const files = list(Object(value).files).map((value) => {
+    const { path, version, size, changed, device, folder } = Object(value);
+    if (typeof path !== "string" || !Number.isSafeInteger(version)) throw unknown();
+    const file = { path, version, size: count(size), changed: count(changed), device: text(device) };
+    if (folder === undefined) return file;
+    // Otherwise nobody would find it.
+    if (typeof folder !== "number" || !folders[folder]) throw unknown();
+    return { ...file, folder };
   });
   return { files, folders, leftOut: count(Object(value).left_out) ?? 0, seen: seenOf(value) };
 }

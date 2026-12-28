@@ -1121,13 +1121,15 @@ function setUp() {
         addEventListener("pagehide", saveDemo);
 }
 setUp();
-if (start.account === undefined) {
-    last = signedIn();
-    localStorage.removeItem("account");
-    signIn();
-}
-else {
+const known = signedIn();
+if (start.account !== undefined) {
     if (!isDemo)
         localStorage.setItem("account", start.account);
     void begin(start.account, true);
 }
+else if (known !== undefined) {
+    // Whoever comes by a link on another site is not known to the server until this page asks itself.
+    void begin(known);
+}
+else
+    signIn();

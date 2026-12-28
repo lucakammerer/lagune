@@ -85,7 +85,7 @@ Not `0`: without any limit strangers could keep connections open for ever.
 
 ### More than one proxy
 
-If there is another proxy in front, such as Cloudflare, all visitors look like one to Lagune and share their tries to sign in. Cloudflare also refuses requests over 100 MB in its free plan.
+If there is another proxy in front, such as Cloudflare, all visitors look like one to Lagune and share their tries to sign in. `LAGUNE_ADDRESS_HEADER` then names the header with the address of the visitor, for example `cf-connecting-ip`. Only set it if nobody can reach Lagune past that proxy, because everybody else can make the header up. Cloudflare also refuses requests over 100 MB in its free plan.
 
 ## Computers that sync
 
@@ -151,6 +151,7 @@ docker exec -i lagune /lagune-server password /data du
 | `LAGUNE_ACCOUNT` | | Name of the account that the first start makes |
 | `LAGUNE_PASSWORD` | | Its password, at least 12 characters |
 | `LAGUNE_KEEP_FREE_MB` | `1024` | An upload never leaves less than this free on the disk |
+| `LAGUNE_ADDRESS_HEADER` | last entry of `X-Forwarded-For` | The header with the address of the visitor, see [More than one proxy](#more-than-one-proxy) |
 | `LAGUNE_VERSION` | `latest` | Only in `compose.yaml`: the tag of the image |
 
 `CLOUD_ACCOUNT` and `CLOUD_PASSWORD`, the names from before, still count if the new ones are not set.

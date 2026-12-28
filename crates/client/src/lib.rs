@@ -146,7 +146,13 @@ impl Remote {
     ) -> Result<Piece, Error> {
         self.check_pause()?;
         let question = &(number, cursor, batch);
-        let mut answer = post(&self.agent, &self.url, "sync", &self.authorization, question)?;
+        let mut answer = post(
+            &self.agent,
+            &self.url,
+            "sync",
+            &self.authorization,
+            question,
+        )?;
         let body = answer.body_mut().with_config().limit(u64::MAX);
         let mut bytes = Vec::new();
         body.reader().take(PIECE).read_to_end(&mut bytes)?;

@@ -2141,7 +2141,10 @@ fn a_scan_that_fails_after_a_file_moved_forgets_nothing() {
 
 /// A device tries again every few seconds, as long as something is wrong.
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "macOS does not count what a thread reads")]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS does not count what a thread reads"
+)]
 fn a_scan_that_fails_keeps_what_it_has_read() {
     let mut device = Device::new("fails-again");
     let old = vec![7; 1 << 20];
@@ -2454,7 +2457,10 @@ fn a_new_version_does_not_run_as_its_owner() {
 /// With such a list, the permissions of the group are only the most that the list can give. Without it,
 /// they would let the whole group read what only one other user may.
 #[test]
-#[cfg_attr(target_os = "macos", ignore = "its lists are other ones, see the test below")]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "its lists are other ones, see the test below"
+)]
 fn a_new_version_keeps_the_access_control_list() {
     const ACL: &str = "system.posix_acl_access";
     // The kind, the permissions and the id of each: the owner, one user, the group, the most that
@@ -2523,13 +2529,20 @@ fn a_new_version_keeps_the_access_control_list_of_a_mac() {
     allow(&device.path.join("with"), "everyone deny write");
     allow(&device.path.join("with"), "group:staff allow read,readattr");
     // What is created in the folder from now on starts with this.
-    allow(&device.path, "everyone allow read,file_inherit,directory_inherit");
+    allow(
+        &device.path,
+        "everyone allow read,file_inherit,directory_inherit",
+    );
     fs::remove_dir_all(device.path.join(".cloud-unfinished")).unwrap();
     device.sync();
     for name in ["with", "without"] {
         let path = device.path.join(name);
         let before = list(&path);
-        assert_eq!(before.len(), if name == "with" { 2 } else { 0 }, "{before:?}");
+        assert_eq!(
+            before.len(),
+            if name == "with" { 2 } else { 0 },
+            "{before:?}"
+        );
         let (id, content) = (device.id(name), content("new"));
         let op = Op::Edit { id, content };
         assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());

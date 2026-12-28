@@ -1627,6 +1627,42 @@ fn what_takes_the_place_of_a_folder_with_something_ignored_is_synced() {
     }
 }
 
+/// `a/.env` and `b/.env` stay ignored without a rule. Their user takes the second one away, moves the first one
+/// somewhere and saves it anew. That may be a program that keeps a backup, so the new one stays ignored, also if
+/// the old one is in the place of the second one now, and if the device looks before the new one is there. But
+/// if it syncs before that, the new one is just a new file, and the simulator must not accept less.
+#[test]
+fn what_is_saved_anew_stays_ignored_when_the_old_one_takes_the_place_of_another() {
+    let cases: [_; 6] = std::array::from_fn(|case| (["backup", "b/.env"][case % 2], case / 2));
+    for ((backup, looks), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env", "a/x=0", "b/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["a/.env=1", "b/.env=2"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        world.disks[1].remove("b/.env");
+        world.disks[1].relocate("a/.env", backup);
+        match looks {
+            0 => {}
+            1 => world.devices[1].scan(&world.disks[1]).unwrap(),
+            _ => drop(world.catch_up(1).unwrap()),
+        }
+        add(&mut world, 1, &["a/.env=3"]);
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        let folder = world.disks[1].get("a").unwrap().id;
+        let may_stay = world.devices[1].stays(&(folder, ".env".into()));
+        sync(&mut world);
+        let is_sent = on_server(&world).contains("a/.env=3");
+        assert_eq!(is_sent, looks == 2, "{backup}, looks {looks}, seed {seed}");
+        assert_eq!(may_stay, !is_sent, "{backup}, looks {looks}, seed {seed}");
+        world.users.contradicted = true;
+        let result = world.settle();
+        assert_eq!(result, Ok(()), "{backup}, looks {looks}, seed {seed}");
+    }
+}
+
 /// `web/.env` stays ignored without a rule. Its user moves `web` away and creates another one with a new
 /// `.env`. If the old one is seen elsewhere, the new one is synced. But nobody looks into an ignored
 /// folder, so from there it counts as deleted and made again. Then `.env` stays ignored until its user

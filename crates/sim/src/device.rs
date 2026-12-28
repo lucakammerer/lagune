@@ -55,6 +55,9 @@ pub struct Device {
     shared: BTreeMap<FileId, Option<Place>>,
     /// What may stay ignored without a rule, because of what this device did and not its user.
     stays: BTreeMap<FileId, Stay>,
+    /// Where something was before it took the place of another one of these. Until the next plan, what is new
+    /// there counts as the same file, saved anew.
+    stays_before: Vec<(FileId, Stay)>,
     /// What a conflict keeps here, with a new name or as a copy, or what is in the last place of
     /// something shared, and where. No rule applies to it until its user takes it away from there. The
     /// engine only sees that when it merges, so until then there can be more than one place.
@@ -110,6 +113,13 @@ pub struct Stay {
     must_stay: bool,
 }
 
+/// The places of all of these, and of the rules that they had.
+fn stay_places<'a>(
+    stays: impl Iterator<Item = &'a mut Stay>,
+) -> impl Iterator<Item = &'a mut Place> {
+    stays.flat_map(|stay| stay.rules.iter_mut().chain([&mut stay.place]))
+}
+
 impl Device {
     pub fn new(id: usize, engine: Engine) -> Self {
         Self {
@@ -129,6 +139,7 @@ impl Device {
             private: None,
             shared: BTreeMap::new(),
             stays: BTreeMap::new(),
+            stays_before: Vec::new(),
             exempt: BTreeMap::new(),
             new_ids: Vec::new(),
             returning: Vec::new(),
@@ -157,6 +168,7 @@ impl Device {
             cursors: self.cursors.clone(),
             shared: self.shared.clone(),
             stays: self.stays.clone(),
+            stays_before: self.stays_before.clone(),
             exempt: self.exempt.clone(),
             others: self.others.clone(),
             ..Self::new(id, self.engine)
@@ -259,12 +271,12 @@ impl Device {
             })
         };
         let mut new = Vec::new();
-        for (id, stay) in &self.stays {
+        for (id, stay) in self.all_stays() {
             let old_parent = stay.place.0;
             let parents = BTreeSet::from([folder_now(old_parent), folder_seen(old_parent)]);
             for parent in parents.into_iter().flatten() {
                 let place = (parent, stay.place.1.clone());
-                if let Some(&other) = ids.get(&place).filter(|other| *other != id) {
+                if let Some(&other) = ids.get(&place).filter(|other| **other != id) {
                     let rules = stay.rules.clone();
                     let stay = Stay {
                         place,
@@ -280,9 +292,18 @@ impl Device {
             let is_in = |old: &Stay| items.get(&id).is_some_and(|item| item.place == old.place);
             // It can have left the place of another one.
             if !self.shared.contains_key(&id) && !self.stays.get(&id).is_some_and(is_in) {
-                self.stays.insert(id, stay);
+                let before = self.stays.insert(id, stay);
+                self.stays_before.extend(before.map(|stay| (id, stay)));
             }
         }
+    }
+
+    fn all_stays(&self) -> impl Iterator<Item = (FileId, &Stay)> {
+        let before = self.stays_before.iter().map(|(id, stay)| (*id, stay));
+        self.stays
+            .iter()
+            .map(|(id, stay)| (*id, stay))
+            .chain(before)
     }
 
     /// What the rules on `disk` leave out, and everything in it. `is_synced` says what they do not
@@ -358,7 +379,7 @@ impl Device {
     /// Whether something may stay ignored in this place without a rule. Many programs save by replacing
     /// a file with a new one, so it does not matter which one that is.
     pub fn stays(&self, place: &Place) -> bool {
-        self.stays.values().any(|stay| stay.place == *place)
+        self.all_stays().any(|(_, stay)| stay.place == *place)
     }
 
     /// What must be ignored. That does not go for what is `shared` or `exempt`.
@@ -454,10 +475,14 @@ impl Device {
             if let Some(stay) = self.stays.remove(&id) {
                 self.stays.insert(new, stay);
             }
+            let before = self.stays_before.iter_mut();
+            before
+                .filter(|(it, _)| *it == id)
+                .for_each(|(it, _)| *it = new);
             // What is in a folder is still in the same one.
-            let stays = self.stays.values_mut();
-            let places = stays.flat_map(|stay| stay.rules.iter_mut().chain([&mut stay.place]));
-            let places = places.chain(self.exempt.values_mut().flatten());
+            let exempt = self.exempt.values_mut().flatten();
+            let before = self.stays_before.iter_mut().map(|(_, stay)| stay);
+            let places = stay_places(self.stays.values_mut().chain(before)).chain(exempt);
             for (parent, _) in places.filter(|(parent, _)| *parent == id) {
                 *parent = new;
             }
@@ -557,11 +582,13 @@ impl Device {
             let is_seen = self.local.get(id).is_some() && !self.ignored.contains(&id);
             id != FileId::ROOT && !is_seen
         };
-        self.stays.retain(|&id, stay| match self.local.get(id) {
+        let may_stay = |id, stay: &Stay| match self.local.get(id) {
             Some(node) => place(node) == stay.place || is_hidden(stay.place.0),
             // Something else is there now.
             None => !taken.contains(&stay.place),
-        });
+        };
+        self.stays.retain(|&id, stay| may_stay(id, stay));
+        self.stays_before.retain(|(id, stay)| may_stay(*id, stay));
         for aside in self.asides.clone() {
             self.note_stays_within(&aside, false);
         }
@@ -1001,9 +1028,9 @@ impl Device {
                     self.shared.insert(id, Some(place(node)));
                 }
                 self.new_ids.push((aside.id, id));
-                let stays = self.stays.values_mut();
-                let places = stays.flat_map(|stay| stay.rules.iter_mut().chain([&mut stay.place]));
-                let places = places.chain(self.exempt.values_mut().flatten());
+                let exempt = self.exempt.values_mut().flatten();
+                let before = self.stays_before.iter_mut().map(|(_, stay)| stay);
+                let places = stay_places(self.stays.values_mut().chain(before)).chain(exempt);
                 for (parent, _) in places.chain(self.shared.values_mut().flatten()) {
                     if *parent == aside.id {
                         *parent = id;

@@ -154,7 +154,8 @@ impl Events {
                     is_new: flags.intersects(ReadFlags::CREATE | ReadFlags::MOVED_TO),
                 });
             }
-            if events.is_buffer_empty() {
+            // Nothing read has to mean that nothing waits. These may all be of watches that ended.
+            if events.is_buffer_empty() && !read.is_empty() {
                 return Ok(read);
             }
         }

@@ -259,7 +259,7 @@ function arrive(next, wasThere = false) {
     look?.shut();
     look = undefined;
     const change = depthOf(next) - depthOf(before);
-    side.goTo(next, true);
+    side.goTo(next, true, true);
     void open(change > 0 ? "deeper" : change < 0 ? "higher" : "beside", before);
     isFresh ||= wasThere;
 }

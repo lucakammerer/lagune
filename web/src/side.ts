@@ -269,11 +269,15 @@ export class Side {
     this.#follow();
   }
 
-  /** What its user is in now. Its folders above are open, so that it can be seen. */
-  goTo(address: Address, isMoving: boolean): void {
+  /**
+   * What its user is in now. Its folders above are open, so that it can be seen. With `hasCome` it is open
+   * itself, if there is something in it. Whoever closes it then has it closed.
+   */
+  goTo(address: Address, isMoving: boolean, hasCome = false): void {
     this.#place = placeOf(address);
+    const lowest = hasCome && this.#children.get(this.#place)?.length ? this.#place : this.#parents.get(this.#place);
     let isNew = false;
-    for (let at = this.#parents.get(this.#place), left = 100; at !== undefined && at !== api.ROOT && left > 0; at = this.#parents.get(at)) {
+    for (let at = lowest, left = 100; at !== undefined && at !== api.ROOT && left > 0; at = this.#parents.get(at)) {
       left -= 1;
       if (this.#open.has(at)) continue;
       this.#open.add(at);

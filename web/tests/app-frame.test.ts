@@ -326,6 +326,19 @@ test("what has changed elsewhere is there when the window comes to the front", a
   await row(page, "Noten.csv").waitFor();
 });
 
+test("a folder that is opened shows its folders in the side bar, until somebody closes it there", async (t) => {
+  const { page } = await openIn(t);
+  const inside = page.locator("#side .kids").getByRole("link", { name: "Lineare Algebra", exact: true });
+  assert.equal(await inside.count(), 0);
+  await file(page, "Studium").click();
+  await inside.waitFor();
+  await page.getByRole("button", { name: /^Ordner in .Studium. zeigen$/ }).click();
+  await inside.waitFor({ state: "hidden" });
+  await page.reload();
+  await file(page, "Noten.csv").waitFor();
+  assert.equal(await inside.isVisible(), false);
+});
+
 test("10,000 files in a folder do not freeze the app", async (t) => {
   const { page, server, ids } = await openIn(t);
   const parent = ids["Leer"] ?? "";

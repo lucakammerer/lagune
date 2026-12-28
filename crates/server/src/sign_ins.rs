@@ -2,6 +2,7 @@
 //! proxy, and who that is.
 
 use std::{
+    collections::{BTreeMap, VecDeque},
     io,
     net::{IpAddr, Ipv6Addr},
     sync::{Mutex, OnceLock},
@@ -17,14 +18,24 @@ use axum::{
 
 use crate::{lock, network, web};
 
-/// From one address in [`WHILE`]. Those that succeed count too, or somebody with an account could keep
-/// everybody else waiting, because the server looks at one password at a time.
-const TRIES: usize = 10;
+/// From one address in [`WHILE`], and for the networks around it see [`networks`]. Those that succeed count
+/// too, or somebody with an account could keep everybody else waiting, because the server looks at one
+/// password at a time.
+const TRIES: u32 = 10;
 
 const WHILE: Duration = Duration::from_secs(10 * 60);
 
-/// Only those of the last [`WHILE`], so this does not grow for ever.
-static TRIED: Mutex<Vec<(Option<IpAddr>, Instant)>> = Mutex::new(Vec::new());
+/// So many are remembered at once, which are 20 MB at most. After that, the oldest one is forgotten.
+const MOST: usize = 100_000;
+
+static TRIED: Mutex<Tried> = Mutex::new(Tried::new());
+
+/// The tries of the last [`WHILE`], the oldest one first.
+struct Tried {
+    times: VecDeque<(Option<IpAddr>, Instant)>,
+    /// How many of them are from each network, so that nobody has to look at all of them for the next one.
+    counts: BTreeMap<Network, u32>,
+}
 
 /// Before anything of the body is read. What is refused without a look at the password is no try, or any
 /// website could make those of its visitors, for example with pictures from `/login`.
@@ -37,11 +48,7 @@ pub async fn limit(request: Request, next: Next) -> Response {
     };
     if is_let_through
         && request.method() == Method::POST
-        && !may_try(
-            &mut lock(&TRIED),
-            address(request.headers()),
-            Instant::now(),
-        )
+        && !lock(&TRIED).may_try(address(request.headers()), Instant::now())
     {
         let later = [(RETRY_AFTER, WHILE.as_secs().to_string())];
         return (StatusCode::TOO_MANY_REQUESTS, later).into_response();
@@ -49,18 +56,46 @@ pub async fn limit(request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-/// Notes the try if there may be one.
-fn may_try(
-    tried: &mut Vec<(Option<IpAddr>, Instant)>,
-    address: Option<IpAddr>,
-    now: Instant,
-) -> bool {
-    tried.retain(|(_, time)| now.duration_since(*time) < WHILE);
-    let may = tried.iter().filter(|(it, _)| *it == address).count() < TRIES;
-    if may {
-        tried.push((address, now));
+impl Tried {
+    const fn new() -> Self {
+        Self {
+            times: VecDeque::new(),
+            counts: BTreeMap::new(),
+        }
     }
-    may
+
+    /// Notes the try if there may be one.
+    fn may_try(&mut self, address: Option<IpAddr>, now: Instant) -> bool {
+        while let Some(&(oldest, time)) = self.times.front()
+            && (now.duration_since(time) >= WHILE || self.times.len() >= MOST)
+        {
+            self.times.pop_front();
+            self.forget(oldest);
+        }
+        let networks = networks(address);
+        let may = networks.iter().all(|(network, times)| {
+            let count = self.counts.get(network).copied().unwrap_or(0);
+            count < TRIES * times
+        });
+        if may {
+            self.times.push_back((address, now));
+            for (network, _) in networks {
+                *self.counts.entry(network).or_default() += 1;
+            }
+        }
+        may
+    }
+
+    fn forget(&mut self, address: Option<IpAddr>) {
+        for (network, _) in networks(address) {
+            if let Some(count) = self.counts.get_mut(&network) {
+                *count -= 1;
+                if *count == 0 {
+                    self.counts.remove(&network);
+                }
+            }
+        }
+    }
 }
 
 /// The header with the address of whoever asks, if it is not `x-forwarded-for`.
@@ -119,6 +154,8 @@ pub fn networks(address: Option<IpAddr>) -> Vec<(Network, u32)> {
 
 #[cfg(test)]
 mod tests {
+    use std::net::Ipv4Addr;
+
     use super::*;
 
     #[test]
@@ -171,18 +208,53 @@ mod tests {
     fn one_address_does_not_lock_out_another() {
         let [one, other] = [from(&["203.0.113.7"]), from(&["203.0.113.8"])];
         let start = Instant::now();
-        let mut tried = Vec::new();
+        let mut tried = Tried::new();
         for _ in 0..TRIES {
-            assert!(may_try(&mut tried, one, start));
+            assert!(tried.may_try(one, start));
         }
         for _ in 0..100 {
-            assert!(!may_try(&mut tried, one, start));
+            assert!(!tried.may_try(one, start));
         }
-        assert!(may_try(&mut tried, other, start));
+        assert!(tried.may_try(other, start));
         // What was refused does not count, or a program that goes on trying would never get in again.
         let almost = start + WHILE - Duration::from_secs(1);
-        assert!(!may_try(&mut tried, one, almost));
-        assert!(may_try(&mut tried, one, start + WHILE));
-        assert_eq!(tried.len(), 1);
+        assert!(!tried.may_try(one, almost));
+        assert!(tried.may_try(one, start + WHILE));
+        assert_eq!((tried.times.len(), tried.counts.len()), (1, 1));
+    }
+
+    /// `networks` of the size `bits`, each with an address of its own that tries once.
+    fn tries_of(tried: &mut Tried, bits: u32, now: Instant) -> usize {
+        let first: Ipv6Addr = "2001:db8::".parse().unwrap();
+        let address = |number: u128| {
+            let bits = first.to_bits() + (number << (128 - bits));
+            Some(IpAddr::from(Ipv6Addr::from_bits(bits)))
+        };
+        let addresses = (0..1000).map(address);
+        addresses.filter(|it| tried.may_try(*it, now)).count()
+    }
+
+    #[test]
+    fn the_networks_around_an_address_have_a_limit_too() {
+        let start = Instant::now();
+        let mut tried = Tried::new();
+        assert_eq!(tries_of(&mut tried, 64, start), 40);
+        // The /48 from before is one of these, and has nothing left.
+        assert_eq!(tries_of(&mut tried, 48, start), 120);
+        assert!(tried.may_try(from(&["2001:db9::1"]), start));
+        // The wider ones are forgotten with their tries.
+        assert_eq!(tries_of(&mut tried, 48, start + WHILE), 160);
+        assert_eq!(tried.times.len(), 160);
+    }
+
+    #[test]
+    fn the_list_of_tries_does_not_grow_for_ever() {
+        let now = Instant::now();
+        let mut tried = Tried::new();
+        for number in 0..MOST + 10 {
+            let address = Ipv4Addr::from_bits(u32::try_from(number).unwrap());
+            assert!(tried.may_try(Some(address.into()), now));
+        }
+        assert_eq!((tried.times.len(), tried.counts.len()), (MOST, MOST));
     }
 }

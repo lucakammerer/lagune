@@ -339,6 +339,18 @@ fn an_address_may_try_ten_times_to_sign_in() {
     }
 }
 
+/// Some companies give so many networks to everybody who asks.
+#[test]
+fn the_networks_of_one_line_may_try_forty_times_together() {
+    let folder = empty_folder("sign-ins-of-a-line");
+    let process = Process::spawn(start(&folder, PASSWORD));
+    let ask_from = |from: &str| ask(&process.address, &format!("x-forwarded-for: {from}"));
+    let answers = (0..1000).map(|number| ask_from(&format!("2001:db8:1:{number:x}::1")));
+    assert_eq!(answers.filter(|status| status == "400").count(), 40);
+    assert_eq!(ask_from("2001:db8:2::1"), "400");
+    assert_eq!(ask_from("203.0.113.7"), "400");
+}
+
 /// With two proxies, the last entry is the address of the first one.
 #[test]
 fn another_header_can_say_who_asks() {

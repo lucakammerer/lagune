@@ -336,12 +336,14 @@ function showTabs(focus = tabs.all.find((tab) => idOf(tab) === document.activeEl
     const image = view === "deleted" ? "trash" : view === "recent" ? "clock" : "folder";
     const name = tab.name || words.files;
     const select = button("", "", (event) => {
+      // Not every browser says it. A screen reader may say nothing, also on a phone.
+      const isMouse = "pointerType" in event ? event.pointerType === "mouse" : matchMedia("(pointer: fine)").matches;
       if (tab !== tabs.on) {
         // With a mouse, what comes next is in the view, for example scrolling it with the keyboard.
         if (event.detail > 0) select.blur();
         selectTab(tab);
       // Without a mouse there is no other way to its menu.
-      } else if ("pointerType" in event && event.pointerType === "touch") tabMenu(tab, select);
+      } else if (!isMouse) tabMenu(tab, select);
     }, image);
     select.append(create("span", { className: "cut", textContent: name }));
     select.id = idOf(tab);
@@ -372,6 +374,11 @@ function showTabs(focus = tabs.all.find((tab) => idOf(tab) === document.activeEl
       event.preventDefault();
     });
     letDragTab(row, tab);
+    // Closing with the mouse leaves the focus where it was. In this row, the next key would close one more.
+    row.addEventListener("mousedown", (event) => {
+      const isShut = event.target instanceof Element && event.target.closest(".shut");
+      if (event.button === 1 || isShut) event.preventDefault();
+    });
     // The middle button, as in a browser.
     row.addEventListener("auxclick", (event) => {
       if (event.button === 1) closeTab(tab);
@@ -450,7 +457,7 @@ function changeTabs(act: () => void): void {
   act();
   const isSame = tabs.on === before;
   // At once, because the next key belongs to the next tab.
-  showTabs(hadFocus || isSame ? tabs.on : undefined);
+  showTabs(hadFocus ? tabs.on : undefined);
   if (isSame) remember();
   else go(tabs.on.address);
 }

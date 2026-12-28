@@ -133,6 +133,39 @@ test("the keys of the tabs work while the focus is in their row, and it stays th
   await heading(page, "Studium").waitFor();
 });
 
+test("the menu of the shown tab opens without a mouse, whatever has pressed it", async (t) => {
+  const { page } = await openIn(t, "Studium");
+  const menu = page.getByRole("menuitem", { name: "Schließen" });
+  await tab(page, "Studium").click();
+  assert.equal(await menu.count(), 0, "a mouse has its right button");
+  // Without any kind of pointer, as a screen reader may do it.
+  await tab(page, "Studium").evaluate((element) => (element as HTMLElement).click());
+  await menu.click();
+  await heading(page, "Dateien").waitFor();
+  assert.deepEqual(await tabNames(page), ["Dateien"]);
+});
+
+test("closing a tab with the mouse leaves the focus where it was", async (t) => {
+  const { page } = await openIn(t, "Studium");
+  const side = page.getByRole("complementary", { name: "Menü" });
+  for (const name of ["Zuletzt", "Papierkorb"]) {
+    await side.getByRole("link", { name }).click({ modifiers: ["ControlOrMeta"] });
+  }
+  const isThere = () => file(page, "Noten.csv").evaluate((element) => element === document.activeElement);
+  await file(page, "Noten.csv").focus();
+  await tab(page, "Zuletzt").hover();
+  await page.locator(".tab", { hasText: "Zuletzt" }).locator(".shut").click();
+  assert.deepEqual(await tabNames(page), ["Studium", "Papierkorb"]);
+  assert.ok(await isThere(), "after the cross");
+  await tab(page, "Papierkorb").click({ button: "middle" });
+  assert.deepEqual(await tabNames(page), ["Studium"]);
+  assert.ok(await isThere(), "after the middle button");
+  await page.keyboard.press("Backspace");
+  await page.waitForTimeout(200);
+  assert.deepEqual(await tabNames(page), ["Studium"]);
+  await heading(page, "Studium").waitFor();
+});
+
 test("a link gets a tab behind this one with Cmd, Ctrl or the middle button", async (t) => {
   const { page } = await openIn(t, "Studium/Lineare Algebra");
   await choose(page, "Blatt 1.pdf", "Ältere Versionen");

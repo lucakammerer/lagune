@@ -149,15 +149,19 @@ impl Device {
     pub fn plan_only(
         state: &Path,
         path: &Path,
-        server: Remote,
+        mut server: Remote,
         number: i64,
     ) -> Result<Plan, Error> {
         check_place(state, path).map_err(Error::Disk)?;
-        let look = || {
-            let (state, mut loaded) = State::look(state)?;
+        let open = |mut loaded: Loaded| {
             let (mark, known) = (loaded.mark.take(), mem::take(&mut loaded.keys));
             let folder = Folder::open_to_look(path, mark, known)?;
-            Ok((state, loaded, folder))
+            io::Result::Ok((loaded, folder))
+        };
+        let look = || {
+            let (state, loaded) = State::look(state)?;
+            let (loaded, folder) = open(loaded)?;
+            io::Result::Ok((state, loaded, folder))
         };
         // Reading all files can take hours, and nobody has to wait for that.
         let (held, loaded, mut folder) = look().map_err(Error::Disk)?;
@@ -165,7 +169,7 @@ impl Device {
         folder.only_look(BTreeMap::new());
         let scanned = folder.scan(&loaded.synced, &loaded.remote, &mut |_| new_id());
         scanned.map_err(Error::Disk)?;
-        let (contents, mut cursor) = (folder.contents(), loaded.cursor);
+        let (mut contents, mut cursor) = (folder.contents(), loaded.cursor);
         let mut is_restored = false;
         let (entries, away) = loop {
             match server.look(cursor) {
@@ -180,11 +184,25 @@ impl Device {
 
         // What is in the folder now fits to what is stored as after a kill. It would not if the other
         // process went on.
-        let (state, loaded, mut folder) = look().map_err(Error::Disk)?;
-        folder.only_look(contents);
-        let mut device = Self::new(state, loaded, (path, folder), server, number);
-        device.scan()?;
-        device.recognise_changes()?;
+        let (mut state, mut loaded, mut folder) = look().map_err(Error::Disk)?;
+        let mut looks = 1;
+        let mut device = loop {
+            folder.only_look(contents);
+            let mut device = Self::new(state, loaded, (path, folder), server, number);
+            device.scan()?;
+            let found = device.folder.local().clone();
+            device.recognise_changes()?;
+            if *device.folder.local() == found || looks == 3 {
+                break device;
+            }
+            // The other process may have finished between these two scans what it had begun. The first
+            // one has forgotten what was prepared for that, so to the second one it looks like a change
+            // by the user. It is stored, and there is no second operation that could come in between.
+            looks += 1;
+            contents = device.folder.contents();
+            (state, server) = (device.state, device.server);
+            (loaded, folder) = state.loaded().and_then(open).map_err(Error::Disk)?;
+        };
         if is_restored && away.is_none() {
             device.compare(entries)?;
         } else {

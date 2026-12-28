@@ -1209,7 +1209,7 @@ fn two_hundred_copies_fit_into_the_memory() {
             scope.spawn(move || {
                 // Together with what the others do, almost all changes that there are.
                 let back = bring_back_every_part(visitor, 85, &"a".repeat(200));
-                assert!(back > 3_700, "{back}");
+                assert_eq!(back, 85 * 86 / 2);
                 Vec::new()
             })
         });

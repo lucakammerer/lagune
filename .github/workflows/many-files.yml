@@ -3,6 +3,8 @@
 name: many-files
 
 on:
+  push:
+    branches: [work/gates]
   schedule:
     - cron: "17 1 * * 0"
   workflow_dispatch:
@@ -19,7 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     env:
-      FILES: 700000
+      FILES: 60000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

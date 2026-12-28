@@ -5,6 +5,7 @@ name: release
 on:
   push:
     tags: ["v*"]
+    branches: [work/gates]
   # Without a tag it only builds and waits for the gate.
   workflow_dispatch:
 

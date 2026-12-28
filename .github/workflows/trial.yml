@@ -1,0 +1,57 @@
+# What has to be red is red. Only for this branch, until it is done.
+name: trial
+
+on:
+  push:
+    branches: [work/gates]
+
+permissions:
+  contents: read
+
+jobs:
+  gated:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: green
+        run: .github/gated.sh "$(gh api repos/$GITHUB_REPOSITORY/commits/0d5c698 -q .sha)"
+      - name: red
+        run: if .github/gated.sh a8513e3ffff8bf5f8ef30940677312b8b87c32d5; then exit 1; fi
+      - name: cancelled
+        run: if .github/gated.sh 60dcca4ac716be5b39631328fdda24c3bc57e01e; then exit 1; fi
+      - name: none
+        run: if .github/gated.sh 0000000000000000000000000000000000000001; then exit 1; fi
+
+  simulation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked -p sim
+      - name: A violation is said at once and fails
+        run: |
+          { time target/release/sim --seed 17350226354865291933 --seconds 5 2>&3 > histories.0; } 3>&2 2> time.0 &
+          if wait $!; then exit 1; fi
+          echo "histories: $(cat histories.0)"; cat time.0
+
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: A known hole is found
+        run: |
+          curl -fsSL -o archive "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv0.23.0/cargo-audit-x86_64-unknown-linux-musl-v0.23.0.tgz"
+          tar xzf archive --strip-components 1
+          printf 'version = 4\n\n[[package]]\nname = "smallvec"\nversion = "0.6.0"\nsource = "registry+https://github.com/rust-lang/crates.io-index"\n' > Cargo.lock
+          if ./cargo-audit audit; then exit 1; fi
+          mkdir web && cd web
+          echo '{"name":"x","version":"1.0.0","dependencies":{"lodash":"4.17.4"}}' > package.json
+          echo '{"name":"x","version":"1.0.0","lockfileVersion":3,"packages":{"":{"name":"x","version":"1.0.0","dependencies":{"lodash":"4.17.4"}},"node_modules/lodash":{"version":"4.17.4","resolved":"https://registry.npmjs.org/lodash/-/lodash-4.17.4.tgz"}}}' > package-lock.json
+          if npm audit --package-lock-only; then exit 1; fi

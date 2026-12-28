@@ -90,7 +90,11 @@ async function open(t: TestContext, path = "/", options: BrowserContextOptions =
   const problems: string[] = [];
   page.on("console", (message) => problems.push(message.text()));
   page.on("pageerror", (error) => problems.push(String(error)));
-  page.on("requestfailed", (request) => problems.push(`failed: ${request.url()}`));
+  page.on("requestfailed", (request) => {
+    // The browser asks for the icon last, and gives up on it if the test leaves the page before it is there.
+    const isLeft = request.failure()?.errorText === "net::ERR_ABORTED" && request.url() === `${address}/site/icon.svg`;
+    if (!isLeft) problems.push(`failed: ${request.url()}`);
+  });
   page.on("response", (response) => {
     if (response.status() !== 200) problems.push(`${response.status()}: ${response.url()}`);
   });
@@ -293,7 +297,6 @@ test("light or dark is what the visitor has chosen in the app, otherwise what th
   await choose("light");
   await page.locator("html[data-theme=light]").waitFor();
   assert.ok(!(await isDark()));
-  // Its icon comes last, and must not be on its way when the page is left.
   await page.goto(`${address}/datenschutz`, { waitUntil: "networkidle" });
   assert.ok(!(await isDark()));
   await page.goto(`${address}/`, { waitUntil: "networkidle" });

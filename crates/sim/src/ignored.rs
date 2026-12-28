@@ -1653,6 +1653,179 @@ fn what_just_made_room_and_went_back_stays_ignored_when_it_is_saved_as_a_new_fil
     }
 }
 
+/// The device wants to give a file a conflict name. Before it is sent, its user makes a rule that matches this
+/// name, and may be faster and give the file exactly this name. A plan is no reason to send it, and neither is
+/// that the device did it. Only what was saved as a new version of something synced is sent, but only if the
+/// device has renamed it, because its user would have done that with the rule in mind.
+#[test]
+fn a_planned_name_is_no_reason_to_send_what_a_rule_matches() {
+    let cases: [_; 12] = std::array::from_fn(|case| (case % 3, case / 3 % 2 == 1, case / 6 == 1));
+    for ((order, is_killed, is_new_version), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &["z=0"]);
+        if is_new_version {
+            add(&mut world, 0, &[".env=0"]);
+        }
+        sync(&mut world);
+        for (device, file) in [(0, ".env=shared"), (1, ".env=secret")] {
+            if is_new_version {
+                world.disks[device].remove(".env");
+            }
+            add(&mut world, device, &[file]);
+        }
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.devices[1].prepare(&mut world.disks[1]).unwrap();
+        match order {
+            0 => {
+                add(&mut world, 1, &[".gitignore=.env*"]);
+                world.disks[1].relocate(".env", ".env (conflict)");
+            }
+            1 => {
+                world.disks[1].relocate(".env", ".env (conflict)");
+                add(&mut world, 1, &[".gitignore=.env*"]);
+            }
+            _ => {
+                world.sync_one(1).unwrap();
+                assert!(world.disks[1].get(".env (conflict)").is_some());
+                add(&mut world, 1, &[".gitignore=.env*"]);
+            }
+        }
+        if is_killed {
+            let mut stored = world.devices[1].stored(1);
+            stored.restart(&mut world.disks[1]).unwrap();
+            world.devices[1] = stored;
+        }
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        let case = format!("order {order}, killed {is_killed}, seed {seed}");
+        assert!(world.disks[1].has(b"secret"), "{case}");
+        let is_sent = world.kept.contains(&b"secret"[..]);
+        assert_eq!(is_sent, is_new_version && order == 2, "{case}");
+        world.users.contradicted = true;
+        assert_eq!(world.settle(), Ok(()), "{case}");
+    }
+}
+
+/// The other way round, a rule matches `.env`, but not the conflict name that its user gives it. That looks like
+/// what the device had planned, so it stays ignored. Any other name ends that.
+#[test]
+fn what_its_user_gives_the_planned_name_stays_ignored_until_it_is_renamed() {
+    for (is_killed, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".env=shared"]);
+        world.catch_up(0).unwrap();
+        add(&mut world, 1, &[".gitignore=.env", ".env=mine"]);
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.devices[1].prepare(&mut world.disks[1]).unwrap();
+        world.disks[1].relocate(".env", ".env (conflict)");
+        if is_killed {
+            let mut stored = world.devices[1].stored(1);
+            stored.restart(&mut world.disks[1]).unwrap();
+            world.devices[1] = stored;
+        }
+        world.users.contradicted = true;
+        assert_eq!(world.settle(), Ok(()));
+        assert!(world.disks[1].has(b"mine") && !world.kept.contains(&b"mine"[..]));
+        world.disks[1].relocate(".env (conflict)", "mine");
+        sync(&mut world);
+        assert!(on_server(&world).contains("mine=mine"), "seed {seed}");
+    }
+}
+
+/// `.env` was told to make room, but its user has moved it away, before or after that. As soon as the device has
+/// seen that, nothing is left of the plan, so something new with the conflict name is sent.
+#[test]
+fn a_conflict_name_that_was_only_planned_does_not_stay_ignored() {
+    for (has_made_room, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=old"]);
+        world.catch_up(1).unwrap();
+        add(&mut world, 0, &[".env=shared", ".git/index"]);
+        let (id, bytes) = (FileId(1), Some(index(&[".env"])));
+        world.disks[0].put(".git/index".into(), Entry { id, bytes });
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.devices[1].prepare(&mut world.disks[1]).unwrap();
+        if has_made_room {
+            world.sync_one(1).unwrap();
+        }
+        let name = [".env", ".env (conflict)"][usize::from(has_made_room)];
+        world.disks[1].relocate(name, "mine");
+        sync(&mut world);
+        add(&mut world, 1, &[".env (conflict)=new"]);
+        sync(&mut world);
+        let now = on_server(&world);
+        assert!(now.contains(".env (conflict)=new"), "seed {seed}: {now:?}");
+    }
+}
+
+/// `.env` stays ignored without a rule and is told to make room for another one. Its user gives it its old name
+/// back and saves something new with the conflict name. Then the other one is deleted, so nothing is in the way
+/// any more. Both files stay ignored.
+#[test]
+fn what_went_back_stays_ignored_beside_what_has_its_conflict_name() {
+    for ((), seed) in with_seeds([()]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=old"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        add(&mut world, 0, &[".env=shared"]);
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.sync_one(1).unwrap();
+        world.disks[1].relocate(".env (conflict)", ".env");
+        add(&mut world, 1, &[".env (conflict)=secret"]);
+        world.disks[0].remove(".env");
+        world.catch_up(0).unwrap();
+        world.pull(1, None).unwrap();
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        for secret in [&b"old"[..], b"secret"] {
+            assert!(world.disks[1].has(secret), "seed {seed}");
+            assert!(!world.kept.contains(secret), "seed {seed}");
+        }
+    }
+}
+
+/// `web/.env` stays ignored without a rule. Its user swaps `web` with a folder in `.git`, where nobody looks, and
+/// in which something has the same name. That stays ignored too now, but `web` is not the other one made again,
+/// so its `.env` still does so when `web` is somewhere else.
+#[test]
+fn what_stays_ignored_does_so_after_its_folder_was_swapped_with_a_hidden_one() {
+    for (goes_back, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &["web/x=0", "web/.gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=secret", ".git/web/.env=other"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove("web/.gitignore");
+        sync(&mut world);
+        world.disks[1].swap("web", ".git/web");
+        sync(&mut world);
+        if goes_back {
+            world.disks[1].swap("web", ".git/web");
+        } else {
+            world.disks[1].relocate(".git/web", "back");
+        }
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        assert!(world.disks[1].has(b"secret"));
+        for secret in [&b"secret"[..], b"other"] {
+            assert!(!world.kept.contains(secret), "{goes_back}, seed {seed}");
+        }
+    }
+}
+
 /// The same if its user puts the folder where nobody looks, saves the file there and brings the folder back.
 /// In the root, the name `.git` also gives the folder a new id, because the others still have it.
 #[test]

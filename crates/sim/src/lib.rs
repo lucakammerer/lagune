@@ -154,6 +154,9 @@ fn usual_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(),
     let may_go_back =
         seed / 4 % 13 == 12 && !may_restore && !world.users.have_rules && folder.is_none();
     let mut snapshots = Rand64::new(u128::from(seed) << 32);
+    // And for users who do what the device has just planned, in a quarter with rules.
+    let is_hasty = seed >= 1 << 32 && seed / 2 % 8 == 3;
+    let mut plans = Rand64::new(!(u128::from(seed) << 64));
     for _ in 0..events {
         if may_restore {
             match restores.rand_range(0..20) {
@@ -169,6 +172,9 @@ fn usual_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(),
                 2 => world.go_back(device)?,
                 _ => {}
             }
+        }
+        if is_hasty && plans.rand_range(0..8) == 0 {
+            world.forestall(device, &mut plans)?;
         }
         let mut fault = None;
         if may_fail {
@@ -410,10 +416,39 @@ impl World {
         self.users.contradicted = true;
     }
 
+    /// The user gives files the names that the device has planned for them, before it does that. Often they
+    /// also make a rule for these names, before or after that, and the device may be killed.
+    fn forestall(&mut self, device: usize, rng: &mut Rand64) -> Result<(), String> {
+        self.devices[device].prepare(&mut self.disks[device])?;
+        self.change_ids(device)?;
+        let renames = self.devices[device].planned_names();
+        if renames.is_empty() {
+            return Ok(());
+        }
+        let is_renamed = rng.rand_range(0..4) != 0;
+        let has_rule = rng.rand_range(0..3) != 0;
+        let is_rule_first = rng.rand_range(0..2) == 0;
+        for step in [is_rule_first, !is_rule_first] {
+            let mut changed = self.disks[device].clone();
+            if step && has_rule {
+                changed.write_rule("*(conflict*", rng);
+            } else if !step && is_renamed {
+                for (old, new) in &renames {
+                    if changed.get(new).is_none() {
+                        changed.relocate(old, new);
+                    }
+                }
+            }
+            self.change_to(device, changed)?;
+        }
+        match rng.rand_range(0..3) {
+            0 => self.kill(device),
+            _ => Ok(()),
+        }
+    }
+
     fn change(&mut self, device: usize) -> Result<(), String> {
-        self.note_sent();
-        let disk = &mut self.disks[device];
-        let mut changed = disk.clone();
+        let mut changed = self.disks[device].clone();
         let names = match (self.users.have_rules, self.users.have_all_rules) {
             (true, true) => &NAMES_WITH_ALL_RULES[..],
             (true, false) => &NAMES_WITH_RULES,
@@ -424,6 +459,12 @@ impl World {
         } else {
             changed.change(names, &mut self.rng);
         }
+        self.change_to(device, changed)
+    }
+
+    fn change_to(&mut self, device: usize, changed: Disk) -> Result<(), String> {
+        self.note_sent();
+        let disk = &mut self.disks[device];
         let (old, new) = (disk.items(), changed.items());
         let (this, server) = (&self.devices[device], &self.server);
         let ignored = this.may_ignore(disk, server)?;

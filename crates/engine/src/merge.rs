@@ -13,6 +13,7 @@ use crate::{
     Content, FileId, Kind, Map, Node, Op, RULE_FILES, Tree,
     foreign::without_foreign,
     plan::{detour_id, is_detour},
+    scan::Scan,
 };
 
 /// What this device and the server last agreed on, for every file and folder on its own.
@@ -553,6 +554,18 @@ impl Synced {
         self.left.remove(&id);
     }
 
+    /// Records that the device itself has done `op`, a renaming that [`merge`] wanted. If no rule applied to
+    /// this file before, none does now. A plan alone is no reason for that, because only the device knows
+    /// that it was not the user who gave the file this name.
+    pub fn made_room(&mut self, op: &Op) {
+        if let Op::Move { id, parent, name } = op
+            && let Some(exception) = self.exceptions.get_mut(id)
+            && !exception.is_ignored
+        {
+            *exception = Exception::new(*parent, name, false);
+        }
+    }
+
     /// Records an operation that one side took over from the other. A detour changes no place, because
     /// no other device sees it.
     pub fn apply(&mut self, op: &Op) {
@@ -675,10 +688,14 @@ impl Synced {
                 && let Some(parent) = local.folder_now(exception.parent, last_place, is_synced)
                 && let Some(new) = local.tree.at(parent, &exception.name)
             {
+                // Its user may have given it the old place back. Or its folder is where nobody looks, and what
+                // has the place of that one now is another one, with something of the same name in it.
+                let is_left = match node(id) {
+                    Some(node) => !is_waiting(node),
+                    None => parent == exception.parent,
+                };
                 let mut exception = exception.clone();
                 exception.parent = parent;
-                // It may also have been there already, and its user gave it the old place back.
-                let is_left = node(id).is_none_or(|node| !is_waiting(node));
                 replaced.push((is_left.then_some(id), new, exception));
             }
         }
@@ -910,6 +927,8 @@ pub fn merge(
     held: &Held,
 ) -> Result<Tree, Vec<Aside>> {
     let different = remote.differences(local);
+    // Before anything about their places changes.
+    let replacements = replacements(synced, remote, local, ignored, &different);
     let local = &Local::new(synced, local, ignored, &different);
     synced.note_new_names(local);
     synced.restore_old_places(local);
@@ -1018,10 +1037,39 @@ pub fn merge(
             continue;
         };
         let is_ignored = *id == aside.id && ignored.contains(id);
+        // Its user can give it the same name before that, and then the rules decide. So this only counts
+        // once it is done, see `made_room`.
+        if *id == aside.id && !is_ignored {
+            if let Some(node) = local.get(*id).filter(|_| replacements.contains(id)) {
+                let exception = Exception::new(node.parent, &node.name, false);
+                synced.exceptions.entry(*id).or_insert(exception);
+            }
+            continue;
+        }
         let exception = Exception::new(*parent, name, is_ignored);
         synced.asides.insert(*id, exception);
     }
     result
+}
+
+/// What was saved as a new file in the place of something synced, which can still be there with another name.
+/// No rule applies to that.
+fn replacements(
+    synced: &Synced,
+    remote: &Tree,
+    local: &Tree,
+    ignored: &BTreeSet<FileId>,
+    different: &[FileId],
+) -> BTreeSet<FileId> {
+    let scan = Scan::new(synced, remote);
+    let new = different.iter().copied();
+    let new = new.filter(|id| !synced.is_shared(*id) && !ignored.contains(id));
+    new.filter(|&id| {
+        local
+            .get(id)
+            .is_some_and(|node| scan.is_replacement(id, node))
+    })
+    .collect()
 }
 
 /// What the local side should become: `merged`, together with everything that is ignored there and

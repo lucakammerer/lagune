@@ -59,8 +59,9 @@ pub struct Device {
     /// there counts as the same file, saved anew.
     stays_before: Vec<(FileId, Stay)>,
     /// Where the last plan wanted to move what is ignored to make room. If it is in its old place, the engine
-    /// does not know whether it has been there, so what is new there may be the same file, saved anew.
-    making_room: Vec<(FileId, Place)>,
+    /// does not know whether it has been there, so what is new there may be the same file, saved anew. If it is
+    /// there, the engine does not know whether its user was faster.
+    making_room: Vec<Place>,
     /// What a conflict keeps here, with a new name or as a copy, or what is in the last place of
     /// something shared, and where. No rule applies to it until its user takes it away from there. The
     /// engine only sees that when it merges, so until then there can be more than one place.
@@ -297,8 +298,9 @@ impl Device {
                 }
             }
         }
-        for (id, place) in &self.making_room {
-            if let Some(&other) = ids.get(place).filter(|other| *other != id) {
+        for place in &self.making_room {
+            // That can be itself: its user may have given it this name before the device did.
+            if let Some(&other) = ids.get(place) {
                 let stay = Stay {
                     place: place.clone(),
                     rules: None,
@@ -502,7 +504,7 @@ impl Device {
             let exempt = self.exempt.values_mut().flatten();
             let before = self.stays_before.iter_mut().map(|(_, stay)| stay);
             let places = stay_places(self.stays.values_mut().chain(before)).chain(exempt);
-            let places = places.chain(self.making_room.iter_mut().map(|(_, place)| place));
+            let places = places.chain(&mut self.making_room);
             for (parent, _) in places.filter(|(parent, _)| *parent == id) {
                 *parent = new;
             }
@@ -593,7 +595,7 @@ impl Device {
         }
         let asides = self.asides.iter().filter(|it| ignored.contains(&it.id));
         let making_room = asides.filter_map(|aside| match &aside.op {
-            Op::Move { parent, name, .. } => Some((aside.id, (*parent, name.clone()))),
+            Op::Move { parent, name, .. } => Some((*parent, name.clone())),
             _ => None,
         });
         self.making_room = making_room.collect();
@@ -639,24 +641,33 @@ impl Device {
     /// Many programs save by replacing a file with a new one. As soon as the old one is deleted,
     /// nothing else knows its place. The same goes for what is in a folder that was made again.
     fn exempt_replacements(&mut self) {
-        let places = self.shared.iter();
-        let places = places.filter_map(|(id, place)| Some((place.clone()?, *id)));
-        let places: BTreeMap<_, _> = places.collect();
-        // What was in the place of `id` before.
-        let replaced = |id: FileId| {
+        // Several can have the same one: where one went away, the next one came, and neither side has
+        // heard of both yet.
+        let mut places: BTreeMap<Place, Vec<FileId>> = BTreeMap::new();
+        for (id, place) in &self.shared {
+            if let Some(place) = place {
+                places.entry(place.clone()).or_default().push(*id);
+            }
+        }
+        // Whether something was in the place of `id` before.
+        let has_replaced = |id: FileId| {
             let mut above = id;
             let mut names = Vec::new();
             while above != FileId::ROOT && !self.shared.contains_key(&above) {
-                let node = self.local.get(above)?;
+                let Some(node) = self.local.get(above) else {
+                    return false;
+                };
                 names.push(node.name.clone());
                 above = node.parent;
             }
-            let mut names = names.into_iter().rev();
-            names.try_fold(above, |folder, name| {
+            let mut old = vec![above];
+            for name in names.into_iter().rev() {
                 // A deleted folder has no place any more.
-                let is_there = folder == above || self.remote.get(folder).is_some();
-                places.get(&(folder, name)).copied().filter(|_| is_there)
-            })
+                old.retain(|&id| id == above || self.remote.get(id).is_some());
+                let there = old.iter().filter_map(|&id| places.get(&(id, name.clone())));
+                old = there.flatten().copied().collect();
+            }
+            !old.is_empty()
         };
         let new = self.local.iter().filter(|(id, _)| {
             let is_shared = self.shared.contains_key(id);
@@ -664,7 +675,7 @@ impl Device {
         });
         let new = new.map(|(id, node)| (id, place(node)));
         let is_replacement =
-            |(id, place): &(FileId, Place)| places.contains_key(place) || replaced(*id).is_some();
+            |(id, place): &(FileId, Place)| places.contains_key(place) || has_replaced(*id);
         let new: Vec<_> = new.filter(is_replacement).collect();
         for (id, place) in new {
             self.exempt.entry(id).or_default().push(place);
@@ -1039,6 +1050,32 @@ impl Device {
         Ok(self.waiting.iter().any(|op| !self.waits_for_rules(op)))
     }
 
+    /// What has to make room, and the path that it should get.
+    pub fn planned_names(&self) -> Vec<(String, String)> {
+        let asides = self.asides.iter();
+        let renames = asides.filter_map(|aside| match &aside.op {
+            Op::Move { id, name, .. } => {
+                let old = path(&self.local, *id);
+                let new = match old.rsplit_once('/') {
+                    Some((above, _)) => format!("{above}/{name}"),
+                    None => name.clone(),
+                };
+                Some((old, new))
+            }
+            _ => None,
+        });
+        renames.collect()
+    }
+
+    /// Whether no rule applies to `id` in this place. On a detour it still has the place from before.
+    fn is_exempt(&self, id: FileId, place: Option<&Place>) -> bool {
+        let places = self.exempt.get(&id);
+        let is_in = |it: &Vec<Place>| {
+            place.is_some_and(|place| place.1.starts_with(DETOUR) || it.contains(place))
+        };
+        self.shared.contains_key(&id) || places.is_some_and(is_in)
+    }
+
     /// Copies or renames something on the disk only, as if the user had done it.
     fn set_aside(&mut self, aside: &Aside, disk: &mut Disk) -> Result<(), String> {
         let is_current = self.is_current(aside.id, disk);
@@ -1062,7 +1099,7 @@ impl Device {
                 let exempt = self.exempt.values_mut().flatten();
                 let before = self.stays_before.iter_mut().map(|(_, stay)| stay);
                 let places = stay_places(self.stays.values_mut().chain(before)).chain(exempt);
-                let places = places.chain(self.making_room.iter_mut().map(|(_, place)| place));
+                let places = places.chain(&mut self.making_room);
                 for (parent, _) in places.chain(self.shared.values_mut().flatten()) {
                     if *parent == aside.id {
                         *parent = id;
@@ -1071,6 +1108,7 @@ impl Device {
             }
             return self.scan(disk);
         }
+        let had_place = self.local.get(aside.id).map(place);
         self.local
             .apply(&aside.op)
             .map_err(|error| format!("engine refused {aside:?}: {error:?}"))?;
@@ -1098,11 +1136,12 @@ impl Device {
                     must_stay: true,
                 };
                 self.stays.insert(id, stay);
-            } else {
+            } else if id != aside.id || self.is_exempt(id, had_place.as_ref()) {
                 self.exempt.entry(id).or_default().push(place);
             }
         }
         if id == aside.id {
+            self.synced.made_room(&aside.op);
             // If it only gets its old name back, the rules may decide again.
             if !old_path.contains(DETOUR) {
                 self.note_stays_within(aside, true);

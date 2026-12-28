@@ -285,6 +285,7 @@ impl Device {
                     let message = format!("not possible: {aside:?}, {error:?}");
                     Error::Disk(io::Error::other(message))
                 })?;
+                self.synced.made_room(&aside.op);
             }
         }
     }
@@ -774,6 +775,8 @@ impl Device {
             Ok(true) => {
                 if !is_copy {
                     self.moved.insert(*id);
+                    self.synced.made_room(op);
+                    self.state.set_synced(*id, &self.synced);
                 }
                 Ok(true)
             }

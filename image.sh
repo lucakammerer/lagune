@@ -290,9 +290,10 @@ program_in_alpine() {
   local run=(docker run --rm -i --network host --add-host "$name:127.0.0.1" -v "$work/bin/lagune:/usr/local/bin/lagune:ro")
   local login="lagune login https://$name $account alpine"
   if "${run[@]}" alpine:3.24 $login <<< "$password" > /dev/null 2>&1; then fail "it trusts any certificate"; fi
-  "${run[@]}" -v "$work/root.crt:/etc/ssl/certs/ca-certificates.crt:ro" -v "$work/file:/file:ro" alpine:3.24 sh -ec "
+  # In a volume, because the files of a container itself have no number that stays, and `lagune` refuses such a disk.
+  "${run[@]}" -v /synced -v "$work/root.crt:/etc/ssl/certs/ca-certificates.crt:ro" -v "$work/file:/file:ro" \
+    alpine:3.24 sh -ec "
     $login
-    mkdir /synced
     timeout 60 lagune sync /synced &
     for _ in \$(seq 50); do ! cmp -s /file /synced/caddy.bin || exit 0; sleep 1; done
     exit 1" <<< "$password" > "$work/said" 2>&1 || { cat "$work/said"; fail "the program does not sync through TLS"; }

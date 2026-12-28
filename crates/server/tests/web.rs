@@ -751,7 +751,8 @@ fn a_stranger_gets_little_memory_and_little_time() {
     };
     let silent = start(100);
     let mut greedy = start(1_000_000);
-    greedy.write_all(&[b' '; 100_000]).unwrap();
+    // It fails if the server has refused it and hung up already.
+    let _ = greedy.write_all(&[b' '; 100_000]);
     for (mut stream, expected) in [(greedy, b"HTTP/1.1 413"), (silent, b"HTTP/1.1 408")] {
         let mut start = [0; 12];
         let answer = stream.read_exact(&mut start);

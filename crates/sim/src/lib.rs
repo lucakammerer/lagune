@@ -472,6 +472,11 @@ impl World {
     }
 
     fn step(&mut self, device: usize, fault: Option<Fault>) -> Result<bool, String> {
+        if self.users.have_rules {
+            // Its user may have deleted the other one by now, but the server does not know that yet.
+            let in_the_way = self.devices[device].in_the_way(&self.disks[device]);
+            self.users.collided.extend(in_the_way);
+        }
         let is_done = self.devices[device].sync_one(
             &mut self.disks[device],
             &mut self.server,
@@ -1196,6 +1201,29 @@ mod tests {
         world.disks[0].remove("a");
         let result = world.settle();
         assert!(result.is_err_and(|violation| violation.contains("differ")));
+    }
+
+    /// The file has its bytes, but a program that needs it no longer finds it. Nothing was in its place,
+    /// or only what its user has replaced with it.
+    #[test]
+    fn catches_a_conflict_name_without_a_conflict() {
+        for (path, is_replaced) in [("secret", false), ("a", true)] {
+            let mut world = World::new(Engine::default(), 1, Rand64::new(0));
+            world.users.have_rules = true;
+            change(&mut world, |disk, _| {
+                put(disk, 1, ".gitignore", Some("secret*"));
+                put(disk, 2, path, Some("1"));
+            });
+            world.settle().unwrap();
+            if is_replaced {
+                change(&mut world, |disk, _| put(disk, 3, path, Some("2")));
+            }
+            world.step(0, Some(Fault::RequestLost)).unwrap();
+            // Not by its user.
+            world.disks[0].relocate(path, &format!("{path} (conflict)"));
+            let result = world.settle();
+            assert!(result.is_err_and(|violation| violation.contains("differ")));
+        }
     }
 
     /// The first user swaps the names of two files. The first one has to make room for the other.

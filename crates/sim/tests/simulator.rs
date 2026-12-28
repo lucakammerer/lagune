@@ -173,6 +173,13 @@ fn rare_histories_with_ignored_files_pass() {
     }
 }
 
+/// A user moves a file into a folder and deletes it there, but the device sends the move first. On another
+/// device something ignored has that place, and makes room for a file that no user wants any more.
+#[test]
+fn what_is_ignored_may_make_room_for_what_is_about_to_be_deleted() {
+    assert_eq!(check(4565332281093940914, Engine::default()), Ok(()));
+}
+
 /// Those in which the server is restored from backups.
 fn seeds_with_restores(count: u64) -> impl Iterator<Item = u64> {
     (0..count).map(|number| number / 4 * 44 + 40 + number % 4)

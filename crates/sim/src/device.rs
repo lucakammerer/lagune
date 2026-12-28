@@ -321,6 +321,18 @@ impl Device {
         node.is_some_and(|node| (node.parent, &node.name) == (place.0, &place.1))
     }
 
+    /// What is new here, but the server has something else in its place that never was there on this disk.
+    /// So it has to make room. If its user has replaced what was there, it has not.
+    pub fn in_the_way(&self, disk: &Disk) -> impl Iterator<Item = FileId> {
+        let items = disk.items().into_iter();
+        let in_the_way = items.filter(move |(id, item)| {
+            let other = self.remote.at(item.place.0, &item.place.1);
+            let is_taken = other.is_some_and(|other| !self.has_synced(other, &item.place));
+            is_taken && self.remote.get(*id).is_none()
+        });
+        in_the_way.map(|(id, _)| id)
+    }
+
     /// Whether both sides had exactly this when it was synced last.
     pub fn is_sent(&self, id: FileId, item: &Item) -> bool {
         let kind = server::kind(item.bytes.as_deref());

@@ -9,7 +9,7 @@ use protocol::{Batch, Cursor, Deleted, Refusal};
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::{
-    Error, Request, Server, hashes,
+    Error, Note, Request, Server, hashes,
     history::{age, find, path},
     is_retired, lock, next_number, random, refuse_foreign, replay,
 };
@@ -30,7 +30,7 @@ struct Removed {
     parent: FileId,
     name: String,
     kind: Kind,
-    /// The entry with its last content.
+    /// The entry with its last content. Of a folder it is the last one.
     version: Option<i64>,
     /// `None` if it is longer than was asked for.
     path: Option<String>,
@@ -82,7 +82,11 @@ impl Trash {
         let mut runs: HashMap<i64, HashMap<FileId, Run>> = HashMap::new();
         let (tree, cursors) = replay(database, |tree, seen, (device, op)| {
             let (id, entry) = (op.id(), seen + 1);
-            if op.content().is_some() {
+            let is_folder = match op {
+                Op::Create { kind, .. } => *kind == Kind::Folder,
+                _ => tree.get(id).is_some_and(|it| it.kind == Kind::Folder),
+            };
+            if op.content().is_some() || is_folder && !matches!(op, Op::Delete { .. }) {
                 versions.insert(id, entry);
             }
             if let Op::Create { kind, .. } = op {
@@ -374,6 +378,8 @@ pub(crate) struct Undeletion {
     /// The first one still has its old place. Empty if it came back already.
     batch: Batch,
     sizes: Vec<Option<u64>>,
+    /// Of each in `batch`, see [`Note::Undo`].
+    origins: Vec<Option<i64>>,
 }
 
 /// What came back, in a tree that has it.
@@ -423,7 +429,7 @@ impl Server {
             let id = new_id(deletion, trash.all[index].id);
             let is_file = |&&part: &&usize| trash.all[part].kind != Kind::Folder;
             let files = whole.iter().filter(is_file).count();
-            let (mut batch, mut sizes) = (Batch::new(), Vec::new());
+            let (mut batch, mut sizes, mut origins) = (Batch::new(), Vec::new(), Vec::new());
             if !is_known(database, id)? {
                 let mut contents =
                     database.prepare("SELECT chunks, size FROM contents WHERE content = ?1")?;
@@ -455,6 +461,7 @@ impl Server {
                         kind: removed.kind,
                     };
                     batch.push((op, chunks));
+                    origins.push(removed.version);
                 }
                 if missing > 0 {
                     return Err(Error::Gone(missing));
@@ -467,6 +474,7 @@ impl Server {
                 files,
                 batch,
                 sizes,
+                origins,
             })
         })
     }
@@ -487,6 +495,7 @@ impl Server {
             files,
             batch,
             sizes,
+            origins,
         } = undeletion;
         // From now on none of the chunks goes. The collection can have been faster.
         let _held = self.hold(&batch);
@@ -532,7 +541,7 @@ impl Server {
         let is_folder = |tree: &Tree, id| {
             id == FileId::ROOT || tree.get(id).is_some_and(|it| it.kind == Kind::Folder)
         };
-        let mut all = Batch::new();
+        let (mut all, mut all_origins) = (Batch::new(), Vec::new());
         let parent = if let Some(parent) = parent {
             if !is_folder(&tree, parent) {
                 return Err(Refusal::Op(engine::Error::ParentNotFound).into());
@@ -562,6 +571,7 @@ impl Server {
                         tree.apply(&op).map_err(Refusal::Op)?;
                         let id = op.id();
                         all.push((op, Vec::new()));
+                        all_origins.push(trash.all[index].version);
                         id
                     }
                 };
@@ -574,6 +584,7 @@ impl Server {
             return Err(taken(&tree, there));
         }
         all.extend(batch);
+        all_origins.extend(origins);
         if let Some((
             Op::Create {
                 parent: old_parent,
@@ -600,7 +611,7 @@ impl Server {
         // mistake cannot make any. But every folder in a deletion can be a deletion too, and come back as well,
         // so a visitor of the demo needs a limit.
         journal.check_quota(&request, true)?;
-        journal.apply(&request, &sizes, false)?;
+        journal.apply(&request, &sizes, Note::Undo(&all_origins))?;
         Ok(Some(Undeleted {
             tree,
             id,

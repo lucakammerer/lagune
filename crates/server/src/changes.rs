@@ -6,7 +6,7 @@ use engine::{Content, FileId, Kind, Op, Tree};
 use protocol::{Batch, Cursor, Refusal};
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::{Error, Request, Server, is_retired, lock, next_number, refuse_foreign};
+use crate::{Error, Note, Request, Server, is_retired, lock, next_number, refuse_foreign};
 
 /// How everything is at the moment of a change. Nobody else changes anything meanwhile.
 pub struct Now<'a> {
@@ -180,8 +180,11 @@ impl Server {
         };
         let _reserved = self.reserve(&request.batch)?;
         journal.check_quota(&request, false)?;
-        let is_deletion = matches!(request.batch.last(), Some((Op::Delete { .. }, _)));
-        journal.apply(&request, &sizes, is_deletion)?;
+        let note = match request.batch.last() {
+            Some((Op::Delete { .. }, _)) => Note::Deletion,
+            _ => Note::Nothing,
+        };
+        journal.apply(&request, &sizes, note)?;
         Ok(journal.now()?.end())
     }
 }

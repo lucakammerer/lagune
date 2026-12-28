@@ -763,7 +763,7 @@ fn whole_or_cut((path, is_whole): (String, bool)) -> String {
 impl Entry {
     /// As it was when the journal had `seen` entries.
     fn new(database: &Connection, seen: i64, id: FileId, node: &Node) -> Result<Self, Error> {
-        let Detail { size, time } = history::last_change(database, id, seen)?;
+        let Detail { size, time, .. } = history::last_change(database, id, seen)?;
         Ok(Self {
             id: write_id(id),
             name: node.name.clone(),
@@ -1240,14 +1240,22 @@ async fn versions(
         }
         let path = tree.names(id).join("/");
         let names = names_of_devices(&same, &who.token)?;
-        let mut versions = Vec::new();
+        let mut versions: Vec<OldVersion> = Vec::new();
+        let mut known = HashMap::new();
         for version in server.versions(&path)? {
             let detail = history::of_entry(&lock(&server.details), version.number)?;
+            // Before a deletion that was undone and after it, it is the same one.
+            if let Some(&same) = known.get(&detail.entry) {
+                let same: &mut OldVersion = &mut versions[same];
+                same.current |= version.is_current;
+                continue;
+            }
+            known.insert(detail.entry, versions.len());
             versions.push(OldVersion {
                 version: version.number,
                 size: detail.size,
                 changed: detail.time,
-                device: names.get(&version.device).cloned(),
+                device: names.get(&detail.device).cloned(),
                 current: version.is_current,
             });
         }

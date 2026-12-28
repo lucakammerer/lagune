@@ -1666,7 +1666,7 @@ fn a_deleted_folder_comes_back_whole() {
     let file = tree.at(FileId(id), "a").unwrap();
     let versions = browser.json(&format!("versions/{:032x}", file.0));
     let versions = versions["versions"].as_array().unwrap().len();
-    assert_eq!(versions, 3);
+    assert_eq!(versions, 2);
     assert_eq!(browser.bytes(&format!("file/{:032x}", file.0)), b"new");
 
     // A second time does nothing, wherever it is by now.
@@ -1792,6 +1792,120 @@ fn a_deleted_file_comes_back_alone() {
     let (status, back) = browser.ask("undelete", &whole);
     assert_eq!(status, 200, "{back}");
     assert!(gone().is_empty());
+}
+
+/// Without what is another one afterwards.
+fn without_ids(mut value: Value) -> Value {
+    match &mut value {
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|it| *it = without_ids(it.take())),
+        Value::Object(values) => {
+            values.retain(|name, _| !["id", "parent", "seen", "version"].contains(&&**name));
+            values
+                .values_mut()
+                .for_each(|it| *it = without_ids(it.take()));
+        }
+        _ => {}
+    }
+    value
+}
+
+/// For users it is as if it had never happened: the same dates, devices and versions, and nothing of it is
+/// among the last changes.
+#[test]
+fn a_deletion_that_was_undone_leaves_no_trace() {
+    let folder = empty_folder("undelete-dates");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"bytes");
+    laptop.put(b"new");
+    laptop.change(&vec![
+        new_folder(1, 0, "folder"),
+        file(2, 0, "older", b"bytes"),
+        file(3, 1, "a", b"bytes"),
+        new_folder(4, 1, "deep"),
+        file(5, 4, "b", b"bytes"),
+        file(6, 0, "newer", b"bytes"),
+    ]);
+    laptop.change(&vec![edit(3, b"new"), place_op(4, 1, "deeper")]);
+    drop(process);
+    let database = account(&folder).join("journal.sqlite");
+    let database = rusqlite::Connection::open(database).unwrap();
+    let dated = "UPDATE journal SET time = 1000000 + 1000 * entry";
+    database.execute(dated, ()).unwrap();
+    drop(database);
+
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    laptop.remote = Remote::new(&process.url(), &laptop.token);
+    // The id of what is at this path.
+    let id = |path: &str| {
+        path.split('/').fold(format!("{:032x}", 0), |parent, name| {
+            let folder = browser.json(&format!("folder/{parent}"));
+            let mut entries = folder["entries"].as_array().unwrap().iter();
+            let entry = entries.find(|it| it["name"] == name);
+            entry.unwrap()["id"].as_str().unwrap().into()
+        })
+    };
+    let number = |path: &str| u128::from_str_radix(&id(path), 16).unwrap();
+    let everything = |top: &str| {
+        let folders = [top.into(), format!("{top}/deeper")];
+        let files = [format!("{top}/a"), format!("{top}/deeper/b")];
+        let folders = folders.map(|path| format!("folder/{}", id(&path)));
+        let files = files.map(|path| format!("versions/{}", id(&path)));
+        let lists = [format!("folder/{ROOT}"), "recent".into()];
+        let all = lists.into_iter().chain(folders).chain(files);
+        all.map(|what| without_ids(browser.json(&what)))
+            .collect::<Vec<_>>()
+    };
+    let before = everything("folder");
+    let versions = before[4]["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0]["device"], "laptop");
+    assert_eq!(versions[0]["changed"], 1_007_000);
+
+    // Whole, also a second time, and a single file, whose folder is made anew.
+    for _ in 0..2 {
+        let undelete = json!({ "deletion": delete(&browser, number("folder")) });
+        assert_eq!(browser.post("undelete", &undelete), done());
+        assert_eq!(everything("folder"), before);
+    }
+    delete(&browser, number("folder"));
+    let deleted = browser.json("deleted");
+    let files = deleted["files"].as_array().unwrap();
+    for name in ["folder/deeper/b", "folder/a"] {
+        let file = files.iter().find(|it| it["path"] == name).unwrap();
+        let undelete = json!({ "deletion": file["deletion"] });
+        assert_eq!(browser.post("undelete", &undelete), done());
+    }
+    assert_eq!(everything("folder"), before);
+
+    // The versions stay with a file whose folder got another name meanwhile, and can come back.
+    let deletion = delete(&browser, number("folder/a"));
+    laptop.change(&vec![place_op(number("folder"), 0, "other")]);
+    let undelete = json!({ "deletion": deletion });
+    assert_eq!(browser.post("undelete", &undelete), done());
+    let a = format!("versions/{}", id("other/a"));
+    let versions = browser.json(&a);
+    let mut expected = before[4].clone();
+    expected["path"] = "other/a".into();
+    assert_eq!(without_ids(versions.clone()), expected);
+    let old = &versions["versions"][1]["version"];
+    let restore = json!({ "path": "other/a", "version": old, "seen": versions["seen"] });
+    assert_eq!(browser.post("restore", &restore), done());
+    assert_eq!(browser.bytes(&format!("file/{}", id("other/a"))), b"bytes");
+
+    // A change after that is one. An old version that came back has no device.
+    let versions = browser.json(&a);
+    let versions = versions["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 3);
+    assert_eq!(
+        (&versions[0]["device"], &versions[0]["current"]),
+        (&Value::Null, &json!(true))
+    );
+    assert_eq!(browser.json("recent")["files"][0]["path"], "other/a");
 }
 
 /// Nothing is replaced, and nothing comes back without its place.

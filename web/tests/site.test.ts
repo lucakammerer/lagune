@@ -85,13 +85,16 @@ const WIDE = { width: 1440, height: 900 };
 const PHONE = { width: 390, height: 844 };
 const finger = { viewport: PHONE, hasTouch: true, isMobile: true };
 
-/** Fails at the end if anything was refused, missing, broken or asked of another server. */
-async function open(t: TestContext, path = "/", options: BrowserContextOptions = {}): Promise<Page> {
+/** With `pace` every picture comes that many milliseconds after the one before, however fast the computer is, and the page
+ * counts them in `data-pictures`. Fails at the end if anything was refused, missing, broken or asked of another server. */
+async function open(t: TestContext, path = "/", options: BrowserContextOptions = {}, pace?: number): Promise<Page> {
   const context = await browser.newContext({ viewport: WIDE, ...options });
   const page = await context.newPage();
   page.setDefaultTimeout(5000);
   const problems: string[] = [];
-  page.on("console", (message) => problems.push(message.text()));
+  // Without a graphics card Chrome says of itself that a screenshot is slow. That is not from the page.
+  const isOwn = /^\[\.WebGL-\w+\]GL Driver Message \(OpenGL, Performance, .*GPU stall due to ReadPixels/;
+  page.on("console", (message) => void (isOwn.test(message.text()) || problems.push(message.text())));
   page.on("pageerror", (error) => problems.push(String(error)));
   page.on("requestfailed", (request) => {
     // The browser asks for the icon last, and gives up on it if the test leaves the page before it is there.
@@ -108,8 +111,21 @@ async function open(t: TestContext, path = "/", options: BrowserContextOptions =
     await context.close();
     assert.deepEqual(problems, []);
   });
+  if (pace) await page.addInitScript(keepPace, pace);
   await page.goto(address + path, { waitUntil: "networkidle" });
   return page;
+}
+
+function keepPace(pace: number) {
+  const ask = window.requestAnimationFrame.bind(window);
+  let now = 0;
+  let pictures = 0;
+  window.requestAnimationFrame = (draw) =>
+    ask(() => {
+      now = now ? now + pace : performance.now();
+      document.documentElement.dataset.pictures = String((pictures += 1));
+      draw(now);
+    });
 }
 
 test("both languages come from page.html, and none is left in it", () => {
@@ -498,20 +514,32 @@ test("everything on the picture can be read, by day and in the evening", async (
 });
 
 test("the water moves, and stands still for whoever wants less motion", async (t) => {
-  const page = await open(t);
-  // Without a graphics card there is only the picture.
-  const canvas = page.locator(".scene canvas").first();
-  if (await canvas.count()) {
-    await canvas.and(page.locator("[data-ready]")).waitFor();
-    const clip = { x: 20, y: 600, width: 120, height: 200 };
-    const before = await page.screenshot({ clip });
-    await page.waitForTimeout(400);
-    assert.ok(!before.equals(await page.screenshot({ clip })));
+  const page = await open(t, "/", {}, 16);
+  await page.locator(".scene canvas[data-ready]").first().waitFor();
+  const clip = { x: 20, y: 600, width: 120, height: 200 };
+  const before = await page.screenshot({ clip });
+  for (let tries = 20; before.equals(await page.screenshot({ clip })); tries -= 1) {
+    assert.ok(tries, "it stands still");
+    await page.waitForTimeout(200);
   }
   const still = await open(t, "/", { reducedMotion: "reduce" });
   assert.equal(await still.locator(".scene canvas:visible").count(), 0);
   await still.locator("[data-play]").last().scrollIntoViewIfNeeded();
   assert.equal(await still.locator(".run").count(), 0);
+});
+
+test("the water stops where the computer is too slow for it, and the picture stays", async (t) => {
+  const page = await open(t, "/", {}, 60);
+  const pictures = () => page.evaluate(() => Number(document.documentElement.dataset.pictures));
+  await page.locator(".scene canvas[data-ready]").first().waitFor();
+  let last = -1;
+  for (let now = await pictures(); now !== last; now = await pictures()) {
+    last = now;
+    assert.ok(now < 40, `${now} pictures`);
+    await page.waitForTimeout(1000);
+  }
+  assert.ok(last > 5, `only ${last} pictures`);
+  assert.ok(await page.locator(".scene canvas[data-ready]").first().isVisible());
 });
 
 test("a small scene plays once when it comes into view, and again under the mouse", async (t) => {

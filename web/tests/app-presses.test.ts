@@ -108,6 +108,14 @@ test("one press answers one question about an upload", async (t) => {
   await hold(page, "Enter");
   assert.deepEqual(now(), ["new", "new", "new", "old", "old"]);
   await asks("4.txt");
+  // It comes just when somebody presses something at another place.
+  await button.waitFor();
+  await button.click();
+  await asks("5.txt");
+  await page.getByRole("dialog").getByRole("button", { name: "Weglassen" }).click({ force: true });
+  await page.waitForTimeout(100);
+  await asks("5.txt");
+  assert.deepEqual(now(), ["new", "new", "new", "new", "old"]);
 });
 
 test("a double click on a folder opens one folder", async (t) => {

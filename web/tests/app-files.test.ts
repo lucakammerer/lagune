@@ -121,7 +121,8 @@ test("whoever is faster than a window that closes is not taken back", async (t) 
     document.querySelector<HTMLDialogElement>("dialog[open]")?.close();
     document.querySelector<HTMLElement>("#side .search")?.focus();
   });
-  await page.locator("dialog").waitFor({ state: "detached" });
+  // The menu before it may not be gone yet either.
+  await page.waitForFunction(() => !document.querySelector("dialog"));
   assert.equal(await page.evaluate(() => document.activeElement?.className), "search");
 });
 

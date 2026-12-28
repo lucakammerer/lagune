@@ -11,6 +11,8 @@ import { newId, ROOT, type Server } from "./server.ts";
 const ADA = /Studium|Noten|Algebra|Tafelbild|Mitschrift|geheim/;
 
 interface Windows {
+  /** The one in which somebody else signs in. */
+  first: Page;
   /** Of ada, with a pinned folder and a second tab, in `Studium`. */
   second: Page;
   server: Server;
@@ -44,7 +46,7 @@ async function open(t: TestContext, isDeaf = false): Promise<Windows> {
     await signOut(first);
     await signIn(first, name);
   };
-  return { second, server, ids, switchTo };
+  return { first, second, server, ids, switchTo };
 }
 
 /** `second` shows what bob has and nothing of ada, and nobody's files have changed. */
@@ -59,6 +61,7 @@ async function isOfBob(second: Page, server: Server, before: number): Promise<vo
   assert.equal(new URL(second.url()).hash, `#${ROOT}`);
   const kept = await second.evaluate(() => JSON.stringify(localStorage));
   assert.doesNotMatch(kept, ADA);
+  assert.equal(await second.evaluate(() => localStorage.getItem("account")), "bob");
 }
 
 const drop = async (page: Page, ...files: string[]) => {
@@ -129,12 +132,13 @@ const ACTIONS: Record<string, (page: Page) => Promise<void>> = {
 
 for (const [what, act] of Object.entries(ACTIONS)) {
   test(`${what} in a window of the last account does nothing to the next one`, async (t) => {
-    const { second, server, switchTo } = await open(t, true);
+    const { first, second, server, switchTo } = await open(t, true);
     await switchTo("bob");
     await heading(second, "Studium").waitFor();
     const before = server.ada.journal.length;
     await act(second);
     await isOfBob(second, server, before);
+    assert.equal(await file(first, "Bobs Datei.txt").isVisible(), true, "bob is still signed in there");
     // It can work for bob now.
     await pick(second, ["neu.txt", "x"]);
     await file(second, "neu.txt").waitFor();
@@ -158,8 +162,10 @@ test("the other windows follow at once, and everybody finds their own again", as
 
 test("a window that comes to the front looks who is signed in", async (t) => {
   const { second, server, switchTo } = await open(t, true);
+  // Below a question nothing is loaded, so the server is not asked.
+  await choose(second, "Noten.csv", "Umbenennen");
   await switchTo("bob");
-  await heading(second, "Studium").waitFor();
+  assert.equal(await second.getByLabel("Neuer Name").isVisible(), true);
   // Only the event of the browser itself was held back.
   await second.evaluate(() => void dispatchEvent(new Event("focus")));
   await isOfBob(second, server, server.ada.journal.length);
@@ -200,23 +206,20 @@ test("files that were chosen for the last account are not sent to the next one",
 });
 
 test("a change that is answered after the switch says nothing to the next one", async (t) => {
-  const { second, server, switchTo } = await open(t);
+  const { second, server, ids, switchTo } = await open(t);
   let release = () => {};
-  const until = new Promise<void>((resolve) => (release = resolve));
-  let isDone = false;
-  await second.route("**/web/move", async (route) => {
-    const answer = await route.fetch();
-    await until;
-    await route.fulfill({ response: answer }).catch(() => {});
-    isDone = true;
-  });
+  server.late = new Promise((resolve) => (release = resolve));
+  t.after(() => release());
   await choose(second, "Noten.csv", "Umbenennen");
   await second.getByLabel("Neuer Name").fill("geheim");
   await second.keyboard.press("Enter");
+  while (!server.log.includes("POST /web/move 200")) await second.waitForTimeout(10);
+  assert.equal(server.ada.tree.get(ids["Studium/Noten.csv"] ?? "")?.name, "geheim", "that was for ada");
   await switchTo("bob");
   await file(second, "Bobs Datei.txt").waitFor();
+  const answer = second.waitForResponse("**/web/move");
   release();
-  while (!isDone) await second.waitForTimeout(10);
+  await answer;
   await isOfBob(second, server, server.ada.journal.length);
 });
 

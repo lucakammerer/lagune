@@ -186,6 +186,8 @@ function decide(item: Item): void {
   const { there } = item;
   if (!there) return;
   const others = queue.items.filter((other) => other !== item && other.state === "asking");
+  // With `tabIndex`, it gets the focus and not an answer, so that nobody gives one who only wanted to
+  // finish the last question.
   const heading = create("h2", { id: newName(), tabIndex: -1, textContent: words.takenTitle(shown(item.file.name)) });
   const facts = (label: string, bytes: number | null, seconds: number | null) => {
     const known = [
@@ -229,7 +231,5 @@ function decide(item: Item): void {
   dialog.setAttribute("aria-labelledby", heading.id);
   dialog.addEventListener("cancel", () => postponed.add(item));
   openDialog(dialog);
-  // No answer has the focus, so that nobody gives one who only wanted to finish the last question.
-  heading.focus();
   settle(dialog);
 }

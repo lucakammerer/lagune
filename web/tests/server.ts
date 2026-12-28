@@ -230,6 +230,8 @@ export interface Server {
   policy: string;
   /** No upload is read to its end before that. */
   hold: Promise<void> | undefined;
+  /** Changes are done at once, but nobody hears of it before that. */
+  late: Promise<void> | undefined;
   revokeAll(): void;
   close(): void;
 }
@@ -426,6 +428,7 @@ export async function start(): Promise<Server> {
       answer = error.error ? { error: error.error } : Buffer.of();
     }
     server.log.push(`${request.method} ${request.url} ${status}`);
+    if (isChange) await server.late;
     if (lost === "a") {
       request.socket.destroy();
       return;
@@ -458,6 +461,7 @@ export async function start(): Promise<Server> {
     devices: [],
     policy: PAGE_POLICY,
     hold: undefined,
+    late: undefined,
     revokeAll: () => sessions.clear(),
     close: () => {
       http.close();

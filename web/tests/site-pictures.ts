@@ -38,9 +38,14 @@ for (const [file, width, height, body] of PAGES) {
   await page.screenshot({ path: at(file) });
 }
 if (argv[2]) {
+  // In English, as the README.
   const viewport = { width: 1440, height: 900 };
-  const page = await browser.newPage({ viewport, colorScheme: "light", locale: "de-DE", timezoneId: "Europe/Berlin" });
-  await page.goto(new URL("/demo/", argv[2]).href, { waitUntil: "networkidle" });
+  const page = await browser.newPage({ viewport, colorScheme: "light", locale: "en-GB", timezoneId: "Europe/Berlin" });
+  await page.goto(new URL("/demo/?lang=en", argv[2]).href, { waitUntil: "networkidle" });
+  await page.locator("nav, aside").getByText("Studium", { exact: true }).click();
+  await page.getByText("Zusammenfassung.pdf").waitFor();
+  await page.mouse.move(viewport.width / 2, viewport.height - 40);
+  await page.waitForTimeout(1500);
   const docs = fileURLToPath(new URL("../../docs/", import.meta.url));
   mkdirSync(docs, { recursive: true });
   await page.screenshot({ path: `${docs}lagune.png` });

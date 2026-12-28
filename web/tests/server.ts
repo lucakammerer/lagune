@@ -462,7 +462,10 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       const folders = files ? look(files, "folders", "", new URLSearchParams()) : null;
       const start = JSON.stringify({ demo: isDemo, account: name, root, folders, until });
       const page = readFileSync(new URL("index.html", WEB), "utf8").replaceAll("{{name}}", NAME);
-      response.writeHead(200, { ...headers, "content-type": "text/html", "content-security-policy": policy });
+      // The website learns what was on the screen in the demo.
+      const referrer = isDemo ? { "referrer-policy": "same-origin" } : {};
+      const own = { "content-type": "text/html", "content-security-policy": policy, ...referrer };
+      response.writeHead(200, { ...headers, ...own });
       response.end(page.replace("{{start}}", () => start.replaceAll("<", "\\u003c")));
       return;
     }

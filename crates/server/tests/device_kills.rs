@@ -150,7 +150,7 @@ fn check_a_planned_name_follows_the_rules(folder: &Path, logins: &[Login; 2]) {
         );
         assert!(!is_done, "it never makes room");
         let trace = fs::read_to_string(trace).unwrap();
-        if !trace.lines().last().unwrap().contains("(conflict)") {
+        if !trace.contains("(conflict)") {
             continue;
         }
         write(first, ".gitignore", ".env*");

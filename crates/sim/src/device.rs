@@ -61,7 +61,7 @@ pub struct Device {
     /// Where the last plan wanted to move what is ignored to make room. If it is in its old place, the engine
     /// does not know whether it has been there, so what is new there may be the same file, saved anew. If it is
     /// there, the engine does not know whether its user was faster.
-    making_room: Vec<(FileId, Place)>,
+    making_room: Vec<Place>,
     /// What a conflict keeps here, with a new name or as a copy, or what is in the last place of
     /// something shared, and where. No rule applies to it until its user takes it away from there. The
     /// engine only sees that when it merges, so until then there can be more than one place.
@@ -298,7 +298,7 @@ impl Device {
                 }
             }
         }
-        for (id, place) in &self.making_room {
+        for place in &self.making_room {
             // That can be itself: its user may have given it this name before the device did.
             if let Some(&other) = ids.get(place) {
                 let stay = Stay {
@@ -504,7 +504,7 @@ impl Device {
             let exempt = self.exempt.values_mut().flatten();
             let before = self.stays_before.iter_mut().map(|(_, stay)| stay);
             let places = stay_places(self.stays.values_mut().chain(before)).chain(exempt);
-            let places = places.chain(self.making_room.iter_mut().map(|(_, place)| place));
+            let places = places.chain(&mut self.making_room);
             for (parent, _) in places.filter(|(parent, _)| *parent == id) {
                 *parent = new;
             }
@@ -595,7 +595,7 @@ impl Device {
         }
         let asides = self.asides.iter().filter(|it| ignored.contains(&it.id));
         let making_room = asides.filter_map(|aside| match &aside.op {
-            Op::Move { parent, name, .. } => Some((aside.id, (*parent, name.clone()))),
+            Op::Move { parent, name, .. } => Some((*parent, name.clone())),
             _ => None,
         });
         self.making_room = making_room.collect();
@@ -1090,7 +1090,7 @@ impl Device {
                 let exempt = self.exempt.values_mut().flatten();
                 let before = self.stays_before.iter_mut().map(|(_, stay)| stay);
                 let places = stay_places(self.stays.values_mut().chain(before)).chain(exempt);
-                let places = places.chain(self.making_room.iter_mut().map(|(_, place)| place));
+                let places = places.chain(&mut self.making_room);
                 for (parent, _) in places.chain(self.shared.values_mut().flatten()) {
                     if *parent == aside.id {
                         *parent = id;

@@ -10,7 +10,7 @@ import { applyTheme, search, settings } from "./find.js";
 import { ago, date, size, sorted } from "./names.js";
 import { button, closeOutside, create, element, icon, iconButton, keepFocus, newName, openDialog, openMenu, say, shown, } from "./page.js";
 import { Tabs } from "./tabs.js";
-import { endUploads, isUploading, onArrival, upload } from "./transfer.js";
+import { endUploads, forgetLost, isUploading, lose, onArrival, upload } from "./transfer.js";
 import { language, words } from "./words.js";
 /** More rows at once are too slow for the browser. The next ones come when their user gets there. */
 const ROWS = 150;
@@ -34,24 +34,34 @@ let reading = new AbortController();
 let listed = "";
 // What stays in this browser. The names of files go when somebody signs out, because the next one may
 // be somebody else. Pinned folders stay for the same account, but only as ids.
-const pinsOf = () => `pinned ${localStorage.getItem("account") ?? ""}`;
+const pinsOf = () => `pinned ${api.account}`;
+const tabsOf = () => `tabs ${api.account}`;
+/** Who is signed in in this browser, as the window knows it in which that happened last. */
+const signedIn = () => localStorage.getItem("account") ?? undefined;
 function remember() {
-    localStorage.setItem("tabs", String(tabs));
+    // Another window has forgotten it already.
+    if (signedIn() !== api.account)
+        return;
+    localStorage.setItem(tabsOf(), String(tabs));
     localStorage.setItem(pinsOf(), JSON.stringify(pins));
 }
-function recall() {
-    tabs = new Tabs(HOME, localStorage.getItem("tabs"));
-    pins = [];
+function savedPins() {
+    const found = [];
     try {
         const saved = JSON.parse(localStorage.getItem(pinsOf()) ?? "[]");
         for (const { id, name } of Array.isArray(saved) ? saved.map(Object) : []) {
             if (api.isId(id))
-                pins.push({ id, name: typeof name === "string" ? name : "" });
+                found.push({ id, name: typeof name === "string" ? name : "" });
         }
     }
     catch {
         // Somebody has changed it by hand.
     }
+    return found;
+}
+function recall() {
+    tabs = new Tabs(HOME, localStorage.getItem(tabsOf()));
+    pins = savedPins();
     for (const pin of pins.filter(({ name }) => !name)) {
         void failure(async () => {
             pin.name = (await api.folder(pin.id)).path.at(-1)?.name ?? "";
@@ -60,28 +70,67 @@ function recall() {
     }
 }
 function forget() {
-    const ids = pins.map(({ id }) => ({ id }));
-    if (localStorage.getItem("account"))
-        localStorage.setItem(pinsOf(), JSON.stringify(ids));
-    localStorage.removeItem("tabs");
-    localStorage.removeItem("account");
+    if (api.account === undefined)
+        return;
+    localStorage.setItem(pinsOf(), JSON.stringify(savedPins().map(({ id }) => ({ id }))));
+    localStorage.removeItem(tabsOf());
+    if (signedIn() === api.account)
+        localStorage.removeItem("account");
 }
 // Signing in and out
-function showLogin(message = "") {
+/** Who has worked here last. */
+let last;
+/** Nothing of whoever has worked here stays, neither on the screen nor on its way to the server. */
+function leave() {
     current.close();
     // The next one to sign in here may be somebody else, who must not get the rest of the files.
     endUploads();
     showing.abort();
     reading.abort();
-    if (!app.hidden)
-        forget();
+    forget();
+    last = api.account ?? last;
+    api.workAs(undefined);
     for (const dialog of document.querySelectorAll("dialog"))
         dialog.close();
     view.replaceChildren();
     side.replaceChildren();
     strip.replaceChildren();
     devices = [];
+    say("");
+    document.title = NAME;
     app.hidden = true;
+}
+/**
+ * All windows of a browser are signed in as the same account. If another one has signed out or somebody
+ * else in, this one follows. `isOut` if the server has said that it is not signed in as it was. False if
+ * nothing has changed.
+ */
+function follow(isOut = false) {
+    const before = api.account;
+    const now = signedIn();
+    if (now === before && !isOut)
+        return false;
+    // Whoever has just signed in here is told there why it did not last. What they typed stays.
+    if (isOut && !login.hidden) {
+        forget();
+        api.workAs(undefined);
+        return true;
+    }
+    const isFirst = app.hidden;
+    leave();
+    if (now === undefined || now === before) {
+        // Who only opens the page does not need to be told.
+        showLogin(isFirst ? "" : words.signedOut);
+    }
+    else {
+        api.workAs(now);
+        history.replaceState(null, "", HOME);
+        void enter();
+        say(words.nowSignedIn(shown(now)));
+    }
+    return true;
+}
+function showLogin(message = "") {
     const field = (label, type, autocomplete) => {
         const input = create("input", { className: "input", id: newName(), type, autocomplete });
         input.required = true;
@@ -104,7 +153,8 @@ function showLogin(message = "") {
         isRunning = true;
         wrong.textContent = "";
         password.input.ariaInvalid = null;
-        const why = await failure(() => api.login(user.input.value, password.input.value));
+        const name = user.input.value;
+        const why = await failure(() => api.login(name, password.input.value));
         isRunning = false;
         if (why) {
             const isWrong = why === "signed out";
@@ -118,8 +168,12 @@ function showLogin(message = "") {
             }
             return;
         }
-        localStorage.setItem("account", user.input.value);
+        localStorage.setItem("account", name);
         say("");
+        forgetLost();
+        // Nobody is sent to a folder of somebody else.
+        if (last !== undefined && last !== name)
+            history.replaceState(null, "", HOME);
         await enter();
         if (!login.hidden)
             wrong.textContent = words.notKept;
@@ -132,23 +186,15 @@ function showLogin(message = "") {
 }
 async function signOut() {
     const why = await failure(() => api.logout());
-    if (why && why !== "signed out")
-        say(`${words.stillSignedIn} ${words.why[why]}`);
-    else {
-        showLogin();
-        // The next one here must not be sent to a folder of somebody else.
-        history.replaceState(null, "", HOME);
-    }
-}
-/** Whether that was the reason. Then the sign-in is there, and nothing of what was there before. */
-function isSignedOut(why) {
-    if (why !== "signed out")
-        return false;
-    // Several answers can say so, and the later ones must not empty what somebody types already. Who
-    // only opens the page does not need to be told.
-    if (login.hidden)
-        showLogin(app.hidden ? "" : words.signedOut);
-    return true;
+    // Then `follow` has done the rest.
+    if (why === "signed out")
+        return;
+    if (why)
+        return say(`${words.stillSignedIn} ${words.why[why]}`);
+    leave();
+    showLogin();
+    // The next one here must not be sent to a folder of somebody else.
+    history.replaceState(null, "", HOME);
 }
 // The frame
 function brand() {
@@ -404,6 +450,8 @@ function arrive() {
 }
 /** Another window or another device may have changed something while this window was behind others. */
 function lookAgain() {
+    if (follow())
+        return;
     const address = parseAddress(tabs.on.address);
     const place = address.view === "folder" ? address.id : address.view;
     if (app.hidden || document.hidden || view.dataset["place"] !== place)
@@ -452,7 +500,7 @@ async function show(isSame = false, isQuiet = false) {
         listed = JSON.stringify({ ...trash, seen: "" });
         render = () => showTrash(trash);
     }
-    if (signal.aborted || isSignedOut(why))
+    if (signal.aborted || why === "signed out")
         return;
     const now = address.view === "folder" ? current.folder?.seen : listed;
     if (isQuiet && why !== "gone" && (why || now === before))
@@ -764,7 +812,7 @@ function openColumn(note, file, handlers) {
 }
 /** Shows what `current` has now, after a change of its own. */
 function refresh(why) {
-    if (isSignedOut(why))
+    if (why === "signed out")
         return;
     const address = parseAddress(tabs.on.address);
     if (address.view !== "folder" || !current.folder) {
@@ -935,7 +983,7 @@ function foundMenu(file, place) {
 /** From a list that is not a folder. */
 async function restore(path, version, seen, name) {
     const why = await failure(() => api.restore(path, version, seen));
-    if (isSignedOut(why))
+    if (why === "signed out")
         return;
     await show(true);
     say(why ? words.why[why] : words.restored(shown(name)));
@@ -985,10 +1033,18 @@ function showTrash({ files, leftOut, seen }) {
 /** Into the folder that is shown now, also if its user goes elsewhere while they choose. */
 function choose() {
     const { id, folder } = current;
+    const { account } = api;
     if (!folder)
         return;
     const chosen = create("input", { type: "file", multiple: true });
-    chosen.addEventListener("change", () => upload([...(chosen.files ?? [])], id, folder));
+    chosen.addEventListener("change", () => {
+        const files = [...(chosen.files ?? [])];
+        // The window of the system stays open, whoever signs in meanwhile.
+        if (api.account === account)
+            upload(files, id, folder);
+        else
+            lose(files.length);
+    });
     chosen.click();
 }
 function canDrop(event) {
@@ -1052,6 +1108,17 @@ function setUp() {
     });
     addEventListener("popstate", arrive);
     addEventListener("focus", lookAgain);
+    // Going back from another page can bring this one back as it was.
+    addEventListener("pageshow", ({ persisted }) => {
+        if (persisted)
+            lookAgain();
+    });
+    // Nothing if somebody has deleted all of it.
+    addEventListener("storage", ({ key }) => {
+        if (key === "account" || key === null)
+            follow();
+    });
+    api.onSignedOut(() => follow(true));
     document.addEventListener("visibilitychange", lookAgain);
     addEventListener("beforeunload", (event) => {
         if (isUploading())
@@ -1079,4 +1146,8 @@ async function enter() {
     await show();
 }
 setUp();
-await enter();
+api.workAs(signedIn());
+if (api.account === undefined)
+    showLogin();
+else
+    await enter();

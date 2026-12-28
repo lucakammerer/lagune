@@ -94,11 +94,17 @@ export async function open(t: TestContext, options: BrowserContextOptions = {}, 
   return { page, server, ids, errors };
 }
 
-export async function signIn(page: Page): Promise<void> {
-  await page.getByLabel("Name").fill("ada");
+export async function signIn(page: Page, name = "ada"): Promise<void> {
+  await page.getByLabel("Name").fill(name);
   await page.getByLabel(/Passwor[dt]/).fill(PASSWORD);
   await page.getByRole("button", { name: /Anmelden|Sign in/ }).click();
   await page.locator("#heading").waitFor();
+}
+
+export async function signOut(page: Page): Promise<void> {
+  await page.getByRole("button", { name: "Einstellungen" }).click();
+  await page.getByRole("button", { name: "Abmelden" }).click();
+  await page.getByRole("heading", { name: "Anmelden" }).waitFor();
 }
 
 /** Signed in, in the folder with this path. */

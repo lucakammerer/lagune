@@ -112,6 +112,25 @@ export class Failed extends Error {
   }
 }
 
+/**
+ * For whom this window works, or nobody. All windows share one cookie, and another one can change it. So
+ * every request says for whom it is, and the server does nothing if the cookie is of somebody else.
+ */
+export let account: string | undefined;
+/** Another one for everybody who signs in here. */
+let session = 0;
+let signedOut = () => {};
+
+export function workAs(name: string | undefined): void {
+  account = name;
+  session += 1;
+}
+
+/** `callback` hears that this window is not signed in any more, whatever has asked the server. */
+export function onSignedOut(callback: () => void): void {
+  signedOut = callback;
+}
+
 /** The cookie with the token comes with the answer. No script can read it, this one included. */
 export async function login(name: string, password: string): Promise<void> {
   // Every login is a device of its own. With the time, its user knows which one to lock out.
@@ -119,6 +138,7 @@ export async function login(name: string, password: string): Promise<void> {
   const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString();
   const device = `Web browser, ${local.slice(0, 16).replace("T", " ")}`;
   await send("/web/login", { name, password, device });
+  workAs(name);
 }
 
 export async function logout(): Promise<void> {
@@ -231,13 +251,18 @@ export function upload(
     const request = new XMLHttpRequest();
     const stop = () => request.abort();
     request.open("POST", url);
+    for (const [name, value] of Object.entries(sender())) request.setRequestHeader(name, value);
     request.setRequestHeader("cloud-file", ascii(target));
     request.upload.onprogress = ({ loaded }) => progress?.(loaded);
     request.onload = () => {
       // Behind a redirect, something else has answered, and the file is nowhere.
       if (request.responseURL !== url) reject(new Failed("offline"));
       else if (request.status === 200) resolve();
-      else reject(new Failed(whyOf(request.status, request.responseText)));
+      else {
+        // The server has kept nothing of it.
+        progress?.(0);
+        reject(refusal(request.status, request.responseText));
+      }
     };
     request.onerror = () => reject(new Failed("offline"));
     request.onabort = () => reject(signal.reason);
@@ -341,6 +366,7 @@ async function send(url: string, body: object): Promise<void> {
 }
 
 async function read(url: string, signal: AbortSignal | undefined): Promise<unknown> {
+  const from = session;
   const answer = await ask(url, signal ? { signal } : {});
   let json: string;
   try {
@@ -349,6 +375,7 @@ async function read(url: string, signal: AbortSignal | undefined): Promise<unkno
     signal?.throwIfAborted();
     throw new Failed("offline", error);
   }
+  await stillIn(from);
   try {
     return JSON.parse(json);
   } catch (error) {
@@ -356,16 +383,43 @@ async function read(url: string, signal: AbortSignal | undefined): Promise<unkno
   }
 }
 
-async function ask(url: string, request: RequestInit): Promise<Response> {
+interface Question extends RequestInit {
+  headers?: Record<string, string>;
+}
+
+async function ask(url: string, request: Question): Promise<Response> {
+  const from = session;
   let answer: Response;
+  let body = "";
   try {
-    answer = await fetch(url, { ...request, redirect: "error" });
+    answer = await fetch(url, { ...request, headers: { ...request.headers, ...sender() }, redirect: "error" });
+    if (!answer.ok) body = await answer.text().catch(() => "");
   } catch (error) {
     request.signal?.throwIfAborted();
+    await stillIn(from);
     throw new Failed("offline", error);
   }
-  if (!answer.ok) throw new Failed(whyOf(answer.status, await answer.text().catch(() => "")));
+  request.signal?.throwIfAborted();
+  await stillIn(from);
+  if (!answer.ok) throw refusal(answer.status, body);
   return answer;
+}
+
+/** A header can only have ASCII. */
+function sender(): Record<string, string> {
+  return account === undefined ? {} : { "cloud-account": encodeURIComponent(account) };
+}
+
+/** Never comes back if another session has begun here. Its user must not hear of what the last one did. */
+async function stillIn(from: number): Promise<void> {
+  if (session !== from) await new Promise(() => {});
+}
+
+function refusal(status: number, body: string): Failed {
+  const why = whyOf(status, body);
+  // Without an account it is only a wrong password.
+  if (why === "signed out" && account !== undefined) signedOut();
+  return new Failed(why);
 }
 
 export function whyOf(status: number, body: string): Why {
@@ -373,6 +427,7 @@ export function whyOf(status: number, body: string): Why {
     case 400:
       // The app does not offer that, so another device has just moved one of the two.
       return /"itself"/.test(body) ? "changed" : "name";
+    // Nobody is, or somebody else.
     case 401:
       return "signed out";
     case 404:

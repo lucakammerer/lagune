@@ -208,6 +208,29 @@ test("older versions and deleted files come back", async () => {
   assert.equal(await (await here(`/web/file/${fresh.id}`)).text(), "new");
 });
 
+test("nothing happens to an account that is not the one of the cookie", async () => {
+  const folder = await newFolder();
+  const { seen, path } = await look(folder);
+  const name = String(path[0]?.name);
+  const as = (account: string): typeof fetch => (url, init) =>
+    here(url, { ...init, headers: { ...(init?.headers as Record<string, string>), "cloud-account": account } });
+  for (const account of ["bob", "", "Ada", "%"]) {
+    const refused = "401 other_account";
+    const id = newId();
+    assert.equal(await upload(as(account), { id, parent: folder, name: "a" }, "a"), refused, account);
+    assert.equal(await post(as(account), "create", { id, parent: folder, name: "b" }), refused);
+    assert.equal(await post(as(account), "move", { id: folder, parent: ROOT, name: "c", seen }), refused);
+    assert.equal(await post(as(account), "delete", { id: folder, seen }), refused);
+    assert.equal(await post(as(account), "logout", {}), refused);
+    for (const what of [`folder/${folder}`, "recent", "deleted", "devices", "search?q=a"]) {
+      assert.equal(await said(await as(account)(`/web/${what}`)), refused, what);
+    }
+  }
+  const { path: after, entries } = await look(folder);
+  assert.deepEqual([after.map(({ name }) => name), entries], [[name], []]);
+  assert.equal(await post(as("ada"), "delete", { id: folder, seen }), "200");
+});
+
 test("nobody gets an answer without a login, or from another page", async () => {
   const headers = { "sec-fetch-site": "same-origin" };
   const cross = { "sec-fetch-site": "cross-site" };

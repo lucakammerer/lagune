@@ -212,6 +212,7 @@ export function newId(): string {
 export interface Server {
   url: string;
   ada: Files;
+  bob: Files;
   /** Method, path and status of every answer, also if it was lost. */
   log: string[];
   /** The next changes never arrive, or their answers do not: one letter for each, `b` or `a`. */
@@ -236,7 +237,7 @@ export async function start(): Promise<Server> {
     ["ada", new Files()],
     ["bob", new Files()],
   ]);
-  const sessions = new Map<string, { files: Files; device: string }>();
+  const sessions = new Map<string, { name: string; files: Files; device: string }>();
 
   const upload = (files: Files, device: string, headers: IncomingMessage["headers"], bytes: Buffer) => {
     const { id, parent, name, seen } = json(String(headers["cloud-file"]));
@@ -382,6 +383,10 @@ export async function start(): Promise<Server> {
       const cookie = /(?:^|; )__Host-token=(\w+)/.exec(request.headers.cookie ?? "")?.[1] ?? "";
       const session = sessions.get(cookie);
       if (what !== "login" && !session) throw new Refusal(401);
+      // A link cannot say for whom it is.
+      const sender = request.headers["cloud-account"] ?? (request.method === "GET" ? undefined : "");
+      const isOther = session && sender !== undefined && sender !== encodeURIComponent(session.name);
+      if (what !== "login" && isOther) throw new Refusal(401, "other_account");
       const parts: Buffer[] = [];
       for await (const part of request) {
         parts.push(part);
@@ -399,7 +404,7 @@ export async function start(): Promise<Server> {
         if (!files || password !== PASSWORD) throw new Refusal(401);
         const token = randomBytes(32).toString("hex");
         // Here the name is the device, so two browsers in a test need two names.
-        sessions.set(token, { files, device: String(device) });
+        sessions.set(token, { name: String(name), files, device: String(device) });
         const rules = "Path=/; Secure; HttpOnly; SameSite=Strict";
         response.setHeader("set-cookie", `__Host-token=${token}; ${rules}`);
       } else if (session) {
@@ -437,6 +442,7 @@ export async function start(): Promise<Server> {
   const server: Server = {
     url: `http://localhost:${(http.address() as AddressInfo).port}`,
     ada: accounts.get("ada") ?? new Files(),
+    bob: accounts.get("bob") ?? new Files(),
     log: [],
     lose: "",
     answer: undefined,
@@ -467,7 +473,7 @@ const { fetch: realFetch } = globalThis;
 
 /** A browser without a window: it keeps the cookie, and says where its requests come from. */
 export async function browse(url: string, name = "ada", device = "Web browser"): Promise<typeof fetch> {
-  const headers = { "sec-fetch-site": "same-origin", cookie: "" };
+  const headers = { "sec-fetch-site": "same-origin", "cloud-account": encodeURIComponent(name), cookie: "" };
   const ask: typeof fetch = (path, init) =>
     realFetch(`${url}${path}`, { ...init, headers: { ...headers, ...init?.headers } });
   const body = JSON.stringify({ name, password: PASSWORD, device });

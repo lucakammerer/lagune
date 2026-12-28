@@ -39,6 +39,7 @@ const de = {
   notKept: "Dein Browser hat die Anmeldung nicht behalten. Erlaube Cookies für diese Seite.",
   signedOut: "Du wurdest abgemeldet. Bitte melde dich neu an.",
   stillSignedIn: "Du bist noch angemeldet.",
+  nowSignedIn: (text: string) => `Jetzt ist ${name(text)} angemeldet.`,
 
   // A list
   path: "Pfad",
@@ -128,6 +129,14 @@ const de = {
     number === 1 ? "1 Datei hochgeladen." : `${count(number)} Dateien hochgeladen.`,
   uploadOpen: (number: number) =>
     number === 1 ? "1 Datei wurde nicht hochgeladen." : `${count(number)} Dateien wurden nicht hochgeladen.`,
+  uploadsLost: (number: number) =>
+    number === 1
+      ? "1 Datei wurde nicht hochgeladen, weil ihr Konto hier abgemeldet wurde."
+      : `${count(number)} Dateien wurden nicht hochgeladen, weil ihr Konto hier abgemeldet wurde.`,
+  uploadsUnsure: (number: number) =>
+    number === 1
+      ? "Bei 1 Datei ist nicht sicher, ob sie noch angekommen ist."
+      : `Bei ${count(number)} Dateien ist nicht sicher, ob sie noch angekommen sind.`,
   uploadAsks: (number: number) =>
     number === 1 ? "1 Datei wartet auf deine Antwort." : `${count(number)} Dateien warten auf deine Antwort.`,
   stop: "Stoppen",
@@ -213,6 +222,7 @@ const en: Words = {
   notKept: "Your browser did not keep the sign-in. Allow cookies for this page.",
   signedOut: "You were signed out. Please sign in again.",
   stillSignedIn: "You are still signed in.",
+  nowSignedIn: (text) => `${name(text)} is signed in now.`,
 
   path: "Path",
   name: "Name",
@@ -297,6 +307,14 @@ const en: Words = {
   uploaded: (number) => (number === 1 ? "1 file uploaded." : `${count(number)} files uploaded.`),
   uploadOpen: (number) =>
     number === 1 ? "1 file was not uploaded." : `${count(number)} files were not uploaded.`,
+  uploadsLost: (number) =>
+    number === 1
+      ? "1 file was not uploaded, because its account was signed out here."
+      : `${count(number)} files were not uploaded, because their account was signed out here.`,
+  uploadsUnsure: (number) =>
+    number === 1
+      ? "It is not certain whether 1 file has still arrived."
+      : `It is not certain whether ${count(number)} files have still arrived.`,
   uploadAsks: (number) =>
     number === 1 ? "1 file waits for your answer." : `${count(number)} files wait for your answer.`,
   stop: "Stop",

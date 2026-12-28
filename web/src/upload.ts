@@ -110,13 +110,22 @@ export class Queue {
     this.#changed();
   }
 
-  /** For signing out: nothing more is sent, and nothing stays. */
-  end(): void {
+  /**
+   * For signing out: nothing more is sent, and nothing stays. Says how many files are not on the server,
+   * and of how many nobody knows that.
+   */
+  end(): { missing: number; unsure: number } {
+    const lost = this.items.filter(({ state }) => state !== "done" && state !== "left out");
+    const unsure = lost.filter(
+      ({ state, why, target, sent, file }) =>
+        target && (why === "offline" || (state === "sending" && sent >= file.size)),
+    ).length;
     this.#session.abort();
     this.#session = new AbortController();
     this.#folders.clear();
     this.items.length = 0;
     this.#changed();
+    return { missing: lost.length - unsure, unsure };
   }
 
   /** Whether closing the page would lose something. */

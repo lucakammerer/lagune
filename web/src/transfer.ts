@@ -14,13 +14,17 @@ const title = create("h2", { id: newName() });
 const bar = create("progress", { ariaLabel: words.uploads });
 const stopAll = button("btn alt", words.stopAll, () => queue.stopAll());
 const close = button("btn alt", words.close, () => {
+  forgetLost();
   queue.clear();
   // The button is gone with the window.
-  document.getElementById("heading")?.focus();
+  (document.getElementById("heading") ?? document.querySelector("input"))?.focus();
 });
 const list = create("ul", { className: "plain", role: "list" });
+/** Of an account that is not here any more. Only how many, because somebody else may read it. */
+const lost = { missing: 0, unsure: 0 };
+const lostText = create("p", { className: "m fine", role: "status" });
 place.setAttribute("aria-labelledby", title.id);
-place.append(create("div", { className: "uploads-head" }, title, stopAll, close), bar, list);
+place.append(create("div", { className: "uploads-head" }, title, stopAll, close), bar, lostText, list);
 
 // After any dialog, there is room for the next question.
 document.addEventListener("close", () => setTimeout(askNext), true);
@@ -51,7 +55,21 @@ export function upload(files: Iterable<File>, parent: string, folder: Folder): v
 
 export const isUploading = () => queue.isBusy;
 
-export const endUploads = () => queue.end();
+/** Nothing of them stays, except how many have not arrived, until somebody has read that. */
+export function endUploads(): void {
+  const { missing, unsure } = queue.end();
+  lose(missing, unsure);
+}
+
+export function lose(missing: number, unsure = 0): void {
+  lost.missing += missing;
+  lost.unsure += unsure;
+  update();
+}
+
+export function forgetLost(): void {
+  lose(-lost.missing, -lost.unsure);
+}
 
 const isMoving = ({ state }: Item) => state === "waiting" || state === "sending";
 
@@ -73,14 +91,19 @@ function update(): void {
     queue.clear();
     return;
   }
-  place.hidden = items.length === 0;
+  const { missing, unsure } = lost;
+  lostText.textContent = [missing > 0 && words.uploadsLost(missing), unsure > 0 && words.uploadsUnsure(unsure)]
+    .filter((text) => text)
+    .join(" ");
+  place.hidden = items.length === 0 && missing + unsure === 0;
   const { sent, all } = queue.progress;
   const isUndecided = open.every(({ state }) => state === "asking");
-  title.textContent = isBusy
+  const text = isBusy
     ? words.uploading(done.length, done.length + open.length)
     : isUndecided
       ? words.uploadAsks(open.length)
       : words.uploadOpen(open.length);
+  title.textContent = items.length === 0 ? words.uploads : text;
   bar.hidden = !isBusy;
   bar.max = Math.max(1, all);
   bar.value = sent;

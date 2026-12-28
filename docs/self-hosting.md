@@ -12,7 +12,7 @@ docker run -d --name lagune -p 127.0.0.1:8000:8000 \
   ghcr.io/lucakammerer/lagune
 ```
 
-Then open http://localhost:8000. The first start makes the account. Later starts change neither the account nor its password, whatever the variables say.
+Then open http://localhost:8000. The first start makes the account. Later starts change neither the account nor its password, whatever the variables say. They do not need them either: whoever may use Docker on this computer can read the variables of a container with `docker inspect`. To get rid of them, remove the container with `docker rm -f lagune` and start it again without the two lines that begin with `-e`.
 
 ## With compose
 
@@ -24,8 +24,11 @@ LAGUNE_PASSWORD=your-password
 ```
 
 ```sh
+chmod 600 .env
 docker compose up -d
 ```
+
+As soon as you can sign in, delete the line with `LAGUNE_PASSWORD` from `.env` and run `docker compose up -d` again. Then the password is neither in the file nor in the container.
 
 There the container has a read-only file system, no capabilities and at most 512 MB of memory. Container and volume have the same names as above, so every command below works for both.
 
@@ -93,16 +96,16 @@ See the [README](../README.md#sync-a-folder). The address is then that of the pr
 
 ## Back up
 
-Everything is in the volume, readable for whoever has the backup.
+Everything is in the volume, and the backup is not encrypted: whoever has it can read all files. With `umask 077` only you can read it on this computer. Keep it on a disk that is encrypted, and encrypt it before it goes to a computer of somebody else.
 
 ```sh
 docker stop lagune
-docker run --rm -v lagune:/data:ro -v "$PWD":/backup alpine:3.24 tar czf /backup/lagune.tar.gz -C /data .
+(umask 077 && docker run --rm -v lagune:/data:ro alpine:3.24 tar czf - -C /data . > lagune.new)
 docker start lagune
-tar tzf lagune.tar.gz | grep -x ./lagune/accounts.sqlite
+tar tzf lagune.new | grep -x ./lagune/accounts.sqlite && mv -f lagune.new lagune.tar.gz
 ```
 
-The last line has to print `./lagune/accounts.sqlite`. If it prints nothing, the backup is empty, for example because of a typing error in the name of the volume.
+The last line has to print `./lagune/accounts.sqlite`. If it prints nothing, the new backup is empty, for example because of a typing error in the name of the volume. Then `lagune.tar.gz` is still the one from before.
 
 ## Restore
 
@@ -138,18 +141,28 @@ docker rm -f lagune
 
 ## New password
 
-In the app, or here if you do not know the old one. The command reads the new one from its input, at least 12 characters, and signs out all browsers. Computers that sync stay signed in, and there is no command yet to sign one out.
+In the app, or here if you do not know the old one. The command reads the new one from its input, at least 12 characters, and signs out all browsers. Computers that sync stay signed in, unless you add `all` at the end.
 
 ```sh
 docker exec -i lagune /lagune-server password /data you
 ```
 
+## Sign out
+
+The settings of the app list all browsers and computers that are signed in, each with a button to sign it out. On a computer, `lagune devices` lists them with their numbers, and `lagune sign-out <number>` or `lagune sign-out others` signs them out. Both ask for the password. `lagune sign-out` alone signs out the computer itself. The files on a computer that is signed out stay there.
+
+A browser is signed out after 30 days without use, and 180 days after signing in at the latest. A computer that syncs stays signed in.
+
+## Log
+
+`docker logs lagune` says who signed in, with the address and the name of the device, and who had a wrong password. No password is in it, and no name that is not an account, because some type their password there. Of an IPv6 address it has the /64. After 50 wrong tries within ten minutes the others are not listed.
+
 ## Variables
 
 | Variable | Default | |
 |---|---|---|
-| `LAGUNE_ACCOUNT` | | Name of the account that the first start makes |
-| `LAGUNE_PASSWORD` | | Its password, at least 12 characters |
+| `LAGUNE_ACCOUNT` | | Name of the account that the first start makes. Not needed after that |
+| `LAGUNE_PASSWORD` | | Its password, at least 12 characters. Not needed after that |
 | `LAGUNE_KEEP_FREE_MB` | `1024` | An upload never leaves less than this free on the disk |
 | `LAGUNE_ADDRESS_HEADER` | last entry of `X-Forwarded-For` | The header with the address of the visitor, see [More than one proxy](#more-than-one-proxy) |
 | `LAGUNE_VERSION` | `latest` | Only in `compose.yaml`: the tag of the image |

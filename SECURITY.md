@@ -9,5 +9,6 @@ Known limits:
 - The server has no TLS of its own, see [docs/self-hosting.md](docs/self-hosting.md).
 - Files are not encrypted on the server. Whoever runs it can read them.
 - Every computer that syncs, and every browser that is signed in, can read and change everything of its account.
-- A computer that syncs cannot be signed out yet, for example after it was stolen. A new password signs out only browsers.
+- A computer that syncs stays signed in until somebody signs it out, in the settings of the app or with `lagune sign-out`. Do that at once if it is lost. The files on it stay there, so its disk should be encrypted. A browser is signed out after 30 days without use, and after 180 days in any case.
+- Backups are not encrypted, see [docs/self-hosting.md](docs/self-hosting.md#back-up).
 - Behind a proxy that is not on the same computer, passwords and files are readable on the way between the two.

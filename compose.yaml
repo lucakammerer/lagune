@@ -5,9 +5,9 @@ services:
     image: ghcr.io/lucakammerer/lagune:${LAGUNE_VERSION:-latest}
     container_name: lagune
     environment:
-      # Only the first start uses them, to make the account.
-      LAGUNE_ACCOUNT: ${LAGUNE_ACCOUNT:?}
-      LAGUNE_PASSWORD: ${LAGUNE_PASSWORD:?}
+      # Only the first start needs them, to make the account. Take the password out of `.env` after that.
+      LAGUNE_ACCOUNT: ${LAGUNE_ACCOUNT:-}
+      LAGUNE_PASSWORD: ${LAGUNE_PASSWORD:-}
       LAGUNE_KEEP_FREE_MB: ${LAGUNE_KEEP_FREE_MB:-1024}
       # Empty is the last entry of X-Forwarded-For.
       LAGUNE_ADDRESS_HEADER: ${LAGUNE_ADDRESS_HEADER:-}

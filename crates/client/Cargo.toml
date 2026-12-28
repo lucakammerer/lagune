@@ -17,7 +17,6 @@ path = "src/main.rs"
 blake3 = { version = "1.8.9", default-features = false, features = ["pure", "std"] }
 engine = { path = "../engine" }
 getrandom = { version = "0.4.4", features = ["std"] }
-name-to-handle-at = "0.1.0"
 protocol = { path = "../protocol" }
 rusqlite = { version = "0.44.0", default-features = false, features = ["bundled", "cache"] }
 rustix = { version = "1.1.7", features = ["event", "fs", "process", "time"] }
@@ -25,6 +24,12 @@ serde = { version = "1.0.230", default-features = false }
 socket2 = { version = "0.6.7", features = ["all"] }
 storage = { path = "../storage" }
 ureq = { version = "3.6.0", default-features = false, features = ["platform-verifier", "rustls"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+name-to-handle-at = "0.1.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+exacl = "0.13.0"
 
 [dev-dependencies]
 server = { path = "../server" }

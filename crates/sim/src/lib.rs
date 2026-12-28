@@ -454,10 +454,15 @@ impl World {
             (true, false) => &NAMES_WITH_RULES,
             (false, _) => &NAMES,
         };
+        let mut names = names.to_vec();
+        if cfg!(target_os = "macos") && self.devices[device].real.is_some() {
+            // Its disk takes them for the same as the names before them, unlike the simulated one.
+            names.retain(|name| !["A", "e\u{301}"].contains(name));
+        }
         if self.is_wide {
             changed.change_widely(&mut self.rng);
         } else {
-            changed.change(names, &mut self.rng);
+            changed.change(&names, &mut self.rng);
         }
         self.change_to(device, changed)
     }

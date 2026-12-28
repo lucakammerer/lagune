@@ -478,7 +478,8 @@ fn may_mount(name: &str) -> bool {
     let is_possible = |flags: &&str| {
         let mut command = Command::new("unshare");
         command.args([*flags, "true"]).stderr(Stdio::null());
-        command.spawn().unwrap().wait().unwrap().success()
+        // macOS has no such program.
+        command.status().is_ok_and(|status| status.success())
     };
     let Some(flags) = ["-m", "-Urm"].into_iter().find(is_possible) else {
         println!("{name} is skipped, because this user may not mount anything");
@@ -965,8 +966,45 @@ fn a_device_that_starts_again_recognises_its_files() {
     assert_eq!(later.len(), 4, "{later:?}");
 }
 
+/// The device takes at most 64 MiB of it at once.
+#[test]
+fn a_journal_can_be_larger_than_what_a_device_takes_at_once() {
+    let (process, folder) = start("large-journal");
+    // No disk takes these names, so they are gone again before the end.
+    let create = |id: u8, name: String| Op::Create {
+        id: FileId(id.into()),
+        parent: FileId::ROOT,
+        name,
+        kind: Kind::Folder,
+    };
+    let letter = |id: u8| char::from(b'0' + id).to_string();
+    let mut ops: Vec<_> = (1..=70)
+        .map(|id| create(id, letter(id).repeat(1 << 20)))
+        .collect();
+    ops.extend((1..=70).map(|id| Op::Delete { id: FileId(id) }));
+    ops.push(create(71, "after them".into()));
+    let observer = Observer::new(&process);
+    let mut cursor = Cursor::START;
+    for ops in ops.chunks(4) {
+        let batch: Batch = ops.iter().map(|op| (op.clone(), Vec::new())).collect();
+        let entries = observer.sync(cursor, &batch).unwrap();
+        assert_eq!(entries.len(), batch.len());
+        cursor = cursor_after(cursor, &entries);
+    }
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("mine", "1");
+    first.sync();
+    let mut second = Computer::new(&process, &folder, "second");
+    second.sync();
+    for computer in [&first, &second] {
+        let files = computer.files();
+        assert!(files.keys().eq(["after them", "mine"]), "{files:?}");
+    }
+}
+
 /// No other platform can have all of these beside each other. On Linux they are names like any other.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "as the name says")]
 fn names_that_only_linux_can_have_are_synced() {
     let (process, folder) = start("names");
     let mut first = Computer::new(&process, &folder, "first");
@@ -1016,6 +1054,7 @@ fn names_that_only_linux_can_have_are_synced() {
 /// macOS counts the characters of a name and Linux its bytes. What cannot exist here must not hold up
 /// anything else, and above all not look as if it had been deleted here.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "it is not too long there")]
 fn a_name_that_is_too_long_here_is_left_out_and_not_deleted() {
     let (process, folder) = start("long-names");
     let mut first = Computer::new(&process, &folder, "first");

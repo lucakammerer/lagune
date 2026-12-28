@@ -6,24 +6,38 @@ mod folder;
 mod keys;
 mod plan;
 mod state;
+mod steps;
 
 use std::{
     fmt::{self, Display, Formatter},
-    io::{self, ErrorKind},
+    io::{self, ErrorKind, Read},
     path::PathBuf,
 };
 
 use blake3::Hash;
 use engine::{Content, Op};
-use protocol::{Batch, Cursor, Deleted, LIMIT, Refusal, Token, Version, decode, encode};
+use protocol::{
+    Batch, Cursor, Deleted, LIMIT, Refusal, Token, Version, decode, decode_entries, encode,
+};
 use serde::{Serialize, de::DeserializeOwned};
-use ureq::Agent;
+use ureq::{Agent, Body, http::Response};
 
 use connection::agent;
 pub use device::{Device, Pace, Report};
 pub use folder::{Folder, Reason};
 pub use plan::Plan;
 pub use state::is_running;
+
+/// How many bytes of a journal the device takes at once. The rest it asks for afterwards. So it needs memory
+/// for the files that there are, but not for whatever a server sends.
+const PIECE: u64 = 64 * 1024 * 1024;
+
+/// How long the list of the chunks of a file can be. That is enough for 4 TB, or for 1 TB if all of them are
+/// as small as possible.
+const CHUNKS: u64 = 128 * 1024 * 1024;
+
+/// Entries of a journal, and whether there is nothing after them.
+pub(crate) type Piece = (Vec<(i64, Op)>, bool);
 
 #[derive(Debug)]
 pub enum Error {
@@ -113,20 +127,40 @@ impl Remote {
         }
     }
 
-    /// Everything that happened after `cursor`, and the number of the device that did it. `number` is
-    /// higher than that of every earlier request.
+    /// What happened after `cursor`, and the number of the device that did it. If that is more than
+    /// 64 MiB, only the first of it. `number` is higher than that of every earlier request.
     pub fn sync(
         &self,
         number: i64,
         cursor: Cursor,
         batch: &Batch,
     ) -> Result<Vec<(i64, Op)>, Error> {
-        self.ask("sync", &(number, cursor, batch))
+        Ok(self.sync_piece(number, cursor, batch)?.0)
+    }
+
+    pub(crate) fn sync_piece(
+        &self,
+        number: i64,
+        cursor: Cursor,
+        batch: &Batch,
+    ) -> Result<Piece, Error> {
+        self.check_pause()?;
+        let question = &(number, cursor, batch);
+        let mut answer = post(&self.agent, &self.url, "sync", &self.authorization, question)?;
+        let body = answer.body_mut().with_config().limit(u64::MAX);
+        let mut bytes = Vec::new();
+        body.reader().take(PIECE).read_to_end(&mut bytes)?;
+        let (entries, is_complete) = decode_entries(&bytes)?.map_err(Error::Refused)?;
+        if !is_complete && (entries.is_empty() || (bytes.len() as u64) < PIECE) {
+            let message = "the answer ends too early";
+            return Err(io::Error::new(ErrorKind::InvalidData, message).into());
+        }
+        Ok((entries, is_complete))
     }
 
     /// The same, but changes nothing on the server, not even which request was the last one.
-    pub(crate) fn look(&self, cursor: Cursor) -> Result<Vec<(i64, Op)>, Error> {
-        self.sync(0, cursor, &Batch::new())
+    pub(crate) fn look(&self, cursor: Cursor) -> Result<Piece, Error> {
+        self.sync_piece(0, cursor, &Batch::new())
     }
 
     pub fn put(&self, bytes: &[u8]) -> Result<Hash, Error> {
@@ -198,19 +232,31 @@ fn ask<T: DeserializeOwned>(
     authorization: &str,
     question: &impl Serialize,
 ) -> Result<T, Error> {
+    let mut answer = post(agent, url, what, authorization, question)?;
+    let limit = match what {
+        "login" | "room" | "put" | "get" | "revoke" => LIMIT as u64,
+        "chunks" => CHUNKS,
+        // A list that its user has asked for.
+        _ => u64::MAX,
+    };
+    let body = answer.body_mut().with_config().limit(limit);
+    decode::<Result<T, _>>(&body.read_to_vec()?)?.map_err(Error::Refused)
+}
+
+fn post(
+    agent: &Agent,
+    url: &str,
+    what: &str,
+    authorization: &str,
+    question: &impl Serialize,
+) -> Result<Response<Body>, Error> {
     let request = agent.post(format!("{url}/{what}"));
-    let mut answer = request
+    let answer = request
         .header("Authorization", authorization)
         .send(encode(question))?;
     if answer.status() != 200 {
         let message = format!("status {}", answer.status());
         return Err(io::Error::new(ErrorKind::InvalidData, message).into());
     }
-    let limit = match what {
-        "login" | "room" | "put" | "get" | "revoke" => LIMIT as u64,
-        // A list.
-        _ => u64::MAX,
-    };
-    let body = answer.body_mut().with_config().limit(limit);
-    decode::<Result<T, _>>(&body.read_to_vec()?)?.map_err(Error::Refused)
+    Ok(answer)
 }

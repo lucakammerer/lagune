@@ -17,7 +17,7 @@ use protocol::{Batch, Cursor, Refusal};
 use rustix::time::{ClockId, clock_gettime};
 
 use crate::{
-    Error, Folder, Plan, Remote,
+    Error, Folder, Piece, Plan, Remote,
     state::{Loaded, State},
 };
 
@@ -171,13 +171,13 @@ impl Device {
         scanned.map_err(Error::Disk)?;
         let (mut contents, mut cursor) = (folder.contents(), loaded.cursor);
         let mut is_restored = false;
-        let (entries, away) = loop {
+        let (mut piece, away) = loop {
             match server.look(cursor) {
-                Ok(entries) => break (entries, None),
+                Ok(piece) => break (piece, None),
                 Err(Error::Refused(Refusal::Ahead)) if !is_restored => {
                     (cursor, is_restored) = (Cursor::START, true);
                 }
-                Err(error @ Error::Failed(_)) => break (Vec::new(), Some(error)),
+                Err(error @ Error::Failed(_)) => break ((Vec::new(), true), Some(error)),
                 Err(error) => return Err(error),
             }
         };
@@ -204,12 +204,12 @@ impl Device {
             (loaded, folder) = state.loaded().and_then(open).map_err(Error::Disk)?;
         };
         if is_restored && away.is_none() {
-            device.compare(entries)?;
+            device.compare(piece)?;
         } else {
             let known = usize::try_from(device.cursor.seen - cursor.seen).unwrap_or_default();
-            let entries: Vec<_> = entries.into_iter().skip(known).collect();
-            device.check_knows_itself(&entries)?;
-            device.receive(entries)?;
+            piece.0.drain(..known.min(piece.0.len()));
+            device.check_knows_itself(&piece)?;
+            device.receive(piece)?;
         }
         let local = device.pretend_asides()?;
         let (target, remote_target, unsure) = device.outcome();
@@ -417,7 +417,7 @@ impl Device {
                 return true;
             }
             match self.server.look(self.cursor) {
-                Ok(entries) if entries.is_empty() && !is_away => {}
+                Ok((entries, _)) if entries.is_empty() && !is_away => {}
                 Err(Error::Failed(_)) if is_away => {}
                 // The next sync finds out what it is.
                 _ => return false,
@@ -529,17 +529,17 @@ impl Device {
             self.state.set_pending(&self.pending);
         }
         self.commit()?;
-        let answer = self.server.sync(self.sent, self.cursor, batch);
+        let answer = self.server.sync_piece(self.sent, self.cursor, batch);
         if matches!(answer, Err(Error::Refused(Refusal::Ahead))) {
             let journal = self.server.look(Cursor::START)?;
             return self.compare(journal).map(|()| true);
         }
-        let entries = answer?;
-        self.check_knows_itself(&entries)?;
+        let piece = answer?;
+        self.check_knows_itself(&piece)?;
         // Either the batch is in the answer or what others did before it, unless the server had a later
         // request already. The next number may still be too low, for years if a clock was wrong.
-        let is_ignored = entries.is_empty() && !batch.is_empty();
-        self.receive(entries)?;
+        let is_ignored = piece.0.is_empty() && !batch.is_empty();
+        self.receive(piece)?;
         if is_ignored {
             let message = "the server ignores what this device sends, because it had a later request \
                            from it. Maybe the clock was wrong, or a copy of this computer syncs too. \
@@ -551,23 +551,31 @@ impl Device {
         Ok(!is_ignored)
     }
 
-    /// `journal` is all that the server has. If this device has seen something else, the server was
-    /// restored from a backup. Then the device goes back to the last entry that both have. What happened
-    /// after that counts as done by its user, so it is sent again.
-    fn compare(&mut self, mut journal: Vec<(i64, Op)>) -> Result<(), Error> {
-        let checks = self.state.checks().map_err(Error::Disk)?;
+    /// `journal` begins with the first entry that the server has. If this device has seen something else, the
+    /// server was restored from a backup. Then the device goes back to the last entry that both have. What
+    /// happened after that counts as done by its user, so it is sent again.
+    fn compare(&mut self, (mut journal, mut is_complete): Piece) -> Result<(), Error> {
+        let mut checks = self.state.checks().map_err(Error::Disk)?.into_iter();
         let mut common = Tree::default();
         let mut cursor = Cursor::START;
         let mut len = 0;
-        for (entry, check) in journal.iter().zip(checks) {
+        loop {
+            if len == journal.len() && !is_complete {
+                let next = self.server.look(cursor)?;
+                journal.extend(next.0);
+                is_complete = next.1;
+            }
+            let Some(entry) = journal.get(len) else {
+                break;
+            };
             let next = cursor.after(entry);
-            if next.check != check {
+            if checks.next() != Some(next.check) {
                 break;
             }
             follow(&mut common, &entry.1)?;
             (cursor, len) = (next, len + 1);
         }
-        let later = journal.split_off(len);
+        let later = (journal.split_off(len), is_complete);
         if cursor == self.cursor {
             return self.receive(later);
         }
@@ -605,12 +613,25 @@ impl Device {
         self.scan()
     }
 
-    /// Fails if everything that this device had stored is gone. `entries` are those of the journal after
+    /// Fails if everything that this device had stored is gone. `entries` are the first of the journal after
     /// `cursor`. After [`Device::compare`] that proves nothing: a backup can be from before the first
     /// one that the device has seen.
-    fn check_knows_itself(&self, entries: &[(i64, Op)]) -> Result<(), Error> {
-        let mut own = entries.iter().filter(|(device, _)| *device == self.number);
-        if self.cursor.seen > 0 || !self.pending.is_empty() || own.next().is_none() {
+    fn check_knows_itself(&self, (entries, is_complete): &Piece) -> Result<(), Error> {
+        if self.cursor.seen > 0 || !self.pending.is_empty() {
+            return Ok(());
+        }
+        let is_own = |(device, _): &(i64, Op)| *device == self.number;
+        let after = |cursor: Cursor, entries: &[(i64, Op)]| {
+            entries.iter().fold(cursor, |last, entry| last.after(entry))
+        };
+        let (mut has_own, mut is_complete) = (entries.iter().any(is_own), *is_complete);
+        let mut cursor = after(self.cursor, entries);
+        while !has_own && !is_complete {
+            let next = self.server.look(cursor)?;
+            cursor = after(cursor, &next.0);
+            (has_own, is_complete) = (next.0.iter().any(is_own), next.1);
+        }
+        if !has_own {
             return Ok(());
         }
         // All that is left in the folder would look new, and be there twice.
@@ -619,14 +640,29 @@ impl Device {
         Err(Error::Disk(io::Error::new(ErrorKind::InvalidData, message)))
     }
 
-    /// `entries` are those of the journal after `cursor`.
-    fn receive(&mut self, entries: Vec<(i64, Op)>) -> Result<(), Error> {
-        if !self.pending.is_empty() {
-            self.state.set_pending(&Vec::new());
-        }
+    /// `piece` is the first of the journal after `cursor`. Gets the rest too.
+    fn receive(&mut self, (entries, mut is_complete): Piece) -> Result<(), Error> {
+        let had_pending = !self.pending.is_empty();
         let mut pending = mem::take(&mut self.pending).into_iter();
         let mut created = Vec::new();
-        for entry in entries {
+        let mut entries = entries.into_iter();
+        let mut result = Ok(());
+        loop {
+            let Some(entry) = entries.next() else {
+                if is_complete {
+                    break;
+                }
+                match self.server.look(self.cursor) {
+                    Ok(next) => (entries, is_complete) = (next.0.into_iter(), next.1),
+                    Err(error) => {
+                        // What was sent may be in the rest.
+                        self.pending = pending.collect();
+                        result = Err(error);
+                        break;
+                    }
+                }
+                continue;
+            };
             let cursor = self.cursor.after(&entry);
             let (device, op) = entry;
             follow(&mut self.remote, &op)?;
@@ -653,6 +689,9 @@ impl Device {
             }
             self.forget_plans();
         }
+        if had_pending {
+            self.state.set_pending(&self.pending);
+        }
         let (local, ignored) = (self.folder.local(), self.folder.ignored());
         created.retain(|&id| {
             // Together with the entry, because after a kill nothing else knows that it came back.
@@ -664,7 +703,7 @@ impl Device {
             self.note_changes(&before);
             self.is_outdated = true;
         }
-        Ok(())
+        result
     }
 
     /// Does the next step, on either side. False if there is none that is possible now.
@@ -906,8 +945,7 @@ impl Device {
             self.let_wait(&op);
             return Ok(false);
         }
-        if let Some((name, reason)) = self.folder.in_the_way(&op) {
-            let message = format!("{name:?} is not synced here and has its place: {reason}");
+        if let Some(message) = self.folder.in_the_way(&op) {
             let error = io::Error::new(ErrorKind::AlreadyExists, message);
             return Ok(self.leave_out(id, Error::Disk(error)));
         }

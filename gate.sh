@@ -28,8 +28,16 @@ server() {
 sim() { cargo test -p sim --locked; }
 seeds() { cargo run --release --locked -p sim -- --seconds 60; }
 crates() { cargo test --workspace --exclude server --exclude sim --locked; }
-# What works on macOS too. All of it is also in `crates`. The Git of Apple, because Homebrew's is too new.
-mac() { PATH=/usr/bin:$PATH cargo test --locked -p engine -p protocol -p storage; }
+# What works on macOS too. The Git of Apple, because Homebrew's is too new.
+mac() {
+  cargo clippy -p client --all-targets --locked -- -D warnings
+  PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p engine -p protocol -p storage
+}
+# The same for what depends on the disk with the files of the tests.
+mac_client() {
+  PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p client -p sim
+  PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p server --test device --test device_kills
+}
 # The app and the website, in the installed Google Chrome.
 web() {
   [ -e web/node_modules ] || npm --prefix web ci --ignore-scripts
@@ -54,6 +62,6 @@ real() {
 
 case ${1:-all} in
   all) lint; crates; server; kills; network; sim; seeds; web; real ;;
-  lint | crates | server | kills | network | sim | seeds | web | real | mac) "$1" ;;
-  *) echo "usage: ./gate.sh [lint | crates | server | kills | network | sim | seeds | web | real | mac]" >&2; exit 1 ;;
+  lint | crates | server | kills | network | sim | seeds | web | real | mac | mac_client) "$1" ;;
+  *) echo "usage: ./gate.sh [lint | crates | server | kills | network | sim | seeds | web | real | mac | mac_client]" >&2; exit 1 ;;
 esac

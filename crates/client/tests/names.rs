@@ -1,4 +1,6 @@
-//! Names that somebody made to harm whoever unpacks them in the synced folder.
+//! Names that somebody made to harm whoever unpacks them in the synced folder. APFS takes none of them,
+//! because they are not Unicode.
+#![cfg(target_os = "linux")]
 
 use std::{
     ffi::OsStr,

@@ -21,7 +21,10 @@ use rustix::{
 };
 use serde::{Serialize, de::DeserializeOwned};
 
-use crate::keys::{Changes, Key, Keys};
+use crate::{
+    keys::{Changes, Key, Keys},
+    steps::step,
+};
 
 /// What an entry is about. The numbers are stored.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -100,6 +103,9 @@ impl State {
             use_wal(&database)?;
             // The number of a request must survive a power failure before the request is sent.
             database.pragma_update(None, "synchronous", "FULL")?;
+            // For macOS, where `fsync` alone leaves it in the memory of the disk.
+            database.pragma_update(None, "fullfsync", true)?;
+            database.pragma_update(None, "checkpoint_fullfsync", true)?;
             database.execute_batch(
                 "BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS state (
@@ -291,6 +297,7 @@ impl State {
         if self.changes.is_empty() {
             return Ok(());
         }
+        step()?;
         let mut commit = || {
             let transaction = self.database.transaction()?;
             for ((part, key), value) in &self.changes {

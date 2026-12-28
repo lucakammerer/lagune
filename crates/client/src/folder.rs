@@ -2,6 +2,8 @@
 
 #[cfg(target_os = "linux")]
 mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
 
 use std::{
     borrow::Cow,
@@ -26,17 +28,21 @@ use engine::{
 use rustix::{
     fs::{
         Access, AtFlags, CWD, Dir, FileType, FlockOperation, Gid, Mode, OFlags, RenameFlags, Stat,
-        accessat, fchmod, fchown, flock, fstat, fsync, mkdirat, openat, renameat_with, statat,
-        unlinkat,
+        accessat, fchmod, fchown, flock, fstat, openat, statat,
     },
     io::Errno,
     path::Arg,
 };
 
-use crate::keys::{Changes, Key, Keys};
+use crate::{
+    keys::{Changes, Key, Keys},
+    steps::{fsync, mkdirat, renameat, renameat_with, step, unlinkat},
+};
 #[cfg(target_os = "linux")]
 use linux as system;
-use system::{Disk, Events, key_of, wait_for_event};
+#[cfg(target_os = "macos")]
+use macos as system;
+use system::{Disk, Events, key_of, mark_of, wait_for_event};
 
 /// What this program is still making, in [`UNFINISHED`]. Its user has never seen it.
 const PARTIAL: &str = "partial";
@@ -61,6 +67,8 @@ pub enum Reason {
     OtherDisk,
     /// It is a Git repository, but nobody can tell what Git tracks in it.
     Repository,
+    /// Another program has its content elsewhere, and would have to bring it back first.
+    Placeholder,
     /// It is not possible to read it, or the rules in it.
     Unreadable(ErrorKind),
 }
@@ -75,6 +83,10 @@ impl Display for Reason {
             Self::Repository => write!(
                 f,
                 "it is a Git repository, but it is not possible to read what Git tracks in it"
+            ),
+            Self::Placeholder => write!(
+                f,
+                "its content is only in the cloud of another program, such as iCloud"
             ),
             Self::Unreadable(error) => write!(f, "it is not possible to read it: {error}"),
         }
@@ -128,7 +140,7 @@ struct Rights {
     /// With an ACL, what this says about the group is only the most that the ACL can give.
     mode: Mode,
     /// Empty if there is none.
-    acl: Vec<u8>,
+    acl: system::Acl,
 }
 
 impl Rights {
@@ -143,7 +155,7 @@ impl Rights {
         })
     }
 
-    fn give(&self, file: &File) -> Result<(), Errno> {
+    fn give(&self, file: &File) -> io::Result<()> {
         // Nobody runs these bytes with the rights of somebody else. The system takes that away too when
         // a file is written to.
         let mode = self.mode - (Mode::SUID | Mode::SGID);
@@ -154,7 +166,7 @@ impl Rights {
             result => result.map(|()| mode)?,
         };
         system::set_acl(file, &self.acl)?;
-        fchmod(file, mode)
+        Ok(fchmod(file, mode)?)
     }
 
     /// What all others may do, but not the group.
@@ -260,7 +272,7 @@ impl Folder {
     }
 
     fn new(path: &Path) -> io::Result<Self> {
-        let root = open_folder(CWD, path)?;
+        let root = open_folder(CWD, path).map_err(system::explain)?;
         Ok(Self {
             disk: Disk::of(&root, path)?,
             root,
@@ -301,7 +313,7 @@ impl Folder {
     fn recognise(mut self, path: &Path, mark: Key, keys: Keys) -> io::Result<Self> {
         let found = match open_folder(&self.root, UNFINISHED) {
             Err(Errno::NOENT) => None,
-            unfinished => Some(key_of(&unfinished?)?),
+            unfinished => Some(mark_of(&unfinished?)?),
         };
         if found.as_ref() != Some(&mark) {
             let message = format!(
@@ -346,7 +358,7 @@ impl Folder {
         if self.only_looks {
             return Ok(None);
         }
-        let mark = key_of(&make_folder(&self.root, UNFINISHED)?)?;
+        let mark = mark_of(&make_folder(&self.root, UNFINISHED)?)?;
         if self.mark.as_ref() == Some(&mark) {
             return Ok(None);
         }
@@ -438,15 +450,33 @@ impl Folder {
         (local, ignored)
     }
 
-    /// The name of something closed that has the place which `op` needs, and why it stays there.
-    pub(crate) fn in_the_way<'a>(&self, op: &'a Op) -> Option<(&'a str, Reason)> {
+    /// What has the place that `op` needs, and stays there. It is something closed, or something whose name
+    /// is the same for the disk.
+    pub(crate) fn in_the_way(&self, op: &Op) -> Option<String> {
         let (Op::Create { parent, name, .. } | Op::Move { parent, name, .. }) = op else {
             return None;
         };
-        let id = self.local().at(*parent, name)?;
+        let Some(id) = self.local().at(*parent, name) else {
+            let similar = self.similar_name(*parent, name)?;
+            // It may be about to get this name itself.
+            let is_other = self.local().at(*parent, similar.to_str()?) != Some(op.id());
+            return is_other.then(|| {
+                format!("{similar:?} has its place, and this disk takes both names for one")
+            });
+        };
         let reason = self.ignored().contains(&id).then(|| self.closed(id))??;
         // The name that it has in the tree is not really taken.
-        (!matches!(reason, Reason::Name(_))).then_some((name.as_str(), reason))
+        (!matches!(reason, Reason::Name(_)))
+            .then(|| format!("{name:?} is not synced here and has its place: {reason}"))
+    }
+
+    /// See [`similar_name`]. If nobody can say, `None` too.
+    fn similar_name(&self, parent: FileId, name: &str) -> Option<OsString> {
+        if !system::TAKES_SIMILAR_NAMES {
+            return None;
+        }
+        let folder = self.folder(self.local(), parent).ok()??;
+        similar_name(&folder, name.as_ref()).ok()?
     }
 
     /// Why `id`, which is ignored, can neither become one with a folder of the server nor make room:
@@ -484,6 +514,9 @@ impl Folder {
                 None if names.last() == Some(&".git") => {
                     "Git's own data is never synced, so commits that were not pushed are only here"
                         .into()
+                }
+                None if names.last().is_some_and(|name| system::FINDER_FILES.contains(name)) => {
+                    "the Finder of macOS writes it anew on every computer".into()
                 }
                 None if self.found.without_rule.contains(&id) => {
                     "it was left out before and still is, although no rule says so any more. To sync \
@@ -753,8 +786,11 @@ impl Folder {
         let is_there = found
             .flatten()
             .is_some_and(|(key, _)| self.keys.ids(&key).any(|other| other == id));
-        // Another name of a hard link can have this place by now, and then the scan has seen it.
-        if is_there && self.local().at(*parent, name).is_none() {
+        // The scan has seen it if another name of a hard link has this place by now, or if it only got a name
+        // that is the same for the disk.
+        let is_seen =
+            self.local().at(*parent, name).is_some() || self.similar_name(*parent, name).is_some();
+        if is_there && !is_seen {
             let message = format!("{name:?} is still there, but its folder does not list it");
             return Err(io::Error::other(message));
         }
@@ -850,6 +886,15 @@ impl Folder {
         new_id: &mut dyn FnMut(&str) -> FileId,
     ) -> io::Result<bool> {
         let scan = Scan::new(synced, remote);
+        let everything = Rules::new(IgnoreFiles {
+            laguneignore: b"*",
+            ..IgnoreFiles::default()
+        });
+        let is_ignored = |rules: &Rules, id, parent, name: &str, is_folder: bool| {
+            let is_from_finder = !is_folder && system::FINDER_FILES.contains(&name);
+            let rules = if is_from_finder { &everything } else { rules };
+            scan.is_ignored(rules, id, parent, name, is_folder)
+        };
         let start = system::time(&self.root);
         let mut is_complete = true;
         let mut linked = Vec::new();
@@ -917,7 +962,7 @@ impl Folder {
                         continue;
                     };
                     let (name, is_folder) = (node.name.clone(), node.kind == Kind::Folder);
-                    let is_ignored = scan.is_ignored(&rules, id, parent, &name, is_folder);
+                    let is_ignored = is_ignored(&rules, id, parent, &name, is_folder);
                     // Nobody knows yet what is in it.
                     let is_new = !is_ignored && now.ignored.contains(&id);
                     if is_new {
@@ -961,7 +1006,7 @@ impl Folder {
                     && let Some(shown) = name.to_str()
                     && (stat.st_dev, stat.st_nlink) == (self.disk.device, 1)
                     && now.stamps.get(&id) == Some(&Stamp::of(&stat))
-                    && !scan.is_ignored(&rules, id, parent, shown, false)
+                    && !is_ignored(&rules, id, parent, shown, false)
                 {
                     gone.remove(&*name);
                     continue;
@@ -1001,17 +1046,19 @@ impl Folder {
                 // What is ignored may be large, and its content does not matter.
                 // But for a hard link that is no text, only the reason says its real name.
                 let has_name = name.to_str().is_some() || !may_be_twice;
-                let is_ignored = has_name && scan.is_ignored(&rules, id, parent, &shown, is_folder);
+                let is_ignored = has_name && is_ignored(&rules, id, parent, &shown, is_folder);
                 let mut new_stamp = None;
                 let content = match file_type {
                     _ if is_ignored => Ok(None),
                     _ if name.to_str().is_none() => Err(Reason::Name(name)),
                     _ if is_mounted => Err(Reason::OtherDisk),
+                    _ if system::is_placeholder(&stat) => Err(Reason::Placeholder),
                     FileType::Directory => Ok(None),
                     FileType::RegularFile => {
                         let stamp = Stamp::of(&stat);
                         let content = match self.unchanged(id, &stamp) {
-                            None => read_hash(&folder, &name),
+                            None if self.only_looks => read_hash(&folder, &name),
+                            None => read_safely(&folder, &name),
                             content => Ok(content),
                         };
                         if let Ok(None) = content {
@@ -1188,7 +1235,16 @@ impl Folder {
             _ if !now.has_found(old.parent) => return true,
             _ => &now.local,
         };
-        let look = |folder: OwnedFd| self.look(&folder, name);
+        let look = |folder: OwnedFd| {
+            // Its only name may be spelled in another way now.
+            if old.parent == place.0
+                && looks_like(name, place.1)
+                && similar_name(&folder, name)?.is_some()
+            {
+                return Ok(None);
+            }
+            self.look(&folder, name)
+        };
         let folder = self.folder(tree, old.parent);
         let found = folder.and_then(|folder| folder.map_or(Ok(None), look));
         found.is_ok_and(|found| found.is_some_and(|(found, _)| found == *key))
@@ -1440,7 +1496,18 @@ impl Folder {
             // The name that it has in the tree is not really taken.
             return Ok(true);
         }
-        let (Some((from, old)), Some(to)) = (self.find(id)?, self.free_place(parent, name)?) else {
+        let Some((from, old)) = self.find(id)? else {
+            return Ok(false);
+        };
+        let is_here = self.local().get(id).is_some_and(|it| it.parent == parent);
+        if is_here && similar_name(&from, name.as_ref())?.is_some_and(|it| it == *old) {
+            // It only gets another spelling, so nothing else can be there.
+            if let Err(error) = renameat(&from, &old, &from, name) {
+                return was_faster(error);
+            }
+            return Ok(self.is_safe(fsync(&from)));
+        }
+        let Some(to) = self.free_place(parent, name)? else {
             return Ok(false);
         };
         if let Err(error) = relocate(&from, &old, &to, name) {
@@ -1510,7 +1577,7 @@ impl Folder {
         let mut prepare = || {
             match kind {
                 Kind::File(content) => download(&unfinished, content, bytes, rights)?,
-                Kind::Folder => mkdirat(&unfinished, PARTIAL, Mode::from_raw_mode(0o777))?,
+                Kind::Folder => mkdirat(&unfinished, PARTIAL, Mode::RWXU)?,
             }
             self.keys.settle(id, false);
             if let Some((key, _)) = self.look(&unfinished, PARTIAL.as_ref())? {
@@ -1810,7 +1877,12 @@ fn read_rules(
         Ok(Some(bytes))
     };
     let read = |path: &Path| read_with(path, OFlags::NOFOLLOW);
-    let [gitignore, cloudignore, laguneignore] = RULE_FILES.map(|name| read(name.as_ref()));
+    let [gitignore, cloudignore, laguneignore] = RULE_FILES.map(|name| -> io::Result<_> {
+        let bytes = read(name.as_ref())?;
+        // Elsewhere, a file with a similar name has no rules.
+        let is_other = bytes.is_some() && similar_name(folder, name.as_ref())?.is_some();
+        Ok(bytes.filter(|_| !is_other))
+    });
     let gitignore = gitignore.map_err(unreadable)?.unwrap_or_default();
     let cloudignore = cloudignore.map_err(unreadable)?.unwrap_or_default();
     let laguneignore = laguneignore.map_err(unreadable)?.unwrap_or_default();
@@ -1856,7 +1928,12 @@ fn open_folder(folder: impl AsFd, path: impl Arg) -> Result<OwnedFd, Errno> {
 /// may look into it, because what is in it can come from a private folder.
 fn make_folder(folder: &OwnedFd, name: &str) -> io::Result<OwnedFd> {
     match mkdirat(folder, name, Mode::RWXU) {
-        Ok(()) | Err(Errno::EXIST) => Ok(open_folder(folder, name)?),
+        Ok(()) => {
+            let folder = open_folder(folder, name)?;
+            system::make_private(&folder)?;
+            Ok(folder)
+        }
+        Err(Errno::EXIST) => Ok(open_folder(folder, name)?),
         Err(error) => Err(error.into()),
     }
 }
@@ -1888,12 +1965,40 @@ fn look(folder: &OwnedFd, name: &OsStr) -> io::Result<Option<Stat>> {
     }
 }
 
+/// What `folder` finds as `name` if it lists it with another name. Some disks take `a` and `A` for the same.
+fn similar_name(folder: &OwnedFd, name: &OsStr) -> io::Result<Option<OsString>> {
+    if !system::TAKES_SIMILAR_NAMES {
+        return Ok(None);
+    }
+    let Some(stat) = look(folder, name)? else {
+        return Ok(None);
+    };
+    let entries = entries(folder)?;
+    if entries.iter().any(|entry| entry == name) {
+        return Ok(None);
+    }
+    for entry in entries {
+        if looks_like(&entry, name)
+            && look(folder, &entry)?.is_some_and(|found| found.st_ino == stat.st_ino)
+        {
+            return Ok(Some(entry));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether some disks may take these two names for the same.
+fn looks_like(one: &OsStr, other: &OsStr) -> bool {
+    !one.is_ascii() || !other.is_ascii() || one.eq_ignore_ascii_case(other)
+}
+
 /// `None` if there is no file, but maybe something else.
 fn open_file(folder: &OwnedFd, name: &OsStr) -> io::Result<Option<File>> {
     open_file_with(folder, name, OFlags::NOFOLLOW)
 }
 
 fn open_file_with(folder: &OwnedFd, name: &OsStr, flags: OFlags) -> io::Result<Option<File>> {
+    system::check_before_opening(folder, name)?;
     // Without `NONBLOCK`, a pipe would wait for somebody who writes to it.
     let flags = flags | OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC;
     match openat(folder, name, flags, Mode::empty()) {
@@ -1902,7 +2007,10 @@ fn open_file_with(folder: &OwnedFd, name: &OsStr, flags: OFlags) -> io::Result<O
             let is_file = file.metadata()?.is_file();
             Ok(is_file.then_some(file))
         }
-        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::NXIO) => Ok(None),
+        // The last two are for sockets.
+        Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP | Errno::NXIO | Errno::OPNOTSUPP) => {
+            Ok(None)
+        }
         Err(error) => Err(error.into()),
     }
 }
@@ -1910,6 +2018,16 @@ fn open_file_with(folder: &OwnedFd, name: &OsStr, flags: OFlags) -> io::Result<O
 fn read_hash(folder: &OwnedFd, name: &OsStr) -> io::Result<Option<Content>> {
     let file = open_file(folder, name)?;
     file.map(|file| hash(&file)).transpose()
+}
+
+/// The same, so that [`Folder::secure`] includes these bytes.
+fn read_safely(folder: &OwnedFd, name: &OsStr) -> io::Result<Option<Content>> {
+    let Some(file) = open_file(folder, name)? else {
+        return Ok(None);
+    };
+    let content = hash(&file)?;
+    system::sync_read(&file)?;
+    Ok(Some(content))
 }
 
 fn hash(file: &File) -> io::Result<Content> {
@@ -1921,8 +2039,8 @@ fn hash(file: &File) -> io::Result<Content> {
 /// The key of something that is mounted in the synced folder. Something else here may have the same number
 /// as something on that disk.
 fn mounted_key(stat: &Stat) -> Key {
-    let key = [stat.st_dev, stat.st_ino].map(u64::to_le_bytes).concat();
-    [MOUNTED, &key].concat().into()
+    let (device, inode) = (stat.st_dev.to_le_bytes(), stat.st_ino.to_le_bytes());
+    [MOUNTED, &device, &inode].concat().into()
 }
 
 /// Fails if nothing in `folder` may be changed. Asked before a download, which can be large. Otherwise
@@ -1944,7 +2062,8 @@ fn entries(folder: &OwnedFd) -> io::Result<Vec<OsString>> {
     })
 }
 
-/// Writes [`PARTIAL`] in `unfinished`, so that it survives a power failure.
+/// Writes [`PARTIAL`] in `unfinished`, so that it survives a power failure. Without `rights`, it is only for
+/// its owner.
 fn download(
     unfinished: &OwnedFd,
     content: Content,
@@ -1953,7 +2072,7 @@ fn download(
 ) -> io::Result<()> {
     let flags = OFlags::RDWR | OFlags::CREATE | OFlags::TRUNC;
     let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let file = openat(unfinished, PARTIAL, flags, Mode::from_raw_mode(0o666))?;
+    let file = openat(unfinished, PARTIAL, flags, Mode::RUSR | Mode::WUSR)?;
     let mut file = File::from(file);
     io::copy(bytes, &mut file)?;
     file.rewind()?;
@@ -1964,6 +2083,7 @@ fn download(
     if let Some(rights) = rights {
         rights.give(&file)?;
     }
+    step()?;
     file.sync_all()
 }
 
@@ -1974,7 +2094,8 @@ fn clear(unfinished: &OwnedFd) -> Result<(), Errno> {
         result => result,
     };
     match clear(AtFlags::empty()) {
-        Err(Errno::ISDIR) => clear(AtFlags::REMOVEDIR),
+        // The second one is what macOS says about a folder.
+        Err(error @ (Errno::ISDIR | Errno::PERM)) => clear(AtFlags::REMOVEDIR).map_err(|_| error),
         result => result,
     }
 }

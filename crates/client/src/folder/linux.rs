@@ -31,6 +31,12 @@ use rustix::{
 use super::{Event, Stamp, Time, mounted_key};
 use crate::keys::Key;
 
+/// `a` and `A` are two names.
+pub(super) const TAKES_SIMILAR_NAMES: bool = false;
+
+/// There is no Finder, so these are names like any other.
+pub(super) const FINDER_FILES: &[&str] = &[];
+
 /// The file system that the synced folder is on, and where that is mounted.
 pub(super) struct Disk {
     pub device: u64,
@@ -69,6 +75,26 @@ pub(super) fn key_of(folder: &OwnedFd) -> io::Result<Key> {
         .0
         .handle
         .into())
+}
+
+/// The same for the folder by which the synced one is recognised.
+pub(super) fn mark_of(folder: &OwnedFd) -> io::Result<Key> {
+    key_of(folder)
+}
+
+/// Why the system does not let us into the synced folder.
+pub(super) fn explain(error: Errno) -> io::Error {
+    error.into()
+}
+
+/// Whether the content is elsewhere, and reading it would bring it back.
+pub(super) fn is_placeholder(_: &Stat) -> bool {
+    false
+}
+
+/// Fails for `name` in `folder` if [`is_placeholder`].
+pub(super) fn check_before_opening(_: &OwnedFd, _: &OsStr) -> io::Result<()> {
+    Ok(())
 }
 
 /// Where the system says what happens in the folders.
@@ -178,6 +204,11 @@ pub(super) fn time(root: &OwnedFd) -> Option<Time> {
     Some(Stamp::of(&fstat(&file).ok()?).changed)
 }
 
+/// Makes sure that [`sync_disk`] includes the bytes of a file that a scan has just read. It does anyway.
+pub(super) fn sync_read(_: &File) -> Result<(), Errno> {
+    Ok(())
+}
+
 /// Returns when everything on the disk of `root` survives a power failure.
 pub(super) fn sync_disk(root: &OwnedFd) -> Result<(), Errno> {
     syncfs(root)
@@ -186,8 +217,10 @@ pub(super) fn sync_disk(root: &OwnedFd) -> Result<(), Errno> {
 /// Where Linux has the rights of single users and groups.
 const ACL: &str = "system.posix_acl_access";
 
+pub(super) type Acl = Vec<u8>;
+
 /// The access control list of `file`. Empty if there is none.
-pub(super) fn acl(file: &File) -> Result<Vec<u8>, Errno> {
+pub(super) fn acl(file: &File) -> Result<Acl, Errno> {
     let mut acl = vec![0; 1 << 16]; // It cannot be larger.
     let len = match fgetxattr(file, ACL, &mut acl[..]) {
         Err(Errno::NODATA | Errno::OPNOTSUPP) => 0,
@@ -206,4 +239,9 @@ pub(super) fn set_acl(file: &File, acl: &[u8]) -> Result<(), Errno> {
         Err(Errno::NODATA | Errno::OPNOTSUPP) => Ok(()),
         result => result,
     }
+}
+
+/// Nobody else may look into a folder with the mode for that, whatever the one that it is in says.
+pub(super) fn make_private(_: &OwnedFd) -> io::Result<()> {
+    Ok(())
 }

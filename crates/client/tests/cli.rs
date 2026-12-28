@@ -689,6 +689,7 @@ fn wait_for_upload(url: &str, bytes: &str) {
 
 /// The disk with its log is full, or the terminal in which it was started is closed.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS has no /dev/full")]
 fn the_program_goes_on_if_it_cannot_say_anything() {
     let (_process, url, computer) = start_one("cli-full-log");
     let full = fs::File::options().write(true).open("/dev/full").unwrap();

@@ -242,6 +242,31 @@ fn a_device_gives_up_on_an_endless_answer() {
     }
 }
 
+/// A list may be long, but nobody has memory for one without an end.
+#[test]
+fn a_device_gives_up_on_an_endless_list() {
+    let (sender, sent) = mpsc::channel();
+    let entry = encode(&(1_i64, folder(1, "x".repeat(100)).0));
+    let url = hostile_server(move |what, mut stream| {
+        let start = match what {
+            "sync" => encode(&Ok::<_, ()>(usize::MAX)),
+            _ => encode(&Ok::<_, ()>(Some(usize::MAX))),
+        };
+        let start = [&b"HTTP/1.1 200 OK\r\n\r\n"[..], &start].concat();
+        stream.write_all(&start).unwrap();
+        let entries = entry.repeat(MIB / entry.len());
+        let written = (0..512).take_while(|_| stream.write_all(&entries).is_ok());
+        sender.send(written.count()).unwrap();
+    });
+    let remote = Remote::new(&url, &[7; 32]);
+    // Of a journal it takes the first piece, and asks for the next one.
+    let entries = remote.sync(1, Cursor::START, &Batch::new()).unwrap();
+    assert!(entries.len() > 100_000, "{}", entries.len());
+    assert!(sent.recv().unwrap() < 128);
+    assert!(remote.chunks(Content([7; 32])).is_err());
+    assert!(sent.recv().unwrap() < 256);
+}
+
 /// They grow with the number of files, or of devices. If there were a limit, a device beyond it could
 /// never sync again.
 #[test]

@@ -5,13 +5,9 @@ use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Seek, Write},
     iter,
-    mem::MaybeUninit,
-    os::{
-        fd::OwnedFd,
-        unix::{
-            ffi::OsStrExt,
-            fs::{MetadataExt, PermissionsExt, chown, symlink},
-        },
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt, chown, symlink},
     },
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -23,15 +19,15 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(target_os = "linux")]
+use std::{mem::MaybeUninit, os::fd::OwnedFd};
 
 use client::{Folder, Reason};
 use engine::{Content, FileId, Kind, Node, Op, Synced, Tree};
+#[cfg(target_os = "linux")]
+use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use rustix::{
-    fs::{
-        XattrFlags, getxattr,
-        inotify::{self, CreateFlags, WatchFlags},
-        setxattr,
-    },
+    fs::{XattrFlags, getxattr, setxattr},
     io::Errno,
     time::{ClockId, clock_gettime},
 };
@@ -764,6 +760,7 @@ fn whatever_a_killed_process_took_out_is_given_back() {
 
 /// The first download fails because there is no space even for the folder that it needs.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS has no strace")]
 fn a_full_disk_does_not_stop_the_scans() {
     const NAME: &str = "a_full_disk_does_not_stop_the_scans";
     if runs_with_fault(NAME, "complete", "mkdirat:error=ENOSPC") {
@@ -819,6 +816,7 @@ fn an_unreadable_file_stays_left_out() {
 
 /// The disk could not read the file once. That it can by now causes no event.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS has no strace")]
 fn a_file_that_could_not_be_read_once_is_read_again() {
     const NAME: &str = "a_file_that_could_not_be_read_once_is_read_again";
     // Only the scan calls it by its name alone.
@@ -869,6 +867,7 @@ fn what_moved_into_an_unreadable_folder_does_not_look_deleted() {
 }
 
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "APFS takes no name that is not Unicode")]
 fn what_cannot_be_synced_is_left_out_and_says_why() {
     let mut device = Device::new("left-out");
     fs::write(device.path.join("../outside/secret"), "secret").unwrap();
@@ -916,6 +915,7 @@ fn what_cannot_be_synced_is_left_out_and_says_why() {
 
 /// It is the same folder or file as before, and its user has deleted nothing.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "APFS takes no name that is not Unicode")]
 fn what_is_synced_and_gets_a_name_that_is_not_unicode_does_not_look_deleted() {
     let mut device = Device::with_three_folders("renamed-without-unicode");
     let paths = device.paths_on_disk();
@@ -1051,6 +1051,7 @@ fn what_is_hidden_does_not_look_deleted_wherever_it_was() {
 /// when asked for a file in that block. Here the file is really gone, and strace gives that answer to
 /// the last question about it.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS has no strace")]
 fn what_a_damaged_folder_does_not_list_is_not_deleted() {
     const INNER: &str = "LAGUNE_TEST_DAMAGED";
     const NAME: &str = "in a damaged block";
@@ -1096,6 +1097,7 @@ fn what_a_damaged_folder_does_not_list_is_not_deleted() {
 /// disk, and the answer is that the file is there. It can also be a folder with something synced in it
 /// that is not synced itself yet.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS has no strace")]
 fn what_is_there_but_not_listed_is_not_deleted() {
     const NAME: &str = "what_is_there_but_not_listed_is_not_deleted";
     let folder = fs::canonicalize(env!("CARGO_TARGET_TMPDIR")).unwrap();
@@ -1298,6 +1300,7 @@ fn a_new_name_of_a_hard_link_is_not_the_old_file() {
 /// The first scan after a restart begins with what the server has. Another device may have moved
 /// something there that is still in its old place here, and only that place says which name is which.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "APFS takes no name that is not Unicode")]
 fn after_a_restart_no_name_of_a_hard_link_has_the_id_of_another() {
     let mut device = Device::new("restarted-links");
     fs::create_dir(device.path.join("p")).unwrap();
@@ -1389,6 +1392,7 @@ fn a_hard_link_in_the_place_of_another_one_has_its_real_name() {
 /// The tree shows both by the same name. The synced one would count as the one that cannot be synced, and
 /// every scan would fail.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "APFS takes no name that is not Unicode")]
 fn a_hard_link_that_only_looks_like_a_synced_one_is_another_file() {
     let mut device = Device::new("look-alike-link");
     let name = "a\u{fffd}";
@@ -1408,6 +1412,7 @@ fn a_hard_link_that_only_looks_like_a_synced_one_is_another_file() {
 /// The other name is no text, and the tree has one for it that is not on the disk. So it would look as if
 /// that one was renamed, and the synced one could not be synced any more.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "APFS takes no name that is not Unicode")]
 fn a_renamed_hard_link_is_not_the_one_whose_name_is_no_text() {
     // A rule leaves the second one out.
     for name in [&b"\xff"[..], b"\xff.secret"] {
@@ -1430,11 +1435,14 @@ fn a_renamed_hard_link_is_not_the_one_whose_name_is_no_text() {
 #[test]
 fn a_file_with_many_names_does_not_hold_up_a_scan() {
     // The last two ends are no text, and a rule leaves the very last out.
-    for (test, end) in [
+    let mut ends: Vec<(&str, &[u8])> = vec![
         ("many-names", &b""[..]),
         ("many-names-no-text", b"\xff"),
         ("many-names-ignored", b"\xff.secret"),
-    ] {
+    ];
+    // APFS takes no such name.
+    ends.truncate(if cfg!(target_os = "macos") { 1 } else { 3 });
+    for (test, end) in ends {
         let mut device = Device::new(test);
         device.write(".gitignore", "*.secret\n");
         let path = |number: usize| {
@@ -1566,11 +1574,13 @@ fn a_scan_after_any_changes_knows_everything() {
 }
 
 /// The folders that the system says somebody reads.
+#[cfg(target_os = "linux")]
 struct Readers {
     events: OwnedFd,
     folders: BTreeMap<i32, String>,
 }
 
+#[cfg(target_os = "linux")]
 impl Readers {
     fn new(device: &Device, folders: &[&str]) -> Self {
         let events = inotify::init(CreateFlags::NONBLOCK).unwrap();
@@ -1600,6 +1610,8 @@ impl Readers {
     }
 }
 
+// Only `inotify` says who reads a folder.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_change_is_found_by_reading_only_its_folder() {
     let mut device = Device::new("events");
@@ -1680,6 +1692,7 @@ const COUNTED: &str = "COUNTED_SCAN";
 /// If the system dropped events, the device looks at every file. Most of that time is spent in system
 /// calls, and with 700,000 files each one more adds up.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS has no strace")]
 fn a_look_at_an_unchanged_file_is_one_system_call() {
     const FILES: usize = 100;
     if env::var_os(COUNTED).is_some() {
@@ -1711,6 +1724,7 @@ fn a_look_at_an_unchanged_file_is_one_system_call() {
 }
 
 /// Changes so much in a folder that the system drops events.
+#[cfg(target_os = "linux")]
 fn flood(folder: &Path) {
     let limit = fs::read_to_string("/proc/sys/fs/inotify/max_queued_events").unwrap();
     let limit: usize = limit.trim().parse().unwrap();
@@ -1720,6 +1734,8 @@ fn flood(folder: &Path) {
     }
 }
 
+// It fills the queue of `inotify`.
+#[cfg(target_os = "linux")]
 #[test]
 fn everything_is_scanned_if_the_system_dropped_events() {
     let mut device = Device::new("overflow");
@@ -1791,6 +1807,7 @@ fn a_file_that_moves_during_a_scan_never_looks_deleted() {
 /// The first look can watch every folder. The second one finds new folders and reaches the limit for that.
 /// Then a file moves to one of them that was read already, and no event says so.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS has no strace")]
 fn a_file_that_moves_to_a_folder_that_nobody_watches_never_looks_deleted() {
     const NAME: &str = "a_file_that_moves_to_a_folder_that_nobody_watches_never_looks_deleted";
     // Four for the first scan, and three for the first look of the second one.
@@ -1851,6 +1868,8 @@ fn a_file_that_moves_to_a_folder_that_nobody_watches_never_looks_deleted() {
 
 /// The first look finds the file, but there is a new rule. During the second one the file moves, and the
 /// system drops the event about that. So this is the first look that misses it.
+// It fills the queue of `inotify`.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_file_that_moves_during_a_second_look_never_looks_deleted() {
     let mut device = Device::with_three_folders("moves-during-second-look");
@@ -1896,6 +1915,8 @@ fn a_file_that_moves_during_a_second_look_never_looks_deleted() {
 
 /// The first look misses the file. The second one finds it, but is not complete, because a folder moves
 /// away. During the third one the file moves again. Events are dropped each time, so nobody says so.
+// It fills the queue of `inotify`.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_file_that_an_incomplete_look_found_never_looks_deleted() {
     /// In the order in which a look reads them.
@@ -2120,6 +2141,7 @@ fn a_scan_that_fails_after_a_file_moved_forgets_nothing() {
 
 /// A device tries again every few seconds, as long as something is wrong.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS does not count what a thread reads")]
 fn a_scan_that_fails_keeps_what_it_has_read() {
     let mut device = Device::new("fails-again");
     let old = vec![7; 1 << 20];
@@ -2278,6 +2300,7 @@ fn a_new_rule_applies_to_a_file_that_looks_unchanged() {
 
 /// The number of folders that a user can watch is limited, and other programs need some too.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS has no strace")]
 fn without_events_everything_is_still_found() {
     for fault in [
         "inotify_init1:error=EMFILE",
@@ -2304,6 +2327,7 @@ fn without_events_everything_is_still_found() {
 /// Linux knows the files on NTFS and network drives by their handles, but cannot swap two of them
 /// there. An error in every sync would be all that the user ever sees of a new version.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS has no strace")]
 fn a_disk_that_cannot_swap_files_is_refused() {
     const INNER: &str = "LAGUNE_TEST_NO_SWAP";
     if let Some(path) = env::var_os(INNER) {
@@ -2372,6 +2396,47 @@ fn a_new_version_keeps_the_permissions() {
     }
 }
 
+/// What it had on the device that made it does not travel, so it may be private.
+#[test]
+fn new_files_and_folders_belong_only_to_their_user() {
+    let mut device = Device::new("private");
+    device.scan();
+    for (op, bytes) in [
+        (create(1, FileId::ROOT, "folder", None), &b""[..]),
+        (create(2, FileId(1), "file", Some("new")), b"new"),
+    ] {
+        assert!(device.folder.apply(&op, &mut { bytes }).unwrap());
+    }
+    let mode = |path: &str| fs::metadata(device.path.join(path)).unwrap().mode() & 0o777;
+    assert_eq!([mode("folder"), mode("folder/file")], [0o700, 0o600]);
+}
+
+/// Every Mac writes its own. If they were synced, they would change on all devices all the time.
+#[cfg(target_os = "macos")]
+#[test]
+fn what_the_finder_writes_is_left_out_unless_it_is_synced_already() {
+    let mut device = Device::new("finder");
+    for folder in ["old", "new"] {
+        fs::create_dir(device.path.join(folder)).unwrap();
+    }
+    let files = [".DS_Store", "Icon\r"];
+    // As an earlier version may have done.
+    device.sync();
+    for (id, name) in (1000..).zip(files) {
+        let op = create(id, device.id("old"), name, Some("synced"));
+        device.remote.apply(&op).unwrap();
+        assert!(device.folder.apply(&op, &mut &b"synced"[..]).unwrap());
+        device.synced.apply(&op);
+        device.write(&format!("new/{name}"), "new");
+    }
+    device.scan();
+    let left_out: BTreeMap<_, _> = device.folder.not_synced().collect();
+    assert_eq!(left_out.len(), files.len(), "{left_out:?}");
+    for name in files {
+        assert!(left_out[&format!("new/{name}")].contains("Finder"));
+    }
+}
+
 /// Otherwise another device could send bytes that others here run as if they were this user.
 #[test]
 fn a_new_version_does_not_run_as_its_owner() {
@@ -2389,6 +2454,7 @@ fn a_new_version_does_not_run_as_its_owner() {
 /// With such a list, the permissions of the group are only the most that the list can give. Without it,
 /// they would let the whole group read what only one other user may.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "its lists are other ones, see the test below")]
 fn a_new_version_keeps_the_access_control_list() {
     const ACL: &str = "system.posix_acl_access";
     // The kind, the permissions and the id of each: the owner, one user, the group, the most that
@@ -2437,6 +2503,44 @@ fn a_new_version_keeps_the_access_control_list() {
     }
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn a_new_version_keeps_the_access_control_list_of_a_mac() {
+    let mut device = Device::new("acl");
+    let list = |path: &Path| {
+        let output = Command::new("ls").arg("-led").arg(path).output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        text.lines().skip(1).map(String::from).collect::<Vec<_>>()
+    };
+    let allow = |path: &Path, entry: &str| {
+        let status = Command::new("chmod").args(["+a", entry]).arg(path).status();
+        assert!(status.unwrap().success());
+    };
+    for name in ["with", "without"] {
+        device.write(name, "old");
+        device.set_mode(name, 0o600);
+    }
+    allow(&device.path.join("with"), "everyone deny write");
+    allow(&device.path.join("with"), "group:staff allow read,readattr");
+    // What is created in the folder from now on starts with this.
+    allow(&device.path, "everyone allow read,file_inherit,directory_inherit");
+    fs::remove_dir_all(device.path.join(".cloud-unfinished")).unwrap();
+    device.sync();
+    for name in ["with", "without"] {
+        let path = device.path.join(name);
+        let before = list(&path);
+        assert_eq!(before.len(), if name == "with" { 2 } else { 0 }, "{before:?}");
+        let (id, content) = (device.id(name), content("new"));
+        let op = Op::Edit { id, content };
+        assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+        assert_eq!(device.read(name), "new");
+        assert_eq!(list(&path), before, "{name}");
+    }
+    let op = create(99, FileId::ROOT, "new", Some("new"));
+    assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+    assert!(list(&device.path.join("new")).is_empty());
+}
+
 /// Otherwise, all users may be able to read what is only for a team.
 #[test]
 fn a_new_version_belongs_to_the_same_group() {
@@ -2464,6 +2568,7 @@ fn a_new_version_belongs_to_the_same_group() {
 /// Then the old group may not read it, and the others only if the group could too: whoever is in it is one
 /// of them now.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "macOS has no strace")]
 fn a_new_version_that_cannot_belong_to_the_same_group_is_private() {
     const NAME: &str = "a_new_version_that_cannot_belong_to_the_same_group_is_private";
     // As the system calls the file that is open.

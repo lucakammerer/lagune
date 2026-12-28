@@ -94,6 +94,34 @@ pub fn encode(value: &impl Serialize) -> Vec<u8> {
     postcard::to_stdvec(value).expect("there is no limit to a vector")
 }
 
+/// The entries of a journal from an answer to `sync`, and whether these are all. If only the first of its
+/// bytes are here, they are not.
+pub fn decode_entries(bytes: &[u8]) -> io::Result<Result<(Vec<(i64, Op)>, bool), Refusal>> {
+    let failed = || io::Error::new(ErrorKind::InvalidData, "not understood");
+    let start = postcard::take_from_bytes::<Result<usize, Refusal>>(bytes);
+    let (len, mut rest) = start.map_err(|_| failed())?;
+    let len = match len {
+        Ok(len) => len,
+        Err(refusal) => return Ok(Err(refusal)),
+    };
+    let mut entries = Vec::new();
+    while entries.len() < len {
+        match postcard::take_from_bytes(rest) {
+            Ok((entry, later)) => {
+                entries.push(entry);
+                rest = later;
+            }
+            Err(postcard::Error::DeserializeUnexpectedEnd) => return Ok(Ok((entries, false))),
+            Err(_) => return Err(failed()),
+        }
+    }
+    if rest.is_empty() {
+        Ok(Ok((entries, true)))
+    } else {
+        Err(failed())
+    }
+}
+
 /// Fails unless the bytes are one such value and nothing else.
 pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     match postcard::take_from_bytes(bytes) {

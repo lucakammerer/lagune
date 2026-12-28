@@ -216,6 +216,24 @@ fn a_batch_needs_little_more_memory_than_its_bytes() {
     assert!(times < 10, "{growth} bytes, {times} times the request");
 }
 
+/// The shortest changes of which a batch can have as many as it likes.
+#[test]
+fn the_largest_batch_needs_little_more_memory_than_its_bytes() {
+    let (process, ada, _) = start("most-operations");
+    let before = peak(&process);
+    let id = FileId(1 << 120);
+    let batch: Batch = vec![(Op::Delete { id }, Vec::new()); 4 * MIB / 20];
+    let body = encode(&(1i64, Cursor::START, batch));
+    let mut stream = send(&process.address, "sync", &ada, &body);
+    let mut status = [0; 12];
+    stream.read_exact(&mut status).unwrap();
+    // It has read all of it, and there is nothing to delete.
+    assert_eq!(&status, b"HTTP/1.1 200");
+    let growth = peak(&process) - before;
+    let times = growth / body.len();
+    assert!(times < 10, "{growth} bytes, {times} times the request");
+}
+
 #[test]
 #[ignore = "every answer has the whole rest of the journal, see Network in DECISIONS.md"]
 fn answers_that_nobody_reads_do_not_fill_the_memory() {

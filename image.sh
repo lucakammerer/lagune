@@ -273,12 +273,27 @@ account=$(variable LAGUNE_ACCOUNT) password=$(variable LAGUNE_PASSWORD)
 
 name=files.example.com
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$name" -keyout "$work/$name.key" -out "$work/$name.pem" 2> /dev/null
-block docs/self-hosting.md 'server {' > "$work/nginx.conf"
-{ printf '{\n\tlocal_certs\n}\n'; block docs/self-hosting.md "$name {"; } > "$work/Caddyfile"
+# The proxies of the documents listen on every address. Here they are told to take only the two that are asked below,
+# because some computers of GitHub have something of their own on port 443 of another one. The rest is as documented.
+bridge=$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' bridge)
+# listen <what the line is in the document> <what it is here>
+listen() {
+  local block
+  block=$(cat)
+  [ "$(grep -cxF -- "$1" <<< "$block")" = 1 ] || fail "docs/self-hosting.md does not have one line '$1'"
+  echo "${block/"$1"/"$2"}"
+}
+block docs/self-hosting.md 'server {' |
+  listen "    listen 443 ssl;" "    listen 127.0.0.1:443 ssl; listen $bridge:443 ssl;" > "$work/nginx.conf"
+{
+  printf '{\n\tlocal_certs\n}\n'
+  block docs/self-hosting.md "$name {" | listen "$name {" "$name {"$'\n\t'"bind 127.0.0.1 $bridge"
+} > "$work/Caddyfile"
+timeout=$(block docs/self-hosting.md --entrypoints.https)
 cat > "$work/traefik.yaml" <<YAML
 http:
   routers:
-    lagune: { rule: "Host(\`$name\`)", entryPoints: [https], service: lagune, tls: {}, middlewares: [gzip] }
+    lagune: { rule: "Host(\`$name\`)", entryPoints: [https, bridge], service: lagune, tls: {}, middlewares: [gzip] }
   middlewares:
     gzip: { compress: {} }
   services:
@@ -300,9 +315,10 @@ program_in_alpine() {
   echo "ok: the program signs in and syncs through TLS in an empty Alpine, and refuses a wrong certificate"
 }
 proxy() {
-  # On the computers of GitHub, something else has it for a moment now and then.
-  for _ in $(seq 60); do [ -n "$(ss -Hltn 'sport = :443')" ] || break; sleep 1; done
-  [ -z "$(ss -Hltn 'sport = :443')" ] || { sudo -n ss -ltnp 'sport = :443' || true; fail "$1: the port 443 is taken"; }
+  # Also by something that listens on every address.
+  taken() { ss -Hltn 'sport = :443' | grep -F -e " 127.0.0.1:443 " -e " $bridge:443 " -e " 0.0.0.0:443 " -e " *:443 " -e " [::]:443 "; }
+  for _ in $(seq 60); do taken > /dev/null || break; sleep 1; done
+  ! taken || { sudo -n ss -ltnp 'sport = :443' || true; fail "$1: the port 443 is taken"; }
   docker run -d --name "proxy-$1" --network host "${@:2}" > /dev/null
   others+=("proxy-$1")
 }
@@ -332,7 +348,7 @@ through() {
     [ $tries -lt 30 ] || break
   done
   is "$1: tries to sign in" "$tries, then $code" "10, then 429"
-  to=(--resolve "$name:443:$(docker network inspect -f '{{(index .IPAM.Config 0).Gateway}}' bridge)")
+  to=(--resolve "$name:443:$bridge")
   is "$1: somebody else meanwhile" "$(sign_in "$password")" 200
   docker rm -f "proxy-$1" > /dev/null
 }
@@ -341,8 +357,9 @@ proxy nginx -v "$work/nginx.conf:/etc/nginx/conf.d/default.conf:ro" -v "$work/$n
 through nginx
 proxy caddy -v "$work/Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2-alpine
 through caddy
-proxy traefik -v "$work/traefik.yaml:/lagune.yaml:ro" traefik:v3.8 --entrypoints.https.address=:443 \
-  --providers.file.filename=/lagune.yaml "$(block docs/self-hosting.md --entrypoints.https)"
+proxy traefik -v "$work/traefik.yaml:/lagune.yaml:ro" traefik:v3.8 --providers.file.filename=/lagune.yaml \
+  --entrypoints.https.address=127.0.0.1:443 "$timeout" \
+  "--entrypoints.bridge.address=$bridge:443" "${timeout/.https./.bridge.}"
 through traefik
 echo "memory: $(docker stats --no-stream --format '{{.MemUsage}}' lagune)"
 echo "green after $SECONDS s"

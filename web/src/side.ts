@@ -53,6 +53,9 @@ export class Side {
   #parents = new Map<string, string>();
   #children = new Map<string, api.Branch[]>();
   #open = new Set<string>();
+  readonly #isDemo: boolean;
+  /** The first visit of the demo begins with the folders open that have others in them. */
+  #isFirstVisit = false;
   #place = "";
   /** Until when the rows of the tree move by themselves. */
   #following = 0;
@@ -67,6 +70,7 @@ export class Side {
     this.#status = button("nv", "", () => handlers.devices(this.#status));
     this.#status.append(this.#statusText);
     this.#status.ariaHasPopup = "dialog";
+    this.#isDemo = isDemo;
     this.#status.hidden = isDemo;
     const open = button("nv", words.settings, () => handlers.settings(), "settings");
     const main = PLACES.map(({ place, icon: image, text }) => {
@@ -117,7 +121,9 @@ export class Side {
 
   /** Before anything of the last account is on the screen again. */
   recall(): void {
-    this.#open = new Set(localStorage.getItem(`open ${api.account}`)?.split(" ").filter(api.isId) ?? []);
+    const open = localStorage.getItem(`open ${api.account}`);
+    this.#open = new Set(open?.split(" ").filter(api.isId) ?? []);
+    this.#isFirstVisit = this.#isDemo && open === null;
   }
 
   #remember(): void {
@@ -131,6 +137,10 @@ export class Side {
     this.#children = Map.groupBy(folders, ({ parent }) => parent);
     this.#parents = new Map(folders.map(({ id, parent }) => [id, parent]));
     this.#cut.hidden = !cut;
+    if (this.#isFirstVisit) {
+      this.#isFirstVisit = false;
+      for (const { id } of this.#children.get(api.ROOT) ?? []) if (this.#children.has(id)) this.#open.add(id);
+    }
     this.#build(isMoving);
   }
 

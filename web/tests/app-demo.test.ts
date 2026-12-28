@@ -22,6 +22,17 @@ test("the demo has nothing of an account, and leads back to the website", async 
   await page.waitForURL(`${server.url}/`);
 });
 
+test("the first visit of the demo shows what is in the folders, and what is closed stays closed", async (t) => {
+  const { page } = await openDemo(t);
+  const inside = page.locator("#side .kids").getByRole("link", { name: "Lineare Algebra", exact: true });
+  await inside.waitFor();
+  await page.getByRole("button", { name: /^Ordner in .Studium. zeigen$/ }).click();
+  await inside.waitFor({ state: "hidden" });
+  await page.reload();
+  await heading(page, "Dateien").waitFor();
+  assert.equal(await inside.isVisible(), false);
+});
+
 test("in the window of the website it has no way out, and grows with what is on the screen", async (t) => {
   const { page, server } = await openDemo(t);
   await page.goto(`${server.url}/`);

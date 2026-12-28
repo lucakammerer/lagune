@@ -24,6 +24,7 @@ Rust does everything except the thin layer each system demands.
 | Linux | normal folder, `lagune sync` | there |
 | Web | browse, upload, preview, earlier versions | there |
 | Web | share links | planned |
+| macOS | normal folder, `lagune sync` | in work |
 | macOS, iOS | File Provider, files on demand | planned |
 | Windows | Cloud Files API, files on demand | planned |
 | Android | DocumentsProvider | planned |

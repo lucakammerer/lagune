@@ -138,6 +138,7 @@ test("every page has one heading, its landmarks, and links that lead somewhere",
     "https://lucakammerer.de",
     "https://lucakammerer.de/impressum",
     "https://www.baden-wuerttemberg.datenschutz.de/",
+    "https://www.cloudflare.com/de-de/privacypolicy/",
     "mailto:kontakt@lucakammerer.de",
   ]);
 });

@@ -139,6 +139,8 @@ export async function doAll(page: Page, hand: Hand, see: (what: string) => Promi
 
   await press("link", "Klausuren");
   await heading(page, "Klausuren").waitFor();
+  // The file is where the folder was. A second press there in the same moment would not count.
+  await page.waitForTimeout(600);
   await press("link", `${name}.txt`);
   const window = look(page, `${name}.txt`);
   await window.locator(".sheet").getByText("zwei").waitFor();
@@ -174,7 +176,7 @@ export async function doAll(page: Page, hand: Hand, see: (what: string) => Promi
   await said(page, `${name}.txt liegt wieder am alten Platz.`);
   await press("link", "Zuletzt");
   await heading(page, "Zuletzt").waitFor();
-  await row(page, `${name}.txt`).getByText("Klausuren").waitFor({ state: isPhone(page) ? "attached" : "visible" });
+  await row(page, `${name}.txt`).getByText(isPhone(page) ? "· Klausuren" : "Klausuren", { exact: !isPhone(page) }).waitFor();
   await see("recent");
 
   await press("button", "Suchen");
@@ -192,8 +194,8 @@ export async function doAll(page: Page, hand: Hand, see: (what: string) => Promi
   await heading(page, "Studium").waitFor();
 
   // A folder goes with all that is in it, and comes back with it.
-  await menu("Klausuren", "Löschen");
-  await said(page, "Klausuren ist gelöscht.");
+  await menu("Klausuren", "In den Papierkorb");
+  await said(page, "Klausuren liegt im Papierkorb.");
   await file(page, "Klausuren").waitFor({ state: "detached" });
   await hand.takeBack();
   await said(page, "Klausuren liegt wieder am alten Platz.");

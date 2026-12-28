@@ -176,6 +176,23 @@ test("the last changes and the search", async (t) => {
   await page.locator(`${VIEW} .edit input`).waitFor();
 });
 
+test("with a slow server the folder says its name at once, and the search marks nothing that is no hit", async (t) => {
+  const { page } = await openIn(t);
+  let release = () => {};
+  const until = new Promise<void>((resolve) => (release = resolve));
+  await page.route(/web\/(folder|search)/, (route) => until.then(() => route.continue()));
+  await page.locator("#side").getByRole("link", { name: "Fotos", exact: true }).click();
+  await page.getByText("Wird geladen").waitFor();
+  await heading(page, "Fotos").waitFor();
+  await page.getByRole("button", { name: "Suchen" }).click();
+  await page.keyboard.type("b");
+  assert.equal(await dialogs(page).locator("[aria-selected=true]").count(), 0);
+  await dialogs(page).getByRole("option", { name: "Wird geladen" }).waitFor();
+  assert.equal(await dialogs(page).getByRole("option", { name: "Hochladen" }).count(), 0);
+  release();
+  await dialogs(page).locator("[aria-selected=true]").filter({ hasText: /blatt/i }).waitFor();
+});
+
 test("the line about the devices says only what the server knows", async (t) => {
   const { page, server } = await openIn(t);
   const now = Math.floor(Date.now() / 1000);

@@ -131,6 +131,7 @@ export type Target = Place | { id: string; seen: string };
  * - `demo full`: one visitor of the demo may not have more.
  * - `offline`: no answer came. What was asked for may have been done all the same.
  * - `outdated`: this page is older than the server, which asks for more than it knows.
+ * - `too many here`: too many from the same address use the demo.
  * - `server`: it could not do it, or it said something that nobody understands.
  */
 export type Why =
@@ -143,6 +144,7 @@ export type Why =
   | "password"
   | "short"
   | "too often"
+  | "too many here"
   | "busy"
   | "crowded"
   | "full"
@@ -168,12 +170,15 @@ export let account: string | undefined;
 /** Another one for everybody who signs in here. */
 let session = 0;
 let signedOut = (_why: Why) => {};
+/** In the demo nobody signs in, so nobody can have tried that too often. */
+let isForVisitors = false;
 
 /** Nothing can be asked for any more until somebody is let in again. */
 export const isOut = (why: Why | undefined) => why === "signed out" || why === "over";
 
-export function workAs(name: string | undefined): void {
+export function workAs(name: string | undefined, isDemo = false): void {
   account = name;
+  isForVisitors = isDemo;
   session += 1;
 }
 
@@ -540,13 +545,13 @@ async function stillIn(from: number): Promise<void> {
 }
 
 function refusal(status: number, body: string): Failed {
-  const why = whyOf(status, body);
+  const why = whyOf(status, body, isForVisitors);
   // Without an account it is only a wrong password.
   if (isOut(why) && account !== undefined) signedOut(why);
   return new Failed(why);
 }
 
-export function whyOf(status: number, body: string): Why {
+export function whyOf(status: number, body: string, isDemo = false): Why {
   switch (status) {
     case 400:
       // The app does not offer that, so another device has just moved one of the two.
@@ -564,7 +569,7 @@ export function whyOf(status: number, body: string): Why {
     case 422:
       return "outdated";
     case 429:
-      return "too often";
+      return isDemo ? "too many here" : "too often";
     case 503:
       if (/"demo_busy"/.test(body)) return "crowded";
       return /"busy"/.test(body) ? "busy" : "offline";

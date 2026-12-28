@@ -108,12 +108,12 @@ test("an open menu counts for what its user has seen", async (t) => {
   // The list below the menu is the new one now.
   await said(page, "1 Datei hochgeladen.");
   await row(page, "Lineare Algebra").getByText("4 Dateien").waitFor();
-  await item(page, "Löschen").click();
+  await item(page, "In den Papierkorb").click();
   await said(page, "Ein anderes Gerät war schneller.");
   assert.ok(server.ada.tree.has(id));
   // Asked again, it does what its user wants.
-  await choose(page, "Lineare Algebra", "Löschen");
-  await said(page, "Lineare Algebra ist gelöscht.");
+  await choose(page, "Lineare Algebra", "In den Papierkorb");
+  await said(page, "Lineare Algebra liegt im Papierkorb.");
   assert.ok(!server.ada.tree.has(id));
 
   const noten = ids["Studium/Noten.csv"] ?? "";
@@ -141,7 +141,7 @@ test("two presses on what takes a change back are one", async (t) => {
   assert.equal(names(server, ids["Studium"]).filter((name) => name.startsWith("Noten")).length, 1);
 });
 
-test("a deleted folder is not said to be in the trash", async (t) => {
+test("an empty folder is not said to be in the trash, where nothing of it is", async (t) => {
   const { page } = await openIn(t);
   await menuOf(page, "Leer").click();
   assert.equal(await item(page, "In den Papierkorb").count(), 0);

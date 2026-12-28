@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
-  choose, dialogs, field, file, focused, heading, look, names, openIn, row, said, signOut, still, text, undo,
+  choose, dialogs, field, file, focused, heading, look, names, openIn, row, said, signOut, still, text, undo, VIEW,
 } from "./chrome.ts";
 import { newId, ROOT } from "./server.ts";
 
@@ -113,8 +113,8 @@ test("a deleted folder comes back with everything that was in it, and nothing el
     return [...tree.values()].map(({ id, bytes }) => `${pathOf(id)} ${bytes?.length}`).sort();
   };
   const before = all();
-  await choose(page, "Studium", "Löschen");
-  await said(page, "Studium ist gelöscht.");
+  await choose(page, "Studium", "In den Papierkorb");
+  await said(page, "Studium liegt im Papierkorb.");
   await row(page, "Studium").waitFor({ state: "detached" });
   assert.ok(!all().some((path) => path.startsWith("/Studium")));
   await undo(page).click();
@@ -130,8 +130,8 @@ test("a deleted folder that cannot come back whole says what is missing", async 
   const { page, server, ids } = await openIn(t);
   // As many as before, and those are of something else.
   server.leftOut = 1;
-  await choose(page, "Studium", "Löschen");
-  await said(page, "Studium ist gelöscht.");
+  await choose(page, "Studium", "In den Papierkorb");
+  await said(page, "Studium liegt im Papierkorb.");
   server.leftOut = 3;
   await undo(page).click();
   await said(page, "Studium liegt wieder am alten Platz, aber 2 Dateien darin fehlen, weil ihr Pfad zu lang ist.");
@@ -144,6 +144,55 @@ test("a deleted folder that cannot come back whole says what is missing", async 
   await said(page, "Leer ist gelöscht.");
   await undo(page).click();
   await said(page, "Leer liegt wieder am alten Platz. Leere Ordner darin können fehlen.");
+});
+
+test("a folder that is gone is in the trash as one, with its files, and comes back as one", async (t) => {
+  const { page, server, ids } = await openIn(t);
+  const below = () => [...server.ada.tree.values()].filter(({ bytes }) => bytes).map(({ id }) => server.ada.path(id)).sort();
+  const before = below();
+  await choose(page, "Studium", "In den Papierkorb");
+  await row(page, "Studium").waitFor({ state: "detached" });
+  // This one is not in a folder that is gone.
+  server.ada.put("Server", { id: newId(), parent: ids["Fotos"] ?? "", name: "Alt.txt", bytes: text("x") });
+  await page.reload();
+  await file(page, "Fotos").click();
+  await choose(page, "Alt.txt", "In den Papierkorb");
+  await page.getByRole("link", { name: "Papierkorb" }).click();
+  await row(page, "Alt.txt").getByText("Fotos", { exact: true }).waitFor();
+  const inside = before.filter((path) => path.startsWith("Studium/"));
+  const folder = page.getByRole("button", { name: /^Dateien in .Studium. zeigen$/ });
+  await row(page, "Studium").first().getByText(`${inside.length} Dateien`).waitFor();
+  assert.equal(await row(page, "Studium").count(), 1);
+  assert.equal(await row(page, "Noten.csv").count(), 0);
+  await folder.click();
+  await row(page, "Noten.csv").getByText("Studium", { exact: true }).waitFor();
+  await page.locator(`${VIEW} .where`, { hasText: "Studium / Lineare Algebra" }).first().waitFor();
+  assert.equal(await page.locator(`${VIEW} .fs .f.inside`).count(), inside.length);
+  // One of them can be looked at, also after the page has been loaded anew.
+  await file(page, "Noten.csv").click();
+  await look(page, "Noten.csv").waitFor();
+  await page.reload();
+  await look(page, "Noten.csv").waitFor();
+  await page.keyboard.press("Escape");
+  await look(page, "Noten.csv").waitFor({ state: "detached" });
+  await row(page, "Studium").first().getByRole("button", { name: /^.Studium. zurücklegen$/ }).click();
+  await said(page, "Studium liegt wieder am alten Platz. Leere Ordner darin können fehlen.");
+  await page.locator(`${VIEW} .fs .f.inside`).first().waitFor({ state: "detached" });
+  await row(page, "Alt.txt").first().waitFor();
+  assert.deepEqual(below(), before);
+  assert.equal(names(server).filter((name) => name.startsWith("Studium")).length, 1);
+});
+
+test("in the list of the last changes something can be done at once, also if the app begins there", async (t) => {
+  const { page, server, ids } = await openIn(t);
+  await page.getByRole("link", { name: "Zuletzt" }).click();
+  await row(page, "Noten.csv").waitFor();
+  await page.reload();
+  await choose(page, "Noten.csv", "In den Papierkorb");
+  await said(page, "Noten.csv liegt im Papierkorb.");
+  await undo(page).click();
+  await said(page, "Noten.csv liegt wieder am alten Platz.");
+  assert.ok(names(server, ids["Studium"]).includes("Noten.csv"));
 });
 
 test("the keyboard takes the last change back, but not what is typed in a field", async (t) => {

@@ -112,7 +112,7 @@ export async function remove(place, entry, id, folder) {
         else
             tell(words.restored(name));
     };
-    say(entry.folder ? words.removedFolder(name) : words.removed(name), { text: words.undo, act: undo });
+    say(entry.files === 0 ? words.removedEmpty(name) : words.removed(name), { text: words.undo, act: undo });
 }
 /** For a file from a list that is not its folder. */
 export async function removeFound(place, file) {
@@ -289,6 +289,33 @@ export async function putBack(place, file, seen) {
         warn(words.why[why]);
     else
         say(words.restored(name));
+}
+export async function putBackFolder(place, row, { path, parent, files }, seen) {
+    const name = shown(path.split("/").at(-1) ?? "");
+    place.busy(row, true);
+    const why = await place.current.all(async () => {
+        const ids = new Map();
+        const folders = files.map((file) => file.path.split("/").slice(0, -1));
+        // First the folders, one level after the other. Two files at once would each make the one they are in.
+        for (let depth = path.split("/").length; folders.some(({ length }) => length >= depth); depth += 1) {
+            const level = new Set(folders.filter(({ length }) => length >= depth).map((names) => names.slice(0, depth).join("/")));
+            await each([...level], async (one) => {
+                const at = one.lastIndexOf("/");
+                const id = api.newId();
+                await api.createFolder({ id, parent: ids.get(one.slice(0, Math.max(0, at))) ?? parent, name: one.slice(at + 1) });
+                ids.set(one, id);
+            });
+        }
+        await each(files, (file) => api.restore(file.path, file.version, seen));
+    });
+    place.busy(row, false);
+    if (api.isOut(why))
+        return;
+    place.refresh(why);
+    if (why)
+        warn(words.why[why]);
+    else
+        say(words.restoredFiles(name));
 }
 /** An older version is the current one again. `time` is how its user knows it. */
 export async function bringBack(place, id, { path, seen, versions }, version, time) {

@@ -293,9 +293,18 @@ export class List {
         const sent = row.sent === undefined ? undefined : ring();
         sent?.show(row.sent ?? 0);
         const amount = create("div", { className: "sz", role: "cell" }, sent?.image ?? bytes);
-        const element = create("div", { className: "f", role: "row" }, names, create("div", { className: "dt", role: "cell", textContent: time }), amount, create("div", { className: "mo", role: "cell" }, this.#button(row, name)));
+        const element = create("div", { className: "f", role: "row" }, names, 
+        // On a phone, there is no room for it beside the name.
+        create("div", { className: "dt", role: "cell" }, time, create("span", { className: "at", textContent: where ? ` · ${where}` : "" })), amount, create("div", { className: "mo", role: "cell" }, this.#button(row, name)));
         if (sent)
             element.classList.add("up");
+        if (row.isInside)
+            element.classList.add("inside");
+        if (row.gone) {
+            link.role = "button";
+            link.ariaExpanded = String(row.gone.isOpen);
+            link.ariaLabel = words.showInside(name);
+        }
         element.dataset["id"] = row.id;
         const made = { row, element, link, says, show: sent?.show };
         link.addEventListener("click", (event) => {

@@ -50,7 +50,7 @@ const ACTIONS: Record<string, (page: Page) => Promise<void>> = {
   },
   "a move": (page) => file(page, "Noten.csv").dragTo(row(page, "Lineare Algebra")),
   "a delete": (page) => choose(page, "Noten.csv", "In den Papierkorb"),
-  "a deleted folder": (page) => item(page, "Löschen").click(),
+  "a deleted folder": (page) => item(page, "In den Papierkorb").click(),
   "another list": (page) => page.getByRole("link", { name: "Zuletzt" }).click(),
   "another folder": (page) => file(page, "Lineare Algebra").click(),
   "another password": (page) => page.keyboard.press("Enter"),

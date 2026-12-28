@@ -24,6 +24,7 @@ import {
   openBeside,
   openMenu,
   type Place,
+  hasKeys,
   refocus,
   say,
   shown,
@@ -33,8 +34,8 @@ import {
   write,
 } from "./page.ts";
 import { List, type Mode, type Row, type Sorting } from "./rows.ts";
-import { folderOf, search } from "./search.ts";
-import { deviceLines, isNow, settings } from "./settings.ts";
+import { folderOf, search, wayOf } from "./search.ts";
+import { connect, deviceLines, isNow, settings } from "./settings.ts";
 import { Side } from "./side.ts";
 import { followTheme } from "./theme.ts";
 import { forgetThumbs, recallThumbs, saveThumbs } from "./thumbs.ts";
@@ -64,6 +65,8 @@ let devices: api.Device[] = [];
 /** The other lists, as long as nothing has changed since they were loaded. */
 let recent: api.Found[] | undefined;
 let trash: api.Trash | undefined;
+/** All folders, as the server has said it last. */
+let branches: api.Branches | undefined;
 /** A folder that has no name yet. */
 let draft: api.Entry | undefined;
 /** What is on the screen now, also what is further down than anybody has scrolled. */
@@ -186,7 +189,7 @@ async function loadDevices(): Promise<void> {
   showStatus();
 }
 
-function openDevices(button: HTMLElement): void {
+function openDevices(at: HTMLElement): void {
   if (isDemo) return;
   void loadDevices();
   const lines = deviceLines(devices).map(([name, state]) =>
@@ -201,12 +204,16 @@ function openDevices(button: HTMLElement): void {
     lines.length > 0
       ? create("div", { role: "list" }, ...lines)
       : create("p", { className: "dv m", textContent: words.noDevices });
-  const dialog = create("dialog", { className: "menu", ariaLabel: words.devices, tabIndex: -1 }, content);
-  openBeside(dialog, button);
+  const more = button("", words.connect, () => {
+    shut(dialog);
+    connect();
+  });
+  const dialog = create("dialog", { className: "menu", ariaLabel: words.devices, tabIndex: -1 }, content, more);
+  openBeside(dialog, at);
 }
 
 function openSettings(): void {
-  settings({ isDemo, devices, signOut: wantSignOut });
+  settings({ isDemo, isFramed, devices, signOut: wantSignOut });
 }
 
 function openSearch(): void {
@@ -346,6 +353,7 @@ async function open(how: How, before?: Address): Promise<void> {
   // Until the answer comes, what was there stays, but not for so long that nothing seems to happen.
   const waiting = setTimeout(() => {
     if (!isPut()) put(how);
+    if (view) write(view.heading, titleOf(address));
     view?.inside.append(create("p", { className: "none", role: "status", textContent: words.loading }));
     showBar();
   }, PATIENCE);
@@ -368,7 +376,7 @@ const isPut = () => view?.place === placeOf(address);
 function settle(how: How, from: string | undefined): void {
   if (look) return;
   if (how === "higher" && from && view?.list?.elements.some((row) => row.dataset["id"] === from)) refocus(from);
-  else view?.heading.focus({ preventScroll: true });
+  else if (hasKeys()) view?.heading.focus({ preventScroll: true });
 }
 
 function isKnown(address: Address): boolean {
@@ -489,9 +497,12 @@ function render(isMoving: boolean, near?: string): void {
   showScrolled(view.element);
 }
 
+/** As in style.css. The button for uploads is only an arrow there. */
+const isPhone = matchMedia("(max-width: 820px)");
+
 function noneOf({ view }: Address): HTMLElement {
   const [title, text] = {
-    folder: [words.empty, words.emptyFolder],
+    folder: [words.empty, isPhone.matches ? words.emptyFolderPhone : words.emptyFolder],
     recent: [words.empty, words.emptyRecent],
     deleted: [words.emptyTrash, words.emptyTrashText],
   }[view] as [string, string];
@@ -600,14 +611,7 @@ function rowsOf(address: Address): Row[] {
     }));
   }
   if (address.view === "deleted") {
-    return (trash?.files ?? []).map(({ path, version, size, changed }) => ({
-      id: String(version),
-      entry: { id: api.ROOT, name: path.split("/").at(-1) ?? "", folder: false, size, changed },
-      version,
-      href: writeAddress({ view: "deleted", file: String(version) }),
-      where: folderOf(path),
-      act: { kind: "put back" },
-    }));
+    return trashRows();
   }
   const { id, folder } = current;
   if (!folder || id !== address.id) return [];
@@ -640,7 +644,71 @@ function rowsOf(address: Address): Row[] {
   });
 }
 
-function openRow({ id, entry }: Row): void {
+/** Files whose folder is gone too are in that one, as they were before. */
+function trashRows(): Row[] {
+  const rows: Row[] = [];
+  const gone = new Map([...goneFolders().values()].flatMap((folder) => folder.files.map((file) => [file, folder])));
+  for (const file of trash?.files ?? []) {
+    const folder = gone.get(file);
+    if (!folder) {
+      rows.push(deletedRow(file));
+      continue;
+    }
+    const { path } = folder;
+    // It is where the newest of its files would be.
+    if (folder.files[0] !== file) continue;
+    const isOpen = unfolded.has(path) || folder.files.some(({ version }) => String(version) === address.file);
+    const entry = { id: api.ROOT, name: path.split("/").at(-1) ?? "", folder: true, size: null, changed: file.changed, files: folder.files.length };
+    const row: Row = { id: `in-${file.version}`, entry, href: writeAddress({ view: "deleted" }), where: wayOf(path), act: { kind: "put back" } };
+    rows.push({ ...row, gone: { path, isOpen } });
+    if (isOpen) rows.push(...folder.files.map((file) => ({ ...deletedRow(file), isInside: true })));
+  }
+  return rows;
+}
+
+function deletedRow({ path, version, size, changed }: api.Deleted): Row {
+  return {
+    id: String(version),
+    entry: { id: api.ROOT, name: path.split("/").at(-1) ?? "", folder: false, size, changed },
+    version,
+    href: writeAddress({ view: "deleted", file: String(version) }),
+    where: wayOf(path),
+    act: { kind: "put back" },
+  };
+}
+
+/** The highest folders that are gone, by their path, with what was in them. None if not all folders are known. */
+function goneFolders(): Map<string, actions.Gone> {
+  const found = new Map<string, actions.Gone>();
+  if (!branches || branches.cut) return found;
+  const inside = Map.groupBy(branches.folders, ({ parent }) => parent);
+  for (const file of trash?.files ?? []) {
+    const names = file.path.split("/").slice(0, -1);
+    let parent = api.ROOT;
+    for (const [at, name] of names.entries()) {
+      const next = inside.get(parent)?.find((one) => one.name === name);
+      if (next) {
+        parent = next.id;
+        continue;
+      }
+      const path = names.slice(0, at + 1).join("/");
+      const folder = found.get(path) ?? { path, parent, files: [] };
+      folder.files.push(file);
+      found.set(path, folder);
+      break;
+    }
+  }
+  return found;
+}
+
+/** Those of them whose files are shown, by their path. */
+const unfolded = new Set<string>();
+
+function openRow({ id, entry, gone }: Row): void {
+  if (gone) {
+    if (!unfolded.delete(gone.path)) unfolded.add(gone.path);
+    return render(true);
+  }
   if (entry.folder) return go({ view: "folder", id: entry.id });
   // It is not on the server yet, or only just.
   if (address.view !== "deleted" && !api.isId(id)) return;
@@ -653,7 +721,10 @@ function actOn(row: Row, at: Place): unknown {
     const pending = pendingIn(current.id).find(({ id, key }) => key === row.id || id === row.id);
     return pending?.stop();
   }
-  if (act.kind === "put back") return putBack(row.id);
+  if (act.kind === "put back") {
+    const folder = row.gone && goneFolders().get(row.gone.path);
+    return trash && folder ? actions.putBackFolder(place, row.id, folder, trash.seen) : putBack(row.id);
+  }
   if (!api.isId(row.id) || row.id === draft?.id) return undefined;
   // The list below the menu can be another one before something in it is chosen.
   const { asked, folder } = current;
@@ -669,7 +740,8 @@ function actOn(row: Row, at: Place): unknown {
       { text: words.move, icon: "move", act: () => actions.move(place, entry, asked) },
     ]);
   }
-  const text = entry.folder ? words.removeFolder : words.remove;
+  // Of an empty folder nothing would be in the trash.
+  const text = entry.files === 0 ? words.removeEmpty : words.remove;
   groups.push([{ text, icon: "trash", isDangerous: true, act: () => remove(row.id, folder) }]);
   openMenu(at, words.more(shown(entry.name)), ...groups);
   return undefined;
@@ -760,9 +832,11 @@ async function loadBranches(): Promise<void> {
   await failure(async () => (found = await api.folders()));
   // A newer answer is on its way.
   if (!found || mine !== asked) return;
+  branches = found;
   side.show(found, true);
   side.goTo(address, true);
   showBar();
+  if (address.view === "deleted" && trash && isPut()) render(true);
 }
 
 // The open file
@@ -915,7 +989,8 @@ function quit(): void {
   element("bar", HTMLElement).replaceChildren();
   element("tabs", HTMLElement).replaceChildren();
   view = undefined;
-  draft = recent = trash = undefined;
+  draft = recent = trash = branches = undefined;
+  unfolded.clear();
   rows = [];
   devices = [];
   scrolled.clear();
@@ -1001,7 +1076,7 @@ function showOver(): void {
     action: words.startAnew,
     act: async () => {
       // Without the folder, which has another id in the next one.
-      location.replace(location.pathname);
+      location.replace(location.pathname + location.search);
       return "";
     },
   });
@@ -1038,12 +1113,13 @@ function recallDemo(): void {
 /** Shows the app to `name`. With what the page has brought along, that is done before the first frame. */
 async function begin(name: string, how?: "at once" | "signed in"): Promise<void> {
   const isFirst = how === "at once";
-  api.workAs(name);
+  api.workAs(name, isDemo);
   address = parseAddress(location.hash);
   const { at, over } = stateNow();
   farthest = Math.max(farthest, at);
   history.replaceState({ at, over: over && address.file !== undefined }, "", location.hash || writeAddress(address));
-  let { root, branches } = isFirst ? start : { root: undefined, branches: undefined };
+  let root: api.Folder | undefined;
+  ({ root, branches } = isFirst ? start : { root: undefined, branches: undefined });
   if (!root || !branches) {
     const why = await failure(async () => {
       [root, branches] = await Promise.all([api.folder(api.ROOT), api.folders()]);
@@ -1062,6 +1138,8 @@ async function begin(name: string, how?: "at once" | "signed in"): Promise<void>
   side.recall();
   if (isDemo) recallDemo();
   if (root) current.learn(api.ROOT, root);
+  // From the other lists something can be done too, and all of that belongs to a folder.
+  if (address.view !== "folder") current.recall(api.ROOT);
   hideLogin();
   app.hidden = false;
   if (branches) side.show(branches, false);

@@ -28,6 +28,10 @@ export interface Row {
   sent?: number;
   /** A file or a folder can be dragged somewhere else. */
   isMovable?: boolean;
+  /** Of a folder that is gone: its path, and whether its files are shown below it. */
+  gone?: { path: string; isOpen: boolean };
+  /** It is below such a folder. */
+  isInside?: boolean;
 }
 
 export interface Handlers {
@@ -347,11 +351,18 @@ export class List {
       "div",
       { className: "f", role: "row" },
       names,
-      create("div", { className: "dt", role: "cell", textContent: time }),
+      // On a phone, there is no room for it beside the name.
+      create("div", { className: "dt", role: "cell" }, time, create("span", { className: "at", textContent: where ? ` · ${where}` : "" })),
       amount,
       create("div", { className: "mo", role: "cell" }, this.#button(row, name)),
     );
     if (sent) element.classList.add("up");
+    if (row.isInside) element.classList.add("inside");
+    if (row.gone) {
+      link.role = "button";
+      link.ariaExpanded = String(row.gone.isOpen);
+      link.ariaLabel = words.showInside(name);
+    }
     element.dataset["id"] = row.id;
     const made: Shown = { row, element, link, says, show: sent?.show };
     link.addEventListener("click", (event) => {

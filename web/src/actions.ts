@@ -117,7 +117,7 @@ export async function remove(place: Place, entry: api.Entry, id: string, folder:
     else if (before?.isCut) tell(words.restoredFiles(name));
     else tell(words.restored(name));
   };
-  say(entry.folder ? words.removedFolder(name) : words.removed(name), { text: words.undo, act: undo });
+  say(entry.files === 0 ? words.removedEmpty(name) : words.removed(name), { text: words.undo, act: undo });
 }
 
 /** For a file from a list that is not its folder. */
@@ -294,6 +294,43 @@ export async function putBack(place: Place, file: api.Deleted, seen: string): Pr
   place.refresh(why);
   if (why) warn(words.why[why]);
   else say(words.restored(name));
+}
+
+/** A folder that is gone. `parent` is the one it was in, which is still there, and `files` are in the trash. */
+export interface Gone {
+  path: string;
+  parent: string;
+  files: api.Deleted[];
+}
+
+export async function putBackFolder(
+  place: Place,
+  row: string,
+  { path, parent, files }: Gone,
+  seen: string,
+): Promise<void> {
+  const name = shown(path.split("/").at(-1) ?? "");
+  place.busy(row, true);
+  const why = await place.current.all(async () => {
+    const ids = new Map<string, string>();
+    const folders = files.map((file) => file.path.split("/").slice(0, -1));
+    // First the folders, one level after the other. Two files at once would each make the one they are in.
+    for (let depth = path.split("/").length; folders.some(({ length }) => length >= depth); depth += 1) {
+      const level = new Set(folders.filter(({ length }) => length >= depth).map((names) => names.slice(0, depth).join("/")));
+      await each([...level], async (one) => {
+        const at = one.lastIndexOf("/");
+        const id = api.newId();
+        await api.createFolder({ id, parent: ids.get(one.slice(0, Math.max(0, at))) ?? parent, name: one.slice(at + 1) });
+        ids.set(one, id);
+      });
+    }
+    await each(files, (file) => api.restore(file.path, file.version, seen));
+  });
+  place.busy(row, false);
+  if (api.isOut(why)) return;
+  place.refresh(why);
+  if (why) warn(words.why[why]);
+  else say(words.restoredFiles(name));
 }
 
 /** An older version is the current one again. `time` is how its user knows it. */

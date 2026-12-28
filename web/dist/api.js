@@ -17,10 +17,13 @@ export let account;
 /** Another one for everybody who signs in here. */
 let session = 0;
 let signedOut = (_why) => { };
+/** In the demo nobody signs in, so nobody can have tried that too often. */
+let isForVisitors = false;
 /** Nothing can be asked for any more until somebody is let in again. */
 export const isOut = (why) => why === "signed out" || why === "over";
-export function workAs(name) {
+export function workAs(name, isDemo = false) {
     account = name;
+    isForVisitors = isDemo;
     session += 1;
 }
 /** `callback` hears that this window is not let in any more, whatever has asked the server. */
@@ -355,13 +358,13 @@ async function stillIn(from) {
         await new Promise(() => { });
 }
 function refusal(status, body) {
-    const why = whyOf(status, body);
+    const why = whyOf(status, body, isForVisitors);
     // Without an account it is only a wrong password.
     if (isOut(why) && account !== undefined)
         signedOut(why);
     return new Failed(why);
 }
-export function whyOf(status, body) {
+export function whyOf(status, body, isDemo = false) {
     switch (status) {
         case 400:
             // The app does not offer that, so another device has just moved one of the two.
@@ -380,7 +383,7 @@ export function whyOf(status, body) {
         case 422:
             return "outdated";
         case 429:
-            return "too often";
+            return isDemo ? "too many here" : "too often";
         case 503:
             if (/"demo_busy"/.test(body))
                 return "crowded";

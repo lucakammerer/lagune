@@ -1,6 +1,6 @@
 # Lagune
 
-Lagune keeps a folder the same on all your computers, through your own server, and keeps earlier versions.
+Lagune keeps a folder in sync across your Linux computers, through your own server, and keeps earlier versions. Everywhere else you open it in the browser.
 
 ![The app in the browser, with folders on the left and files on the right](docs/lagune.png)
 

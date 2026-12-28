@@ -66,7 +66,7 @@ jobs:
       - name: Keep the files of the tests in memory
         run: |
           truncate -s 2G /dev/shm/tests
-          mkfs.ext4 -q -E root_owner="$(id -u):$(id -g)" /dev/shm/tests
+          mkfs.ext4 -q -i 8192 -E root_owner="$(id -u):$(id -g)" /dev/shm/tests
           mkdir -p target/tmp
           sudo mount /dev/shm/tests target/tmp
       - run: ./gate.sh ${{ matrix.part }}

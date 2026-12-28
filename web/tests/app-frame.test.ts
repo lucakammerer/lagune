@@ -145,6 +145,8 @@ test("a link gets a tab behind this one with Cmd, Ctrl or the middle button", as
   assert.equal(await shownTab(page), "Lineare Algebra");
   await page.getByRole("complementary", { name: "Blatt 1.pdf" }).waitFor();
   assert.equal(page.context().pages().length, length, "the browser opens nothing of its own");
+  await page.reload();
+  await page.getByRole("complementary", { name: "Blatt 1.pdf" }).waitFor();
   await page.getByRole("tab").nth(3).click();
   await page.getByRole("complementary", { name: "Blatt 2.pdf" }).waitFor();
   await tab(page, "Studium").click();
@@ -183,9 +185,12 @@ test("a tab is dropped on the side of another one that has the line", async (t) 
     assert.ok(from && target);
     await page.mouse.move(from.x + 20, from.y + 10);
     await page.mouse.down();
-    const x = target.x + (side === "before" ? 4 : target.width - 4);
-    // A real mouse says all the time where it is, this one only when it moves.
-    for (const y of [10, 11]) await page.mouse.move(x, target.y + y, { steps: 5 });
+    const sides = [target.x + 4, target.x + target.width - 4];
+    if (side === "before") sides.reverse();
+    // Over the whole tab. A real mouse says all the time where it is, this one only when it moves.
+    for (const x of sides) {
+      for (const y of [10, 11]) await page.mouse.move(x, target.y + y, { steps: 5 });
+    }
     await page.locator(`.tab.${side}`).filter({ hasText: to }).waitFor();
     assert.equal(await page.locator(".tab.before, .tab.after").count(), 1);
     if (name === "Studium") await page.locator(".tabs").screenshot({ path: `${SHOTS}tab-line.png` });

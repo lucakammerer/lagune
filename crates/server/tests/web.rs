@@ -2684,6 +2684,8 @@ fn every_file_of_the_app_and_the_website_is_there() {
                 (_, "md" | "txt" | "ts") | ("page", "html") => continue,
                 ("index", "html") => "/".into(),
                 (page, "html") => format!("/{page}"),
+                // Where browsers and search engines look for them.
+                (_, "ico" | "xml") => format!("/{name}"),
                 _ => format!("{address}/{name}"),
             };
             files.push((process, format!("{folder}/{name}"), address));
@@ -2701,6 +2703,8 @@ fn every_file_of_the_app_and_the_website_is_there() {
             "jpg" | "jpeg" => "image/jpeg",
             "png" => "image/png",
             "svg" => "image/svg+xml",
+            "ico" => "image/x-icon",
+            "xml" => "application/xml",
             "webmanifest" => "application/manifest+json",
             other => panic!("what is {other}?"),
         };

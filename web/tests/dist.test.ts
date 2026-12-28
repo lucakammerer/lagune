@@ -35,3 +35,24 @@ test("the name of the app stands in one place", () => {
     readdirSync(join(web, folder)).map((file) => join(folder, file)))];
   assert.deepEqual(files.filter((file) => readFileSync(join(web, file), "utf8").includes(name)), []);
 });
+
+test("the mark is the same everywhere, and has the colours of its picture", () => {
+  const read = (path: string) => readFileSync(new URL(`../${path}`, import.meta.url));
+  const icon = String(read("icons/icon.svg"));
+  const [, back = "", front = "", shape = ""] = /rx="10.8" fill="(#\w+)".*fill="(#\w+)" d="(.*?)"/.exec(icon) ?? [];
+  // Another line begins where the second part does.
+  assert.ok(String(read("src/page.ts")).replace(/" \+\s+"/g, "").includes(`"${shape}"`));
+  for (const page of ["index", "en", "datenschutz"]) assert.ok(String(read(`site/${page}.html`)).includes(`d="${shape}"`));
+  for (const style of ["style.css", "site/site.css"]) {
+    assert.ok(String(read(style)).includes(`--mark: ${back};\n  --ink-mark: ${front};`), style);
+  }
+  for (const name of ["icon.svg", "icon-180.png", "favicon.ico"]) assert.ok(read(`icons/${name}`).equals(read(`site/${name}`)));
+
+  const { icons } = JSON.parse(String(read("icons/app.webmanifest"))) as {
+    icons: { src: string; sizes: string; purpose?: string }[];
+  };
+  for (const { src, sizes, purpose } of icons) {
+    assert.equal(purpose === "maskable", src.includes("maskable"), src);
+    if (src.endsWith(".png")) assert.equal(sizes, `${read(`icons/${src}`).readUInt32BE(16)}x${read(`icons/${src}`).readUInt32BE(20)}`);
+  }
+});

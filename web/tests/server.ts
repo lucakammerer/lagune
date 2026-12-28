@@ -26,6 +26,7 @@ const FILE_POLICY = "default-src 'none'; frame-ancestors 'none'; sandbox";
 const TYPES: Record<string, string> = {
   css: "text/css",
   html: "text/html",
+  ico: "image/x-icon",
   jpg: "image/jpeg",
   js: "text/javascript",
   png: "image/png",
@@ -47,7 +48,7 @@ function ownFile(name: string): { file: URL; type: string } | undefined {
 
 /** The same for the website, which is around the demo. */
 function siteFile(path: string, site: URL): { file: URL; type: string } | undefined {
-  const [, inside] = /^\/site\/([\w.-]+)$/.exec(path) ?? [];
+  const [, inside] = /^(?:\/site)?\/([\w-]+\.[\w.-]+)$/.exec(path) ?? [];
   const [, page = "index"] = /^\/([a-z]*)$/.exec(path) ?? (inside ? [] : [undefined, "?"]);
   const file = new URL(inside ?? `${page || "index"}.html`, site);
   const type = TYPES[file.pathname.split(".").at(-1) ?? ""];
@@ -587,10 +588,12 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       return;
     }
     const isApp = url.pathname.startsWith(`${base}app/`);
-    const own = isApp ? ownFile(url.pathname.slice(base.length + 4)) : isDemo ? siteFile(url.pathname, site) : undefined;
+    const isIcon = url.pathname === `${base}favicon.ico`;
+    const name = isIcon ? "favicon.ico" : url.pathname.slice(base.length + 4);
+    const own = isApp || isIcon ? ownFile(name) : isDemo ? siteFile(url.pathname, site) : undefined;
     if (own) {
       const { file, type } = own;
-      const rules = { "content-security-policy": isApp ? policy : SITE_POLICY, "cache-control": "no-cache" };
+      const rules = { "content-security-policy": isApp || isIcon ? policy : SITE_POLICY, "cache-control": "no-cache" };
       response.writeHead(200, { ...headers, "content-type": type, ...rules });
       const bytes = readFileSync(file);
       response.end(type === "text/html" ? bytes.toString().replaceAll("{{name}}", NAME) : bytes);

@@ -15,7 +15,8 @@
   --red: #c0362c;
   --glass: rgb(255 255 255 / 0.82);
   --scrim: rgb(20 28 30 / 0.2);
-  --mark: linear-gradient(#168b95, #0a626a);
+  --mark: #36b3a8;
+  --ink-mark: #0b3b40;
   --shadow: 0 0 0 0.5px rgb(0 0 0 / 0.1), 0 12px 40px rgb(0 0 0 / 0.16);
   --big: 0 0 0 0.5px rgb(0 0 0 / 0.12), 0 30px 90px rgb(0 0 0 / 0.3);
   --raised: 0 1px 2.5px rgb(0 0 0 / 0.1);
@@ -94,8 +95,8 @@ h1:focus, h2:focus, dialog:focus, #stage:focus { outline: 0; }
 #skip { position: fixed; left: 12px; top: 12px; z-index: 90; }
 #skip:not(:focus) { transform: translateY(-80px); }
 
-.mark { width: 26px; height: 26px; border-radius: 7px; background: var(--mark); color: #fff; display: grid; place-items: center; flex: none; }
-.mark svg { width: 17px; height: 17px; stroke-width: 2.3; }
+.mark { width: 26px; height: 26px; border-radius: 7px; background: var(--mark); display: grid; place-items: center; flex: none; }
+.mark svg { width: 100%; height: 100%; fill: var(--ink-mark); stroke: none; }
 
 /* Buttons: everything answers a press in the same way */
 

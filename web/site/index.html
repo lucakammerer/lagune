@@ -13,17 +13,38 @@
     <link rel="canonical" href="https://lagune.lucakammerer.de/" />
     <link rel="alternate" hreflang="de" href="https://lagune.lucakammerer.de/" />
     <link rel="alternate" hreflang="en" href="https://lagune.lucakammerer.de/en" />
+    <link rel="alternate" hreflang="x-default" href="https://lagune.lucakammerer.de/" />
     <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Lagune" />
+    <meta property="og:locale" content="de_DE" />
     <meta property="og:url" content="https://lagune.lucakammerer.de/" />
-    <meta property="og:title" content="Lagune" />
-    <meta property="og:description" content="Dateien auf dem eigenen Server" />
-    <meta property="og:image" content="https://lagune.lucakammerer.de/site/social.png" />
+    <meta property="og:title" content="Lagune: Dateien auf dem eigenen Server" />
+    <meta property="og:description" content="Hält einen Ordner auf deinen Linux-Rechnern gleich und hebt ältere Versionen auf. Quelloffen." />
+    <meta property="og:image" content="https://lagune.lucakammerer.de/site/social-de.png" />
     <meta property="og:image:width" content="1200" />
     <meta property="og:image:height" content="630" />
-    <meta property="og:image:alt" content="Das Zeichen von Lagune, ein offener Ring" />
+    <meta property="og:image:alt" content="Das Zeichen von Lagune, ein Ordner mit einer Welle, und daneben die App" />
     <meta name="twitter:card" content="summary_large_image" />
+    <link rel="icon" href="/favicon.ico" sizes="32x32" />
     <link rel="icon" href="/site/icon.svg" type="image/svg+xml" />
     <link rel="apple-touch-icon" href="/site/icon-180.png" />
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Lagune",
+        "url": "https://lagune.lucakammerer.de/",
+        "image": "https://lagune.lucakammerer.de/site/social-de.png",
+        "description": "Hält einen Ordner auf deinen Linux-Rechnern über deinen eigenen Server gleich und hebt ältere Versionen auf.",
+        "applicationCategory": "UtilitiesApplication",
+        "operatingSystem": "Linux",
+        "softwareRequirements": "Docker",
+        "license": "https://github.com/lucakammerer/lagune/blob/main/LICENSE",
+        "sameAs": "https://github.com/lucakammerer/lagune",
+        "author": { "@type": "Person", "name": "Luca Kammerer", "url": "https://lucakammerer.de" },
+        "offers": { "@type": "Offer", "price": "0", "priceCurrency": "EUR" }
+      }
+    </script>
     <link rel="stylesheet" href="/site/site.css" />
     <script src="/site/theme.js"></script>
     <link rel="expect" href="#end" blocking="render" />
@@ -32,7 +53,7 @@
     <a class="skip" href="#main">Zum Inhalt</a>
     <header class="w top">
       <a class="name" href="/">
-        <span class="mark"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M17.5 5.6A8.5 8.5 0 1020 9.7" /></svg></span>
+        <span class="mark"><svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 13.2A3.2 3.2 0 0111.2 10h6.9c.9 0 1.7.4 2.3 1l2.5 2.7h13.9A3.2 3.2 0 0140 16.9v5.3c-8 0-8-4.5-16-4.5S16 22.2 8 22.2zM8 26.2c8 0 8-4.5 16-4.5s8 4.5 16 4.5v8.6a3.2 3.2 0 01-3.2 3.2H11.2A3.2 3.2 0 018 34.8z" /></svg></span>
         Lagune
       </a>
       <nav aria-label="Hauptmenü">
@@ -162,7 +183,7 @@
       <div class="w">
         <span>Lagune ist quelloffen und kostenlos.</span>
         <a href="https://github.com/lucakammerer/lagune">GitHub</a>
-        <a href="https://lucakammerer.de">Luca Kammerer</a>
+        <span>Von <a href="https://lucakammerer.de">Luca Kammerer</a></span>
         <a href="https://lucakammerer.de/impressum">Impressum</a>
         <a href="/datenschutz">Datenschutz</a>
         <a href="/en" hreflang="en" lang="en">English</a>

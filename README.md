@@ -1,3 +1,5 @@
+<img src="web/icons/icon.svg" width="72" height="72" alt="">
+
 # Lagune
 
 Lagune keeps a folder in sync across your Linux computers, through your own server, and keeps earlier versions. Everywhere else you open it in the browser.

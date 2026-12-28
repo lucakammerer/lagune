@@ -1,6 +1,7 @@
 //! The connections of the server, which do not last for whoever only keeps them open.
 
 use std::{
+    cmp::Reverse,
     collections::HashMap,
     io::{self, ErrorKind, IoSlice},
     pin::{Pin, pin},
@@ -9,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use axum::{Router, http::Extensions};
+use axum::Router;
 use futures_util::future::select;
 use hyper::{Request, body::Incoming, server::conn::http1, service::Service, service::service_fn};
 use hyper_util::{
@@ -34,7 +35,7 @@ pub const HEAD: Duration = Duration::from_secs(120);
 const LONGEST_HEAD: usize = 32 * 1024;
 
 /// How many there are at once, if the process may have twice as many open files. The other half is for the
-/// chunks and the journals. Each needs about 50 KB while a stranger only keeps it open.
+/// chunks and the journals. Each should need about 50 KB while a stranger only keeps it open.
 const MOST: usize = 1_000;
 
 /// What the system keeps of an answer for one connection of the demo, in bytes. By itself it takes up to 4 MB
@@ -85,18 +86,40 @@ pub async fn serve(
         };
         let (guest, sent_away) = guests.enter();
         let router = TowerToHyperService::new(router.clone());
-        let service = service_fn(move |mut request: Request<Incoming>| {
-            guest.asks(false);
-            request.extensions_mut().insert(guest.clone());
+        let service = service_fn(move |request: Request<Incoming>| {
+            // Until somebody looks at its key.
+            asks(None);
             router.call(request)
         });
         let connection = http.serve_connection(TokioIo::new(stream), service);
-        tokio::spawn(async move {
+        let answers = async move {
             let connection = pin!(connection);
             // If it breaks off, nobody is there who could be told.
             drop(select(connection, sent_away).await);
-        });
+        };
+        tokio::spawn(GUEST.scope(guest, answers));
     }
+}
+
+tokio::task_local! {
+    /// Whose requests this task answers.
+    static GUEST: Guest;
+}
+
+/// The request that is being answered came with a valid key of this device. In the demo, where everybody can
+/// have as many keys as they like, `account` is an address.
+pub fn know(account: String, device: i64) {
+    asks(Some((account, device)));
+}
+
+fn asks(holder: Option<Holder>) {
+    let _ = GUEST.try_with(|guest| guest.asks(holder));
+}
+
+/// Its connection does not have to go for others as long as the result lives. Only for what few can have at
+/// once.
+pub fn stay() -> Option<Stay> {
+    GUEST.try_with(Guest::stay).ok()
 }
 
 /// Everybody who has a connection. If there are too many, one of them has to go for the next one, so nobody
@@ -114,16 +137,29 @@ struct Open {
     now: u64,
 }
 
+/// An account and one of its devices.
+type Holder = (String, i64);
+
 struct Entry {
-    /// The lowest one goes first: whether the last request came with a valid key, and when that was. What
-    /// counts is only the last one, because a proxy uses a connection for one visitor after the other.
-    rank: (bool, u64),
+    /// When the last request came, or the connection if there was none yet.
+    last: u64,
+    /// Whose key came with it, if that was valid. What counts is only the last request, because a proxy uses
+    /// a connection for one visitor after the other.
+    holder: Option<Holder>,
+    /// See [`stay`].
+    stays: bool,
     /// When this is gone, the connection ends.
     _end: oneshot::Sender<()>,
 }
 
-/// One connection, in the extensions of each of its requests.
+/// One connection.
 struct Guest {
+    number: u64,
+    all: Arc<Guests>,
+}
+
+/// See [`stay`].
+pub struct Stay {
     number: u64,
     all: Arc<Guests>,
 }
@@ -137,23 +173,24 @@ impl Guests {
     }
 
     /// Also returns what is done when this one has to go.
-    fn enter(self: &Arc<Self>) -> (Arc<Guest>, oneshot::Receiver<()>) {
+    fn enter(self: &Arc<Self>) -> (Guest, oneshot::Receiver<()>) {
         let (end, sent_away) = oneshot::channel();
         let mut open = lock(&self.open);
-        if open.guests.len() >= self.most {
-            let first = open.guests.iter().min_by_key(|(_, it)| it.rank);
-            if let Some(first) = first.map(|(number, _)| *number) {
-                open.guests.remove(&first);
-            }
+        if open.guests.len() >= self.most
+            && let Some(first) = open.first_to_go(self.most)
+        {
+            open.guests.remove(&first);
         }
         let number = open.tick();
         let entry = Entry {
-            rank: (false, number),
+            last: number,
+            holder: None,
+            stays: false,
             _end: end,
         };
         open.guests.insert(number, entry);
         let all = self.clone();
-        (Arc::new(Guest { number, all }), sent_away)
+        (Guest { number, all }, sent_away)
     }
 }
 
@@ -162,15 +199,46 @@ impl Open {
         self.now += 1;
         self.now
     }
+
+    /// The oldest stranger, unless those with a key have more than half of the places. Then it is one of the
+    /// device that has the most, of the account that has the most. So whoever comes with many only takes
+    /// them from themselves, and there is always room for those whose key nobody has looked at yet.
+    fn first_to_go(&self, most: usize) -> Option<u64> {
+        let mut accounts = HashMap::<&String, usize>::new();
+        let mut devices = HashMap::<&Holder, usize>::new();
+        for holder in self.guests.values().filter_map(|it| it.holder.as_ref()) {
+            *accounts.entry(&holder.0).or_default() += 1;
+            *devices.entry(holder).or_default() += 1;
+        }
+        let are_too_many = accounts.values().sum::<usize>() > most / 2;
+        let can_go = self.guests.iter().filter(|(_, it)| !it.stays);
+        let first = can_go.min_by_key(|(_, it)| {
+            let holder = it.holder.as_ref();
+            let share = holder.map(|holder| (accounts[&holder.0], devices[holder]));
+            (share.is_some() != are_too_many, Reverse(share), it.last)
+        });
+        first.map(|(number, _)| *number)
+    }
 }
 
 impl Guest {
-    /// For something, now, and with a valid key if `is_known`.
-    fn asks(&self, is_known: bool) {
+    /// For something, now, and with a valid key if there is a `holder`.
+    fn asks(&self, holder: Option<Holder>) {
         let mut open = lock(&self.all.open);
         let now = open.tick();
         if let Some(entry) = open.guests.get_mut(&self.number) {
-            entry.rank = (is_known, now);
+            entry.last = now;
+            entry.holder = holder;
+        }
+    }
+
+    fn stay(&self) -> Stay {
+        if let Some(entry) = lock(&self.all.open).guests.get_mut(&self.number) {
+            entry.stays = true;
+        }
+        Stay {
+            number: self.number,
+            all: self.all.clone(),
         }
     }
 }
@@ -181,11 +249,15 @@ impl Drop for Guest {
     }
 }
 
-/// The request with these came with a valid key, so its connection stays as long as there are others that
-/// can go.
-pub fn know(extensions: &Extensions) {
-    if let Some(guest) = extensions.get::<Arc<Guest>>() {
-        guest.asks(true);
+impl Drop for Stay {
+    fn drop(&mut self) {
+        let mut open = lock(&self.all.open);
+        let now = open.tick();
+        if let Some(entry) = open.guests.get_mut(&self.number) {
+            // Many can have come meanwhile, and the answer is still to be sent.
+            entry.last = now;
+            entry.stays = false;
+        }
     }
 }
 
@@ -270,34 +342,75 @@ mod tests {
 
     use super::*;
 
-    fn is_gone((_, sent_away): &mut (Arc<Guest>, oneshot::Receiver<()>)) -> bool {
-        sent_away.try_recv() == Err(TryRecvError::Closed)
+    /// Which of these had to go. They are in the order in which they came.
+    fn gone(guests: &mut [(Guest, oneshot::Receiver<()>)]) -> Vec<usize> {
+        let mut gone = Vec::new();
+        for (number, (_, sent_away)) in guests.iter_mut().enumerate() {
+            if sent_away.try_recv() == Err(TryRecvError::Closed) {
+                gone.push(number);
+            }
+        }
+        gone
+    }
+
+    fn key(account: &str, device: i64) -> Option<Holder> {
+        Some((account.into(), device))
     }
 
     #[test]
     fn whoever_asks_with_a_key_stays() {
-        let guests = Arc::new(Guests::new(3));
-        let mut open: Vec<_> = (0..3).map(|_| guests.enter()).collect();
-        open[0].0.asks(true);
-        // The others are strangers, and the last one asked for something before the second one did.
-        open[1].0.asks(false);
-        // In the order in which they have to go.
-        for next in [2, 1] {
-            open.push(guests.enter());
-            open.last().unwrap().0.asks(true);
-            for (number, guest) in open.iter_mut().enumerate() {
-                assert_eq!(is_gone(guest), number == 2 || number == next, "{number}");
-            }
-        }
+        let guests = Arc::new(Guests::new(4));
+        let mut open: Vec<_> = (0..4).map(|_| guests.enter()).collect();
+        open[0].0.asks(key("ada", 1));
+        // The others are strangers, and this one asked for something after they came.
+        open[1].0.asks(None);
+        open.push(guests.enter());
+        assert_eq!(gone(&mut open), [2]);
+        open[4].0.asks(key("bob", 2));
+        open.push(guests.enter());
+        assert_eq!(gone(&mut open), [2, 3]);
         // A proxy may use it for a stranger next.
-        open[4].0.asks(false);
-        open.push(guests.enter());
-        assert!(is_gone(&mut open[4]));
-        // Nobody can keep others out with a key either.
-        open[5].0.asks(true);
-        open.push(guests.enter());
-        assert!(is_gone(&mut open[0]));
+        open[4].0.asks(None);
+        open.extend((0..3).map(|_| guests.enter()));
+        assert_eq!(gone(&mut open), [1, 2, 3, 4, 5]);
         drop(open);
         assert!(lock(&guests.open).guests.is_empty());
+    }
+
+    #[test]
+    fn whoever_has_many_takes_places_only_from_themselves() {
+        let guests = Arc::new(Guests::new(10));
+        let enter = |holder| {
+            let guest = guests.enter();
+            guest.0.asks(holder);
+            guest
+        };
+        let mut open = vec![enter(key("ada", 1)), enter(key("bob", 2))];
+        // Another device of the same account.
+        open.extend((0..100).map(|_| enter(key("ada", 3))));
+        // Nobody has looked at the key of this one yet.
+        open.push(enter(None));
+        // An account that makes itself a new device each time.
+        open.extend((0..100).map(|device| enter(key("eve", device))));
+        let gone = gone(&mut open);
+        assert_eq!(gone.len(), open.len() - 10);
+        for other in [0, 1, 102] {
+            assert!(!gone.contains(&other), "{other}");
+        }
+    }
+
+    #[test]
+    fn whoever_waits_for_a_password_stays() {
+        let guests = Arc::new(Guests::new(4));
+        let mut open: Vec<_> = (0..4).map(|_| guests.enter()).collect();
+        let stay = open[0].0.stay();
+        open.extend((0..10).map(|_| guests.enter()));
+        assert!(!gone(&mut open).contains(&0));
+        drop(stay);
+        // The answer is on its way, so the others go first.
+        open.extend((0..3).map(|_| guests.enter()));
+        assert!(!gone(&mut open).contains(&0));
+        open.push(guests.enter());
+        assert!(gone(&mut open).contains(&0));
     }
 }

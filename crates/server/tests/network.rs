@@ -459,6 +459,38 @@ fn strangers_lock_nobody_out() {
     drop(strangers);
 }
 
+#[test]
+fn strangers_take_no_connection_from_whoever_signs_in() {
+    let folder = empty_folder("sign-ins-and-strangers");
+    create_account(&folder, "ada");
+    let process = start_with_files(&folder, 64);
+    let login = protocol::encode(&("ada", PASSWORD, "laptop"));
+    let head = format!(
+        "POST /login HTTP/1.1\r\nHost: cloud\r\nContent-Length: {}\r\n\r\n",
+        login.len()
+    );
+    let logins = (0..15).map(|_| {
+        let mut stream = TcpStream::connect(&process.address).unwrap();
+        let request = [head.as_bytes(), &login].concat();
+        stream.write_all(&request).unwrap();
+        stream
+    });
+    let mut logins: Vec<_> = logins.collect();
+    let answer = |stream: &mut TcpStream| {
+        let mut status = [0; 12];
+        stream.read_exact(&mut status).unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200");
+    };
+    // As soon as one has its answer, the others stand in line.
+    answer(&mut logins[0]);
+    let strangers = (0..100).map(|_| TcpStream::connect(&process.address).unwrap());
+    let strangers: Vec<_> = strangers.collect();
+    for login in &mut logins[1..] {
+        answer(login);
+    }
+    drop(strangers);
+}
+
 /// Where the server keeps the files of its only account.
 fn only_account(folder: &Path) -> PathBuf {
     let mut entries = fs::read_dir(folder).unwrap();

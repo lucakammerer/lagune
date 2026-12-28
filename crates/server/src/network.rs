@@ -20,11 +20,7 @@ use protocol::{LIMIT, Refusal, Token, decode, encode};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
-    net::TcpListener,
-    runtime::Runtime,
-    sync::{Semaphore, SemaphorePermit},
-    task::spawn_blocking,
-    time::timeout,
+    net::TcpListener, runtime::Runtime, sync::Semaphore, task::spawn_blocking, time::timeout,
 };
 
 use crate::{
@@ -219,13 +215,15 @@ static ONE_AT_A_TIME: Semaphore = Semaphore::const_new(1);
 static IN_LINE: Semaphore = Semaphore::const_new(20);
 
 /// Before a password is hashed, wherever that is. The result has to live until it is done, even if whoever
-/// asked hangs up. [`Error::Busy`] if the line is too long.
-pub async fn turn_to_hash() -> Result<SemaphorePermit<'static>, Error> {
+/// asked hangs up. [`Error::Busy`] if the line is too long. Whoever is in it keeps their connection.
+pub async fn turn_to_hash() -> Result<impl Send + 'static, Error> {
+    let stay = connection::stay();
     if let Ok(turn) = ONE_AT_A_TIME.try_acquire() {
-        return Ok(turn);
+        return Ok((turn, stay));
     }
     let _place = IN_LINE.try_acquire().map_err(|_| Error::Busy)?;
-    ONE_AT_A_TIME.acquire().await.map_err(|_| Error::Busy)
+    let turn = ONE_AT_A_TIME.acquire().await.map_err(|_| Error::Busy)?;
+    Ok((turn, stay))
 }
 
 async fn login(State(accounts): Shared, Login(body): Login) -> Answer {
@@ -476,7 +474,7 @@ impl FromRequest<Arc<Accounts>> for Question {
             .and_then(|token| Hash::from_hex(token).ok());
         let check = |token: Hash| {
             let accounts = accounts.clone();
-            aside(move || accounts.find(token.as_bytes()).map(|_| token))
+            aside(move || Ok((token, accounts.find(token.as_bytes())?)))
         };
         // So that the device asks the next one on another connection.
         let hang_up = |error: Error| ([(CONNECTION, "close")], error).into_response();
@@ -490,8 +488,8 @@ impl FromRequest<Arc<Accounts>> for Question {
             .upper()
             .is_some_and(|len| len <= SMALL as u64);
         match known {
-            Ok(token) => {
-                connection::know(request.extensions());
+            Ok((token, (device, account))) => {
+                connection::know(account, device);
                 let mut body = pin!(Bytes::from_request(request, accounts));
                 loop {
                     if let Ok(body) = timeout(PATIENCE, &mut body).await {

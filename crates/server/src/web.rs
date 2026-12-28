@@ -1585,18 +1585,23 @@ impl FromRequestParts<Arc<Accounts>> for Session {
         accounts: &Arc<Accounts>,
     ) -> Result<Self, Response> {
         let refuse = |error: Error| Failure(error).into_response();
-        let (token, name) = match &accounts.demo {
+        let address = sign_ins::address(&parts.headers);
+        let (token, name, account, device) = match &accounts.demo {
             Some(demo) => {
                 let token = visitor(demo, &parts.headers);
                 let token = token.ok_or_else(|| refuse(Limit::Over.into()))?;
-                (token, demo::ACCOUNT.into())
+                (token, demo::ACCOUNT.into(), format!("{address:?}"), 0)
             }
             None => {
                 let token = session(&parts.headers);
                 let token = token.ok_or_else(|| refuse(Refusal::Denied.into()))?;
                 let accounts = accounts.clone();
-                let name = aside(move || accounts.greet(&token)).await;
-                (token, name.map_err(refuse)?)
+                let known = aside(move || {
+                    let name = accounts.greet(&token)?;
+                    Ok((name, accounts.find(&token)?))
+                });
+                let (name, (device, account)) = known.await.map_err(refuse)?;
+                (token, name, account, device)
             }
         };
         // All windows of a browser have one cookie. If somebody else signs in with one of them, the others
@@ -1609,8 +1614,7 @@ impl FromRequestParts<Arc<Accounts>> for Session {
         if !is_same {
             return Err(why(StatusCode::UNAUTHORIZED, "other_account"));
         }
-        connection::know(&parts.extensions);
-        let address = sign_ins::address(&parts.headers);
+        connection::know(account, device);
         let who = Who { token, address };
         // To look around, nobody needs files of their own.
         if accounts.demo.is_some() && !parts.method.is_safe() {

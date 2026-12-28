@@ -29,8 +29,8 @@ usage: lagune-server start <folder> <address> [<days>]
            Adds an account. Reads the password from the standard input. It needs 12 characters.
        lagune-server password <folder> <account> [all]
            Reads a new password for it from the standard input, and signs out all its browsers. With
-           all, it also signs out all computers that sync. Otherwise they stay signed in. The server may
-           be running.
+           all, it also signs out all computers that sync. Otherwise they stay signed in. The server
+           may be running.
        lagune-server serve <folder> <address> [<days>]
            Like start, but it makes no account and does not count how often somebody tries to sign in.
            The accounts are right in this folder, where create puts them.

@@ -103,8 +103,8 @@ fn login(url: &str, account: &str, device: &str) -> Result<(), Error> {
     if path.exists() {
         let message = format!(
             "this computer is logged in already. To log in as a new device, run `lagune sign-out` \
-             first, or delete {path:?} if its server is gone. Then every file that is both here and on \
-             the server is there twice"
+             first, or delete {path:?} if its server is gone. Then every file that is both here \
+             and on the server is there twice"
         );
         return Err(Error::Disk(io::Error::new(
             ErrorKind::AlreadyExists,

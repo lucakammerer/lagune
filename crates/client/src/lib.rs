@@ -43,9 +43,9 @@ impl Display for Error {
         match self {
             Self::Refused(Refusal::Denied) => write!(
                 f,
-                "this computer is signed out. Its files stay here. To sync them again, run `lagune \
-                 sign-out` and then `lagune login`. Every file that is both here and on the server is \
-                 there twice then"
+                "this computer is signed out. Its files stay here. To sync them again, run \
+                 `lagune sign-out` and then `lagune login`. Every file that is both here and on \
+                 the server is there twice then"
             ),
             Self::Refused(Refusal::Full) => write!(
                 f,

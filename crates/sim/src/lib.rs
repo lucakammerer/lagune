@@ -546,7 +546,8 @@ impl World {
         }
         for id in std::mem::take(&mut self.devices[device].revived) {
             if let Some(other) = self.server.deleted_by(id) {
-                self.users.overrule(other, id);
+                // It has a new number after every login, see `go_back`.
+                self.users.overrule(other % self.devices.len(), id);
             }
         }
         Ok(())
@@ -833,8 +834,12 @@ impl World {
         if let Some((id, item)) = back.next() {
             return Err(format!("{id:?} came back, nobody disputes it: {item:?}"));
         }
-        // The id of a copy shortly follows that of the file and its content. Two copies of the same version
-        // also follow each other, so if there is a copy of one of them, it can be of any.
+        // The id of a copy follows from that of the file and its content. If something has that id already, it is
+        // the next free one. So a copy can only be of a file if everything in between is or was taken.
+        let is_taken = |id: FileId| {
+            let is_known = known.contains(&id) || disputed.contains(&id);
+            is_known || now.contains_key(&id) || self.server.had(id)
+        };
         for (copy, item) in now.iter().filter(|(id, _)| !known.contains(id)) {
             let Some(bytes) = &item.bytes else {
                 continue;
@@ -844,9 +849,14 @@ impl World {
             };
             let first = copy.0.wrapping_sub(u128::from_le_bytes(half));
             let range = FileId(first.saturating_sub(1 << 32))..=FileId(first);
+            let is_source = |id: &FileId| {
+                let mut before = 1..=first - id.0;
+                before.all(|before| is_taken(FileId(copy.0.wrapping_sub(before))))
+            };
             let mut files = known.range(range);
-            if files.clone().all(|id| !disputed.contains(id))
-                && let Some(id) = files.next()
+            let mut sources = files.clone().filter(|id| is_source(id));
+            if sources.all(|id| !disputed.contains(id))
+                && let Some(id) = files.next_back()
             {
                 return Err(format!(
                     "nobody disputes {id:?}, but {item:?} is a copy of it"
@@ -961,9 +971,11 @@ mod tests {
             },
             |disk, _| disk.relocate("y", "a/b/y"),
         ];
-        // The second device is the one that brings them back.
-        let users = [(0, 1), (1, 0)];
-        for (reason, (user, other)) in reasons.iter().flat_map(|it| users.map(|users| (it, users)))
+        // The second device is the one that brings them back. If a computer has gone back to a snapshot before,
+        // its device has another number.
+        let users = [(0, 1, false), (1, 0, false), (1, 0, true)];
+        for (reason, (user, other, has_gone_back)) in
+            reasons.iter().flat_map(|it| users.map(|users| (it, users)))
         {
             for (deleted_again_by, comes_back) in [
                 (None, false),
@@ -981,6 +993,11 @@ mod tests {
                     disk.create("y".into(), Some(b"2".into()), rng);
                 });
                 world.settle().unwrap();
+                if has_gone_back {
+                    world.take_snapshot(other);
+                    world.go_back(other).unwrap();
+                    world.settle().unwrap();
+                }
                 let outer = world.disks[0].get("a").cloned().unwrap();
                 change_on(&mut world, user, reason);
                 change_on(&mut world, other, delete_inner);
@@ -1012,31 +1029,67 @@ mod tests {
         }
     }
 
+    /// Both users move `y`, so it goes to where the server has it. The first one moves it to `a/b`, but that is
+    /// no reason for `a` to stay when the other one deletes `a/b`, and then `a`.
+    #[test]
+    fn a_move_that_loses_brings_no_folder_back() {
+        for comes_back in [false, true] {
+            let mut world = World::new(Engine::default(), 2, Rand64::new(0));
+            world.users.may_contradict = true;
+            change_on(&mut world, 0, |disk, rng| {
+                disk.create("a".into(), None, rng);
+                disk.create("a/b".into(), None, rng);
+                disk.create("y".into(), Some(b"1".into()), rng);
+            });
+            world.settle().unwrap();
+            let outer = world.disks[0].get("a").cloned().unwrap();
+            change_on(&mut world, 0, |disk, _| disk.relocate("y", "a/b/y"));
+            change_on(&mut world, 1, |disk, _| disk.relocate("y", "z"));
+            for path in ["a/b", "a"] {
+                change_on(&mut world, 1, |disk, _| drop(disk.remove(path)));
+            }
+            world.catch_up(1).unwrap();
+            world.catch_up(0).unwrap();
+            assert!(world.disks[0].get("a").is_none());
+            if comes_back {
+                // As a wrong engine could do it.
+                world.disks[0].put("a".into(), outer);
+            }
+            let result = world.settle();
+            let is_noticed = result.is_err_and(|violation| violation.contains("came back"));
+            assert_eq!(is_noticed, comes_back);
+        }
+    }
+
     /// One user gives `a` another name. Before that arrives, the other one moves `a/x` out of `a` and deletes
     /// `a`, and then `x`. So `a` stays with everything in it, even if it has its old name again by then, unless
     /// one of them deletes `a/x` after that.
     #[test]
     fn what_was_in_a_moved_folder_stays_if_the_folder_is_moved_back() {
-        for (deleted_again_by, comes_back) in [
+        let cases = [
             (None, false),
             (Some(0), false),
             (Some(0), true),
             (Some(1), false),
             (Some(1), true),
-        ] {
+        ];
+        // The second name only looks like that of a detour.
+        let cases = ["b", CHOSEN_DETOUR].map(|name| cases.map(|case| (name, case)));
+        for (name, (deleted_again_by, comes_back)) in cases.into_iter().flatten() {
             let mut world = World::new(Engine::default(), 2, Rand64::new(0));
             world.users.may_contradict = true;
+            world.users.names.insert(CHOSEN_DETOUR.into());
             change_on(&mut world, 0, |disk, rng| {
                 disk.create("a".into(), None, rng);
                 disk.create("a/x".into(), Some(b"1".into()), rng);
             });
             world.settle().unwrap();
             let file = world.disks[0].get("a/x").cloned().unwrap();
-            change_on(&mut world, 0, |disk, _| disk.relocate("a", "b"));
+            change_on(&mut world, 0, |disk, _| disk.relocate("a", name));
             world.catch_up(0).unwrap();
             change_on(&mut world, 1, |disk, _| disk.relocate("a/x", "x"));
             change_on(&mut world, 1, |disk, _| drop(disk.remove("a")));
-            change_on(&mut world, 0, |disk, _| disk.relocate("b", "a"));
+            change_on(&mut world, 0, |disk, _| disk.relocate(name, "a"));
             change_on(&mut world, 1, |disk, _| drop(disk.remove("x")));
             if let Some(device) = deleted_again_by {
                 for device in [1, 0, 1] {
@@ -1061,7 +1114,7 @@ mod tests {
     }
 
     /// Two copies of the same version have ids that follow each other. Two users edit one of them, so there is a
-    /// copy of that. But one of the other file needs a reason too.
+    /// copy of that. But one of another file needs a reason too, also if it is the other one of the two.
     #[test]
     fn a_copy_is_of_one_of_the_files_with_an_id_this_close() {
         let first = 1 << 100;
@@ -1071,7 +1124,10 @@ mod tests {
             let (id, bytes) = (FileId(id_of(path)), Some(bytes.into()));
             disk.put(path.into(), Entry { id, bytes });
         };
-        for (edited, has_another_copy) in [("b", false), ("a", false), ("c", false), ("c", true)] {
+        let without = ["a", "b", "c"].map(|edited| (edited, None));
+        let with = [("c", "a"), ("b", "a"), ("a", "b")];
+        let with = with.map(|(edited, copied)| (edited, Some(copied)));
+        for (edited, copied) in without.into_iter().chain(with) {
             let mut world = World::new(Engine::default(), 2, Rand64::new(0));
             world.users.may_contradict = true;
             change(&mut world, |disk, _| {
@@ -1081,19 +1137,19 @@ mod tests {
             for (device, bytes) in [(0, "first"), (1, "second")] {
                 change_on(&mut world, device, |disk, _| put(disk, edited, bytes));
             }
-            if has_another_copy {
+            if let Some(copied) = copied {
                 // As a wrong engine could make it.
                 let bytes = b"third".to_vec();
                 let [half, _] = *server::hash(&bytes).0.as_chunks::<16>().0 else {
                     unreachable!();
                 };
-                let id = FileId(first.wrapping_add(u128::from_le_bytes(half)));
+                let id = FileId(id_of(copied).wrapping_add(u128::from_le_bytes(half)));
                 let bytes = Some(bytes);
-                world.disks[0].put("a (conflict)".into(), Entry { id, bytes });
+                world.disks[0].put("copy".into(), Entry { id, bytes });
             }
             let result = world.settle();
             let is_noticed = result.is_err_and(|violation| violation.contains("is a copy of it"));
-            assert_eq!(is_noticed, has_another_copy, "{edited}");
+            assert_eq!(is_noticed, copied.is_some(), "{edited}, {copied:?}");
         }
     }
 

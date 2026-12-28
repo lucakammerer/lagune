@@ -18,6 +18,9 @@ pub fn empty_folder(test: &str) -> PathBuf {
 
 pub const PASSWORD: &str = "Ä password";
 
+/// How many MB no upload may take.
+pub const KEEP_FREE: &str = "LAGUNE_KEEP_FREE_MB";
+
 pub fn create_account(folder: &Path, name: &str) {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lagune-server"));
     command.arg("create").args([folder, name.as_ref()]);
@@ -59,6 +62,10 @@ impl Process {
 
     /// `command` starts the server.
     pub fn spawn(mut command: Command) -> Self {
+        // The disk of the tests is a small one.
+        if command.get_envs().all(|(name, _)| name != KEEP_FREE) {
+            command.env(KEEP_FREE, "0");
+        }
         let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
         let mut line = String::new();
         let stdout = child.stdout.take().unwrap();

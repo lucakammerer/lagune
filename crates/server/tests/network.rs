@@ -416,15 +416,7 @@ fn start_with_files(folder: &Path, limit: usize) -> Process {
     command.args(["-c", &format!("ulimit -n {limit} && exec \"$@\""), "sh"]);
     command.args([env!("CARGO_BIN_EXE_lagune-server"), "serve"]);
     command.arg(folder).arg("127.0.0.1:0");
-    let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
-    let mut line = String::new();
-    let stdout = child.stdout.take().unwrap();
-    BufReader::new(stdout).read_line(&mut line).unwrap();
-    let address = line.trim_end().strip_prefix("listening on ").unwrap();
-    Process {
-        child,
-        address: address.into(),
-    }
+    Process::spawn(command)
 }
 
 /// Every connection is an open file of the server, and it can only have so many. After that it

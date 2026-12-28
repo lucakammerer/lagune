@@ -286,8 +286,11 @@ fn only_the_app_gets_an_answer_with_the_cookie() {
     let cookie = login(&process, "ada");
     let file = format!("GET /web/file/{:032x}", 4);
     let place = place(20, "new");
+    // On this computer, browsers say less, see `a_browser_on_this_computer_needs_no_tls`.
+    let host = ("host", "folder.example");
     let asks = [
         &format!("GET /web/folder/{ROOT}"),
+        "GET /web/folders",
         &file,
         "POST /web/upload",
         "POST /web/create",
@@ -299,13 +302,16 @@ fn only_the_app_gets_an_answer_with_the_cookie() {
         "GET /web/recent",
         "GET /web/search?q=e",
         "GET /web/devices",
+        "GET /web/browsers",
+        "POST /web/browsers/out",
+        "POST /web/password",
         "POST /web/logout",
         // Or a page of somebody else could sign in as them, and get what is uploaded then.
         "POST /web/login",
     ];
     for from in [None, Some("none"), Some("same-site"), Some("cross-site")] {
         for what in asks {
-            let mut headers = vec![("cookie", &*cookie), ("lagune-file", &*place), ADA];
+            let mut headers = vec![host, ("cookie", &*cookie), ("lagune-file", &*place), ADA];
             headers.extend(from.map(|from| ("sec-fetch-site", from)));
             let answer = ask(&process, what, &headers, b"");
             assert_eq!(answer.status, 403, "{what} {from:?}");
@@ -313,8 +319,11 @@ fn only_the_app_gets_an_answer_with_the_cookie() {
         }
     }
     // An old browser does not say this, and only names the page. That is not enough, even if it is ours.
-    let origin = process.url();
-    let headers = [("cookie", &*cookie), ("origin", &*origin)];
+    let headers = [
+        host,
+        ("cookie", &*cookie),
+        ("origin", "http://folder.example"),
+    ];
     assert_eq!(ask(&process, "POST /web/logout", &headers, b"").status, 403);
     // The cookie of somebody else, and none at all.
     let bob = login(&process, "bob");
@@ -1607,6 +1616,16 @@ fn nobody_reaches_the_files_of_others() {
     assert_eq!(bob.upload(&at(3, 1, "in there"), b"bytes").0, 404);
     let restore = json!({ "path": "folder/file", "version": 2, "seen": seen });
     assert_eq!(bob.post("restore", &restore).0, 404);
+    // Nothing happens to a browser of Ada either.
+    let browsers = &ada.json("browsers")["browsers"];
+    assert_eq!(browsers.as_array().unwrap().len(), 1);
+    assert_eq!(
+        bob.post("browsers/out", &json!({ "id": browsers[0]["id"] })),
+        done()
+    );
+    assert_ne!(bob.json("browsers")["browsers"][0], browsers[0]);
+    assert_eq!(bob.json("folders"), json!({ "folders": [], "cut": false }));
+    assert_eq!(ada.json("folders")["folders"][0]["name"], "folder");
     assert_eq!(laptop.journal(), journal);
     assert_eq!(Laptop::new(&process, "bob").journal(), []);
 
@@ -1619,7 +1638,15 @@ fn nobody_reaches_the_files_of_others() {
         account: "ada".into(),
     };
     for stranger in [&ada, &nobody] {
-        let lists = ["deleted", "recent", "search?q=e", "devices"].map(String::from);
+        let lists = [
+            "deleted",
+            "recent",
+            "search?q=e",
+            "devices",
+            "folders",
+            "browsers",
+        ]
+        .map(String::from);
         let gets = lists
             .into_iter()
             .chain(["folder", "file", "versions"].map(|path| format!("{path}/{:032x}", 2)));
@@ -1632,6 +1659,11 @@ fn nobody_reaches_the_files_of_others() {
             ("move", move_to(seen, 2, 0, "new")),
             ("delete", after(seen, 2)),
             ("restore", restore.clone()),
+            ("browsers/out", json!({ "others": true })),
+            (
+                "password",
+                json!({ "old": PASSWORD, "new": "a new password" }),
+            ),
         ] {
             assert_eq!(stranger.post(path, &body).0, 401, "{path}");
         }
@@ -1668,6 +1700,12 @@ fn a_window_of_another_account_changes_nothing() {
         // More than fits into the connection, and the browser still has to get the answer.
         ("upload", at(5, 0, "new"), Some(some_bytes(5, 20_000_000))),
         ("upload", after(seen, 1), Some(b"other bytes".to_vec())),
+        ("browsers/out", json!({ "others": true }), None),
+        (
+            "password",
+            json!({ "old": PASSWORD, "new": "a new password" }),
+            None,
+        ),
         ("logout", Value::Null, None),
     ];
     let change = |account: Option<&str>| {
@@ -1704,7 +1742,15 @@ fn a_window_of_another_account_changes_nothing() {
         cookie: browser.cookie.clone(),
         account: "ada".into(),
     };
-    let lists = ["deleted", "recent", "search?q=e", "devices"].map(String::from);
+    let lists = [
+        "deleted",
+        "recent",
+        "search?q=e",
+        "devices",
+        "folders",
+        "browsers",
+    ]
+    .map(String::from);
     let of_one = ["folder", "file", "versions"].map(|path| format!("{path}/{:032x}", 1));
     for path in lists.iter().chain(&of_one) {
         assert_eq!(outcome(window.get(path)), refused, "{path}");
@@ -1779,17 +1825,9 @@ fn a_page_under_another_name_gets_nothing() {
     assert_eq!(answer.status, 200);
 
     // No page can put ours into a frame, to make its visitor click on what they do not see.
-    // The website is not in every checkout, but then its address has a policy too.
-    for (what, status) in [
-        ("/app", Some(200)),
-        ("/", None),
-        ("/web/deleted", Some(401)),
-    ] {
+    for (what, status) in [("/", 200), ("/app", 307), ("/web/deleted", 401)] {
         let answer = ask(&process, &format!("GET {what}"), &[APP], b"");
-        assert!(
-            status.is_none_or(|status| answer.status == status),
-            "{what}"
-        );
+        assert_eq!(answer.status, status, "{what}");
         let policy = &answer.headers["content-security-policy"];
         assert!(policy.contains("frame-ancestors 'none'"), "{what}");
     }
@@ -1979,63 +2017,71 @@ fn a_full_disk_is_said_to_be_full() {
     strace.args(["-e", "inject=?rename,?renameat,?renameat2:error=ENOSPC"]);
     let process = Process::start_with(strace, &folder, "127.0.0.1:0", &[]);
     let browser = Browser::new(&process, "ada");
-    assert_eq!(browser.upload(&at(1, 0, "file"), b"bytes").0, 507);
+    assert_eq!(
+        browser.upload(&at(1, 0, "file"), b"bytes"),
+        refused(507, "full")
+    );
     assert_eq!(browser.folder(0)["entries"], json!([]));
 }
 
-/// A file of ours as a browser gets it.
+/// What the page has with it if nobody is signed in.
+const NOBODY: &str = r#"{"demo":false,"account":null,"root":null,"folders":null,"until":null}"#;
+
+/// A file of ours as a browser gets it that is not signed in.
 fn page(file: &str) -> Vec<u8> {
     let bytes = fs::read(Path::new(WEB).join(file)).unwrap();
     if !file.ends_with(".html") {
         return bytes;
     }
-    let name = fs::read_to_string(Path::new(WEB).join("name.txt")).unwrap();
     let page = String::from_utf8(bytes).unwrap();
-    page.replace("{{name}}", name.trim()).into()
+    let page = page.replace("{{name}}", "Lagune");
+    page.replace("{{start}}", NOBODY).into()
 }
 
 /// A new file needs no change of the server, but it needs a type that it knows.
 #[test]
 fn every_file_of_the_app_and_the_website_is_there() {
-    let folder = empty_folder("pages");
-    let process = Process::start(&folder);
-    let mut files = vec![
-        ("index.html".to_string(), "/app".to_string()),
-        ("style.css".into(), "/app/style.css".into()),
-        ("design.css".into(), "/shared/design.css".into()),
-        ("site/index.html".into(), "/".into()),
-    ];
-    for (folder, address) in [
-        ("dist", "/app"),
-        ("fonts", "/shared/fonts"),
-        ("site", "/site"),
+    let app = Process::start(&empty_folder("pages"));
+    let mut website = Command::new(env!("CARGO_BIN_EXE_lagune-server"));
+    website
+        .arg("site")
+        .arg(empty_folder("pages-of-the-website"));
+    website.arg("127.0.0.1:0");
+    let website = Process::spawn(website);
+
+    let mut files = vec![(&app, "style.css".to_string(), "/app/style.css".to_string())];
+    for (process, folder, address) in [
+        (&app, "dist", "/app"),
+        (&app, "icons", "/app"),
+        (&website, "dist", "/demo/app"),
+        (&website, "site", "/site"),
     ] {
-        for entry in fs::read_dir(Path::new(WEB).join(folder))
-            .into_iter()
-            .flatten()
-        {
+        let entries = fs::read_dir(Path::new(WEB).join(folder));
+        for entry in entries.into_iter().flatten() {
             let name = entry.unwrap().file_name().into_string().unwrap();
-            if ![".html", ".md", ".txt"]
-                .iter()
-                .any(|end| name.ends_with(end))
-            {
-                files.push((format!("{folder}/{name}"), format!("{address}/{name}")));
-            }
+            let address = match name.rsplit_once('.').unwrap() {
+                // How the others are made, and where the pictures are from.
+                (_, "md" | "txt" | "ts") | ("page", "html") => continue,
+                ("index", "html") => "/".into(),
+                (page, "html") => format!("/{page}"),
+                _ => format!("{address}/{name}"),
+            };
+            files.push((process, format!("{folder}/{name}"), address));
         }
     }
-    files.retain(|(file, _)| Path::new(WEB).join(file).exists());
-    assert!(files.len() >= 4);
-    for (file, address) in files {
-        let answer = ask(&process, &format!("GET {address}"), &[], b"");
+    assert!(files.iter().any(|(.., address)| address == "/datenschutz"));
+    for (process, file, address) in files {
+        let answer = ask(process, &format!("GET {address}"), &[], b"");
         assert_eq!(answer.status, 200, "{address}");
         let kind = match file.rsplit('.').next().unwrap() {
             "html" => "text/html",
             "css" => "text/css",
             "js" => "text/javascript",
-            "woff2" => "font/woff2",
             "webp" => "image/webp",
             "jpg" | "jpeg" => "image/jpeg",
+            "png" => "image/png",
             "svg" => "image/svg+xml",
+            "webmanifest" => "application/manifest+json",
             other => panic!("what is {other}?"),
         };
         assert_eq!(answer.headers["content-type"], kind, "{file}");
@@ -2049,11 +2095,387 @@ fn every_file_of_the_app_and_the_website_is_there() {
             ("\"other\"", 200),
         ] {
             let headers = [("if-none-match", known)];
-            let answer = ask(&process, &format!("GET {address}"), &headers, b"");
+            let answer = ask(process, &format!("GET {address}"), &headers, b"");
             assert_eq!(answer.status, status, "{address} {known}");
             assert_eq!(answer.headers["cache-control"], "no-cache");
         }
     }
+
+    // The page has the files of somebody with it, so nobody may keep it.
+    let answer = ask(&app, "GET /", &[], b"");
+    assert_eq!(answer.headers["content-type"], "text/html");
+    assert_eq!(answer.headers["cache-control"], "no-store");
+    assert!(answer.body.unwrap() == page("index.html"));
+    // Where the app was before.
+    for old in ["GET /app", "GET /app/"] {
+        let answer = ask(&app, old, &[], b"");
+        assert_eq!((answer.status, &*answer.headers["location"]), (307, "/"));
+    }
+    // Whoever has a server of their own does not need the website.
+    for what in ["/datenschutz", "/en", "/site/index.html", "/demo/"] {
+        assert_eq!(ask(&app, &format!("GET {what}"), &[], b"").status, 404);
+    }
+}
+
+/// What the page has with it, for whoever has this cookie.
+fn start_of(process: &Process, headers: &[(&str, &str)]) -> (Value, String) {
+    let answer = ask(process, "GET /", headers, b"");
+    assert_eq!(answer.status, 200);
+    let page = String::from_utf8(answer.body.unwrap()).unwrap();
+    let (_, start) = page.split_once("id=\"start\">").unwrap();
+    let (start, _) = start.split_once("</script>").unwrap();
+    (serde_json::from_str(start).unwrap(), page)
+}
+
+/// So that the first thing that anybody sees are the files.
+#[test]
+fn the_page_has_the_first_folder_with_it() {
+    let folder = empty_folder("start-data");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let attack = "<script>alert(1)<!--{{name}}";
+    assert_eq!(browser.post("create", &at(1, 0, attack)), done());
+    // A name cannot have a slash, but this has everything else that could end the element.
+    assert_eq!(browser.post("create", &at(2, 1, "<\\u002fscript>")), done());
+
+    let cookie = ("cookie", &*browser.cookie);
+    let (start, page) = start_of(&process, &[cookie]);
+    assert_eq!(start["demo"], false);
+    assert_eq!(start["account"], "ada");
+    assert_eq!(start["until"], Value::Null);
+    assert_eq!(start["root"], browser.folder(0));
+    assert_eq!(start["root"]["entries"][0]["name"], attack);
+    assert_eq!(start["folders"], browser.json("folders"));
+    let names = start["folders"]["folders"].as_array().unwrap().iter();
+    let names: Vec<_> = names.map(|it| (&it["name"], &it["parent"])).collect();
+    let [root, first] = [0, 1].map(|id| json!(format!("{id:032x}")));
+    assert_eq!(
+        names,
+        [(&json!(attack), &root), (&json!("<\\u002fscript>"), &first)]
+    );
+    assert!(!page.contains("<script>alert"));
+
+    let nobody: Value = serde_json::from_str(NOBODY).unwrap();
+    assert_eq!(start_of(&process, &[]).0, nobody);
+    assert_eq!(
+        start_of(&process, &[("cookie", "__Host-token=7")]).0,
+        nobody
+    );
+    assert_eq!(browser.post("logout", &Value::Null), done());
+    assert_eq!(start_of(&process, &[cookie]).0, nobody);
+}
+
+#[test]
+fn the_side_bar_gets_so_many_folders_and_no_more() {
+    let folder = empty_folder("many-folders");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"bytes");
+    let mut batch: Batch = (1..=999)
+        .map(|id| new_folder(id, 0, &format!("folder {id}")))
+        .collect();
+    batch.push(new_folder(5000, 1, "inside"));
+    batch.push(file(5001, 0, "file", b"bytes"));
+    laptop.change(&batch);
+    let folders = browser.json("folders");
+    assert_eq!(folders["folders"].as_array().unwrap().len(), 1000);
+    assert_eq!(folders["cut"], false);
+
+    laptop.change(&vec![new_folder(5002, 0, "one more")]);
+    let folders = browser.json("folders");
+    let list = folders["folders"].as_array().unwrap();
+    assert_eq!((list.len(), &folders["cut"]), (1000, &json!(true)));
+    // What is the furthest away is not in it.
+    assert!(list.iter().all(|it| it["name"] != "inside"));
+}
+
+/// Safari sends no cookie without TLS that wants it, and does not say where a request comes from. Firefox
+/// is the same with the address in numbers.
+#[test]
+fn a_browser_on_this_computer_needs_no_tls() {
+    let folder = empty_folder("localhost");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let port = process.address.rsplit(':').next().unwrap();
+    let json = ("content-type", "application/json");
+    let sign_in = |headers: &[(&str, &str)]| {
+        let headers = [headers, &[json]].concat();
+        let mut answer = ask(&process, "POST /web/login", &headers, &login_body());
+        (answer.status, answer.headers.remove("set-cookie"))
+    };
+    for name in ["localhost", "127.0.0.1", "[::1]"] {
+        let host = format!("{name}:{port}");
+        let host = ("host", &*host);
+        let own = format!("http://{}", host.1);
+        let own = ("origin", &*own);
+        let (status, cookie) = sign_in(&[host, own]);
+        assert_eq!(status, 200, "{name}");
+        let cookie = cookie.unwrap();
+        let (cookie, rules) = cookie.split_once("; ").unwrap();
+        assert!(cookie.starts_with("lagune-token="), "{cookie}");
+        assert_eq!(rules, "Path=/; HttpOnly; SameSite=Strict");
+
+        let cookie = ("cookie", cookie);
+        let status = |ask_for: &str, headers: &[(&str, &str)]| {
+            let headers = [headers, &[cookie]].concat();
+            ask(&process, ask_for, &headers, b"").status
+        };
+        let list = &format!("GET /web/folder/{ROOT}");
+        let file = &format!("GET /web/file/{:032x}", 1);
+        // What the app asks, and where a link to a file leads.
+        assert_eq!(status(list, &[host, ADA]), 200);
+        assert_eq!(status(file, &[host]), 404);
+        // Everything that a page of somebody else could make its visitor send.
+        let evil = ("origin", "http://evil.example");
+        let other_port = ("origin", "http://localhost:1");
+        for from in [evil, other_port, ("sec-fetch-site", "cross-site")] {
+            assert_eq!(status(list, &[host, from]), 403, "{from:?}");
+            assert_eq!(status(file, &[host, from]), 403, "{from:?}");
+            assert_eq!(status("POST /web/logout", &[host, from]), 403);
+            assert_eq!(sign_in(&[host, from]).0, 403, "{from:?}");
+        }
+        assert_eq!(status(list, &[host]), 403);
+        assert_eq!(status("POST /web/logout", &[host]), 403);
+        assert_eq!(sign_in(&[host]).0, 403);
+        // Another name for this computer, for example of a page that wants to read what is here.
+        let other = ("host", "evil.example");
+        assert_eq!(status(list, &[other, ADA]), 403);
+        assert_eq!(status(file, &[other]), 403);
+        assert_eq!(status(list, &[other, ADA, APP]), 401, "a plain cookie");
+        // It is the proxy that is on this computer, and the visitor is far away.
+        for proxy in ["x-forwarded-for", "x-forwarded-proto", "forwarded", "via"] {
+            assert_eq!(status(list, &[host, ADA, (proxy, "x")]), 403, "{proxy}");
+            assert_eq!(status(list, &[host, ADA, APP, (proxy, "x")]), 401);
+        }
+
+        let logout = [host, own, ADA, cookie];
+        let answer = ask(&process, "POST /web/logout", &logout, b"");
+        assert_eq!(
+            answer.headers["set-cookie"],
+            "lagune-token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0"
+        );
+        assert_eq!(status(list, &[host, ADA]), 401);
+    }
+
+    // Everybody else keeps the strict one, also without TLS.
+    let strict = "Path=/; Secure; HttpOnly; SameSite=Strict";
+    let own = process.url();
+    for headers in [
+        [("host", "folder.example"), APP],
+        [("x-forwarded-proto", "https"), APP],
+        [("x-forwarded-for", "203.0.113.7"), APP],
+    ] {
+        let (status, cookie) = sign_in(&[&headers[..], &[("origin", &*own)]].concat());
+        let cookie = cookie.unwrap();
+        assert!(status == 200 && cookie.starts_with("__Host-token="));
+        assert!(cookie.ends_with(strict), "{cookie}");
+    }
+}
+
+/// From another browser, because somebody may have this one now.
+#[test]
+fn a_browser_that_is_signed_out_does_nothing_more() {
+    let folder = empty_folder("signed-out");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let mut laptop = Laptop::new(&process, "ada");
+    // Much more than the system keeps for a connection.
+    let chunk = vec![7; 4 * 1024 * 1024];
+    laptop.put(&chunk);
+    let (create, _) = file(20, 0, "large", &chunk.repeat(16));
+    laptop.change(&vec![(create, vec![blake3::hash(&chunk); 16])]);
+    let [stolen, own] = [(); 2].map(|()| Browser::new(&process, "ada"));
+
+    let mut download = TcpStream::connect(&process.address).unwrap();
+    let request = format!(
+        "GET /web/file/{:032x} HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\n\
+         Cookie: {}\r\nLagune-Account: ada\r\nConnection: close\r\n\r\n",
+        20, stolen.cookie
+    );
+    download.write_all(request.as_bytes()).unwrap();
+    let mut start = [0; 1000];
+    download.read_exact(&mut start).unwrap();
+    assert!(start.starts_with(b"HTTP/1.1 200"));
+
+    let account = account(&folder);
+    let before = count_chunks(&account);
+    let place = place(21, "endless");
+    let upload = start_upload(&process.address, &stolen.cookie, &place, 1 << 40);
+    let mut upload = upload.unwrap();
+    upload.write_all(&some_bytes(1, 8_000_000)).unwrap();
+    while count_chunks(&account) == before {
+        thread::sleep(Duration::from_millis(1));
+    }
+
+    let list = own.json("browsers");
+    let list = list["browsers"].as_array().unwrap();
+    assert_eq!(list.len(), 2, "the laptop is no browser");
+    for browser in list {
+        assert_eq!(browser["name"], BROWSER);
+        assert!((0..60).contains(&(now() - browser["seen"].as_i64().unwrap())));
+    }
+    assert_eq!([&list[0]["current"], &list[1]["current"]], [true, false]);
+    let sign_out = |id: &Value| own.post("browsers/out", &json!({ "id": id }));
+    // No browser, and then the device that syncs: neither is one of them.
+    let device = laptop.remote.devices().unwrap();
+    let device = device.iter().find(|(_, name)| name == "laptop").unwrap().0;
+    for id in ["", "x", "7", &device.to_string()] {
+        assert_eq!(sign_out(&json!(id)), done(), "{id}");
+    }
+    for body in [json!({}), json!({ "id": 7 }), json!({ "others": "yes" })] {
+        assert_eq!(own.post("browsers/out", &body).0, 422, "{body}");
+    }
+    assert_eq!(own.post("browsers/out", &json!({ "others": false })).0, 400);
+    assert_eq!(
+        own.json("browsers")["browsers"].as_array().unwrap().len(),
+        2
+    );
+    laptop.sync(&Batch::new()).unwrap();
+
+    assert_eq!(sign_out(&list[1]["id"]), done());
+    assert_eq!(stolen.get("folders").status, 401);
+    let mut rest = Vec::new();
+    let _ = download.read_to_end(&mut rest);
+    assert!(rest.len() < 16 * chunk.len(), "it got everything");
+    assert!(!rest.ends_with(b"\r\n0\r\n\r\n"), "it looks whole");
+    // Enough for another chunk, whatever had arrived. The server may hang up before it has all of it.
+    let _ = upload.write_all(&some_bytes(2, 12_000_000));
+    let patience = Some(Duration::from_secs(20));
+    upload.set_read_timeout(patience).unwrap();
+    let mut start = [0; 12];
+    let answer = upload.read_exact(&mut start);
+    answer.expect("the server waits for more");
+    assert_eq!(&start, b"HTTP/1.1 401");
+
+    let left = own.json("browsers");
+    let left = left["browsers"].as_array().unwrap();
+    assert_eq!((left.len(), &left[0]["id"]), (1, &list[0]["id"]));
+    assert_eq!(laptop.journal().len(), 1);
+}
+
+#[test]
+fn a_new_password_signs_out_all_other_browsers() {
+    let folder = empty_folder("new-password");
+    create_account(&folder, "ada");
+    create_account(&folder, "bob");
+    let process = Process::start(&folder);
+    let [own, second, third] = [(); 3].map(|()| Browser::new(&process, "ada"));
+    let bob = Browser::new(&process, "bob");
+    let mut laptop = Laptop::new(&process, "ada");
+    let change = |old: &str, new: &str| {
+        let ask = json!({ "old": old, "new": new });
+        own.post("password", &ask)
+    };
+    let is_in = |browser: &Browser| browser.get("folders").status == 200;
+    let new = "zwölf Zeiche";
+
+    // In characters, not in bytes.
+    assert_eq!(change(PASSWORD, "elf Zeichen"), refused(400, "short"));
+    assert_eq!(change(PASSWORD, "elf äöüßäöü"), refused(400, "short"));
+    assert_eq!(change("wrong", new), refused(403, "password"));
+    assert_eq!(change("wrong", "short"), refused(400, "short"));
+    assert!(is_in(&own) && is_in(&second) && is_in(&third));
+
+    assert_eq!(
+        second.post("browsers/out", &json!({ "others": true })),
+        done()
+    );
+    assert!(!is_in(&own) && is_in(&second) && !is_in(&third));
+    let own = Browser::new(&process, "ada");
+    let change = |old: &str, new: &str| {
+        let ask = json!({ "old": old, "new": new });
+        own.post("password", &ask)
+    };
+    assert_eq!(change(PASSWORD, new), done());
+    assert!(is_in(&own) && !is_in(&second) && is_in(&bob));
+    laptop.sync(&Batch::new()).unwrap();
+    let sign_in = |password| client::login(&process.url(), "ada", password, "test").is_ok();
+    assert!(!sign_in(PASSWORD) && sign_in(new));
+    assert_eq!(
+        change(PASSWORD, "yet another one"),
+        refused(403, "password")
+    );
+}
+
+/// Nobody can guess the password there either, for example with a browser that somebody left open.
+#[test]
+fn a_password_may_be_tried_ten_times() {
+    let folder = empty_folder("password-tries");
+    create_account(&folder, "ada");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lagune-server"));
+    command.arg("start").arg(&folder).arg("127.0.0.1:0");
+    let process = Process::spawn(command);
+    let cookie = login(&process, "ada");
+    let body = json!({ "old": "wrong", "new": "a new password" }).to_string();
+    let try_it = |from: &str| {
+        let headers = [
+            APP,
+            ADA,
+            ("cookie", &*cookie),
+            ("content-type", "application/json"),
+            ("x-forwarded-for", from),
+        ];
+        ask(&process, "POST /web/password", &headers, body.as_bytes())
+    };
+    for _ in 0..10 {
+        assert_eq!(try_it("203.0.113.7").status, 403);
+    }
+    let answer = try_it("203.0.113.7");
+    assert_eq!(answer.status, 429);
+    assert_eq!(answer.headers["retry-after"], "600");
+}
+
+/// More than there is on any disk has to stay free.
+#[test]
+fn uploads_leave_some_of_the_disk_free() {
+    let folder = empty_folder("keep-free");
+    create_account(&folder, "ada");
+    let start = |keep: &str| {
+        let mut command = Command::new("env");
+        command.arg(format!("{}={keep}", common::KEEP_FREE));
+        Process::start_with(command, &folder, "127.0.0.1:0", &[])
+    };
+    let process = start("0");
+    let browser = Browser::new(&process, "ada");
+    assert_eq!(browser.upload(&at(1, 0, "file"), b"bytes"), done());
+    let mut laptop = Laptop::new(&process, "ada");
+    let (cookie, token) = (browser.cookie.clone(), laptop.token);
+    drop(process);
+
+    let process = start("1000000000000");
+    let browser = Browser {
+        process: &process,
+        cookie,
+        account: "ada".into(),
+    };
+    laptop.remote = Remote::new(&process.url(), &token);
+    let chunks = count_all_chunks(&folder);
+    let full = refused(507, "full");
+    assert_eq!(browser.upload(&at(2, 0, "new"), b"other"), full);
+    let version = after(&browser.seen(), 1);
+    assert_eq!(browser.upload(&version, b"other"), full);
+    let refused = laptop.remote.put(b"other");
+    assert!(matches!(
+        refused,
+        Err(client::Error::Refused(Refusal::Full))
+    ));
+    assert_eq!(count_all_chunks(&folder), chunks);
+    // An entry in the journal needs space too, if it is about a new content.
+    laptop.sync(&Batch::new()).unwrap();
+    let edit = laptop.sync(&vec![edit(1, b"bytes")]);
+    assert!(matches!(edit, Err(client::Error::Refused(Refusal::Full))));
+
+    // Whoever tidies up needs all of this.
+    Browser::new(&process, "ada");
+    assert_eq!(browser.post("create", &at(3, 0, "folder")), done());
+    let seen = &browser.seen();
+    assert_eq!(browser.post("move", &move_to(seen, 1, 3, "moved")), done());
+    assert_eq!(browser.bytes(&format!("file/{:032x}", 1)), b"bytes");
+    assert_eq!(browser.post("delete", &after(seen, 1)), done());
+    laptop.change(&vec![new_folder(4, 0, "from the laptop")]);
 }
 
 #[test]

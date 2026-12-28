@@ -1,0 +1,297 @@
+//! `start`, which makes its first account itself, as in the image.
+
+use std::{
+    collections::BTreeSet,
+    fs,
+    io::{Read, Write},
+    net::TcpStream,
+    path::Path,
+    process::{Command, Output, Stdio},
+};
+
+use protocol::Refusal;
+use server::{Accounts, Error};
+
+use common::{Process, empty_folder};
+
+#[allow(dead_code, reason = "this needs only some of it")]
+mod common;
+
+const PASSWORD: &str = "12 letters..";
+
+fn server(args: [&str; 2], folder: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lagune-server"));
+    command.arg(args[0]).arg(folder).arg(args[1]);
+    command
+}
+
+fn start(folder: &Path, password: &str) -> Command {
+    let mut command = server(["start", "127.0.0.1:0"], folder);
+    command.env("LAGUNE_ACCOUNT", "ada");
+    command.env("LAGUNE_PASSWORD", password);
+    command
+}
+
+/// What it says when it refuses.
+fn refusal(output: &Output) -> &str {
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(output.stdout, b"");
+    str::from_utf8(&output.stderr).unwrap()
+}
+
+fn is_denied<T>(result: Result<T, Error>) -> bool {
+    matches!(result, Err(Error::Refused(Refusal::Denied)))
+}
+
+#[test]
+fn the_first_start_makes_an_account() {
+    let folder = empty_folder("start");
+    // As if the server had been killed during its first start.
+    let unfinished = folder.join(".lagune-unfinished");
+    fs::create_dir(&unfinished).unwrap();
+    fs::write(unfinished.join("accounts.sqlite"), "half").unwrap();
+    drop(Process::spawn(start(&folder, PASSWORD)));
+    assert!(!unfinished.exists());
+
+    let sign_in = |password| {
+        let accounts = Accounts::open(&folder.join("lagune")).unwrap();
+        let token = accounts.login("ada", password, "test")?;
+        Ok::<_, Error>(accounts.enter(&token)?.1)
+    };
+    assert!(sign_in(PASSWORD).unwrap().versions("a").unwrap().is_empty());
+
+    // Another password later does not count, and none is needed any more.
+    drop(Process::spawn(start(&folder, "another long password")));
+    assert!(is_denied(sign_in("another long password")));
+    let mut without = server(["start", "127.0.0.1:0"], &folder);
+    without.env_remove("LAGUNE_ACCOUNT");
+    without.env_remove("LAGUNE_PASSWORD");
+    // The days after which earlier versions may go.
+    without.arg("30");
+    drop(Process::spawn(without));
+    sign_in(PASSWORD).unwrap();
+}
+
+#[test]
+fn without_a_name_and_a_good_password_it_does_not_start() {
+    let folder = empty_folder("no-password");
+    let mut missing = start(&folder, "");
+    missing.env_remove("LAGUNE_PASSWORD");
+    // In characters, not in bytes.
+    for mut command in [missing, start(&folder, ""), start(&folder, "elf ä ö ü ß")] {
+        assert_eq!(
+            refusal(&command.output().unwrap()),
+            "LAGUNE_PASSWORD is missing or has less than 12 characters\n"
+        );
+    }
+    let mut nameless = start(&folder, PASSWORD);
+    nameless.env_remove("LAGUNE_ACCOUNT");
+    assert_eq!(
+        refusal(&nameless.output().unwrap()),
+        "LAGUNE_ACCOUNT is missing: the name of the account\n"
+    );
+    for (name, text) in [
+        ("LAGUNE_KEEP_FREE_MB", "much"),
+        ("LAGUNE_ADDRESS_HEADER", "not a header"),
+    ] {
+        let mut command = start(&folder, PASSWORD);
+        let output = command.env(name, text).output().unwrap();
+        assert_eq!(refusal(&output).lines().count(), 1, "{name}");
+    }
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 0);
+}
+
+/// For example a folder that was mounted by mistake.
+#[test]
+fn files_of_others_stay_alone() {
+    let folder = empty_folder("foreign");
+    fs::write(folder.join("letter.txt"), "mine").unwrap();
+    let output = start(&folder, PASSWORD).output().unwrap();
+    let message = refusal(&output);
+    assert!(message.contains("letter.txt"), "{message}");
+    assert_eq!(message.lines().count(), 1);
+    assert_eq!(fs::read_dir(&folder).unwrap().count(), 1);
+}
+
+/// A volume from before the program was called Lagune, with the variables of that time.
+#[test]
+fn the_earlier_names_still_count() {
+    let folder = empty_folder("earlier-names");
+    let earlier = |password: &str| {
+        let mut command = start(&folder, "");
+        for name in ["LAGUNE_ACCOUNT", "LAGUNE_PASSWORD"] {
+            command.env_remove(name);
+        }
+        command.env("CLOUD_ACCOUNT", "ada");
+        command.env("CLOUD_PASSWORD", password);
+        command
+    };
+    // What it left there.
+    fs::write(folder.join(".demo-lock"), "").unwrap();
+    drop(Process::spawn(earlier(PASSWORD)));
+    let [now, before] = ["lagune", "cloud"].map(|name| folder.join(name));
+    fs::rename(&now, &before).unwrap();
+    drop(Process::spawn(earlier(PASSWORD)));
+    assert!(!now.exists());
+    let accounts = Accounts::open(&before).unwrap();
+    accounts.login("ada", PASSWORD, "test").unwrap();
+    drop(accounts);
+
+    // The new ones come first.
+    let mut both = earlier("too short");
+    both.env("LAGUNE_ACCOUNT", "ada");
+    both.env("LAGUNE_PASSWORD", PASSWORD);
+    drop(Process::spawn(both));
+    assert!(!now.exists());
+
+    assert_eq!(set_password(&folder, "ada", "another long password").1, "");
+    let accounts = Accounts::open(&before).unwrap();
+    accounts
+        .login("ada", "another long password", "test")
+        .unwrap();
+}
+
+/// Whether it worked, and what it said.
+fn set_password(folder: &Path, name: &str, password: &str) -> (bool, String) {
+    let mut command = server(["password", name], folder);
+    command.stdin(Stdio::piped()).stderr(Stdio::piped());
+    let mut process = command.spawn().unwrap();
+    // It may have refused already.
+    let _ = writeln!(process.stdin.take().unwrap(), "{password}");
+    let output = process.wait_with_output().unwrap();
+    let message = String::from_utf8(output.stderr).unwrap();
+    (output.status.success(), message)
+}
+
+/// Whoever runs the server can set a new one while it runs.
+#[test]
+fn a_forgotten_password_is_replaced() {
+    let folder = empty_folder("forgotten");
+    let process = Process::spawn(start(&folder, PASSWORD));
+    let (_, laptop) = client::login(&process.url(), "ada", PASSWORD, "laptop").unwrap();
+    let sign_in = |password: &str| client::login(&process.url(), "ada", password, "test").is_ok();
+
+    for (name, password, says) in [
+        ("ada", "11 letters.", "12"),
+        ("ada", "", "12"),
+        ("bob", "another long password", "bob"),
+    ] {
+        let (is_set, message) = set_password(&folder, name, password);
+        assert!(!is_set && message.contains(says), "{message}");
+        assert_eq!(message.lines().count(), 1);
+    }
+    assert!(!set_password(&empty_folder("forgotten-nothing"), "ada", PASSWORD).0);
+    assert!(sign_in(PASSWORD));
+
+    let [first, second] = ["another long password", "and one more of them"];
+    // The folder of `start`, or the one with the accounts in it.
+    let done = (true, String::new());
+    assert_eq!(set_password(&folder, "ada", first), done);
+    assert!(!sign_in(PASSWORD) && sign_in(first));
+    assert_eq!(set_password(&folder.join("lagune"), "ada", second), done);
+    assert!(!sign_in(first) && sign_in(second));
+    // Computers that sync stay signed in.
+    let laptop = client::Remote::new(&process.url(), &laptop);
+    assert_eq!(laptop.devices().unwrap().len(), 4);
+}
+
+/// Everybody can reach the demo, so nothing of an account may be near it.
+#[test]
+fn the_website_leaves_accounts_alone() {
+    fn all(folder: &Path, files: &mut BTreeSet<(String, Vec<u8>)>) {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.display().to_string();
+            if path.is_dir() {
+                all(&path, files);
+                files.insert((name, Vec::new()));
+            } else {
+                files.insert((name, fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let folder = empty_folder("site-of-accounts");
+    drop(Process::spawn(start(&folder, PASSWORD)));
+    let look = || {
+        let mut files = BTreeSet::new();
+        all(&folder, &mut files);
+        files
+    };
+    let before = look();
+    for folder in [&folder, &folder.join("lagune")] {
+        let output = server(["site", "127.0.0.1:0"], folder).output().unwrap();
+        assert_eq!(refusal(&output).lines().count(), 1);
+    }
+    assert!(look() == before);
+}
+
+/// The status of an answer to nothing, because a try counts before anybody reads the body.
+fn ask(address: &str, headers: &str) -> String {
+    let mut stream = TcpStream::connect(address).unwrap();
+    write!(
+        stream,
+        "POST /login HTTP/1.1\r\nhost: x\r\nconnection: close\r\n{headers}\r\n\
+         content-length: 0\r\n\r\n"
+    )
+    .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer[9..12].to_owned()
+}
+
+#[test]
+fn an_address_may_try_ten_times_to_sign_in() {
+    let folder = empty_folder("sign-ins");
+    let process = Process::spawn(start(&folder, PASSWORD));
+    let ask_from = |address: &str, from: &str| ask(address, &format!("x-forwarded-for: {from}"));
+    for number in 0..10 {
+        let from = format!("198.51.100.{number}, 203.0.113.7");
+        assert_eq!(ask_from(&process.address, &from), "400");
+    }
+    assert_eq!(
+        ask_from(&process.address, "198.51.100.99, 203.0.113.7"),
+        "429"
+    );
+    assert_eq!(ask_from(&process.address, "203.0.113.8"), "400");
+    drop(process);
+
+    // Without a proxy that says who asks, nothing is counted.
+    let process = Process::start(&folder.join("lagune"));
+    for _ in 0..12 {
+        assert_eq!(ask_from(&process.address, "203.0.113.7"), "400");
+    }
+}
+
+/// With two proxies, the last entry is the address of the first one.
+#[test]
+fn another_header_can_say_who_asks() {
+    let folder = empty_folder("two-proxies");
+    let mut command = start(&folder, PASSWORD);
+    command.env("LAGUNE_ADDRESS_HEADER", "CF-Connecting-IP");
+    let process = Process::spawn(command);
+    let ask_from = |visitor: &str, proxy: usize| {
+        let headers = format!("cf-connecting-ip: {visitor}\r\nx-forwarded-for: 198.51.100.{proxy}");
+        ask(&process.address, &headers)
+    };
+    for number in 0..10 {
+        assert_eq!(ask_from("203.0.113.7", number), "400");
+    }
+    assert_eq!(ask_from("203.0.113.7", 99), "429");
+    assert_eq!(ask_from("203.0.113.8", 1), "400");
+}
+
+/// Docker asks this about the container, and nobody gets there before the answer is good.
+#[test]
+fn the_health_check_tells_whether_the_server_answers() {
+    let folder = empty_folder("health");
+    let process = Process::start(&folder);
+    let address = process.address.clone();
+    let is_healthy = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_lagune-server"));
+        command.args(["health", &address]);
+        command.output().unwrap().status.success()
+    };
+    assert!(is_healthy());
+    drop(process);
+    assert!(!is_healthy());
+}

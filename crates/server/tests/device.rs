@@ -21,7 +21,7 @@ use std::{
     process::{Command, Stdio},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, Receiver},
     },
     thread,
@@ -37,7 +37,7 @@ use lock::wait_for_lock;
 use oorandom::Rand64;
 use protocol::{Batch, Cursor, Refusal, encode};
 use rusqlite::Connection;
-use server::Server;
+use server::{Accounts, Server, Space};
 
 /// Nothing takes this long, unless it never happens.
 const LONG: Duration = Duration::from_secs(60);
@@ -155,6 +155,7 @@ fn is_denied(error: &Error) -> bool {
 /// What the server did, as a device of its own that only looks.
 struct Observer {
     server: Remote,
+    token: [u8; 32],
     requests: Cell<i64>,
 }
 
@@ -163,6 +164,7 @@ impl Observer {
         let (_, token) = client::login(&process.url(), "ada", PASSWORD, "observer").unwrap();
         Self {
             server: Remote::new(&process.url(), &token),
+            token,
             requests: Cell::new(0),
         }
     }
@@ -2224,6 +2226,70 @@ fn a_file_that_nobody_can_read_makes_room_for_a_synced_one() {
         contents.collect::<BTreeSet<_>>(),
         BTreeSet::from(["1".into(), "2".into()])
     );
+}
+
+/// Nobody has to do anything about it here, and what needs no space there goes on.
+#[test]
+fn a_full_server_gets_what_is_left_when_there_is_space_again() {
+    let (process, folder) = start("full-server");
+    let mut computer = Computer::new(&process, &folder, "first");
+    let mut observer = Observer::new(&process);
+    computer.write("old", "old");
+    computer.write("gone", "gone");
+    computer.sync();
+    drop(process);
+
+    let free = Arc::new(AtomicU64::new(1_000_000));
+    let same = free.clone();
+    let space = Space::measured(1_000_000, move || Ok(same.load(Ordering::Relaxed)));
+    let accounts = Accounts::open(&folder.join("server")).unwrap();
+    // The system does not give the same one away again at once.
+    let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let address = address.unwrap().to_string();
+    computer.url = format!("http://{address}");
+    observer.server = Remote::new(&computer.url, &observer.token);
+    thread::spawn(move || server::serve(accounts.with_space(space), &address, None));
+    let start = Instant::now();
+    while observer.server.devices().is_err() {
+        assert!(start.elapsed() < LONG, "the server does not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    computer.start();
+
+    fs::rename(computer.path("old"), computer.path("renamed")).unwrap();
+    fs::remove_file(computer.path("gone")).unwrap();
+    fs::create_dir(computer.path("folder")).unwrap();
+    computer.write("folder/a", "first");
+    computer.write("b", "second");
+    let device = computer.device.as_mut().unwrap();
+    let result = device.sync();
+    assert!(
+        matches!(result, Err(Error::Refused(Refusal::Full))),
+        "{result:?}"
+    );
+    // `lagune status` says this.
+    let problems: Vec<_> = device.problems().iter().collect();
+    assert_eq!(problems.len(), 2, "{problems:?}");
+    for (path, reason) in problems {
+        assert!(["b", "folder/a"].contains(&&**path), "{path}");
+        assert!(reason.contains("disk of the server"), "{reason}");
+    }
+    let done = observer.journal();
+    assert_eq!(done.len(), 5, "{done:?}");
+    assert_eq!(computer.files().len(), 4);
+
+    let pace = Pace {
+        scan: Duration::from_millis(100),
+        verification: HOUR,
+    };
+    computer.while_running(pace, |computer, syncs| {
+        syncs.recv_timeout(LONG).unwrap();
+        assert!(!observer.has("first") && !observer.has("second"));
+        free.store(2_000_000, Ordering::Relaxed);
+        observer.wait_for("first");
+        observer.wait_for("second");
+        assert_eq!(computer.files().len(), 4);
+    });
 }
 
 /// Its name in the tree looks like that of the other folder, but on the disk both have a place.

@@ -1,0 +1,846 @@
+//! `site`: the website, and the demo that everybody can change without an account.
+
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::{Read, Write},
+    net::TcpStream,
+    os::unix::fs::symlink,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant, SystemTime},
+};
+
+use common::{Process, empty_folder};
+use serde_json::{Value, json};
+use server::{Limits, Space, serve_site};
+use ureq::{Agent, http::Request};
+
+#[allow(dead_code, reason = "this needs only some of it")]
+mod common;
+
+const ROOT: &str = "00000000000000000000000000000000";
+const DAY: i64 = 24 * 60 * 60;
+const LONG: Duration = Duration::from_secs(30);
+
+type Headers<'a> = &'a [(&'a str, &'a str)];
+
+struct Answer {
+    status: u16,
+    headers: BTreeMap<String, String>,
+    body: Vec<u8>,
+}
+
+impl Answer {
+    fn json(&self) -> Value {
+        serde_json::from_slice(&self.body).unwrap_or_default()
+    }
+
+    /// The status, and why.
+    fn outcome(&self) -> (u16, String) {
+        let error = self.json()["error"].as_str().unwrap_or_default().into();
+        (self.status, error)
+    }
+}
+
+/// Through the proxy, from somebody at the address `from`.
+fn ask(address: &str, from: &str, what: &str, headers: Headers, body: &[u8]) -> Answer {
+    let (method, path) = what.split_once(' ').unwrap();
+    let mut request = Request::builder()
+        .method(method)
+        .uri(format!("http://{address}{path}"))
+        .header("host", "lagune.example")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-for", from);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let agent: Agent = Agent::config_builder()
+        .http_status_as_error(false)
+        .max_redirects(0)
+        .build()
+        .into();
+    let mut answer = if method == "GET" {
+        agent.run(request.body(()).unwrap()).unwrap()
+    } else {
+        agent.run(request.body(body).unwrap()).unwrap()
+    };
+    let headers = answer.headers().iter();
+    Answer {
+        status: answer.status().into(),
+        headers: headers
+            .map(|(name, value)| (name.to_string(), value.to_str().unwrap().into()))
+            .collect(),
+        body: answer.body_mut().read_to_vec().unwrap(),
+    }
+}
+
+/// The server in this process, so that a test can choose the limits. It runs until the last test ends.
+fn start(test: &str, limits: Limits, space: Space) -> (String, PathBuf) {
+    let folder = empty_folder(test);
+    let (sender, address) = mpsc::channel();
+    let same = folder.clone();
+    thread::spawn(move || {
+        let ready = |address| sender.send(address).unwrap();
+        serve_site(&same, "127.0.0.1:0", limits, space, ready).unwrap();
+    });
+    (address.recv().unwrap().to_string(), folder)
+}
+
+/// The program itself.
+fn site(folder: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_lagune-server"));
+    command.arg("site").arg(folder).arg("127.0.0.1:0");
+    command
+}
+
+/// The names of what is there for the visitors who changed something.
+fn copies(folder: &Path) -> Vec<String> {
+    let names = fs::read_dir(folder.join("demo-copies")).unwrap();
+    let names = names.map(|it| it.unwrap().file_name().into_string().unwrap());
+    names
+        .filter(|it| it.starts_with("copy-") || it.starts_with("gone-"))
+        .collect()
+}
+
+fn wait_until(what: &str, mut is_so: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !is_so() {
+        assert!(start.elapsed() < LONG, "{what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+struct Visitor<'a> {
+    address: &'a str,
+    from: String,
+    cookie: String,
+    /// What the page had with it.
+    start: Value,
+}
+
+const APP: (&str, &str) = ("sec-fetch-site", "same-origin");
+const DEMO: (&str, &str) = ("lagune-account", "demo");
+
+impl<'a> Visitor<'a> {
+    fn new(address: &'a str, from: &str) -> Self {
+        let answer = ask(address, from, "GET /demo/", &[], b"");
+        assert_eq!(answer.status, 200, "{}", answer.outcome().1);
+        let page = String::from_utf8(answer.body).unwrap();
+        let (_, start) = page.split_once("id=\"start\">").unwrap();
+        let (start, _) = start.split_once("</script>").unwrap();
+        let cookie = &answer.headers["set-cookie"];
+        Self {
+            address,
+            from: from.into(),
+            cookie: cookie.split(';').next().unwrap().into(),
+            start: serde_json::from_str(start).unwrap(),
+        }
+    }
+
+    fn ask(&self, what: &str, headers: Headers, body: &[u8]) -> Answer {
+        let own = [APP, DEMO, ("cookie", &*self.cookie)];
+        let headers = [&own[..], headers].concat();
+        ask(self.address, &self.from, what, &headers, body)
+    }
+
+    fn get(&self, path: &str) -> Answer {
+        self.ask(&format!("GET /demo/web/{path}"), &[], b"")
+    }
+
+    fn json(&self, path: &str) -> Value {
+        let answer = self.get(path);
+        assert_eq!(answer.status, 200, "{path}");
+        answer.json()
+    }
+
+    fn post(&self, path: &str, body: &Value) -> (u16, String) {
+        let headers = [("content-type", "application/json")];
+        let what = format!("POST /demo/web/{path}");
+        self.ask(&what, &headers, body.to_string().as_bytes())
+            .outcome()
+    }
+
+    fn upload(&self, id: u128, name: &str, bytes: &[u8]) -> (u16, String) {
+        let place = at(id, name).to_string();
+        self.ask("POST /demo/web/upload", &[("lagune-file", &place)], bytes)
+            .outcome()
+    }
+
+    fn folder(&self, id: u128) -> (u16, String) {
+        self.post("create", &at(id, &format!("folder {id}")))
+    }
+
+    fn names(&self) -> BTreeSet<String> {
+        let root = self.json(&format!("folder/{ROOT}"));
+        let entries = root["entries"].as_array().unwrap().iter();
+        entries
+            .map(|it| it["name"].as_str().unwrap().into())
+            .collect()
+    }
+}
+
+fn at(id: u128, name: &str) -> Value {
+    json!({ "id": format!("{id:032x}"), "parent": ROOT, "name": name })
+}
+
+fn done() -> (u16, String) {
+    (200, String::new())
+}
+
+fn refused(status: u16, why: &str) -> (u16, String) {
+    (status, why.into())
+}
+
+fn now() -> i64 {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    now.unwrap().as_secs().cast_signed()
+}
+
+/// What `demo` leads to: the files that are there in the end with their last bytes, and those that a device
+/// has deleted.
+fn samples() -> (BTreeMap<String, Vec<u8>>, BTreeSet<String>) {
+    fn visit(folder: &Path, within: &str, files: &mut Vec<(String, Vec<u8>)>) {
+        let entries = fs::read_dir(folder).unwrap();
+        let mut entries: Vec<_> = entries.map(|it| it.unwrap().path()).collect();
+        entries.sort();
+        for path in entries {
+            let name = path.file_name().unwrap().to_str().unwrap();
+            if path.is_dir() {
+                visit(&path, &format!("{within}{name}/"), files);
+            } else if !name.starts_with('.') {
+                files.push((format!("{within}{name}"), fs::read(&path).unwrap()));
+            }
+        }
+    }
+    let mut files = Vec::new();
+    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo");
+    visit(&demo, "", &mut files);
+    let (mut there, mut deleted) = (BTreeMap::new(), BTreeSet::new());
+    for (path, bytes) in files {
+        // The first folder is the device. Beside those is only where the files are from.
+        let Some((_, path)) = path.split_once('/') else {
+            continue;
+        };
+        if bytes.is_empty() {
+            assert!(there.remove(path).is_some());
+            deleted.insert(path.to_string());
+        } else {
+            there.insert(path.to_string(), bytes);
+        }
+    }
+    (there, deleted)
+}
+
+#[test]
+fn everybody_sees_the_samples_as_if_they_were_from_today() {
+    let (address, folder) = start("site-samples", Limits::default(), Space::default());
+    let visitor = Visitor::new(&address, "203.0.113.7");
+    let start = &visitor.start;
+    assert_eq!(start["demo"], true);
+    assert_eq!(start["account"], "demo");
+    assert!((3590..=3600).contains(&(start["until"].as_i64().unwrap() - now())));
+    assert_eq!(start["root"], visitor.json(&format!("folder/{ROOT}")));
+    assert_eq!(start["folders"], visitor.json("folders"));
+
+    let (expected, expected_deleted) = samples();
+    let mut times = Vec::new();
+    let mut found = BTreeMap::new();
+    let mut folders = vec![(ROOT.to_string(), String::new())];
+    let mut histories = 0;
+    while let Some((id, within)) = folders.pop() {
+        let list = visitor.json(&format!("folder/{id}"));
+        for entry in list["entries"].as_array().unwrap() {
+            let id = entry["id"].as_str().unwrap();
+            let path = format!("{within}{}", entry["name"].as_str().unwrap());
+            times.push(entry["changed"].as_i64().unwrap());
+            if entry["folder"] == true {
+                folders.push((id.into(), format!("{path}/")));
+                continue;
+            }
+            let answer = visitor.get(&format!("file/{id}"));
+            assert_eq!(answer.status, 200);
+            let versions = visitor.json(&format!("versions/{id}"));
+            let versions = versions["versions"].as_array().unwrap();
+            let own: Vec<_> = versions
+                .iter()
+                .map(|it| {
+                    // From a computer with a name.
+                    assert!(it["device"].as_str().is_some_and(|it| !it.is_empty()));
+                    it["changed"].as_i64().unwrap()
+                })
+                .collect();
+            assert!(own.is_sorted_by(|newer, older| newer > older), "{own:?}");
+            histories += usize::from(own.len() > 1);
+            times.extend(own);
+            found.insert(path, answer.body);
+        }
+    }
+    assert!(found == expected, "{:?}", found.keys());
+    assert!(histories > 0);
+    let deleted = visitor.json("deleted");
+    let deleted = deleted["files"].as_array().unwrap().iter();
+    let deleted: BTreeSet<_> = deleted
+        .map(|it| {
+            times.push(it["changed"].as_i64().unwrap());
+            it["path"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(deleted, expected_deleted);
+    // Nothing is from the future, the last change was today, and the first one a while ago.
+    let ages: Vec<_> = times.iter().map(|time| now() - time).collect();
+    let (newest, oldest) = (ages.iter().min().unwrap(), ages.iter().max().unwrap());
+    assert!((40 * 60..60 * 60).contains(newest), "{newest}");
+    assert!((50 * DAY..60 * DAY).contains(oldest), "{oldest}");
+    // To look at it leaves nothing.
+    assert_eq!(copies(&folder), [] as [&str; 0]);
+}
+
+#[test]
+fn two_visitors_do_not_see_each_other() {
+    let (address, folder) = start("site-two", Limits::default(), Space::default());
+    let [one, other] = [(); 2].map(|()| Visitor::new(&address, "203.0.113.7"));
+    let samples = one.names();
+    assert_eq!(one.upload(1, "mine.txt", b"secret"), done());
+    assert_eq!(copies(&folder).len(), 1);
+    assert_eq!(other.names(), samples);
+    assert_eq!(other.upload(2, "other.txt", b"theirs"), done());
+
+    let with = |name: &str| {
+        let mut names = samples.clone();
+        names.insert(name.into());
+        names
+    };
+    assert_eq!(one.names(), with("mine.txt"));
+    assert_eq!(other.names(), with("other.txt"));
+    let mine = format!("file/{:032x}", 1);
+    assert_eq!(one.get(&mine).body, b"secret");
+    assert_eq!(other.get(&mine).status, 404);
+    // A sample too, which both have.
+    let sample = &one.start["root"]["entries"][0];
+    let seen = |visitor: &Visitor| visitor.json(&format!("folder/{ROOT}"))["seen"].clone();
+    let delete = |visitor: &Visitor, id: &Value| {
+        visitor.post("delete", &json!({ "id": id, "seen": seen(visitor) }))
+    };
+    assert_eq!(delete(&one, &sample["id"]), done());
+    let name = sample["name"].as_str().unwrap();
+    assert!(!one.names().contains(name) && other.names().contains(name));
+    assert_eq!(
+        delete(&other, &json!(format!("{:032x}", 1))),
+        refused(404, "")
+    );
+    // The files themselves are shared, and whoever comes later has all of them.
+    let third = Visitor::new(&address, "203.0.113.8");
+    assert_eq!(third.names(), samples);
+
+    // Nobody else on the computer of the server can look into it.
+    let copies = folder.join("demo-copies");
+    let mode = std::os::unix::fs::PermissionsExt::mode(&copies.metadata().unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o700);
+    // The cookie itself is nowhere on the disk.
+    let secret = one.cookie.split(['=', '.']).nth(1).unwrap();
+    for entry in fs::read_dir(copies).unwrap() {
+        let name = entry.unwrap().file_name().into_string().unwrap();
+        assert!(!name.contains(secret));
+    }
+}
+
+/// What a search engine, a page of somebody else and a browser hear.
+#[test]
+fn the_demo_is_only_for_people_and_only_the_demo() {
+    let (address, folder) = start("site-rules", Limits::default(), Space::default());
+    let get = |what: &str| ask(&address, "203.0.113.7", &format!("GET {what}"), &[], b"");
+    let page = get("/demo/");
+    let life = "Path=/demo; Secure; HttpOnly; SameSite=Strict; Max-Age=3600";
+    let cookie = &page.headers["set-cookie"];
+    let (value, rules) = cookie.split_once("; ").unwrap();
+    assert_eq!(rules, life);
+    assert!(value.starts_with("__Secure-lagune-demo="));
+    assert_eq!(page.headers["x-robots-tag"], "noindex");
+    assert_eq!(page.headers["cache-control"], "no-store");
+    // The website shows it in a frame, and may know which address of it was open last.
+    assert_eq!(page.headers["referrer-policy"], "same-origin");
+    let policy = |answer: &Answer| answer.headers["content-security-policy"].clone();
+    assert!(policy(&page).ends_with("frame-ancestors 'self'"));
+    assert!(!page.headers.contains_key("x-frame-options"));
+
+    let website = get("/");
+    assert_eq!((website.status, get("/demo").status), (200, 307));
+    assert_eq!(website.headers["referrer-policy"], "no-referrer");
+    assert!(!website.headers.contains_key("set-cookie"));
+    assert!(!website.headers.contains_key("x-robots-tag"));
+    assert!(policy(&website).contains("frame-ancestors 'none'"));
+    assert!(policy(&website).contains("frame-src 'self'"));
+    // Otherwise the two could not open each other in the same tab with a transition.
+    for header in ["cross-origin-opener-policy", "strict-transport-security"] {
+        assert_eq!(website.headers[header], page.headers[header]);
+    }
+    let robots = String::from_utf8(get("/robots.txt").body).unwrap();
+    assert!(robots.contains("Disallow: /demo/"), "{robots}");
+
+    // Nobody can sign in here, and there are no devices.
+    let visitor = Visitor::new(&address, "203.0.113.7");
+    let of_accounts = [
+        "login",
+        "logout",
+        "devices",
+        "browsers",
+        "browsers/out",
+        "password",
+    ];
+    for path in of_accounts {
+        for base in ["/demo/web", "/web"] {
+            for method in ["GET", "POST"] {
+                let answer = visitor.ask(&format!("{method} {base}/{path}"), &[], b"{}");
+                assert_eq!(answer.status, 404, "{method} {base}/{path}");
+            }
+        }
+    }
+    for path in [
+        "login", "sync", "put", "get", "revoke", "restore", "devices",
+    ] {
+        let answer = visitor.ask(&format!("POST /{path}"), &[], b"");
+        assert_eq!(answer.status, 404, "{path}");
+    }
+
+    // A page of somebody else cannot do anything in the name of its visitor.
+    let body = at(1, "folder").to_string();
+    for from in [None, Some("none"), Some("same-site"), Some("cross-site")] {
+        let mut headers = vec![
+            DEMO,
+            ("cookie", &*visitor.cookie),
+            ("content-type", "application/json"),
+        ];
+        headers.extend(from.map(|from| ("sec-fetch-site", from)));
+        for what in ["POST /demo/web/create", "GET /demo/web/deleted"] {
+            let answer = ask(&address, "203.0.113.7", what, &headers, body.as_bytes());
+            assert_eq!(answer.status, 403, "{what} {from:?}");
+        }
+    }
+    // Nor can a form, and without the name of the account it may be a window of something else.
+    let headers = [APP, ("cookie", &*visitor.cookie)];
+    let what = "POST /demo/web/create";
+    let answer = ask(&address, "203.0.113.7", what, &headers, body.as_bytes());
+    assert_eq!(answer.outcome(), refused(401, "other_account"));
+    assert_eq!(copies(&folder), [] as [&str; 0]);
+    let answer = visitor.ask(what, &[("content-type", "text/plain")], body.as_bytes());
+    assert_eq!(answer.status, 415);
+}
+
+/// Without a page before that gave it to them, a cookie is worth nothing and costs nothing.
+#[test]
+fn a_made_up_cookie_is_none() {
+    let (address, folder) = start("site-cookies", Limits::default(), Space::default());
+    let visitor = Visitor::new(&address, "203.0.113.7");
+    let (name, value) = visitor.cookie.split_once('=').unwrap();
+    let (secret, begin) = value.split_once('.').unwrap();
+    let begin: i64 = begin.parse().unwrap();
+    let mut wrong: Vec<String> = [begin + 100, begin - 3600, 0, -1, i64::MAX, i64::MIN]
+        .map(|begin| format!("{secret}.{begin}"))
+        .into();
+    for text in [
+        "",
+        ".",
+        "x.1",
+        "../../etc.1",
+        secret,
+        "%00",
+        &"7".repeat(5000),
+    ] {
+        wrong.push(text.into());
+    }
+    wrong.push(format!("{}.{begin}", &secret[1..]));
+    wrong.push(format!("{secret}.{begin}.1"));
+    for value in wrong {
+        let cookie = format!("{name}={value}");
+        let headers = [
+            APP,
+            DEMO,
+            ("cookie", &*cookie),
+            ("content-type", "application/json"),
+        ];
+        let body = at(1, "folder").to_string();
+        for what in ["GET /demo/web/deleted", "POST /demo/web/create"] {
+            let answer = ask(&address, &visitor.from, what, &headers, body.as_bytes());
+            assert_eq!(answer.outcome(), refused(401, "demo_over"), "{cookie}");
+        }
+        // The page gives a new one.
+        let answer = ask(&address, &visitor.from, "GET /demo/", &headers, b"");
+        assert!(answer.status == 200 && answer.headers.contains_key("set-cookie"));
+    }
+    assert_eq!(copies(&folder), [] as [&str; 0]);
+    assert_eq!(visitor.folder(1), done());
+    // Whoever comes back within the hour goes on.
+    let headers = [("cookie", &*visitor.cookie)];
+    let answer = ask(&address, &visitor.from, "GET /demo/", &headers, b"");
+    assert!(!answer.headers.contains_key("set-cookie"));
+    assert!(String::from_utf8(answer.body).unwrap().contains("folder 1"));
+}
+
+#[test]
+fn a_visitor_has_only_so_much_space() {
+    let limits = Limits {
+        bytes: 200_000,
+        ..Limits::default()
+    };
+    let (address, folder) = start("site-bytes", limits, Space::default());
+    let visitor = Visitor::new(&address, "203.0.113.7");
+    let full = refused(507, "demo_full");
+    assert_eq!(visitor.upload(1, "large", &[1; 200_001]), full);
+    assert_eq!(visitor.upload(2, "half", &[2; 100_000]), done());
+    // Many at once get no more than one after the other.
+    let results = thread::scope(|scope| {
+        let threads: Vec<_> = (10..18)
+            .map(|id| {
+                let visitor = &visitor;
+                scope.spawn(move || {
+                    let bytes = vec![u8::try_from(id).unwrap(); 60_000];
+                    visitor.upload(id, &id.to_string(), &bytes)
+                })
+            })
+            .collect();
+        let results = threads.into_iter().map(|it| it.join().unwrap());
+        results.collect::<Vec<_>>()
+    });
+    let stored = results.iter().filter(|it| **it == done()).count();
+    assert_eq!(stored, 1, "{results:?}");
+    assert!(results.iter().all(|it| *it == done() || *it == full));
+    // A small one needs more than its bytes, so many of them are not for nothing either.
+    let small = (100..200).take_while(|id| visitor.upload(*id, &id.to_string(), b"x") == done());
+    let small = small.count();
+    assert!((1..15).contains(&small), "{small}");
+    // What was uploaded is there, and others have what they had.
+    let names = visitor.names();
+    assert!(names.contains("half") && !names.contains("large"));
+    assert_eq!(Visitor::new(&address, "203.0.113.8").folder(1), done());
+    assert_eq!(copies(&folder).len(), 2);
+}
+
+#[test]
+fn a_visitor_has_only_so_many_changes() {
+    let limits = Limits {
+        changes: 5,
+        ..Limits::default()
+    };
+    let (address, _) = start("site-changes", limits, Space::default());
+    let visitor = Visitor::new(&address, "203.0.113.7");
+    let full = refused(507, "demo_full");
+    for id in 1..=4 {
+        assert_eq!(visitor.folder(id), done());
+    }
+    assert_eq!(visitor.upload(5, "file", b"bytes"), done());
+    assert_eq!(visitor.folder(6), full);
+    assert_eq!(visitor.upload(7, "another", b"bytes"), full);
+    let root = visitor.json(&format!("folder/{ROOT}"));
+    let id = &root["entries"][0]["id"];
+    let delete = json!({ "id": id, "seen": root["seen"] });
+    assert_eq!(visitor.post("delete", &delete), full);
+    // Another try with the same does nothing, so it is none.
+    assert_eq!(visitor.folder(1), done());
+    assert_eq!(visitor.json(&format!("folder/{ROOT}")), root);
+}
+
+#[test]
+fn all_visitors_together_have_only_so_much() {
+    let limits = Limits {
+        copies: 3,
+        copies_of_one: 2,
+        ..Limits::default()
+    };
+    let (address, folder) = start("site-copies", limits, Space::default());
+    let one = "203.0.113.7";
+    let [first, second, third] = [(); 3].map(|()| Visitor::new(&address, one));
+    let from_elsewhere = Visitor::new(&address, "203.0.113.8");
+    let last = Visitor::new(&address, "203.0.113.9");
+    assert_eq!(first.folder(1), done());
+    assert_eq!(second.folder(1), done());
+    assert_eq!(third.folder(1), refused(429, ""));
+    // What is before the last address can be made up.
+    let made_up = Visitor {
+        from: format!("198.51.100.1, {one}"),
+        ..Visitor::new(&address, one)
+    };
+    assert_eq!(made_up.folder(1), refused(429, ""));
+    // They can still look at it.
+    assert_eq!(third.get("folders").status, 200);
+    assert_eq!(from_elsewhere.folder(1), done());
+    assert_eq!(last.folder(1), refused(503, "demo_busy"));
+    assert_eq!(copies(&folder).len(), 3);
+    // Whoever comes now is told so, and nobody who has a copy is.
+    let page = |headers: Headers| ask(&address, "203.0.113.10", "GET /demo/", headers, b"");
+    let answer = page(&[]);
+    assert_eq!(answer.status, 503);
+    assert_eq!(answer.headers["retry-after"], "600");
+    assert!(String::from_utf8(answer.body).unwrap().contains("Demo"));
+    assert_eq!(page(&[("cookie", &*first.cookie)]).status, 200);
+    assert_eq!(first.folder(2), done());
+
+    // The same for what they upload.
+    let limits = Limits {
+        all_bytes: 4_000_000,
+        ..Limits::default()
+    };
+    let (address, _) = start("site-all-bytes", limits, Space::default());
+    let [first, second, third] = [(); 3].map(|()| Visitor::new(&address, one));
+    let busy = refused(503, "demo_busy");
+    assert_eq!(first.upload(1, "a", &[1; 800_000]), done());
+    assert_eq!(second.upload(1, "b", &[2; 800_000]), busy);
+    assert_eq!(second.upload(2, "c", &[2; 8_000]), done());
+    assert_eq!(third.folder(1), busy);
+}
+
+#[test]
+fn an_address_may_ask_only_so_often() {
+    let limits = Limits {
+        requests_of_one: 5,
+        ..Limits::default()
+    };
+    let (address, _) = start("site-requests", limits, Space::default());
+    let ask_from = |from: &str| {
+        let answer = ask(&address, from, "GET /demo/", &[], b"");
+        (answer.status, answer.headers.get("retry-after").cloned())
+    };
+    for number in 0..5 {
+        let from = format!("198.51.100.{number}, 203.0.113.7");
+        assert_eq!(ask_from(&from).0, 200);
+    }
+    let later = (429, Some("600".into()));
+    assert_eq!(ask_from("203.0.113.7"), later);
+    assert_eq!(ask_from("198.51.100.99, 203.0.113.7"), later);
+    assert_eq!(ask_from("203.0.113.8").0, 200);
+    // The website and the files of the app are the same for all, so they cost next to nothing.
+    for what in ["GET /", "GET /demo/app/app.js"] {
+        assert_eq!(ask(&address, "203.0.113.7", what, &[], b"").status, 200);
+    }
+}
+
+/// Only the head of an upload, so that the test decides when the bytes come.
+fn start_upload(visitor: &Visitor, id: u128, len: usize) -> TcpStream {
+    let mut stream = TcpStream::connect(visitor.address).unwrap();
+    let head = format!(
+        "POST /demo/web/upload HTTP/1.1\r\nHost: lagune.example\r\nX-Forwarded-Proto: https\r\n\
+         X-Forwarded-For: {}\r\nSec-Fetch-Site: same-origin\r\nCookie: {}\r\nLagune-Account: demo\r\n\
+         Lagune-File: {}\r\nConnection: close\r\nContent-Length: {len}\r\n\r\n",
+        visitor.from,
+        visitor.cookie,
+        at(id, &format!("slow {id}"))
+    );
+    stream.write_all(head.as_bytes()).unwrap();
+    stream.set_read_timeout(Some(LONG * 3)).unwrap();
+    stream
+}
+
+fn status(stream: &mut TcpStream) -> String {
+    let mut start = [0; 12];
+    let answer = stream.read_exact(&mut start);
+    answer.expect("the server waits for more");
+    String::from_utf8(start.into()).unwrap()
+}
+
+/// Everything of a visitor is gone after their hour, whatever is under way.
+#[test]
+fn after_the_visit_nothing_is_left() {
+    let limits = Limits {
+        life: 4,
+        ..Limits::default()
+    };
+    let (address, folder) = start("site-over", limits, Space::default());
+    let visitor = Visitor::new(&address, "203.0.113.7");
+    assert_eq!(visitor.upload(1, "file", b"secret"), done());
+    assert_eq!(copies(&folder).len(), 1);
+    let mut upload = start_upload(&visitor, 2, 1000);
+    upload.write_all(&[7; 500]).unwrap();
+
+    let over = refused(401, "demo_over");
+    let file = format!("file/{:032x}", 1);
+    wait_until("it goes on", || visitor.get(&file).outcome() == over);
+    assert!(now() >= visitor.start["until"].as_i64().unwrap());
+    wait_until("the copy stays", || copies(&folder).is_empty());
+    upload.write_all(&[7; 500]).unwrap();
+    assert_eq!(status(&mut upload), "HTTP/1.1 401");
+    assert_eq!(visitor.folder(3), over);
+    assert_eq!(copies(&folder), [] as [&str; 0]);
+
+    // The page begins a new visit, also for this browser.
+    let headers = [("cookie", &*visitor.cookie)];
+    let answer = ask(&address, &visitor.from, "GET /demo/", &headers, b"");
+    assert!(answer.headers.contains_key("set-cookie"));
+    assert!(!String::from_utf8(answer.body).unwrap().contains("\"file\""));
+}
+
+/// Changes at the very moment when the copy goes. Whatever they hear, nothing may stay.
+#[test]
+fn whoever_changes_something_at_the_end_leaves_nothing() {
+    let limits = Limits {
+        life: 3,
+        requests_of_one: u32::MAX,
+        ..Limits::default()
+    };
+    let (address, folder) = start("site-end", limits, Space::default());
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                let visitor = Visitor::new(&address, "203.0.113.7");
+                let end = Instant::now() + Duration::from_secs(5);
+                for id in 1.. {
+                    let answer = match id % 2 {
+                        0 => visitor.folder(id),
+                        _ => visitor.upload(id, &id.to_string(), &id.to_le_bytes()),
+                    };
+                    assert!(
+                        answer == done() || answer == refused(401, "demo_over"),
+                        "{answer:?}"
+                    );
+                    if Instant::now() > end {
+                        assert_ne!(answer, done());
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    wait_until("a copy stays", || copies(&folder).is_empty());
+    let visitor = Visitor::new(&address, "203.0.113.7");
+    assert_eq!(visitor.folder(1), done());
+}
+
+/// Nobody can keep a place with a byte now and then.
+#[test]
+fn slow_uploads_keep_nobody_waiting_for_ever() {
+    let (address, _) = start("site-slow", Limits::default(), Space::default());
+    let slow = Visitor::new(&address, "203.0.113.7");
+    let mut uploads: Vec<_> = (1..=3).map(|id| start_upload(&slow, id, 1000)).collect();
+    thread::sleep(Duration::from_millis(300));
+    // Others are not in line behind them.
+    let other = Visitor::new(&address, "203.0.113.8");
+    let start = Instant::now();
+    assert_eq!(other.upload(1, "file", b"bytes"), done());
+    assert!(start.elapsed() < Duration::from_secs(5));
+    // Only one has the place, and the others do not wait for it for ever.
+    let answers: Vec<_> = uploads.iter_mut().map(status).collect();
+    let busy = answers.iter().filter(|it| *it == "HTTP/1.1 503").count();
+    assert!(busy >= 1, "{answers:?}");
+    assert!(answers.iter().all(|it| it != "HTTP/1.1 200"));
+    assert!(start.elapsed() < Duration::from_secs(100));
+}
+
+/// The disk is that of the accounts too, or of whatever else the computer does.
+#[test]
+fn an_almost_full_disk_gets_no_copies() {
+    const KEEP: u64 = 1_000_000;
+    let free = Arc::new(AtomicU64::new(KEEP + 10_000_000));
+    let same = free.clone();
+    let space = Space::measured(KEEP, move || Ok(same.load(Ordering::Relaxed)));
+    let (address, folder) = start("site-disk", Limits::default(), space);
+    let visitor = Visitor::new(&address, "203.0.113.7");
+    assert_eq!(visitor.upload(1, "file", b"bytes"), done());
+
+    free.store(KEEP + 1_000_000, Ordering::Relaxed);
+    let full = refused(507, "full");
+    assert_eq!(visitor.upload(2, "large", &[1; 2_000_000]), full);
+    assert_eq!(visitor.upload(3, "small", b"other bytes"), done());
+    let other = Visitor::new(&address, "203.0.113.7");
+    assert_eq!(other.folder(1), full);
+    assert_eq!(copies(&folder).len(), 1);
+    free.store(KEEP + 10_000_000, Ordering::Relaxed);
+    assert_eq!(other.folder(1), done());
+}
+
+/// Also after `kill -9`. Only what this program has made may go.
+#[test]
+fn a_restart_ends_all_visits() {
+    let folder = empty_folder("site-restart");
+    let process = Process::spawn(site(&folder));
+    let visitor = Visitor::new(&process.address, "203.0.113.7");
+    assert_eq!(visitor.upload(1, "file", b"secret"), done());
+    let Visitor { cookie, .. } = visitor;
+    // Two servers would delete the copies of each other.
+    let second = site(&folder).output().unwrap();
+    assert_eq!(second.status.code(), Some(1));
+    drop(process);
+
+    let copies_folder = folder.join("demo-copies");
+    let others = ["thesis", "copy-of my thesis", "gone-fishing", "view-"];
+    for name in others {
+        fs::create_dir(copies_folder.join(name)).unwrap();
+        fs::write(copies_folder.join(name).join("file"), "mine").unwrap();
+    }
+    fs::write(folder.join("letter.txt"), "mine").unwrap();
+    assert_eq!(copies(&folder).len(), 3);
+    let process = Process::spawn(site(&folder));
+    assert_eq!(copies(&folder).len(), 2);
+    for name in others {
+        assert!(copies_folder.join(name).join("file").exists(), "{name}");
+    }
+    assert!(folder.join("letter.txt").exists());
+    let visitor = Visitor {
+        cookie,
+        ..Visitor::new(&process.address, "203.0.113.7")
+    };
+    assert_eq!(visitor.get("folders").outcome(), refused(401, "demo_over"));
+}
+
+/// Whoever can write into the folder of the data must not get other folders deleted.
+#[test]
+fn a_link_leads_nowhere() {
+    let folder = empty_folder("site-link");
+    let others = folder.join("others");
+    fs::create_dir_all(others.join("copy-7")).unwrap();
+    let data = folder.join("data");
+    fs::create_dir(&data).unwrap();
+    symlink(&others, data.join("demo-copies")).unwrap();
+    let output = site(&data).output().unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert!(others.join("copy-7").exists());
+
+    // One inside is only a name.
+    fs::remove_file(data.join("demo-copies")).unwrap();
+    fs::create_dir(data.join("demo-copies")).unwrap();
+    symlink(&others, data.join("demo-copies/copy-8")).unwrap();
+    drop(Process::spawn(site(&data)));
+    assert!(others.join("copy-7").exists());
+}
+
+/// As many as there can be, on the computer that the demo has.
+#[test]
+fn two_hundred_copies_fit_into_the_memory() {
+    let folder = empty_folder("site-memory");
+    let process = Process::spawn(site(&folder));
+    let mut slowest = Duration::ZERO;
+    let start = Instant::now();
+    let mut visitors = Vec::new();
+    for number in 0..200 {
+        let visitor = Visitor::new(&process.address, &format!("203.0.113.{number}"));
+        let start = Instant::now();
+        assert_eq!(visitor.folder(1), done());
+        slowest = slowest.max(start.elapsed());
+        visitors.push(visitor);
+    }
+    let whole = start.elapsed();
+    for visitor in &visitors {
+        assert!(visitor.names().contains("folder 1"));
+    }
+    let status = fs::read_to_string(format!("/proc/{}/status", process.child.id())).unwrap();
+    let line = status.lines().find(|line| line.starts_with("VmHWM:"));
+    let kilobytes: u64 = line
+        .unwrap()
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    println!(
+        "200 visits and copies in {whole:?}, the slowest in {slowest:?}, {} MB",
+        kilobytes / 1024
+    );
+    assert!(kilobytes < 300 * 1024, "{kilobytes} kB");
+    assert!(whole < Duration::from_secs(60), "{whole:?}");
+    let answer = ask(&process.address, "203.0.113.250", "GET /demo/", &[], b"");
+    assert_eq!(answer.status, 503);
+}

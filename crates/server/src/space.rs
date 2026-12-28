@@ -39,7 +39,8 @@ impl Space {
         })
     }
 
-    fn measured(keep: u64, free: impl Fn() -> io::Result<u64> + Send + Sync + 'static) -> Self {
+    /// The same if `free` says how many bytes are left, for tests.
+    pub fn measured(keep: u64, free: impl Fn() -> io::Result<u64> + Send + Sync + 'static) -> Self {
         Self {
             keep,
             free: Box::new(free),

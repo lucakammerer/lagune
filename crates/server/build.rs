@@ -31,6 +31,8 @@ fn main() {
     for path in files(&web.join("site")) {
         let address = match name(&path).strip_suffix(".html") {
             Some("index") => "/".into(),
+            // The others are made from it.
+            Some("page") => continue,
             Some(page) => format!("/{page}"),
             None => format!("/site/{}", name(&path)),
         };

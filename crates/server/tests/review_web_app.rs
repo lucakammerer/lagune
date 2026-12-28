@@ -316,10 +316,10 @@ fn a_deletion_takes_only_what_is_there_and_was_seen() {
     assert_eq!(raw(&browser.address, &head, b"bytes").0, 404);
 }
 
-fn demo(folder: &Path) -> Command {
+/// `start` with a folder that has no accounts yet.
+fn first(folder: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_lagune-server"));
-    command.arg("demo").args([folder, "127.0.0.1:0".as_ref()]);
-    command.arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo"));
+    command.arg("start").args([folder, "127.0.0.1:0".as_ref()]);
     command.env("LAGUNE_ACCOUNT", "demo");
     command.env("LAGUNE_PASSWORD", LONG_PASSWORD);
     command
@@ -329,7 +329,7 @@ fn demo(folder: &Path) -> Command {
 #[test]
 fn a_foreign_page_does_not_lock_out_its_visitor() {
     let folder = empty_folder("review-lockout");
-    let process = Process::spawn(demo(&folder));
+    let process = Process::spawn(first(&folder));
     let from = "\r\nx-forwarded-for: 203.0.113.7";
     for (ask, status) in [
         ("GET /login", 405),
@@ -351,11 +351,11 @@ fn a_foreign_page_does_not_lock_out_its_visitor() {
     assert_eq!(status, 200, "the visitor of a foreign page cannot sign in");
 }
 
-/// Of the two addresses `/login` has its test in `demo.rs`.
+/// Of the two addresses `/login` has its test in `start.rs`.
 #[test]
 fn the_sign_in_of_the_app_is_limited_too() {
     let folder = empty_folder("review-limit");
-    let process = Process::spawn(demo(&folder));
+    let process = Process::spawn(first(&folder));
     let from = |last: &str| format!("\r\nx-forwarded-for: 198.51.100.1, {last}");
     for _ in 0..10 {
         let answer = sign_in(&process.address, "demo", "wrong", &from("203.0.113.7"));
@@ -368,12 +368,12 @@ fn the_sign_in_of_the_app_is_limited_too() {
 
 /// "If the folder is empty, it makes the account first." This one is not.
 #[test]
-fn the_demo_removes_nothing_that_it_has_not_made() {
+fn the_first_start_removes_nothing_that_it_has_not_made() {
     let folder = empty_folder("review-new");
     create_account(&folder, "ada");
     fs::create_dir(folder.join("new")).unwrap();
     fs::write(folder.join("new/thesis.txt"), "three years").unwrap();
-    let mut child = demo(&folder).stdout(Stdio::piped()).spawn().unwrap();
+    let mut child = first(&folder).stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     let mut stdout = BufReader::new(child.stdout.take().unwrap());
     stdout.read_line(&mut line).unwrap();
@@ -385,21 +385,19 @@ fn the_demo_removes_nothing_that_it_has_not_made() {
     assert!(folder.join("new/thesis.txt").exists(), "removed");
     // Nor does it leave anything there.
     assert!(!folder.join("lagune").exists());
-    assert!(!folder.join(".demo-lock").exists());
+    assert!(!folder.join(".lagune-lock").exists());
 }
 
-/// Everything of the made-up files, or an explanation.
+/// The account and a folder for its files, or an explanation.
 fn is_complete(folder: &Path) -> Result<(), String> {
     let look = || {
         let accounts = Accounts::open(&folder.join("lagune"))?;
         let token = accounts.login("demo", LONG_PASSWORD, "test")?;
-        let server = accounts.enter(&token)?.1;
-        let list = server.versions("Reisen/Lissabon 2027/Packliste.txt")?;
-        Ok::<_, server::Error>((server.deleted()?.len(), list.len()))
+        accounts.enter(&token)?.1.deleted()
     };
     match look() {
-        Ok((2, 3)) => Ok(()),
-        other => Err(format!("{other:?}")),
+        Ok(deleted) if deleted.is_empty() => Ok(()),
+        other => Err(format!("{:?}", other.map(|it| it.len()))),
     }
 }
 
@@ -411,7 +409,7 @@ fn start(mut command: Command) -> Child {
 fn first_start() -> Duration {
     let folder = empty_folder("review-first");
     let start = Instant::now();
-    drop(Process::spawn(demo(&folder)));
+    drop(Process::spawn(first(&folder)));
     is_complete(&folder).unwrap();
     start.elapsed()
 }
@@ -422,14 +420,14 @@ fn a_first_start_that_is_killed_leaves_nothing_half() {
     let mut outcomes = [0, 0];
     for moment in 0..30 {
         let folder = empty_folder("review-killed-start");
-        let mut child = start(demo(&folder));
+        let mut child = start(first(&folder));
         thread::sleep(whole * moment / 25);
         child.kill().unwrap();
         child.wait().unwrap();
         outcomes[usize::from(folder.join("lagune").exists())] += 1;
-        drop(Process::spawn(demo(&folder)));
+        drop(Process::spawn(first(&folder)));
         is_complete(&folder).unwrap();
-        assert!(!folder.join(".demo-unfinished").exists());
+        assert!(!folder.join(".lagune-unfinished").exists());
     }
     println!("{whole:?} for a first start, killed before and after the end: {outcomes:?}");
 }
@@ -441,16 +439,16 @@ fn two_first_starts_at_once_leave_nothing_half() {
     let mut wrong = Vec::new();
     for moment in 0..30 {
         let folder = empty_folder("review-two-starts");
-        let mut first = start(demo(&folder));
+        let mut one = start(first(&folder));
         thread::sleep(whole * moment / 30);
-        let mut second = start(demo(&folder));
+        let mut other = start(first(&folder));
         thread::sleep(whole * 2);
-        for child in [&mut first, &mut second] {
+        for child in [&mut one, &mut other] {
             child.kill().unwrap();
             child.wait().unwrap();
         }
         // As Docker does after an error. Fails if the server does not start.
-        drop(Process::spawn(demo(&folder)));
+        drop(Process::spawn(first(&folder)));
         if let Err(why) = is_complete(&folder) {
             wrong.push(format!("{moment}: {why}"));
         }
@@ -676,6 +674,7 @@ fn what_is_possible_with_a_full_disk() {
     // A restart, for example because somebody hopes that this helps.
     let mut command = Command::new(env!("CARGO_BIN_EXE_lagune-server"));
     command.arg("serve").args([&*disk, "127.0.0.1:0".as_ref()]);
+    command.env(common::KEEP_FREE, "0");
     let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
     let mut line = String::new();
     BufReader::new(child.stdout.take().unwrap())

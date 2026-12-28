@@ -101,7 +101,9 @@ fn site(folder: &str, address: &str) -> Result<(), Error> {
 fn believe() -> io::Result<()> {
     match &*variable("ADDRESS_HEADER") {
         "" => Ok(()),
-        header => server::believe(header),
+        header => server::believe(header).map_err(|error| {
+            io::Error::other(format!("LAGUNE_ADDRESS_HEADER is no header: {error}"))
+        }),
     }
 }
 

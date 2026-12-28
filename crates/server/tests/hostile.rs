@@ -20,6 +20,7 @@ use common::{PASSWORD, Process, create_account, empty_folder};
 use cursor::cursor_after;
 use engine::{Content, FileId, Kind, Op};
 use protocol::{Batch, Cursor, Token, encode};
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 const MIB: usize = 1024 * 1024;
 
@@ -99,6 +100,92 @@ fn strangers_cannot_fill_the_memory() {
     let growth = growth(&process, before, 64 * MIB);
     assert!(growth < 64 * MIB, "{growth} bytes");
     drop(strangers);
+}
+
+/// The server reads what they send before it refuses it, so that the next question on that connection
+/// arrives. Here one byte is always missing, on more connections than there may be.
+#[test]
+fn strangers_who_never_finish_need_little_memory() {
+    // Each connection is an open file of this process too.
+    let most = getrlimit(Resource::Nofile).maximum;
+    let limit = Rlimit {
+        current: most,
+        maximum: most,
+    };
+    setrlimit(Resource::Nofile, limit).unwrap();
+    let (process, _, bob) = start("unfinished");
+    let before = peak(&process);
+    let head = head("sync", &[0; 32], 65_000);
+    let request = [head.as_bytes(), &[7; 64_999]].concat();
+    let strangers = (0..2_000).map(|_| {
+        let mut stream = TcpStream::connect(&process.address).unwrap();
+        // It fails if the server has hung up already, because others came.
+        let _ = stream.write_all(&request);
+        stream
+    });
+    let strangers: Vec<_> = strangers.collect();
+    let growth = growth(&process, before, 64 * MIB);
+    assert!(growth < 64 * MIB, "{growth} bytes");
+    let (sender, answer) = mpsc::channel();
+    thread::spawn(move || sender.send(bob.put(b"bytes").is_ok()));
+    let answer = answer.recv_timeout(Duration::from_secs(10));
+    assert_eq!(answer, Ok(true));
+    drop(strangers);
+}
+
+/// It needs no more than it is long, in however many parts it arrives.
+#[test]
+fn a_login_that_comes_byte_by_byte_needs_little_memory() {
+    let (process, ..) = start("byte-by-byte");
+    let before = peak(&process);
+    let mut stream = TcpStream::connect(&process.address).unwrap();
+    stream.set_nodelay(true).unwrap();
+    let head = "POST /login HTTP/1.1\r\nHost: cloud\r\nContent-Length: 8000\r\n\r\n";
+    stream.write_all(head.as_bytes()).unwrap();
+    for _ in 0..7_000 {
+        stream.write_all(b"a").unwrap();
+        // So that the server reads them one by one.
+        thread::sleep(Duration::from_micros(200));
+    }
+    let growth = peak(&process) - before;
+    assert!(growth < 8 * MIB, "{growth} bytes");
+}
+
+/// Whoever comes when too many wait is told so at once, wherever a password is asked for.
+#[test]
+fn few_wait_until_their_password_is_looked_at() {
+    let (process, ..) = start("in-line");
+    let app = "Sec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\n";
+    let wrong = encode(&("ada", "wrong", "stranger"));
+    let json = br#"{"name":"ada","password":"wrong","device":"stranger"}"#;
+    for (what, headers, body) in [("login", "", &wrong[..]), ("web/login", app, &json[..])] {
+        let request = format!(
+            "POST /{what} HTTP/1.1\r\nHost: cloud\r\nConnection: close\r\n{headers}\
+             Content-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let request = [request.as_bytes(), body].concat();
+        let strangers = (0..100).map(|_| {
+            let mut stream = TcpStream::connect(&process.address).unwrap();
+            stream.write_all(&request).unwrap();
+            stream
+        });
+        let strangers: Vec<_> = strangers.collect();
+        let mut busy = 0;
+        for mut stream in strangers {
+            let mut answer = Vec::new();
+            stream.read_to_end(&mut answer).unwrap();
+            let answer = String::from_utf8_lossy(&answer).to_lowercase();
+            if answer.starts_with("http/1.1 503") {
+                assert!(answer.contains("\r\nretry-after: 5\r\n"), "{answer}");
+                busy += 1;
+            }
+        }
+        // One has its turn and 20 wait.
+        assert!((1..=79).contains(&busy), "{what}: {busy}");
+        // Nobody waits any more, so there is a place again.
+        client::login(&process.url(), "ada", PASSWORD, "laptop").unwrap();
+    }
 }
 
 /// Only a batch can be large.

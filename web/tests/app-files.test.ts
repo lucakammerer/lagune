@@ -155,7 +155,7 @@ test("what the server cannot give is said, and can be tried again", async (t) =>
   server.isBusy = true;
   await choose(page, "Noten.csv", "Öffnen");
   const window = look(page, "Noten.csv");
-  await window.getByText("Gerade werden zu viele Dateien geladen.").waitFor();
+  await window.getByText("Gerade ist zu viel los.").waitFor();
   server.isBusy = false;
   await window.getByRole("button", { name: "Nochmal versuchen" }).press("Enter");
   await window.getByText("Analysis").waitFor();

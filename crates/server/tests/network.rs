@@ -423,7 +423,6 @@ fn start_with_files(folder: &Path, limit: usize) -> Process {
 /// accepts nobody and cannot open a chunk either. No password is needed for that. Half of the
 /// strangers never say all of it, the others wait until their password is hashed.
 #[test]
-#[ignore = "strangers have no limit yet, see read-server-1"]
 fn strangers_lock_nobody_out() {
     let folder = empty_folder("silent");
     create_account(&folder, "ada");

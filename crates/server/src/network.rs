@@ -4,22 +4,27 @@ use std::{io, net::SocketAddr, path::Path, pin::pin, sync::Arc, thread, time::Du
 
 use axum::{
     Router,
-    body::{Bytes, HttpBody},
+    body::{Body, Bytes, HttpBody},
     extract::{self, DefaultBodyLimit, FromRequest, State},
     http::{
         HeaderMap, StatusCode,
-        header::{AUTHORIZATION, CONNECTION, ORIGIN},
+        header::{AUTHORIZATION, CONNECTION, ORIGIN, RETRY_AFTER},
     },
     middleware::{Next, from_fn},
     response::{IntoResponse, Response},
     routing::{get as when_get, post},
 };
 use blake3::Hash;
+use futures_util::StreamExt;
 use protocol::{LIMIT, Refusal, Token, decode, encode};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
-    net::TcpListener, runtime::Runtime, sync::Semaphore, task::spawn_blocking, time::timeout,
+    net::TcpListener,
+    runtime::Runtime,
+    sync::{Semaphore, SemaphorePermit},
+    task::spawn_blocking,
+    time::timeout,
 };
 
 use crate::{
@@ -31,12 +36,15 @@ use crate::{
     sign_ins, web,
 };
 
-/// What the server reads from anybody.
+/// What the server reads from anybody. Unless it is a login, it keeps nothing of that.
 pub const SMALL: usize = 64 * 1024;
 
 /// How long that may take. Otherwise strangers could keep connections open for ever, until the system
 /// allows no more.
 pub const PATIENCE: Duration = Duration::from_secs(30);
+
+/// How long a login can be, in bytes. Strangers can have as many of these in memory as connections.
+const LOGIN: usize = 8 * 1024;
 
 /// For what verifies files, which can take hours. There are 512 threads, and the others are for what is
 /// quick, such as revoking the device that asked for this.
@@ -140,8 +148,7 @@ fn listen(
         .route("/revoke", post(revoke).layer(limited()))
         // A batch can be large, and only devices that are logged in get this far.
         .layer(DefaultBodyLimit::disable())
-        // Anybody can send this, on many connections at once.
-        .route("/login", post(login).layer(DefaultBodyLimit::max(SMALL)))
+        .route("/login", post(login))
         .layer(from_fn(not_for_pages))
         .route("/health", when_get(health))
         .merge(web::routes("/", &accounts))
@@ -169,10 +176,13 @@ fn run(
             maximum: most,
         },
     );
+    let files = getrlimit(Resource::Nofile).current;
+    let files = files.and_then(|files| usize::try_from(files).ok());
+    let files = files.unwrap_or(usize::MAX);
     Runtime::new()?.block_on(async {
         let listener = TcpListener::bind(address).await?;
         ready(listener.local_addr()?);
-        Ok(connection::serve(listener, router, head, answer).await?)
+        Ok(connection::serve(listener, router, head, answer, files).await?)
     })
 }
 
@@ -203,15 +213,27 @@ pub fn is_from_a_page(headers: &HeaderMap) -> bool {
 
 /// Hashing a password needs a lot of memory, so that guessing is slow. Many at once would need all of
 /// it, and all the threads that devices with a token are waiting for.
-pub static ONE_AT_A_TIME: Semaphore = Semaphore::const_new(1);
+static ONE_AT_A_TIME: Semaphore = Semaphore::const_new(1);
 
-async fn login(State(accounts): Shared, Small(body): Small) -> Answer {
-    let permit = ONE_AT_A_TIME.acquire().await;
+/// How many may wait for that. The last of them has to wait for a few seconds.
+static IN_LINE: Semaphore = Semaphore::const_new(20);
+
+/// Before a password is hashed, wherever that is. The result has to live until it is done, even if whoever
+/// asked hangs up. [`Error::Busy`] if the line is too long.
+pub async fn turn_to_hash() -> Result<SemaphorePermit<'static>, Error> {
+    if let Ok(turn) = ONE_AT_A_TIME.try_acquire() {
+        return Ok(turn);
+    }
+    let _place = IN_LINE.try_acquire().map_err(|_| Error::Busy)?;
+    ONE_AT_A_TIME.acquire().await.map_err(|_| Error::Busy)
+}
+
+async fn login(State(accounts): Shared, Login(body): Login) -> Answer {
+    let turn = turn_to_hash().await?;
     answer(
         body,
         move |(name, password, device): (String, String, String)| {
-            // Not released before this is done, even if whoever asked hangs up.
-            let _permit = permit;
+            let _turn = turn;
             let token = accounts.login(&name, &password, &device)?;
             Ok((accounts.find(&token)?.0, token))
         },
@@ -416,12 +438,18 @@ pub async fn aside<T: Send + 'static>(
     spawn_blocking(work).await.map_err(io::Error::from)?
 }
 
+/// When to try again after [`Error::Busy`], in seconds.
+pub const SOON: &str = "5";
+
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         match self {
             Self::Refused(refusal) => encode(&Err::<(), _>(refusal)).into_response(),
             Self::NotUnderstood => StatusCode::BAD_REQUEST.into_response(),
-            Self::Busy => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+            Self::Busy => {
+                let later = [(RETRY_AFTER, SOON)];
+                (StatusCode::SERVICE_UNAVAILABLE, later).into_response()
+            }
             error => {
                 eprintln!("{error:?}");
                 StatusCode::INTERNAL_SERVER_ERROR.into_response()
@@ -463,6 +491,7 @@ impl FromRequest<Arc<Accounts>> for Question {
             .is_some_and(|len| len <= SMALL as u64);
         match known {
             Ok(token) => {
+                connection::know(request.extensions());
                 let mut body = pin!(Bytes::from_request(request, accounts));
                 loop {
                     if let Ok(body) = timeout(PATIENCE, &mut body).await {
@@ -476,7 +505,7 @@ impl FromRequest<Arc<Accounts>> for Question {
             Err(error) => {
                 // Otherwise the server would hang up while the end is on the way, and the next
                 // question on this connection would fail.
-                if small && Small::from_request(request, accounts).await.is_ok() {
+                if small && read_the_rest(request.into_body()).await {
                     return Err(error.into_response());
                 }
                 Err(hang_up(error))
@@ -485,19 +514,50 @@ impl FromRequest<Arc<Accounts>> for Question {
     }
 }
 
-/// What anybody may ask.
-struct Small(Bytes);
+/// Reads it and keeps nothing of it. False if it did not end in time.
+pub async fn read_the_rest(body: Body) -> bool {
+    let mut rest = body.into_data_stream();
+    let read = async {
+        while let Some(part) = rest.next().await {
+            if part.is_err() {
+                return false;
+            }
+        }
+        true
+    };
+    timeout(PATIENCE, read).await.unwrap_or(false)
+}
 
-impl FromRequest<Arc<Accounts>> for Small {
+/// What anybody may ask.
+struct Login(Bytes);
+
+impl FromRequest<Arc<Accounts>> for Login {
     type Rejection = Response;
 
     async fn from_request(
         request: extract::Request,
-        accounts: &Arc<Accounts>,
+        _accounts: &Arc<Accounts>,
     ) -> Result<Self, Response> {
-        match timeout(PATIENCE, Bytes::from_request(request, accounts)).await {
-            Ok(body) => body.map(Self).map_err(IntoResponse::into_response),
-            Err(_) => Err(StatusCode::REQUEST_TIMEOUT.into_response()),
-        }
+        read_login(request.into_body()).await.map(Self)
     }
+}
+
+/// The body of a login. It is copied, so that it needs no more memory than it is long, in however many parts
+/// it arrives.
+pub async fn read_login(body: Body) -> Result<Bytes, Response> {
+    let mut body = body.into_data_stream();
+    let read = async {
+        let mut login: Vec<u8> = Vec::new();
+        while let Some(part) = body.next().await {
+            let part = part.map_err(|_| StatusCode::BAD_REQUEST)?;
+            if part.len() > LOGIN - login.len() {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            login.extend_from_slice(&part);
+        }
+        Ok(login)
+    };
+    let read = timeout(PATIENCE, read).await;
+    let login = read.unwrap_or(Err(StatusCode::REQUEST_TIMEOUT));
+    login.map(Bytes::from).map_err(IntoResponse::into_response)
 }

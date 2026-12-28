@@ -3,7 +3,6 @@
 
 use std::{
     collections::HashMap,
-    future::ready,
     io::{self, ErrorKind, Read, Write},
     iter,
     ops::Not,
@@ -31,12 +30,15 @@ use tokio::{runtime::Handle, sync::Semaphore, time::timeout};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{
-    Accounts, Error, Limit, SHORTEST_PASSWORD, Server,
+    Accounts, Error, Limit, SHORTEST_PASSWORD, Server, connection,
     demo::{self, Demo, Who},
     garbage::Sending,
     history::{self, Detail},
     lock,
-    network::{HALF, LISTS, ONE_AT_A_TIME, PATIENCE, SMALL, Shared, aside, tell, with_files},
+    network::{
+        self, HALF, LISTS, PATIENCE, SMALL, SOON, Shared, aside, read_login, tell, turn_to_hash,
+        with_files,
+    },
     places::{Place as Reserved, within},
     refuse_foreign, sign_ins, space, trash,
 };
@@ -100,7 +102,7 @@ pub fn routes(base: &str, accounts: &Arc<Accounts>) -> Router<Arc<Accounts>> {
         .route(&at("web/undelete"), post(undelete).layer(limited()));
     if !is_demo {
         router = router
-            .route(&at("web/login"), post(login).layer(small()))
+            .route(&at("web/login"), post(login))
             .route(&at("web/logout"), post(logout))
             .route(&at("web/devices"), get(devices))
             .route(&at("web/browsers"), get(browsers))
@@ -573,13 +575,18 @@ async fn login(State(accounts): Shared, request: Request) -> Result<Response, Fa
     // The origin is that of the page, whatever a proxy makes of the name of this computer.
     let is_plain = is_here(request.headers()) && is_own_origin(request.headers());
     let [name, rules] = cookie_rules(SESSION, is_plain);
-    let login: Login = match json(request).await {
+    let (parts, body) = request.into_parts();
+    let body = match read_login(body).await {
+        Ok(body) => Body::from(body),
+        Err(wrong) => return Ok(wrong),
+    };
+    let login: Login = match json(Request::from_parts(parts, body)).await {
         Ok(login) => login,
         Err(wrong) => return Ok(wrong),
     };
-    let permit = ONE_AT_A_TIME.acquire().await;
+    let turn = turn_to_hash().await?;
     let token = aside(move || {
-        let _permit = permit;
+        let _turn = turn;
         accounts.login_browser(&login.name, &login.password, &login.device)
     })
     .await?;
@@ -676,9 +683,9 @@ async fn password(
     if ask.new.chars().count() < SHORTEST_PASSWORD {
         return Ok(why(StatusCode::BAD_REQUEST, "short"));
     }
-    let permit = ONE_AT_A_TIME.acquire().await;
+    let turn = turn_to_hash().await?;
     let is_changed = aside(move || {
-        let _permit = permit;
+        let _turn = turn;
         accounts.change_password(&who.token, &ask.old, &ask.new)
     });
     Ok(match is_changed.await? {
@@ -1072,8 +1079,7 @@ async fn upload(
 
 /// Some browsers only look at an answer after all is sent, and lose it if the server hangs up.
 fn read_the_rest(body: Body) {
-    let rest = body.into_data_stream().take_while(|it| ready(it.is_ok()));
-    tokio::spawn(timeout(PATIENCE, rest.for_each(|_| ready(()))));
+    tokio::spawn(network::read_the_rest(body));
 }
 
 impl Place {
@@ -1603,6 +1609,7 @@ impl FromRequestParts<Arc<Accounts>> for Session {
         if !is_same {
             return Err(why(StatusCode::UNAUTHORIZED, "other_account"));
         }
+        connection::know(&parts.extensions);
         let address = sign_ins::address(&parts.headers);
         let who = Who { token, address };
         // To look around, nobody needs files of their own.
@@ -1659,7 +1666,10 @@ impl IntoResponse for Failure {
                 let why = serde_json::json!({ "error": "gone", "missing": missing });
                 (StatusCode::NOT_FOUND, Json(why)).into_response()
             }
-            Error::Busy => why(StatusCode::SERVICE_UNAVAILABLE, "busy"),
+            Error::Busy => {
+                let later = [(header::RETRY_AFTER, SOON)];
+                (later, why(StatusCode::SERVICE_UNAVAILABLE, "busy")).into_response()
+            }
             Error::Demo(limit) => match limit {
                 Limit::Full => why(StatusCode::INSUFFICIENT_STORAGE, "demo_full"),
                 Limit::Over => why(StatusCode::UNAUTHORIZED, "demo_over"),

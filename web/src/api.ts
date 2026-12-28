@@ -155,7 +155,7 @@ export type Target = Place | { id: string; seen: string };
  * - `short`: the new password is.
  * - `too often`: the server does not try any more passwords from here for ten minutes, or the demo has
  *   got too many requests.
- * - `busy`: so many files are being loaded that the server begins with no other one.
+ * - `busy`: so many files are being loaded, or so many sign in, that the server begins with no other one.
  * - `crowded`: the demo has no place for another visitor now.
  * - `full`: the disk of the server.
  * - `demo full`: one visitor of the demo may not have more.

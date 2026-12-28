@@ -79,7 +79,8 @@ struct Exception {
     parent: FileId,
     name: String,
     is_ignored: bool,
-    /// What another device changed, if that is the reason: files with rules, and folders that moved.
+    /// What another device changed, if that is the reason: files with rules, and folders that moved. One
+    /// without a name stands for all that was there before `said`.
     changed: Vec<RuleFile>,
     /// What the rules said last, see [`Exception::said`].
     said: Vec<RuleFile>,
@@ -118,11 +119,14 @@ impl Exception {
     }
 
     fn set_said(&mut self, said: Said) {
-        self.said = vec![RuleFile {
-            id: FileId(u128::from(said.against) << 32 | u128::from(said.in_favour)),
+        let without_name = |id| RuleFile {
+            id: FileId(id),
             parent: FileId::ROOT,
             name: String::new(),
-        }];
+        };
+        let counts = u128::from(said.against) << 32 | u128::from(said.in_favour);
+        self.said = vec![without_name(counts)];
+        self.changed = vec![without_name(0)];
     }
 }
 
@@ -776,7 +780,8 @@ impl Synced {
             let Some(mut exception) = old else {
                 continue;
             };
-            // Its user edited the rules before others could delete them, or put them back.
+            // Its user edited the rules before others could delete them, or put them back. Not if others
+            // had changed something before that, because then it is not said that a rule matched.
             let is_own = |file: &RuleFile| {
                 local.at(file.parent, &file.name) == Some(file.id) && remote.get(file.id).is_none()
             };

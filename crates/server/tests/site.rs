@@ -1446,9 +1446,77 @@ fn answers_that_nobody_reads_fit_into_the_memory_of_the_system() {
         })
         .count();
     let most = seen.iter().map(|(_, it)| *it).max().unwrap();
+    println!("{answered} unread answers of one address, (seconds, MB) in the system: {seen:?}");
     let own = most_memory(&process) / 1024;
     assert!(
         most + own < 400,
         "{answered} answers of one address, {own} MB in the process, (seconds, MB) in the system: {seen:?}"
     );
+}
+
+/// Every folder in a deletion is a deletion too, and `delete` names it to whoever asks a second time. An undo
+/// does not look at the limits, so one visitor can use up the changes of everybody.
+#[test]
+fn bringing_back_the_parts_of_a_deletion_ends() {
+    const FOLDERS: u128 = 60;
+    let limits = Limits {
+        changes: 200,
+        all_changes: 1000,
+        ..Limits::default()
+    };
+    let (address, _) = start("site-undelete-parts", limits, Space::default());
+    let visitor = Visitor::new(&address, "203.0.113.7");
+    let other = Visitor::new(&address, "203.0.113.8");
+    assert_eq!(other.folder(1), done());
+    for id in 1..=FOLDERS {
+        let mut place = at(id, "folder");
+        place["parent"] = format!("{:032x}", id - 1).into();
+        assert_eq!(visitor.post("create", &place), done());
+    }
+    let seen = visitor.json(&format!("folder/{ROOT}"))["seen"].clone();
+    let mut entries = 0;
+    for id in 1..=FOLDERS {
+        let headers = [("content-type", "application/json")];
+        let body = json!({ "id": format!("{id:032x}"), "seen": seen }).to_string();
+        let answer = visitor.ask("POST /demo/web/delete", &headers, body.as_bytes());
+        if answer.status != 200 {
+            continue;
+        }
+        let deletion = answer.json()["deletion"].clone();
+        let back = json!({ "deletion": deletion, "parent": ROOT, "name": format!("back {id}") });
+        if visitor.post("undelete", &back).0 == 200 {
+            entries += FOLDERS + 1 - id;
+        }
+    }
+    println!("{entries} entries came back of {FOLDERS} folders");
+    assert_eq!(
+        other.folder(2),
+        done(),
+        "one visitor brought back {entries} entries of {FOLDERS} folders"
+    );
+}
+
+/// An upload has its whole space as soon as it says how long it is, also if it only waits for its turn. So a
+/// single address takes far more than all uploads together may need.
+#[test]
+fn uploads_that_send_nothing_leave_space_for_others() {
+    const MB: u64 = 1024 * 1024;
+    let space = Space::measured(1, || Ok(600 * MB));
+    let (address, _) = start("site-claims", Limits::default(), space);
+    let other = Visitor::new(&address, "203.0.113.8");
+    assert_eq!(other.folder(1), done());
+    let slow = Visitor::new(&address, "203.0.113.7");
+    let sizes = [(19 * MB, 33), (4 * MB, 6), (MB, 6), (MB / 4, 6)];
+    let mut id = 10;
+    let mut open = Vec::new();
+    for (size, count) in sizes {
+        for _ in 0..count {
+            id += 1;
+            open.push(start_upload(&slow, id, usize::try_from(size).unwrap()));
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    let bytes = vec![7; 500_000];
+    assert_eq!(other.upload(2, "file", &bytes), done());
+    drop(open);
 }

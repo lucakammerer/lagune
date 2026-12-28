@@ -236,10 +236,6 @@ test("a file that is dropped on a folder goes into it", async (t) => {
   await row(page, "Zusammenfassung.pdf").dragTo(page.getByRole("navigation", { name: "Pfad" }).getByRole("link", { name: "Dateien" }));
   await said(page, "Zusammenfassung.pdf liegt jetzt in Dateien.");
   assert.ok(names(server).includes("Zusammenfassung.pdf"));
-  // The message is about what was there before.
-  await page.getByRole("link", { name: "Zuletzt" }).click();
-  await heading(page, "Zuletzt").waitFor();
-  await page.waitForFunction(() => !document.querySelector(".toast"));
 });
 
 test("the right button opens the menu where it is pressed", async (t) => {
@@ -351,4 +347,32 @@ test("a file in the list of the last changes is deleted as it is, and comes back
   await row(page, "Tafelbild.png").waitFor();
   assert.ok(names(server, ids["Studium"]).includes("Tafelbild.png"));
   await signOut(page);
+});
+
+test("putting back works after the trash was loaded anew", async (t) => {
+  const { page, server, errors } = await openIn(t);
+  await page.goto(`${server.url}/#deleted`);
+  await page.reload();
+  await row(page, "Alt.txt").waitFor();
+  await page.getByRole("button", { name: /Alt\.txt.? zurücklegen/ }).click();
+  await page.waitForTimeout(1000);
+  assert.ok(names(server).includes("Alt.txt"), String(errors));
+});
+
+test("deleting works after the last changes were loaded anew", async (t) => {
+  const { page, server, ids } = await openIn(t);
+  await page.goto(`${server.url}/#recent`);
+  await page.reload();
+  await choose(page, "Noten.csv", "In den Papierkorb");
+  await page.waitForTimeout(1000);
+  assert.ok(!names(server, ids["Studium"]).includes("Noten.csv"));
+});
+
+test("a folder that is dropped into one of its own", async (t) => {
+  const { page, server, ids } = await openIn(t);
+  await page.locator("#side .tree").getByRole("button", { name: /^Ordner in .Studium. zeigen$/ }).click();
+  await row(page, "Studium").dragTo(page.locator("#side .tree").getByRole("link", { name: "Lineare Algebra" }));
+  await page.waitForFunction(() => document.getElementById("said")?.textContent !== "");
+  assert.equal(server.ada.tree.get(ids["Studium"] ?? "")?.parent, ROOT);
+  assert.doesNotMatch((await page.locator("#said").textContent()) ?? "", /anderes Gerät/);
 });

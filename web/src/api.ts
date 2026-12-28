@@ -116,7 +116,8 @@ export interface Place {
 export type Target = Place | { id: string; seen: string };
 
 /**
- * - `name`: the server does not take this name, or a folder should go into itself.
+ * - `name`: the server does not take this name.
+ * - `inside itself`: a folder should go into itself, or into one of its own.
  * - `taken`: something else has this name.
  * - `changed`: another device was faster. Nothing was done, because nobody has seen that here.
  * - `gone`: it is not there any more.
@@ -136,6 +137,7 @@ export type Target = Place | { id: string; seen: string };
  */
 export type Why =
   | "name"
+  | "inside itself"
   | "taken"
   | "changed"
   | "gone"
@@ -554,9 +556,8 @@ function refusal(status: number, body: string): Failed {
 export function whyOf(status: number, body: string, isDemo = false): Why {
   switch (status) {
     case 400:
-      // The app does not offer that, so another device has just moved one of the two.
       if (/"short"/.test(body)) return "short";
-      return /"itself"/.test(body) ? "changed" : "name";
+      return /"itself"/.test(body) ? "inside itself" : "name";
     // Nobody is signed in, or somebody else.
     case 401:
       return /"demo_over"/.test(body) ? "over" : "signed out";

@@ -367,10 +367,9 @@ function refusal(status, body) {
 export function whyOf(status, body, isDemo = false) {
     switch (status) {
         case 400:
-            // The app does not offer that, so another device has just moved one of the two.
             if (/"short"/.test(body))
                 return "short";
-            return /"itself"/.test(body) ? "changed" : "name";
+            return /"itself"/.test(body) ? "inside itself" : "name";
         // Nobody is signed in, or somebody else.
         case 401:
             return /"demo_over"/.test(body) ? "over" : "signed out";

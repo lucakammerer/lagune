@@ -47,6 +47,8 @@ export interface Handlers {
 export interface Edit {
   /** Says what is wrong with the name, or nothing if it has it now. */
   act(name: string): Promise<string | undefined>;
+  /** Its user cannot read that any more, because the row or the whole list is gone. */
+  lost(problem: string): void;
   /** The row is a row again. */
   done(): void;
   drop(): void;
@@ -80,6 +82,10 @@ export class List {
   #all: Row[] = [];
   #most = ROWS;
   #editing: string | undefined;
+  /** Ends that, because its row or the list goes. */
+  #stop = () => {};
+  /** The name that was typed is on its way. */
+  #sending: Promise<void> | undefined;
 
   constructor(label: string, heads: { by: By; text: string }[], handlers: Handlers, sort?: (by: By) => void) {
     this.#handlers = handlers;
@@ -129,6 +135,8 @@ export class List {
 
   /** The rows that somebody can see come from where they were. `near` is one that has to be there. */
   show(rows: Row[], isMoving: boolean, near?: string): void {
+    // Another device has deleted it. Nobody could end that later.
+    if (this.#editing !== undefined && !rows.some(({ id }) => id === this.#editing)) this.#stop();
     const focused = this.#focused();
     const before = isMoving ? this.#places() : new Map<string, DOMRect>();
     const at = near === undefined ? -1 : rows.findIndex(({ id }) => id === near);
@@ -189,10 +197,6 @@ export class List {
     this.#shown.get(id)?.element.classList.toggle("busy", isBusy);
   }
 
-  get isEmpty(): boolean {
-    return this.#all.length === 0;
-  }
-
   /** Those that are in the document now. */
   get elements(): HTMLElement[] {
     return [...this.#shown.values()].map(({ element }) => element);
@@ -243,12 +247,24 @@ export class List {
     }
   }
 
+  /** The list goes. What is still wrong with a name is said somewhere else. */
+  leave(): void {
+    this.#stop();
+  }
+
   /**
-   * The name becomes a field in its place, until it has worked. Whoever goes somewhere else in the list means the same as with Enter.
+   * The name becomes a field in its place, until it has worked. Whoever goes somewhere else in the list means
+   * the same as with Enter, so another name may still be on its way.
    */
-  edit(id: string, value: string, end: number, { act, done, drop }: Edit): void {
+  async edit(id: string, value: string, end: number, { act, lost, done, drop }: Edit): Promise<void> {
+    await this.#sending;
     const shownRow = this.#shown.get(id);
-    if (!shownRow || this.#editing) return;
+    if (!shownRow || !this.element.isConnected) return drop();
+    if (this.#editing !== undefined) {
+      // That one was refused, and says why.
+      this.#shown.get(this.#editing)?.element.querySelector("input")?.focus();
+      return drop();
+    }
     const { element, link } = shownRow;
     const input = create("input", { className: "ren", value, autocomplete: "off", ariaLabel: words.name });
     input.spellcheck = false;
@@ -269,27 +285,39 @@ export class List {
       const hadFocus = place.contains(document.activeElement);
       isOver = true;
       this.#editing = undefined;
+      this.#stop = () => {};
       if (thumb) link.prepend(thumb);
       link.hidden = false;
       element.draggable = wasMovable;
       if (hadFocus) link.focus({ preventScroll: true });
       place.remove();
     };
+    this.#stop = () => {
+      const problem = wrong.textContent;
+      over();
+      if (!isRunning && problem) lost(problem);
+    };
     const send = async () => {
-      if (isRunning || isOver) return;
       isRunning = true;
       input.readOnly = true;
       const problem = await act(input.value).finally(() => {
         isRunning = false;
         input.readOnly = false;
       });
-      if (isOver) return;
+      if (isOver) return problem ? lost(problem) : done();
       if (problem === undefined) {
         over();
         return done();
       }
       wrong.textContent = problem;
       input.ariaInvalid = "true";
+    };
+    const start = () => {
+      if (isRunning || isOver) return;
+      const mine = send().finally(() => {
+        if (this.#sending === mine) this.#sending = undefined;
+      });
+      this.#sending = mine;
     };
     input.addEventListener("input", () => {
       wrong.textContent = "";
@@ -298,15 +326,17 @@ export class List {
     input.addEventListener("keydown", (event) => {
       event.stopPropagation();
       if (event.isComposing) return;
-      if (event.key === "Enter") void send();
+      if (event.key === "Enter") start();
       else if (event.key === "Escape" && !isRunning) {
         over();
+        // The others may have changed while this one had to stay.
+        this.show(this.#all, false);
         drop();
       }
     });
     input.addEventListener("blur", () => {
       // The whole window is behind another one, and its user comes back to it.
-      if (document.activeElement !== input && element.isConnected) void send();
+      if (document.activeElement !== input && element.isConnected) start();
     });
     input.focus({ preventScroll: true });
     input.setSelectionRange(0, end);

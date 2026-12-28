@@ -138,10 +138,6 @@ export class Current {
     all(act) {
         return this.#change(act, this.asked, false);
     }
-    /** `seen` is that of the list it was chosen from. */
-    restore(path, version, seen) {
-        return this.#change(() => api.restore(path, version, seen), this.asked);
-    }
     /**
      * Why it was not done, or nothing if it was. Afterwards the folder is loaded anew: after a success
      * for the new list, and if another device was faster, so that its user sees what there is now

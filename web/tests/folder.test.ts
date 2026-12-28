@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import type { Entry } from "../src/api.ts";
+import { type Entry, restore } from "../src/api.ts";
 import { crumbs, Current, parseAddress, whyNotInto, writeAddress } from "../src/folder.ts";
 import { browse, newId, ROOT, type Server, start } from "./server.ts";
 
@@ -89,7 +89,8 @@ test("after a change, the folder shows it", async (t) => {
   assert.deepEqual(names(current), ["new"]);
   assert.equal(await current.remove(folder), undefined);
   assert.deepEqual(names(current), []);
-  assert.equal(await current.restore("Documents/new/b.txt", 2, current.folder?.seen ?? ""), undefined);
+  const { seen } = current.asked;
+  assert.equal(await current.all(() => restore("Documents/new/b.txt", 2, seen)), undefined);
   assert.deepEqual(names(current), ["new"]);
 });
 

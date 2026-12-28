@@ -368,7 +368,10 @@ dialog.leaving { display: block; z-index: 70; pointer-events: none; }
 .dv .m { flex: none; }
 
 .unseen { visibility: hidden; }
-.toast { position: fixed; left: 50%; bottom: 26px; translate: -50% 0; z-index: 80; display: flex; align-items: center; gap: 16px; width: max-content; min-height: 44px; max-width: calc(100vw - 24px); padding: 6px 18px; border-radius: 14px; background: #2a2c2df2; color: #fff; font-size: 14px; box-shadow: var(--shadow); }
+#notes { position: fixed; left: 50%; bottom: 26px; translate: -50% 0; z-index: 80; display: flex; flex-direction: column; align-items: center; gap: 8px; width: max-content; max-width: calc(100vw - 24px); }
+/* What can be taken back stays in its place, and other messages come above it. */
+.toast:has(button) { order: 1; }
+.toast { display: flex; align-items: center; gap: 16px; min-height: 44px; max-width: 100%; padding: 6px 18px; border-radius: 14px; background: #2a2c2df2; color: #fff; font-size: 14px; box-shadow: var(--shadow); }
 .toast span { min-width: 0; overflow-wrap: anywhere; }
 .toast:has(button) { padding-right: 8px; }
 .toast button { flex: none; height: 32px; padding: 0 12px; border-radius: 9px; font-weight: 600; color: #7fdbe2; transition: background-color 0.15s; }
@@ -457,7 +460,7 @@ dialog.leaving { display: block; z-index: 70; pointer-events: none; }
   .places button, .way button, .link, .toast button { min-height: 44px; }
   .field input { height: 44px; font-size: 16px; }
   .seg button { height: 44px; }
-  .toast { bottom: calc(86px + env(safe-area-inset-bottom)); }
+  #notes { bottom: calc(86px + env(safe-area-inset-bottom)); }
   #uploads { right: 12px; bottom: calc(78px + env(safe-area-inset-bottom)); }
 }
 /* A finger on something large. */

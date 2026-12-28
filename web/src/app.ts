@@ -17,10 +17,13 @@ import {
   ask,
   button,
   create,
+  dropDialogs,
   element,
+  endMessages,
   guardPresses,
   icon,
   iconButton,
+  isTakingBack,
   openBeside,
   openMenu,
   type Place,
@@ -233,6 +236,7 @@ function openSearch(): void {
 
 /** Somewhere else than in a folder, there is no place for something new. */
 function inFolder(act: () => void): void {
+  if (isReturning) return void afterReturning.push(() => inFolder(act));
   if (address.view !== "folder") go(ROOT);
   act();
 }
@@ -311,6 +315,7 @@ function arrive(next: Address, wasThere = false): void {
     if (before.file && !next.file && isHere) refocus(before.file);
     return;
   }
+  view?.list?.leave();
   if (view) scrolled.set(view.place, { top: view.element.scrollTop, most: view.list?.most ?? 0 });
   // They are about what was there before.
   say("");
@@ -319,9 +324,12 @@ function arrive(next: Address, wasThere = false): void {
   look = undefined;
   const change = depthOf(next) - depthOf(before);
   side.goTo(next, true, true);
-  void open(change > 0 ? "deeper" : change < 0 ? "higher" : "beside", before);
+  opened = open(change > 0 ? "deeper" : change < 0 ? "higher" : "beside", before);
   isFresh ||= wasThere;
 }
+
+/** The list of the address, or why there is none, is on the screen. */
+let opened = Promise.resolve();
 
 const depthOf = (address: Address) => (address.view === "folder" ? side.depthOf(address.id) : 0);
 
@@ -759,9 +767,15 @@ function putBack(id: string): Promise<void> | undefined {
   return trash && file && actions.putBack(place, file, trash.seen);
 }
 
-function newFolder(): void {
+async function newFolder(): Promise<void> {
+  // The folder may still be on its way.
+  if (!isHere()) {
+    const mine = address;
+    await opened;
+    if (mine !== address) return;
+  }
   const { folder } = current;
-  if (draft || !folder || address.view !== "folder" || current.id !== address.id || !isPut()) return;
+  if (draft || !folder || !isHere()) return;
   draft = actions.draftFolder(folder);
   const mine = draft;
   render(true, mine.id);
@@ -775,6 +789,7 @@ function newFolder(): void {
 const place: actions.Place = {
   current,
   refresh,
+  isShown: (id) => address.view === "folder" && address.id === id && isPut(),
   busy: (id, isBusy) => view?.list?.busy(id, isBusy),
 };
 
@@ -921,24 +936,29 @@ function closeFile(): void {
 
 // Uploading
 
-/** Into the folder that is shown now, also if its user goes elsewhere while they choose. */
+/** Whether the folder that the address names is the one on the screen. Before that, its name is there alone. */
+const isHere = () => address.view === "folder" && isPut() && current.id === address.id && current.folder !== undefined;
+
+/** Into the folder whose name is on the screen now, also if its user goes elsewhere while they choose. */
 function choose(): void {
-  const { id, folder } = current;
+  if (address.view !== "folder") return;
+  const { id } = address;
   const { account } = api;
-  if (!folder) return;
+  let folder = current.id === id ? current.folder : undefined;
   const chosen = create("input", { type: "file", multiple: true });
-  chosen.addEventListener("change", () => {
+  chosen.addEventListener("change", async () => {
     const files = [...(chosen.files ?? [])];
     // The window of the system stays open, whoever signs in meanwhile.
-    if (api.account === account) upload(files, id, folder);
-    else lose(files.length);
+    if (api.account !== account) return lose(files.length);
+    const why = folder ? undefined : await failure(async () => (folder = await api.folder(id)));
+    if (api.isOut(why)) return lose(files.length);
+    if (folder) upload(files, id, folder);
+    else warn(words.notDone(words.why[why ?? "server"]));
   });
   chosen.click();
 }
 
-const canUpload = () =>
-  !app.hidden && address.view === "folder" && isPut() && current.id === address.id && current.folder !== undefined &&
-  !document.querySelector("dialog[open]");
+const canUpload = () => !app.hidden && isHere() && !document.querySelector("dialog[open]");
 
 function watchUploads(): void {
   onUploads({
@@ -983,7 +1003,7 @@ function quit(): void {
   if (signedIn() === api.account) localStorage.removeItem("account");
   last = api.account ?? last;
   api.workAs(undefined);
-  for (const dialog of document.querySelectorAll("dialog")) dialog.remove();
+  dropDialogs();
   stage.replaceChildren();
   element("side", HTMLElement).replaceChildren();
   element("bar", HTMLElement).replaceChildren();
@@ -997,7 +1017,7 @@ function quit(): void {
   forgetThumbs();
   changes += 1;
   asked += 1;
-  say("");
+  endMessages();
   document.title = NAME;
   app.hidden = true;
 }
@@ -1145,7 +1165,7 @@ async function begin(name: string, how?: "at once" | "signed in"): Promise<void>
   if (branches) side.show(branches, false);
   showStatus();
   side.goTo(address, false);
-  const opened = open("first");
+  opened = open("first");
   (window.requestIdleCallback ?? setTimeout)(() => {
     if (api.account !== name) return;
     void loadDevices();
@@ -1196,8 +1216,9 @@ function setUp(): void {
     if (key === "k") openSearch();
     else if (key === "." && !document.querySelector("dialog[open]")) document.getElementById("toggle")?.click();
     else if (key === "z" && !event.shiftKey) {
-      // In a field, it is about what was typed there.
-      if (event.target instanceof HTMLInputElement || !takeBack()) return;
+      // In a field, it is about what was typed there. In a window, only what that says can be taken back.
+      const isBehind = document.querySelector("dialog[open]") && !document.querySelector("dialog .toast:not(.gone) button");
+      if (event.target instanceof HTMLInputElement || isBehind || !takeBack()) return;
     } else return;
     event.preventDefault();
   });
@@ -1214,7 +1235,7 @@ function setUp(): void {
   });
   api.onSignedOut((why) => (why === "over" ? showOver() : void follow(true)));
   addEventListener("beforeunload", (event) => {
-    if (uploading() > 0) event.preventDefault();
+    if (uploading() > 0 || isTakingBack()) event.preventDefault();
   });
   if (isDemo) addEventListener("pagehide", saveDemo);
 }

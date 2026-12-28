@@ -4,7 +4,7 @@ import * as api from "./api.js";
 import { failure, whyNotInto } from "./folder.js";
 import { enter } from "./motion.js";
 import { freeName, key, problem, sorted, visible } from "./names.js";
-import { ask, button, create, icon, say, shown, tell, warn } from "./page.js";
+import { ask, button, create, did, icon, shown, warn } from "./page.js";
 import { language, words } from "./words.js";
 /** So many requests of one change are on their way at the same time. */
 const AT_ONCE = 4;
@@ -25,6 +25,17 @@ function since(current, asked) {
         return why;
     };
 }
+/** Whether trying again can help. */
+const CANNOT = new Set(["changed", "gone", "inside itself", "outdated"]);
+/** What came of taking something back: `text` if it worked. `folder` is the one where that can be seen. */
+function came(place, why, text, folder) {
+    if (api.isOut(why))
+        return undefined;
+    place.refresh(why);
+    if (why)
+        return { text: words.why[why], kind: CANNOT.has(why) ? "over" : "failed" };
+    return { text, kind: folder !== undefined && place.isShown(folder) ? "seen" : "done" };
+}
 export function rename(place, list, entry, asked) {
     const { current } = place;
     const { id } = asked;
@@ -41,12 +52,13 @@ export function rename(place, list, entry, asked) {
         const why = await change((asked) => current.move(entry, id, name, asked));
         if (why) {
             place.refresh(why);
-            return words.why[why];
+            return api.isOut(why) ? "" : words.why[why];
         }
-        tell(words.renamed(shown(name)));
+        did(words.renamed(shown(name)), { isSeen: true });
         return undefined;
     };
-    list.edit(entry.id, entry.name, end, { act, done: () => place.refresh(), drop: () => { } });
+    const lost = (problem) => warn(words.notRenamed(shown(entry.name), problem));
+    void list.edit(entry.id, entry.name, end, { act, lost, done: () => place.refresh(), drop: () => { } });
 }
 /** `draft` is a row that is only here until the server has it, with the id that it gets there. */
 export function newFolder(place, list, draft, drop) {
@@ -60,16 +72,20 @@ export function newFolder(place, list, draft, drop) {
         const why = await change((asked) => current.createFolder(name, asked, draft.id));
         if (why) {
             place.refresh(why);
-            return words.why[why];
+            return api.isOut(why) ? "" : words.why[why];
         }
-        tell(words.created(shown(name)));
+        did(words.created(shown(name)), { isSeen: true });
         return undefined;
+    };
+    const lost = (problem) => {
+        drop();
+        warn(words.notCreated(shown(draft.name), problem));
     };
     const end = () => {
         drop();
         place.refresh();
     };
-    list.edit(draft.id, draft.name, draft.name.length, { act, done: end, drop: end });
+    void list.edit(draft.id, draft.name, draft.name.length, { act, lost, done: end, drop: end });
 }
 export function draftFolder(folder) {
     const taken = new Set(folder.entries.map(({ name }) => key(name)));
@@ -92,7 +108,7 @@ export async function remove(place, entry, id, folder) {
     place.refresh(why);
     if (why)
         return warn(words.why[why]);
-    const undo = async () => {
+    const back = async () => {
         let missing = 0;
         const why = await current.all(async () => {
             if (before)
@@ -100,19 +116,9 @@ export async function remove(place, entry, id, folder) {
             else
                 await bringBackFile(path);
         });
-        if (api.isOut(why))
-            return;
-        place.refresh(why);
-        if (why)
-            warn(words.why[why]);
-        else if (missing > 0)
-            warn(words.restoredPartly(name, missing));
-        else if (before?.isCut)
-            tell(words.restoredFiles(name));
-        else
-            tell(words.restored(name));
+        return came(place, why, missing > 0 ? words.restoredPartly(name, missing) : words.restored(name), id);
     };
-    say(entry.files === 0 ? words.removedEmpty(name) : words.removed(name), { text: words.undo, act: undo });
+    did(entry.files === 0 ? words.removedEmpty(name) : words.removed(name), { back });
 }
 /** For a file from a list that is not its folder. */
 export async function removeFound(place, file) {
@@ -177,20 +183,13 @@ async function moveTo(place, entry, into, asked) {
     place.refresh(why);
     if (why)
         return why;
-    const undo = async () => {
-        let folder;
-        let why = await failure(async () => (folder = await api.folder(into.id)));
-        if (folder)
-            why = await current.move(entry, asked.id, entry.name, { id: into.id, seen: folder.seen });
-        if (api.isOut(why))
-            return;
-        place.refresh(why);
-        if (why)
-            warn(words.why[why]);
-        else
-            tell(words.movedBack(shown(entry.name)));
+    // Not of the state of now: another device may have done something to it since, and that must stay.
+    const { id, seen } = asked;
+    const back = async () => {
+        const why = await current.move(entry, id, entry.name, { id: into.id, seen });
+        return came(place, why, words.movedBack(shown(entry.name)), id);
     };
-    say(words.moved(shown(entry.name), into.name), { text: words.undo, act: undo });
+    did(words.moved(shown(entry.name), into.name), { back });
     return undefined;
 }
 export async function drop(place, entry, into) {
@@ -288,7 +287,7 @@ export async function putBack(place, file, seen) {
     if (why)
         warn(words.why[why]);
     else
-        say(words.restored(name));
+        did(words.restored(name));
 }
 export async function putBackFolder(place, row, { path, parent, files }, seen) {
     const name = shown(path.split("/").at(-1) ?? "");
@@ -315,7 +314,17 @@ export async function putBackFolder(place, row, { path, parent, files }, seen) {
     if (why)
         warn(words.why[why]);
     else
-        say(words.restoredFiles(name));
+        did(words.restoredFiles(name));
+}
+/**
+ * What there is right after an older version has become the current one, so that taking that back does not
+ * replace what another device saves later. Nothing if one has been faster: then only `last` is not enough.
+ */
+async function afterwards(id, last) {
+    let now;
+    await failure(async () => (now = await api.versions(id)));
+    const [newest, before] = now?.versions ?? [];
+    return newest?.current && before?.version === last ? now : undefined;
 }
 /** An older version is the current one again. `time` is how its user knows it. */
 export async function bringBack(place, id, { path, seen, versions }, version, time) {
@@ -328,21 +337,13 @@ export async function bringBack(place, id, { path, seen, versions }, version, ti
         warn(words.why[why]);
         return why;
     }
-    const undo = async () => {
-        const why = await place.current.all(async () => {
-            if (last === undefined)
-                throw new api.Failed("gone");
-            const now = await api.versions(id);
-            await api.restore(now.path, last, now.seen);
-        });
-        if (api.isOut(why))
-            return;
-        place.refresh(why);
-        if (why)
-            warn(words.why[why]);
-        else
-            tell(words.takenBack);
+    const after = await afterwards(id, last);
+    const back = async () => {
+        if (!after || last === undefined)
+            return { text: words.why.changed, kind: "over" };
+        const why = await place.current.all(() => api.restore(after.path, last, after.seen));
+        return came(place, why, words.takenBack);
     };
-    say(words.broughtBack(time), { text: words.undo, act: undo });
+    did(words.broughtBack(time), after ? { back } : {});
     return undefined;
 }

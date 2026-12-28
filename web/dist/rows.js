@@ -21,6 +21,10 @@ export class List {
     #all = [];
     #most = ROWS;
     #editing;
+    /** Ends that, because its row or the list goes. */
+    #stop = () => { };
+    /** The name that was typed is on its way. */
+    #sending;
     constructor(label, heads, handlers, sort) {
         this.#handlers = handlers;
         this.element.ariaLabel = label;
@@ -66,6 +70,9 @@ export class List {
     }
     /** The rows that somebody can see come from where they were. `near` is one that has to be there. */
     show(rows, isMoving, near) {
+        // Another device has deleted it. Nobody could end that later.
+        if (this.#editing !== undefined && !rows.some(({ id }) => id === this.#editing))
+            this.#stop();
         const focused = this.#focused();
         const before = isMoving ? this.#places() : new Map();
         const at = near === undefined ? -1 : rows.findIndex(({ id }) => id === near);
@@ -132,9 +139,6 @@ export class List {
     busy(id, isBusy) {
         this.#shown.get(id)?.element.classList.toggle("busy", isBusy);
     }
-    get isEmpty() {
-        return this.#all.length === 0;
-    }
     /** Those that are in the document now. */
     get elements() {
         return [...this.#shown.values()].map(({ element }) => element);
@@ -180,13 +184,24 @@ export class List {
             }
         }
     }
+    /** The list goes. What is still wrong with a name is said somewhere else. */
+    leave() {
+        this.#stop();
+    }
     /**
-     * The name becomes a field in its place, until it has worked. Whoever goes somewhere else in the list means the same as with Enter.
+     * The name becomes a field in its place, until it has worked. Whoever goes somewhere else in the list means
+     * the same as with Enter, so another name may still be on its way.
      */
-    edit(id, value, end, { act, done, drop }) {
+    async edit(id, value, end, { act, lost, done, drop }) {
+        await this.#sending;
         const shownRow = this.#shown.get(id);
-        if (!shownRow || this.#editing)
-            return;
+        if (!shownRow || !this.element.isConnected)
+            return drop();
+        if (this.#editing !== undefined) {
+            // That one was refused, and says why.
+            this.#shown.get(this.#editing)?.element.querySelector("input")?.focus();
+            return drop();
+        }
         const { element, link } = shownRow;
         const input = create("input", { className: "ren", value, autocomplete: "off", ariaLabel: words.name });
         input.spellcheck = false;
@@ -208,6 +223,7 @@ export class List {
             const hadFocus = place.contains(document.activeElement);
             isOver = true;
             this.#editing = undefined;
+            this.#stop = () => { };
             if (thumb)
                 link.prepend(thumb);
             link.hidden = false;
@@ -216,9 +232,13 @@ export class List {
                 link.focus({ preventScroll: true });
             place.remove();
         };
+        this.#stop = () => {
+            const problem = wrong.textContent;
+            over();
+            if (!isRunning && problem)
+                lost(problem);
+        };
         const send = async () => {
-            if (isRunning || isOver)
-                return;
             isRunning = true;
             input.readOnly = true;
             const problem = await act(input.value).finally(() => {
@@ -226,13 +246,22 @@ export class List {
                 input.readOnly = false;
             });
             if (isOver)
-                return;
+                return problem ? lost(problem) : done();
             if (problem === undefined) {
                 over();
                 return done();
             }
             wrong.textContent = problem;
             input.ariaInvalid = "true";
+        };
+        const start = () => {
+            if (isRunning || isOver)
+                return;
+            const mine = send().finally(() => {
+                if (this.#sending === mine)
+                    this.#sending = undefined;
+            });
+            this.#sending = mine;
         };
         input.addEventListener("input", () => {
             wrong.textContent = "";
@@ -243,16 +272,18 @@ export class List {
             if (event.isComposing)
                 return;
             if (event.key === "Enter")
-                void send();
+                start();
             else if (event.key === "Escape" && !isRunning) {
                 over();
+                // The others may have changed while this one had to stay.
+                this.show(this.#all, false);
                 drop();
             }
         });
         input.addEventListener("blur", () => {
             // The whole window is behind another one, and its user comes back to it.
             if (document.activeElement !== input && element.isConnected)
-                void send();
+                start();
         });
         input.focus({ preventScroll: true });
         input.setSelectionRange(0, end);

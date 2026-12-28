@@ -150,7 +150,7 @@ test("a browser has a name that its user knows again", () => {
 test("every refusal has a word", () => {
   for (const [status, body, why] of [
     [400, "", "name"],
-    [400, '{"error": "itself"}', "changed"],
+    [400, '{"error": "itself"}', "inside itself"],
     [401, "", "signed out"],
     [404, "", "gone"],
     [409, `{"error":"taken"}`, "taken"],

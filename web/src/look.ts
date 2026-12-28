@@ -108,10 +108,6 @@ export class Look {
     return !this.#isShut;
   }
 
-  get id(): string {
-    return this.#item.id;
-  }
-
   shut(): void {
     if (this.#isShut) return;
     this.#isShut = true;

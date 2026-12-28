@@ -11,7 +11,7 @@ import { hideLogin, isSigningIn, showLogin } from "./login.js";
 import { downloadLink, Look } from "./look.js";
 import { enter, leave, rise } from "./motion.js";
 import { ago, sorted } from "./names.js";
-import { ask, button, create, element, guardPresses, icon, iconButton, openBeside, openMenu, hasKeys, refocus, say, shown, shut, takeBack, warn, write, } from "./page.js";
+import { ask, button, create, dropDialogs, element, endMessages, guardPresses, icon, iconButton, isTakingBack, openBeside, openMenu, hasKeys, refocus, say, shown, shut, takeBack, warn, write, } from "./page.js";
 import { List } from "./rows.js";
 import { folderOf, search, wayOf } from "./search.js";
 import { connect, deviceLines, isNow, settings } from "./settings.js";
@@ -176,6 +176,8 @@ function openSearch() {
 }
 /** Somewhere else than in a folder, there is no place for something new. */
 function inFolder(act) {
+    if (isReturning)
+        return void afterReturning.push(() => inFolder(act));
     if (address.view !== "folder")
         go(ROOT);
     act();
@@ -257,6 +259,7 @@ function arrive(next, wasThere = false) {
             refocus(before.file);
         return;
     }
+    view?.list?.leave();
     if (view)
         scrolled.set(view.place, { top: view.element.scrollTop, most: view.list?.most ?? 0 });
     // They are about what was there before.
@@ -266,9 +269,11 @@ function arrive(next, wasThere = false) {
     look = undefined;
     const change = depthOf(next) - depthOf(before);
     side.goTo(next, true, true);
-    void open(change > 0 ? "deeper" : change < 0 ? "higher" : "beside", before);
+    opened = open(change > 0 ? "deeper" : change < 0 ? "higher" : "beside", before);
     isFresh ||= wasThere;
 }
+/** The list of the address, or why there is none, is on the screen. */
+let opened = Promise.resolve();
 const depthOf = (address) => (address.view === "folder" ? side.depthOf(address.id) : 0);
 /** Shows the list of the address: at once if it is known, and in any case what the server says then. */
 async function open(how, before) {
@@ -725,9 +730,16 @@ function putBack(id) {
     const file = trash?.files.find(({ version }) => String(version) === id);
     return trash && file && actions.putBack(place, file, trash.seen);
 }
-function newFolder() {
+async function newFolder() {
+    // The folder may still be on its way.
+    if (!isHere()) {
+        const mine = address;
+        await opened;
+        if (mine !== address)
+            return;
+    }
     const { folder } = current;
-    if (draft || !folder || address.view !== "folder" || current.id !== address.id || !isPut())
+    if (draft || !folder || !isHere())
         return;
     draft = actions.draftFolder(folder);
     const mine = draft;
@@ -743,6 +755,7 @@ function newFolder() {
 const place = {
     current,
     refresh,
+    isShown: (id) => address.view === "folder" && address.id === id && isPut(),
     busy: (id, isBusy) => view?.list?.busy(id, isBusy),
 };
 /** Shows what is there now, after a change of its own. */
@@ -887,25 +900,32 @@ function closeFile() {
     showBar();
 }
 // Uploading
-/** Into the folder that is shown now, also if its user goes elsewhere while they choose. */
+/** Whether the folder that the address names is the one on the screen. Before that, its name is there alone. */
+const isHere = () => address.view === "folder" && isPut() && current.id === address.id && current.folder !== undefined;
+/** Into the folder whose name is on the screen now, also if its user goes elsewhere while they choose. */
 function choose() {
-    const { id, folder } = current;
-    const { account } = api;
-    if (!folder)
+    if (address.view !== "folder")
         return;
+    const { id } = address;
+    const { account } = api;
+    let folder = current.id === id ? current.folder : undefined;
     const chosen = create("input", { type: "file", multiple: true });
-    chosen.addEventListener("change", () => {
+    chosen.addEventListener("change", async () => {
         const files = [...(chosen.files ?? [])];
         // The window of the system stays open, whoever signs in meanwhile.
-        if (api.account === account)
+        if (api.account !== account)
+            return lose(files.length);
+        const why = folder ? undefined : await failure(async () => (folder = await api.folder(id)));
+        if (api.isOut(why))
+            return lose(files.length);
+        if (folder)
             upload(files, id, folder);
         else
-            lose(files.length);
+            warn(words.notDone(words.why[why ?? "server"]));
     });
     chosen.click();
 }
-const canUpload = () => !app.hidden && address.view === "folder" && isPut() && current.id === address.id && current.folder !== undefined &&
-    !document.querySelector("dialog[open]");
+const canUpload = () => !app.hidden && isHere() && !document.querySelector("dialog[open]");
 function watchUploads() {
     onUploads({
         changed: () => {
@@ -951,8 +971,7 @@ function quit() {
         localStorage.removeItem("account");
     last = api.account ?? last;
     api.workAs(undefined);
-    for (const dialog of document.querySelectorAll("dialog"))
-        dialog.remove();
+    dropDialogs();
     stage.replaceChildren();
     element("side", HTMLElement).replaceChildren();
     element("bar", HTMLElement).replaceChildren();
@@ -966,7 +985,7 @@ function quit() {
     forgetThumbs();
     changes += 1;
     asked += 1;
-    say("");
+    endMessages();
     document.title = NAME;
     app.hidden = true;
 }
@@ -1123,7 +1142,7 @@ async function begin(name, how) {
         side.show(branches, false);
     showStatus();
     side.goTo(address, false);
-    const opened = open("first");
+    opened = open("first");
     (window.requestIdleCallback ?? setTimeout)(() => {
         if (api.account !== name)
             return;
@@ -1179,8 +1198,9 @@ function setUp() {
         else if (key === "." && !document.querySelector("dialog[open]"))
             document.getElementById("toggle")?.click();
         else if (key === "z" && !event.shiftKey) {
-            // In a field, it is about what was typed there.
-            if (event.target instanceof HTMLInputElement || !takeBack())
+            // In a field, it is about what was typed there. In a window, only what that says can be taken back.
+            const isBehind = document.querySelector("dialog[open]") && !document.querySelector("dialog .toast:not(.gone) button");
+            if (event.target instanceof HTMLInputElement || isBehind || !takeBack())
                 return;
         }
         else
@@ -1202,7 +1222,7 @@ function setUp() {
     });
     api.onSignedOut((why) => (why === "over" ? showOver() : void follow(true)));
     addEventListener("beforeunload", (event) => {
-        if (uploading() > 0)
+        if (uploading() > 0 || isTakingBack())
             event.preventDefault();
     });
     if (isDemo)

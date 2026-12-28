@@ -685,7 +685,7 @@ fn an_address_has_only_a_part_of_everything() {
         all_changes: 40,
         ..Limits::default()
     };
-    let (address, _) = start("site-part", limits, Space::default());
+    let (address, folder) = start("site-part", limits, Space::default());
     let [one, other] = [7, 8].map(|it| Visitor::new(&address, &format!("203.0.113.{it}")));
     let often = refused(429, "");
     assert_eq!(one.upload(1, "a", &[1; 800_000]), done());
@@ -696,6 +696,8 @@ fn an_address_has_only_a_part_of_everything() {
     assert_eq!(one.folder(6), often);
     assert_eq!(other.upload(1, "a", &[1; 800_000]), done());
     assert_eq!(other.folder(3), done());
+    // Each copy has hundreds of folders, and the disk of the tests is a small one.
+    fs::remove_dir_all(folder).unwrap();
 }
 
 /// One line has thousands of networks in version 6, and each of them looks like an address.
@@ -1571,7 +1573,7 @@ fn uploads_that_send_nothing_leave_space_for_others() {
 fn of_two_uploads_that_do_not_fit_together_one_arrives() {
     const FREE: u64 = 12_000_000;
     let space = Space::measured(1, || Ok(FREE));
-    let (address, _) = start("site-two-uploads", Limits::default(), space);
+    let (address, folder) = start("site-two-uploads", Limits::default(), space);
     let visitors = [7, 8].map(|it| Visitor::new(&address, &format!("203.0.113.{it}")));
     for visitor in &visitors {
         assert_eq!(visitor.folder(1), done());
@@ -1583,6 +1585,7 @@ fn of_two_uploads_that_do_not_fit_together_one_arrives() {
     assert_eq!(second.upload(3, "large", &bytes), refused(507, "full"));
     slow.write_all(&bytes).unwrap();
     assert_eq!(status(&mut slow), "HTTP/1.1 200");
+    fs::remove_dir_all(folder).unwrap();
 }
 
 /// The changes of all visitors are in the memory of one process, so there is a limit for all. As for copies,
@@ -1594,7 +1597,7 @@ fn one_line_cannot_use_up_the_changes_of_everybody() {
         all_changes: 600,
         ..Limits::default()
     };
-    let (address, _) = start("site-one-line", limits, Space::default());
+    let (address, folder) = start("site-one-line", limits, Space::default());
     let other = Visitor::new(&address, "203.0.113.8");
     assert_eq!(other.folder(1), done());
     // One line gets 40 of the 200 copies for all, and needs only some of them.
@@ -1611,4 +1614,5 @@ fn one_line_cannot_use_up_the_changes_of_everybody() {
         "one line has made {changes} changes"
     );
     assert_eq!(changes, 120);
+    fs::remove_dir_all(folder).unwrap();
 }

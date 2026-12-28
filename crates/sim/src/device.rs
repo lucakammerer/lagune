@@ -64,6 +64,8 @@ pub struct Device {
     /// Deleted folders that come back because of what is new in them. The reason may be gone before
     /// they do.
     pub returning: Vec<FileId>,
+    /// Folders that its user deleted, but that come back because of what others did in them.
+    pub overruled: Vec<FileId>,
     /// What others have just created with an id that something else here may have. That one gets a new id
     /// before the next plan. Stored together with `remote`.
     others: BTreeSet<FileId>,
@@ -127,6 +129,7 @@ impl Device {
             exempt: BTreeMap::new(),
             new_ids: Vec::new(),
             returning: Vec::new(),
+            overruled: Vec::new(),
             others: BTreeSet::new(),
             next_id: 0,
             asides: VecDeque::new(),
@@ -655,6 +658,20 @@ impl Device {
         let folders = new.map(|(_, new)| new.parent);
         let returning: Vec<_> = folders.filter(is_deleted).collect();
         self.returning.extend(returning);
+
+        // The engine forgets these deletions as soon as it merges.
+        let is_here = |id| self.local.get(id).is_some() && !self.ignored.contains(&id);
+        let changed_there = self.remote.iter().filter(|&(id, new)| {
+            let old = self.synced.get(id);
+            // What its user has moved out of there needs no folder any more.
+            old.is_none_or(|old| place(old) != place(new) || old != new && !is_here(id))
+        });
+        let above = |id: &FileId| Some(self.remote.get(*id)?.parent);
+        let folders = changed_there.flat_map(|(_, new)| {
+            let folders = iter::successors(Some(new.parent), above);
+            folders.take_while(|&id| was_synced(id) && !is_here(id))
+        });
+        self.overruled.extend(folders);
     }
 
     /// Asks the server what changed.

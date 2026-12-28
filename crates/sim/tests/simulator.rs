@@ -189,6 +189,13 @@ fn what_is_ignored_may_make_room_for_what_is_about_to_be_deleted() {
     assert_eq!(check(4565332281093940914, Engine::default()), Ok(()));
 }
 
+/// A user deletes a folder in two steps, first what is in it. Another user has put a file in there, which
+/// brings it back, and then deletes that file, but not the folder. The simulator wanted it to be gone.
+#[test]
+fn a_folder_may_stay_when_the_file_that_brought_it_back_is_gone() {
+    assert_eq!(check(14713725217634718765, Engine::default()), Ok(()));
+}
+
 /// Those in which the server is restored from backups.
 fn seeds_with_restores(count: u64) -> impl Iterator<Item = u64> {
     (0..count).map(|number| number / 4 * 44 + 40 + number % 4)

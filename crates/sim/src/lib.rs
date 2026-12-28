@@ -541,6 +541,9 @@ impl World {
         }
         let returning = std::mem::take(&mut self.devices[device].returning);
         self.users.returned.extend(returning);
+        for folder in std::mem::take(&mut self.devices[device].overruled) {
+            self.users.overrule(device, folder);
+        }
         Ok(())
     }
 
@@ -642,6 +645,7 @@ impl World {
             self.check_undisputed(&now, has_gone_back)?;
         }
         self.users.disputed.clear();
+        self.users.forget_deletions();
         self.users.known.extend(now.keys());
         self.users.settled.clone_from(&now);
         self.users.wanted = now;
@@ -817,7 +821,8 @@ impl World {
             .filter(|id| !is_deleted(id) || disputed.contains(id));
         let needed: Ids = stays.flat_map(above).collect();
         let mut back = now.iter().filter(|&(id, _)| {
-            let is_reason_known = disputed.contains(id) || needed.contains(id);
+            let is_reason_known =
+                disputed.contains(id) || needed.contains(id) || self.users.is_overruled(*id);
             is_deleted(id) && !is_reason_known && !above(id).any(|id| is_moved(&id))
         });
         if let Some((id, item)) = back.next() {
@@ -922,6 +927,81 @@ mod tests {
             let message = format!("nobody disputes {id:?}: disks have None");
             let is_noticed = world.settle().is_err_and(|it| it.starts_with(&message));
             assert_eq!(is_noticed, is_lost);
+        }
+    }
+
+    /// One user does something in `a/b`. Before that arrives, the other one deletes `a/b`, and then `a`. So
+    /// both come back. But then the first one deletes `a/b` too. Nobody knows that `a` was only there because
+    /// of that, so it stays, unless one of them deletes it after that.
+    #[test]
+    fn a_folder_that_came_back_may_stay_without_the_reason() {
+        type Change = fn(&mut Disk, &mut Rand64);
+        fn user(world: &mut World, device: usize, change: Change) {
+            let old = world.disks[device].items();
+            change(&mut world.disks[device], &mut world.rng);
+            let (new, none) = (world.disks[device].items(), Ids::new());
+            assert!(world.users.change(device, &old, &new, &none, &none));
+        }
+        let delete_inner: Change = |disk, _| {
+            for path in ["a/b/new", "a/b/x", "a/b/y", "a/b"] {
+                disk.remove(path);
+            }
+        };
+        let delete_outer: Change = |disk, _| drop(disk.remove("a"));
+        let reasons: [Change; 3] = [
+            |disk, rng| disk.create("a/b/new".into(), Some(b"3".into()), rng),
+            |disk, _| {
+                let id = disk.get("a/b/x").unwrap().id;
+                let bytes = Some(b"3".into());
+                disk.put("a/b/x".into(), Entry { id, bytes });
+            },
+            |disk, _| disk.relocate("y", "a/b/y"),
+        ];
+        for reason in reasons {
+            for (deleted_again_by, comes_back) in [
+                (None, false),
+                (Some(0), false),
+                (Some(0), true),
+                (Some(1), false),
+                (Some(1), true),
+            ] {
+                let mut world = World::new(Engine::default(), 2, Rand64::new(0));
+                world.users.may_contradict = true;
+                user(&mut world, 0, |disk, rng| {
+                    disk.create("a".into(), None, rng);
+                    disk.create("a/b".into(), None, rng);
+                    disk.create("a/b/x".into(), Some(b"1".into()), rng);
+                    disk.create("y".into(), Some(b"2".into()), rng);
+                });
+                world.settle().unwrap();
+                let outer = world.disks[0].get("a").cloned().unwrap();
+                user(&mut world, 0, reason);
+                world.catch_up(0).unwrap();
+                user(&mut world, 1, delete_inner);
+                user(&mut world, 1, delete_outer);
+                world.devices[1].scan(&world.disks[1]).unwrap();
+                world.pull(1, None).unwrap();
+                world.devices[1].prepare(&mut world.disks[1]).unwrap();
+                world.change_ids(1).unwrap();
+                user(&mut world, 0, delete_inner);
+                if let Some(device) = deleted_again_by {
+                    for device in [0, 1, 0] {
+                        world.catch_up(device).unwrap();
+                    }
+                    user(&mut world, device, delete_outer);
+                    if comes_back {
+                        // As a wrong engine could do it.
+                        world.catch_up(device).unwrap();
+                        world.disks[device].put("a".into(), outer.clone());
+                        let result = world.settle();
+                        assert!(result.is_err_and(|violation| violation.contains("came back")));
+                        continue;
+                    }
+                }
+                world.settle().unwrap();
+                let stays = world.disks[0].get("a") == Some(&outer);
+                assert_eq!(stays, deleted_again_by.is_none());
+            }
         }
     }
 

@@ -21,6 +21,8 @@ const LIMIT: usize = 1 << 16;
 const LATENCY: f64 = 0.1;
 /// It takes some milliseconds. After this time something is wrong.
 const FLUSH_LIMIT: Duration = Duration::from_secs(10);
+/// How long a flush waits for one marker before it creates the next.
+const MARKER_LIMIT: Duration = Duration::from_millis(200);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
@@ -57,7 +59,8 @@ pub fn now() -> u64 {
 }
 
 /// Which list of events the volume of this file has. If it is another one than before, or if there is none,
-/// ids from before mean nothing, and everything has to be read.
+/// ids from before mean nothing, and everything has to be read. It stays the same on a disk that was at another
+/// computer, although the ids from there can be lower.
 pub fn database(path: &Path) -> io::Result<Option<[u8; 16]>> {
     let device = fs::metadata(path)?.st_dev() as i32;
     // SAFETY: Any number is allowed. The result is ours, or null.
@@ -145,20 +148,26 @@ impl Stream {
         }
         // SAFETY: The name ends with a zero, and no attributes means that it runs one thing after the other.
         let queue = unsafe { sys::dispatch_queue_create(c"fsevents".as_ptr(), ptr::null()) };
-        let result = Self {
-            stream,
-            queue,
-            shared,
-        };
         // SAFETY: Both were just created. A stream that has a queue may be started.
         let is_started = unsafe {
             sys::FSEventStreamSetDispatchQueue(stream, queue);
             sys::FSEventStreamStart(stream)
         };
         if is_started == 0 {
+            // SAFETY: It has a queue, but no callback runs, because it is not started. For the same reason it
+            // must not be stopped. Nobody uses either of them afterwards.
+            unsafe {
+                sys::FSEventStreamInvalidate(stream);
+                sys::FSEventStreamRelease(stream);
+                sys::dispatch_release(queue);
+            }
             return Err(io::Error::other("the system does not watch this folder"));
         }
-        Ok(result)
+        Ok(Self {
+            stream,
+            queue,
+            shared,
+        })
     }
 
     /// Takes all events that are there. If there are none, it waits for one, but not longer than `timeout`.
@@ -170,6 +179,19 @@ impl Stream {
     /// Afterwards [`Stream::wait`] has everything that happened before. If it fails, nobody knows that, and
     /// everything has to be read.
     pub fn flush(&self) -> io::Result<()> {
+        let start = Instant::now();
+        // The event of a marker can be among those that the system dropped. That of the next one comes after
+        // the event that says so.
+        while start.elapsed() + MARKER_LIMIT <= FLUSH_LIMIT {
+            if self.flush_once()? {
+                return Ok(());
+            }
+        }
+        Err(io::ErrorKind::TimedOut.into())
+    }
+
+    /// False if the event of its marker did not come.
+    fn flush_once(&self) -> io::Result<bool> {
         // The system only sends on what it has already heard from the kernel, and the newest changes are not
         // among that. They come in order, so all of them are there when that of the marker is.
         let mut state = self.shared.state();
@@ -179,24 +201,24 @@ impl Stream {
         let mut marker = self.shared.marker.clone().into_os_string();
         marker.push(number.to_string());
         let marker = self.shared.root.join(marker);
-        File::create(&marker)?;
+        match File::create_new(&marker) {
+            // A killed program left it here. The next one has another number.
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+            result => result?,
+        };
         let start = Instant::now();
         let is_done = loop {
             // SAFETY: The stream is started, and this is not its queue, on which only `callback` and `stop`
             // run.
             unsafe { sys::FSEventStreamFlushSync(self.stream) };
-            let is_missing = |state: &mut State| state.seen_marker < number;
+            let is_missing = |state: &mut State| state.seen_marker != number;
             let is_done = !is_missing(&mut self.wait_while(Duration::from_millis(5), is_missing));
-            if is_done || start.elapsed() > FLUSH_LIMIT {
+            if is_done || start.elapsed() > MARKER_LIMIT {
                 break is_done;
             }
         };
         fs::remove_file(&marker)?;
-        if is_done {
-            Ok(())
-        } else {
-            Err(io::ErrorKind::TimedOut.into())
-        }
+        Ok(is_done)
     }
 
     fn wait_while(
@@ -269,7 +291,10 @@ impl Shared {
             }
         }
         if let Some(number) = below.and_then(|path| self.number_of_marker(path)) {
-            state.seen_marker = state.seen_marker.max(number);
+            // The event of an older one can come late, and one from another program can have any number.
+            if number == state.last_marker {
+                state.seen_marker = number;
+            }
         } else if flags == 0 || flags >= sys::ITEM {
             let (path, kind) = match below {
                 Some(path) => (path.into(), Kind::Changed),
@@ -392,6 +417,21 @@ mod tests {
         stream.flush().unwrap();
         let events = stream.wait(Duration::ZERO);
         assert!(events.iter().any(|event| event.path == Path::new("later")));
+    }
+
+    #[test]
+    fn a_marker_that_was_left_behind_stays_as_it_is() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/left-behind");
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        let stream = Stream::start(&path, Path::new("marker"), now()).unwrap();
+        // The next number is then known.
+        stream.shared.state().last_marker = 1 << 62;
+        let left = path.join(format!("marker{}", (1_u64 << 62) + 1));
+        fs::write(&left, "content").unwrap();
+        stream.flush().unwrap();
+        assert_eq!(fs::read(&left).unwrap(), b"content");
+        assert_eq!(fs::read_dir(&path).unwrap().count(), 1);
     }
 
     /// The system does this only when it has too much to do, so no test can wait for it.

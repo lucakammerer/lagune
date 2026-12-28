@@ -121,12 +121,15 @@ impl Tried {
 #[derive(Clone, Copy)]
 struct Caller(Option<IpAddr>);
 
-/// How many wrong ones the log gets in [`WHILE`]. Strangers with many addresses could fill the disk
-/// otherwise.
+/// How many wrong ones the log gets in [`WHILE`] for each account, and for all names without one together.
+/// Strangers with many addresses could fill the disk otherwise.
 const LOGGED: usize = 50;
 
-/// When the current [`WHILE`] began, and how many wrong ones there were after the first.
-static WRONG: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+static WRONG: Mutex<Wrong> = Mutex::new(Wrong::new());
+
+/// For each account when its current [`WHILE`] began, and how many wrong ones there were after the first.
+/// `None` is for all other names, so that those hide nobody who guesses the password of an account.
+type Wrong = BTreeMap<Option<String>, (Instant, usize)>;
 
 /// Tells whoever runs the server who has signed in, and who could not. A name without an account stays
 /// out, because some type their password there.
@@ -146,13 +149,16 @@ pub fn note(
     let line = match result {
         Ok(_) => format!("signed in: {name:?}{from} with {device:?}"),
         Err(Error::Refused(Refusal::Denied)) => {
-            let before = count(&mut lock(&WRONG), Instant::now());
+            let is_known = accounts.has(name).unwrap_or(false);
+            let account = is_known.then(|| name.to_string());
+            let before = count(&mut lock(&WRONG), account, Instant::now());
+            let what = match is_known {
+                true => format!("wrong password: {name:?}"),
+                false => "no such account".into(),
+            };
             match before {
-                ..LOGGED if accounts.has(name).unwrap_or(false) => {
-                    format!("wrong password: {name:?}{from} with {device:?}")
-                }
-                ..LOGGED => format!("no such account{from} with {device:?}"),
-                LOGGED => "more could not sign in, which is not logged for some minutes".into(),
+                ..LOGGED => format!("{what}{from} with {device:?}"),
+                LOGGED => format!("{what}, and more of these are not logged for some minutes"),
                 _ => return,
             }
         }
@@ -163,14 +169,14 @@ pub fn note(
 }
 
 /// How many there were before this one in the same [`WHILE`].
-fn count(counted: &mut Option<(Instant, usize)>, now: Instant) -> usize {
-    match counted {
+fn count(wrong: &mut Wrong, account: Option<String>, now: Instant) -> usize {
+    match wrong.get_mut(&account) {
         Some((start, count)) if now.duration_since(*start) < WHILE => {
             *count += 1;
             *count
         }
         _ => {
-            *counted = Some((now, 0));
+            wrong.insert(account, (now, 0));
             0
         }
     }
@@ -285,13 +291,17 @@ mod tests {
     #[test]
     fn the_log_gets_only_some_until_later() {
         let start = Instant::now();
-        let mut counted = None;
+        let mut wrong = Wrong::new();
         for before in 0..100 {
-            assert_eq!(count(&mut counted, start), before);
+            assert_eq!(count(&mut wrong, None, start), before);
         }
         let almost = start + WHILE - Duration::from_secs(1);
-        assert_eq!(count(&mut counted, almost), 100);
-        assert_eq!(count(&mut counted, start + WHILE), 0);
+        assert_eq!(count(&mut wrong, None, almost), 100);
+        // Made-up names hide nothing about an account, and one account nothing about another.
+        for name in ["ada", "bob"] {
+            assert_eq!(count(&mut wrong, Some(name.into()), almost), 0);
+        }
+        assert_eq!(count(&mut wrong, None, start + WHILE), 0);
     }
 
     #[test]

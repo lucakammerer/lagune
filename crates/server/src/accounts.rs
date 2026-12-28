@@ -108,6 +108,15 @@ const TABLES: &str = "
         -- When a browser signed in. NULL for a device.
         began INTEGER
     ) STRICT;
+    -- Who is not in there any more, until their journal takes nothing from them either. If that fails,
+    -- nobody else would know that it is still to be done.
+    CREATE TABLE IF NOT EXISTS signed_out (
+        device INTEGER PRIMARY KEY,
+        account TEXT NOT NULL
+    ) STRICT;
+    CREATE TRIGGER IF NOT EXISTS sign_out AFTER DELETE ON devices BEGIN
+        INSERT OR IGNORE INTO signed_out VALUES (old.device, old.account);
+    END;
     COMMIT;
 ";
 
@@ -323,20 +332,25 @@ impl Accounts {
     }
 
     /// The same for somebody who is signed in with `token` and knows the old one. This browser stays.
-    /// False if the old password is wrong.
+    /// False if the old password is wrong. `turn` ends when both are hashed, because everybody who signs
+    /// in waits for it, and nobody should wait for the journal of somebody else.
     pub(crate) fn change_password(
         &self,
         token: &Token,
         old: &str,
         new: &str,
         with_devices: bool,
+        turn: impl Send,
     ) -> Result<bool, Error> {
-        let (device, server) = self.enter(token)?;
-        let Some((account, stored)) = self.verify(&self.name(token)?, old)? else {
-            return Ok(false);
+        let (account, stored, new) = {
+            let _turn = turn;
+            let Some((account, stored)) = self.verify(&self.name(token)?, old)? else {
+                return Ok(false);
+            };
+            (account, stored, hash(new)?.to_string())
         };
-        let new = hash(new)?.to_string();
-        let signed_out = {
+        let (device, server) = self.enter(token)?;
+        {
             let mut database = lock(&self.database);
             let change = database.transaction()?;
             // That took a while, and somebody may have signed out this one, or changed the password too.
@@ -349,18 +363,17 @@ impl Accounts {
                 return Ok(false);
             }
             let kind = browsers_or_all(with_devices);
-            let signed_out = delete(&change, &account, kind, None, Some(device))?;
+            delete(&change, &account, kind, None, Some(device))?;
             change.commit()?;
-            signed_out
-        };
-        self.forget(&server, &signed_out)?;
+        }
+        self.forget(&account, Some(&server))?;
         Ok(true)
     }
 
     /// Every browser of the account, the one that was used last first.
     pub(crate) fn browsers(&self, token: &Token) -> Result<Vec<Browser>, Error> {
         let (current, account) = self.find(token)?;
-        self.expire()?;
+        self.expire(Some(&account));
         let database = lock(&self.database);
         let mut browsers = database.prepare_cached(
             "SELECT device, name, heard FROM devices WHERE account = ?1 AND is_browser",
@@ -384,20 +397,26 @@ impl Accounts {
 
     /// Signs out `one` of the account of `token`, or all others if it is `None`: only browsers, only
     /// devices that sync, or both if `is_browser` is `None`. When this returns, their tokens are worth
-    /// nothing, also for what is under way. False if the password is wrong, because a token alone must
-    /// not be enough to lock its owner out.
+    /// nothing, also for what is under way. If it fails, the next call for the account does what is left.
+    /// False if the password is wrong, because a token alone must not be enough to lock its owner out. For
+    /// `turn` see [`Self::change_password`].
     pub fn sign_out(
         &self,
         token: &Token,
         password: &str,
         is_browser: Option<bool>,
         one: Option<i64>,
+        turn: impl Send,
     ) -> Result<bool, Error> {
-        let (_, server) = self.enter(token)?;
-        let Some((account, stored)) = self.verify(&self.name(token)?, password)? else {
+        let verified = {
+            let _turn = turn;
+            self.verify(&self.name(token)?, password)?
+        };
+        let Some((account, stored)) = verified else {
             return Ok(false);
         };
-        let signed_out = {
+        let (_, server) = self.enter(token)?;
+        {
             let mut database = lock(&self.database);
             // That took a while. Nobody changes anything from here on, not even another process, so the
             // token and the password count as they are now.
@@ -410,44 +429,72 @@ impl Accounts {
                 return Ok(false);
             }
             let kept = one.is_none().then_some(current);
-            let signed_out = delete(&change, &account, is_browser, one, kept)?;
+            delete(&change, &account, is_browser, one, kept)?;
             change.commit()?;
-            signed_out
-        };
-        self.forget(&server, &signed_out)?;
+        }
+        self.forget(&account, Some(&server))?;
         Ok(true)
     }
 
-    /// Signs out all browsers whose time is over, also for what is under way.
-    fn expire(&self) -> Result<(), Error> {
-        let over: Vec<(i64, String)> = {
-            let database = lock(&self.database);
-            let mut over = database.prepare_cached(&format!(
-                "DELETE FROM devices WHERE {OVER} RETURNING device, account"
-            ))?;
-            let over = over.query_map([seconds()], |row| Ok((row.get(0)?, row.get(1)?)))?;
-            over.collect::<Result<_, _>>()?
+    /// Signs out the browsers whose time is over, of one account or of all, also for what is under way. Their
+    /// tokens are worth nothing anyway, so whatever fails holds up nobody and is tried again later.
+    fn expire(&self, account: Option<&str>) {
+        let accounts = match self.delete_expired(account) {
+            Ok(accounts) => accounts,
+            Err(error) => {
+                eprintln!("{error:?}");
+                return;
+            }
         };
-        for (device, account) in over {
+        for account in accounts {
             let server = lock(&self.servers).get(&account).cloned();
-            match server {
-                Some(server) => self.forget(&server, &[device])?,
-                // Nothing of an account that nobody has used is under way.
-                None => {
-                    lock(&self.heard).remove(&device);
-                }
+            if let Err(error) = self.forget(&account, server.as_deref()) {
+                eprintln!("{error:?}");
             }
         }
-        Ok(())
     }
 
-    /// After their tokens are gone.
-    fn forget(&self, server: &Server, devices: &[i64]) -> Result<(), Error> {
+    /// Which accounts need [`Self::forget`] now.
+    fn delete_expired(&self, account: Option<&str>) -> Result<Vec<String>, Error> {
+        let database = lock(&self.database);
+        let mut deletion = database.prepare_cached(&format!(
+            "DELETE FROM devices WHERE {OVER} AND (?2 IS NULL OR account = ?2)"
+        ))?;
+        deletion.execute((seconds(), account))?;
+        let mut accounts = database.prepare_cached(
+            "SELECT DISTINCT account FROM signed_out WHERE ?1 IS NULL OR account = ?1",
+        )?;
+        let accounts = accounts.query_map([account], |row| row.get(0))?;
+        Ok(accounts.collect::<Result<_, _>>()?)
+    }
+
+    /// After tokens of the account are gone, also those of an earlier time when this failed. `server` is
+    /// `None` if nobody has used the account since the start, because then nothing is under way.
+    fn forget(&self, account: &str, server: Option<&Server>) -> Result<(), Error> {
+        let devices: Vec<i64> = {
+            let database = lock(&self.database);
+            let mut devices =
+                database.prepare_cached("SELECT device FROM signed_out WHERE account = ?1")?;
+            let devices = devices.query_map([account], |row| row.get(0))?;
+            devices.collect::<Result<_, _>>()?
+        };
+        let mut result = Ok(());
         for device in devices {
-            lock(&self.heard).remove(device);
-            server.retire(*device)?;
+            lock(&self.heard).remove(&device);
+            if let Some(server) = server
+                && let Err(error) = server.retire(device)
+            {
+                // One that fails must not keep the others in.
+                result = Err(error.into());
+                continue;
+            }
+            let done = "DELETE FROM signed_out WHERE device = ?1";
+            if let Err(error) = lock(&self.database).execute(done, [device]) {
+                // Then it is only done once more.
+                eprintln!("{error:?}");
+            }
         }
-        Ok(())
+        result
     }
 
     /// The number of the device with this token, and the files of its account.
@@ -470,9 +517,7 @@ impl Accounts {
     /// [`Server::collect`] for every account that was used since the start. The others do not grow. Also
     /// removes the browsers whose time is over.
     pub(crate) fn collect(&self, days: Option<u32>) {
-        if let Err(error) = self.expire() {
-            eprintln!("{error:?}");
-        }
+        self.expire(None);
         let servers: Vec<_> = lock(&self.servers).values().cloned().collect();
         for server in servers {
             if let Err(error) = server.collect(seconds(), days) {
@@ -529,7 +574,7 @@ impl Accounts {
         is_browser: Option<bool>,
     ) -> Result<Vec<Known>, Error> {
         let (_, account) = self.find(token)?;
-        self.expire()?;
+        self.expire(Some(&account));
         let database = lock(&self.database);
         let mut devices = database.prepare_cached(
             "SELECT device, name, heard FROM devices
@@ -553,7 +598,7 @@ impl Accounts {
     /// need [`Accounts::sign_out`].
     pub fn revoke(&self, token: &Token, device: i64) -> Result<(), Error> {
         let (_, server) = self.enter(token)?;
-        {
+        let account = {
             // Asked again, because that can take a while and this device may be revoked by now.
             let database = lock(&self.database);
             let (current, account) = find(&database, token)?;
@@ -561,8 +606,9 @@ impl Accounts {
                 return Err(Refusal::Denied.into());
             }
             delete(&database, &account, None, Some(device), None)?;
-        }
-        self.forget(&server, &[device])
+            account
+        };
+        self.forget(&account, Some(&server))
     }
 
     /// The number of the device and the id of its account. The second one is empty for a visitor.
@@ -612,7 +658,7 @@ fn browsers_or_all(with_devices: bool) -> Option<bool> {
     (!with_devices).then_some(true)
 }
 
-/// Which ones of the account that were: `one` or all, only browsers or only devices that sync if
+/// Before [`Accounts::forget`]. `one` of the account or all, only browsers or only devices that sync if
 /// `is_browser` is not `None`, and never `kept`.
 fn delete(
     database: &Connection,
@@ -620,13 +666,12 @@ fn delete(
     is_browser: Option<bool>,
     one: Option<i64>,
     kept: Option<i64>,
-) -> rusqlite::Result<Vec<i64>> {
-    let mut deleted = database.prepare_cached(
+) -> rusqlite::Result<usize> {
+    let mut deletion = database.prepare_cached(
         "DELETE FROM devices WHERE account = ?1 AND (?2 IS NULL OR is_browser = ?2)
-         AND (?3 IS NULL OR device = ?3) AND device IS NOT ?4 RETURNING device",
+         AND (?3 IS NULL OR device = ?3) AND device IS NOT ?4",
     )?;
-    let deleted = deleted.query_map((account, is_browser, one, kept), |row| row.get(0))?;
-    deleted.collect()
+    deletion.execute((account, is_browser, one, kept))
 }
 
 /// Changes nothing if it is so already, because it may belong to somebody else then. It may also not

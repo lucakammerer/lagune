@@ -79,7 +79,7 @@ fn is_denied<T>(result: Result<T, Error>) -> bool {
 
 /// Signs out `device` with the right password.
 fn sign_out(accounts: &Accounts, token: &Token, device: i64) -> Result<bool, Error> {
-    accounts.sign_out(token, "password", None, Some(device))
+    accounts.sign_out(token, "password", None, Some(device), ())
 }
 
 /// Not by asking for it, and not by claiming to have a file with it. That the server already has it
@@ -117,7 +117,7 @@ fn no_account_gets_a_chunk_of_another_by_its_hash() {
     let (device, _) = accounts.enter(&ada).unwrap();
     assert!(is_denied(accounts.revoke(&bob, device)));
     for one in [Some(device), None] {
-        accounts.sign_out(&bob, "password", None, one).unwrap();
+        accounts.sign_out(&bob, "password", None, one, ()).unwrap();
     }
     assert_eq!(accounts.devices(&ada).unwrap(), [(device, "laptop".into())]);
     assert!(
@@ -267,7 +267,7 @@ fn a_password_that_was_just_replaced_signs_out_nobody() {
     let replace = "BEGIN IMMEDIATE; UPDATE accounts SET password = 'new'";
     other.execute_batch(replace).unwrap();
     let is_out = thread::scope(|scope| {
-        let is_out = scope.spawn(|| accounts.sign_out(&phone, "password", None, None));
+        let is_out = scope.spawn(|| accounts.sign_out(&phone, "password", None, None, ()));
         // Until the password was right, and only the deletion waits.
         thread::sleep(Duration::from_secs(2));
         other.execute_batch("COMMIT").unwrap();
@@ -275,6 +275,44 @@ fn a_password_that_was_just_replaced_signs_out_nobody() {
     });
     assert!(!is_out.unwrap());
     accounts.enter(&laptop).unwrap();
+}
+
+/// The disk can fail when the tokens are gone and the journal does not know it yet. Then a request that is
+/// under way could still change something, and whoever tries again has to be sure that it does not.
+#[test]
+fn a_sign_out_that_failed_halfway_is_finished_by_the_next_one() {
+    let path = empty_folder("halfway");
+    let accounts = Accounts::open(&path).unwrap();
+    accounts.create("ada", "password").unwrap();
+    let phone = accounts.login("ada", "password", "phone").unwrap();
+    let mut inside = fs::read_dir(&path).unwrap().map(|it| it.unwrap().path());
+    let account = inside.find(|it| it.is_dir()).unwrap();
+    for is_one in [true, false] {
+        let stolen = accounts.login("ada", "password", "laptop").unwrap();
+        let (device, server) = accounts.enter(&stolen).unwrap();
+        let one = is_one.then_some(device);
+        let sign_out = || accounts.sign_out(&phone, "password", None, one, ());
+        let journal = Connection::open(account.join("journal.sqlite")).unwrap();
+        journal.execute_batch("BEGIN IMMEDIATE").unwrap();
+        sign_out().unwrap_err();
+        journal.execute_batch("COMMIT").unwrap();
+        assert!(is_denied(accounts.enter(&stolen)));
+
+        assert!(sign_out().unwrap());
+        let folder = Op::Create {
+            id: FileId(1),
+            parent: FileId::ROOT,
+            name: "a".into(),
+            kind: Kind::Folder,
+        };
+        let entries = server.handle(&Request {
+            device,
+            number: 1,
+            cursor: Cursor::START,
+            batch: vec![(folder, Vec::new())],
+        });
+        assert_eq!(entries.unwrap(), [], "{one:?}");
+    }
 }
 
 /// The new account must not get the files of one that the backup does not know, and the new device not

@@ -221,7 +221,7 @@ static ONE_AT_A_TIME: Semaphore = Semaphore::const_new(1);
 static IN_LINE: Semaphore = Semaphore::const_new(20);
 
 /// Before a password is hashed, wherever that is. The result has to live until it is done, even if whoever
-/// asked hangs up. [`Error::Busy`] if the line is too long. Whoever is in it keeps their connection.
+/// asked hangs up, and not much longer, because everybody who signs in waits for it. [`Error::Busy`] if the line is too long. Whoever is in it keeps their connection.
 pub async fn turn_to_hash() -> Result<impl Send + 'static, Error> {
     let stay = connection::stay();
     if let Ok(turn) = ONE_AT_A_TIME.try_acquire() {
@@ -358,8 +358,7 @@ async fn signed_in(State(accounts): Shared, Question(token, body): Question) -> 
 async fn sign_out(State(accounts): Shared, Question(token, body): Question) -> Answer {
     let turn = turn_to_hash().await?;
     answer(body, move |(password, device): (String, Option<i64>)| {
-        let _turn = turn;
-        match accounts.sign_out(&token, &password, None, device)? {
+        match accounts.sign_out(&token, &password, None, device, turn)? {
             true => Ok(()),
             false => Err(Refusal::Denied.into()),
         }

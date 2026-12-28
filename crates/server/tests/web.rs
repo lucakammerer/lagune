@@ -3132,6 +3132,38 @@ fn a_browser_ends_without_use_and_after_half_a_year() {
     assert_eq!(laptop.journal(), []);
 }
 
+/// Their disk may hang, or a computer of theirs may send a lot.
+#[test]
+fn a_journal_that_is_in_use_holds_up_no_other_account() {
+    let folder = empty_folder("journal-in-use");
+    create_account(&folder, "bob");
+    let of_bob = account(&folder).join("journal.sqlite");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let _old = Browser::new(&process, "bob");
+    let database = rusqlite::Connection::open(folder.join("accounts.sqlite")).unwrap();
+    let sql = "UPDATE devices SET began = 0, heard = 0 WHERE is_browser";
+    database.execute(sql, ()).unwrap();
+    let [ada, bob] = ["ada", "bob"].map(|name| Browser::new(&process, name));
+    assert_eq!(bob.get("folders").status, 200);
+
+    let journal = rusqlite::Connection::open(of_bob).unwrap();
+    journal.execute_batch("BEGIN IMMEDIATE").unwrap();
+    for path in ["browsers", "devices"] {
+        assert_eq!(ada.get(path).status, 200, "{path}");
+    }
+    let others = json!({ "password": PASSWORD, "others": true });
+    thread::scope(|scope| {
+        let signing_out = scope.spawn(|| bob.post("browsers/out", &others));
+        // Until it is the turn of this password.
+        thread::sleep(Duration::from_secs(1));
+        login(&process, "ada");
+        assert!(!signing_out.is_finished(), "ada had to wait for bob");
+        journal.execute_batch("COMMIT").unwrap();
+        assert_eq!(signing_out.join().unwrap(), done());
+    });
+}
+
 /// Version 0.1.0 did not note when a browser has signed in, so its time begins with the first start.
 #[test]
 fn who_was_signed_in_before_there_was_an_end_stays() {

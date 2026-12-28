@@ -699,8 +699,8 @@ async fn sign_out(
     };
     let turn = turn_to_hash().await?;
     let is_out = aside(move || {
-        let _turn = turn;
-        accounts.sign_out(&who.token, &out.password, Some(is_browser), one)
+        let kind = Some(is_browser);
+        accounts.sign_out(&who.token, &out.password, kind, one, turn)
     });
     Ok(done_or_wrong_password(is_out.await?))
 }
@@ -730,8 +730,8 @@ async fn password(
     }
     let turn = turn_to_hash().await?;
     let is_changed = aside(move || {
-        let _turn = turn;
-        accounts.change_password(&who.token, &ask.old, &ask.new, ask.devices)
+        let Password { old, new, devices } = ask;
+        accounts.change_password(&who.token, &old, &new, devices, turn)
     });
     Ok(done_or_wrong_password(is_changed.await?))
 }

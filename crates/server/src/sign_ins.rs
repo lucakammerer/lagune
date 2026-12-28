@@ -1,8 +1,8 @@
 //! How often somebody may try to sign in, for a server that the whole internet can reach through its
-//! proxy, and who that is.
+//! proxy, and who that is. Also what the log says about it.
 
 use std::{
-    io,
+    io::{self, Write},
     net::{IpAddr, Ipv6Addr},
     sync::{Mutex, OnceLock},
     time::{Duration, Instant},
@@ -10,12 +10,13 @@ use std::{
 
 use axum::{
     extract::Request,
-    http::{HeaderMap, HeaderName, Method, StatusCode, header::RETRY_AFTER},
+    http::{Extensions, HeaderMap, HeaderName, Method, StatusCode, header::RETRY_AFTER},
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use protocol::{Refusal, Token};
 
-use crate::{lock, network, web};
+use crate::{Accounts, Error, lock, network, web};
 
 /// From one address in [`WHILE`]. Those that succeed count too, or somebody with an account could keep
 /// everybody else waiting, because the server looks at one password at a time.
@@ -28,25 +29,83 @@ static TRIED: Mutex<Vec<(Option<IpAddr>, Instant)>> = Mutex::new(Vec::new());
 
 /// Before anything of the body is read. What is refused without a look at the password is no try, or any
 /// website could make those of its visitors, for example with pictures from `/login`.
-pub async fn limit(request: Request, next: Next) -> Response {
+pub async fn limit(mut request: Request, next: Next) -> Response {
+    // Who changes a password or signs out others has to know it, so they could guess it there too.
     let is_let_through = match request.uri().path() {
-        "/login" => !network::is_from_a_page(request.headers()),
-        // Who changes a password has to know the old one, so they could guess it there too.
-        "/web/login" | "/web/password" => web::is_from_the_app(request.headers()),
+        "/login" | "/sign-out" => !network::is_from_a_page(request.headers()),
+        "/web/login" | "/web/password" | "/web/browsers/out" | "/web/devices/out" => {
+            web::is_from_the_app(request.headers())
+        }
         _ => false,
     };
-    if is_let_through
-        && request.method() == Method::POST
-        && !may_try(
-            &mut lock(&TRIED),
-            address(request.headers()),
-            Instant::now(),
-        )
-    {
-        let later = [(RETRY_AFTER, WHILE.as_secs().to_string())];
-        return (StatusCode::TOO_MANY_REQUESTS, later).into_response();
+    if is_let_through && request.method() == Method::POST {
+        let address = address(request.headers());
+        if !may_try(&mut lock(&TRIED), address, Instant::now()) {
+            let later = [(RETRY_AFTER, WHILE.as_secs().to_string())];
+            return (StatusCode::TOO_MANY_REQUESTS, later).into_response();
+        }
+        request.extensions_mut().insert(Caller(address));
     }
     next.run(request).await
+}
+
+/// Only there behind a proxy. Without one, whoever asks could make their address up.
+#[derive(Clone, Copy)]
+struct Caller(Option<IpAddr>);
+
+/// How many wrong ones the log gets in [`WHILE`]. Strangers with many addresses could fill the disk
+/// otherwise.
+const LOGGED: usize = 50;
+
+/// When the current [`WHILE`] began, and how many wrong ones there were after the first.
+static WRONG: Mutex<Option<(Instant, usize)>> = Mutex::new(None);
+
+/// Tells whoever runs the server who has signed in, and who could not. A name without an account stays
+/// out, because some type their password there.
+pub fn note(
+    accounts: &Accounts,
+    name: &str,
+    device: &str,
+    extensions: &Extensions,
+    result: &Result<Token, Error>,
+) {
+    let from = match extensions.get::<Caller>() {
+        Some(Caller(Some(address))) => format!(" from {address}"),
+        _ => String::new(),
+    };
+    // Whoever asks chooses it, so it could be long, and look like other lines without the quotes.
+    let device: String = device.chars().take(50).collect();
+    let line = match result {
+        Ok(_) => format!("signed in: {name:?}{from} with {device:?}"),
+        Err(Error::Refused(Refusal::Denied)) => {
+            let before = count(&mut lock(&WRONG), Instant::now());
+            match before {
+                ..LOGGED if accounts.has(name).unwrap_or(false) => {
+                    format!("wrong password: {name:?}{from} with {device:?}")
+                }
+                ..LOGGED => format!("no such account{from} with {device:?}"),
+                LOGGED => "more could not sign in, which is not logged for some minutes".into(),
+                _ => return,
+            }
+        }
+        Err(_) => return,
+    };
+    // Nobody is kept out because the log is gone.
+    let _ = writeln!(io::stderr(), "{line}");
+}
+
+/// How many there were before this one in the same [`WHILE`].
+fn count(counted: &mut Option<(Instant, usize)>, now: Instant) -> usize {
+    match counted {
+        Some((start, count)) if now.duration_since(*start) < WHILE => {
+            *count += 1;
+            *count
+        }
+        _ => {
+            *counted = Some((now, 0));
+            0
+        }
+    }
 }
 
 /// Notes the try if there may be one.
@@ -165,6 +224,18 @@ mod tests {
         headers.insert("cf-connecting-ip", "2001:db8:1:2::1".parse().unwrap());
         let expected = "2001:db8:1:2::".parse().ok();
         assert_eq!(last_address(&headers, &other), expected);
+    }
+
+    #[test]
+    fn the_log_gets_only_some_until_later() {
+        let start = Instant::now();
+        let mut counted = None;
+        for before in 0..100 {
+            assert_eq!(count(&mut counted, start), before);
+        }
+        let almost = start + WHILE - Duration::from_secs(1);
+        assert_eq!(count(&mut counted, almost), 100);
+        assert_eq!(count(&mut counted, start + WHILE), 0);
     }
 
     #[test]

@@ -2,14 +2,14 @@
 
 use std::{
     collections::BTreeSet,
-    fs,
+    fs::{self, File},
     io::{Read, Write},
     net::TcpStream,
     path::Path,
     process::{Command, Output, Stdio},
 };
 
-use protocol::Refusal;
+use protocol::{Cursor, Refusal};
 use server::{Accounts, Error};
 
 use common::{Process, empty_folder};
@@ -221,7 +221,8 @@ fn the_earlier_names_still_count() {
     drop(Process::spawn(both));
     assert!(!now.exists());
 
-    assert_eq!(set_password(&folder, "ada", "another long password").1, "");
+    let new = "another long password";
+    assert_eq!(set_password(&folder, "ada", new, false).1, "");
     let accounts = Accounts::open(&before).unwrap();
     accounts
         .login("ada", "another long password", "test")
@@ -229,8 +230,13 @@ fn the_earlier_names_still_count() {
 }
 
 /// Whether it worked, and what it said.
-fn set_password(folder: &Path, name: &str, password: &str) -> (bool, String) {
+fn set_password(folder: &Path, name: &str, password: &str, with_devices: bool) -> (bool, String) {
     let mut command = server(["password", name], folder);
+    command.args(with_devices.then_some("all"));
+    say(command, password)
+}
+
+fn say(mut command: Command, password: &str) -> (bool, String) {
     command.stdin(Stdio::piped()).stderr(Stdio::piped());
     let mut process = command.spawn().unwrap();
     // It may have refused already.
@@ -253,23 +259,74 @@ fn a_forgotten_password_is_replaced() {
         ("ada", "", "12"),
         ("bob", "another long password", "bob"),
     ] {
-        let (is_set, message) = set_password(&folder, name, password);
+        let (is_set, message) = set_password(&folder, name, password, true);
         assert!(!is_set && message.contains(says), "{message}");
         assert_eq!(message.lines().count(), 1);
     }
-    assert!(!set_password(&empty_folder("forgotten-nothing"), "ada", PASSWORD).0);
+    let nothing = empty_folder("forgotten-nothing");
+    assert!(!set_password(&nothing, "ada", PASSWORD, false).0);
     assert!(sign_in(PASSWORD));
 
     let [first, second] = ["another long password", "and one more of them"];
     // The folder of `start`, or the one with the accounts in it.
     let done = (true, String::new());
-    assert_eq!(set_password(&folder, "ada", first), done);
+    assert_eq!(set_password(&folder, "ada", first, false), done);
     assert!(!sign_in(PASSWORD) && sign_in(first));
-    assert_eq!(set_password(&folder.join("lagune"), "ada", second), done);
+    let accounts = folder.join("lagune");
+    assert_eq!(set_password(&accounts, "ada", second, false), done);
     assert!(!sign_in(first) && sign_in(second));
-    // Computers that sync stay signed in.
+    // Computers that sync stay signed in, unless somebody wants all of them out.
     let laptop = client::Remote::new(&process.url(), &laptop);
     assert_eq!(laptop.devices().unwrap().len(), 4);
+    assert_eq!(set_password(&folder, "ada", first, true), done);
+    let denied = laptop.sync(1, Cursor::START, &Vec::new());
+    assert!(matches!(
+        denied,
+        Err(client::Error::Refused(Refusal::Denied))
+    ));
+}
+
+#[test]
+fn an_account_more_needs_a_good_password_too() {
+    let folder = empty_folder("create");
+    let create = |password| say(server(["create", "ada"], &folder), password);
+    let (is_made, message) = create("11 letters.");
+    assert!(!is_made && message.contains("12"), "{message}");
+    assert_eq!(create(PASSWORD), (true, String::new()));
+}
+
+/// Whoever runs the server can see there that somebody guesses, or was right.
+#[test]
+fn the_log_says_who_signs_in_and_no_password() {
+    let folder = empty_folder("log");
+    let log = folder.with_extension("txt");
+    let mut command = start(&folder, PASSWORD);
+    command.stderr(File::create(&log).unwrap());
+    let process = Process::spawn(command);
+    let sign_in = |name: &str, password: &str, device: &str, from: &str| {
+        let body = protocol::encode(&(name, password, device));
+        let mut stream = TcpStream::connect(&process.address).unwrap();
+        let head = format!(
+            "POST /login HTTP/1.1\r\nhost: x\r\nx-forwarded-for: {from}\r\n\
+             connection: close\r\ncontent-length: {}\r\n\r\n",
+            body.len()
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(&body).unwrap();
+        stream.read_to_end(&mut Vec::new()).unwrap();
+    };
+    sign_in("ada", PASSWORD, "a\nb\u{1b}[2J", "203.0.113.7");
+    sign_in("ada", "a wrong password", "laptop", "203.0.113.8");
+    // Somebody has typed it into the wrong field.
+    sign_in("my password", "ada", &"x".repeat(1000), "203.0.113.9");
+    let said = fs::read_to_string(&log).unwrap();
+    let long = "x".repeat(50);
+    let expected = [
+        r#"signed in: "ada" from 203.0.113.7 with "a\nb\u{1b}[2J""#,
+        r#"wrong password: "ada" from 203.0.113.8 with "laptop""#,
+        &format!("no such account from 203.0.113.9 with {long:?}"),
+    ];
+    assert!(said.lines().eq(expected), "{said}");
 }
 
 /// Everybody can reach the demo, so nothing of an account may be near it.

@@ -1,6 +1,6 @@
 use blake3::Hash;
 use engine::{Content, FileId, Kind, Op};
-use protocol::{Cursor, Deleted, RESTORED, Refusal, Version, decode, encode};
+use protocol::{Cursor, Deleted, RESTORED, Refusal, SignedIn, Version, decode, encode};
 
 /// Devices and the server are not updated at the same time. If somebody only changes the order of
 /// the operations, an old device could read a deletion where a new one wrote something else.
@@ -85,4 +85,16 @@ fn what_is_sent_never_changes() {
     assert_eq!(encode(&Refusal::WrongContent), [1]);
     assert_eq!(encode(&Refusal::Ahead), [3]);
     assert_eq!(encode(&Refusal::Denied), [4]);
+}
+
+#[test]
+fn signing_out_never_changes() {
+    let device = SignedIn {
+        device: 2,
+        name: "ä".into(),
+        age: Some(5),
+    };
+    assert_eq!(encode(&device), [4, 2, 0xc3, 0xa4, 1, 5]);
+    // The password, and the device or `None` for all others.
+    assert_eq!(encode(&("ä", Some(2_i64))), [2, 0xc3, 0xa4, 1, 4]);
 }

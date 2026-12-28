@@ -26,10 +26,11 @@ usage: lagune-server start <folder> <address> [<days>]
            header of the first one in LAGUNE_ADDRESS_HEADER, for example cf-connecting-ip. Whoever
            reaches the second one past it can make that up.
        lagune-server create <folder> <account>
-           Adds an account. Reads the password from the standard input.
-       lagune-server password <folder> <account>
-           Reads a new password for it from the standard input, and signs out all its browsers.
-           Computers that sync stay signed in. The server may be running.
+           Adds an account. Reads the password from the standard input. It needs 12 characters.
+       lagune-server password <folder> <account> [all]
+           Reads a new password for it from the standard input, and signs out all its browsers. With
+           all, it also signs out all computers that sync. Otherwise they stay signed in. The server may
+           be running.
        lagune-server serve <folder> <address> [<days>]
            Like start, but it makes no account and does not count how often somebody tries to sign in.
            The accounts are right in this folder, where create puts them.
@@ -48,7 +49,8 @@ fn main() -> ExitCode {
             start(folder, address, Some(days))
         }
         ["create", folder, name] => create(folder.as_ref(), name),
-        ["password", folder, name] => password(folder.as_ref(), name),
+        ["password", folder, name] => password(folder.as_ref(), name, false),
+        ["password", folder, name, "all"] => password(folder.as_ref(), name, true),
         ["serve", folder, address] => serve(folder, address, None),
         ["serve", folder, address, days] if let Ok(days) = days.parse() => {
             serve(folder, address, Some(days))
@@ -120,32 +122,30 @@ fn space(folder: &str) -> Result<Space, Error> {
 }
 
 fn create(folder: &Path, name: &str) -> Result<(), Error> {
-    let password = read_password()?;
-    if password.is_empty() {
-        return Err(io::Error::other("no password").into());
-    }
+    let password = read_new_password()?;
     Accounts::open(folder)?.create(name, &password)
 }
 
-fn password(folder: &Path, name: &str) -> Result<(), Error> {
+fn password(folder: &Path, name: &str, with_devices: bool) -> Result<(), Error> {
     let wrong = |message: String| Error::from(io::Error::other(message));
     let accounts = start::find(folder)?
         .ok_or_else(|| wrong(format!("there are no accounts in {}", folder.display())))?;
-    let password = read_password()?;
-    if password.chars().count() < SHORTEST_PASSWORD {
-        let message = format!("the password has less than {SHORTEST_PASSWORD} characters");
-        return Err(wrong(message));
-    }
-    match Accounts::open(&accounts)?.set_password(name, &password)? {
+    let password = read_new_password()?;
+    match Accounts::open(&accounts)?.set_password(name, &password, with_devices)? {
         true => Ok(()),
         false => Err(wrong(format!("there is no account {name:?}"))),
     }
 }
 
-fn read_password() -> io::Result<String> {
+fn read_new_password() -> io::Result<String> {
     let mut password = String::new();
     io::stdin().read_line(&mut password)?;
-    Ok(password.trim_end_matches(['\r', '\n']).into())
+    let password = password.trim_end_matches(['\r', '\n']);
+    if password.chars().count() < SHORTEST_PASSWORD {
+        let message = format!("the password has less than {SHORTEST_PASSWORD} characters");
+        return Err(io::Error::other(message));
+    }
+    Ok(password.into())
 }
 
 /// `LAGUNE_` and this name, or with `CLOUD_`, the start it had before, if that is not set.

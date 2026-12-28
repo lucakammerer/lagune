@@ -72,6 +72,15 @@ pub struct Deleted {
     pub age: Option<u64>,
 }
 
+/// A device or a browser that is signed in.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedIn {
+    pub device: i64,
+    pub name: String,
+    /// How long ago it last asked for something, in seconds. `None` if it never did since this is noted.
+    pub age: Option<u64>,
+}
+
 /// Why the server did not do what a device asked for, or does not say what came of it.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Refusal {

@@ -175,7 +175,7 @@ fn only_a_device_that_is_logged_in_gets_an_answer() {
     let phone = Remote::new(&url, &phone);
     let names = |devices: Vec<(i64, String)>| devices.into_iter().map(|(_, name)| name);
     assert!(names(phone.devices().unwrap()).eq(["laptop", "phone"]));
-    phone.revoke(stolen).unwrap();
+    phone.sign_out(PASSWORD, Some(stolen)).unwrap();
     assert!(names(phone.devices().unwrap()).eq(["phone"]));
 
     for denied in [laptop, Remote::new(&url, &[0; 32])] {
@@ -210,7 +210,7 @@ fn what_a_device_was_still_sending_when_it_was_revoked_is_denied() {
     let mut wants_body = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
     stream.read_exact(&mut wants_body).unwrap();
     assert!(wants_body.starts_with(b"HTTP/1.1 100 "));
-    phone.revoke(stolen).unwrap();
+    phone.sign_out(PASSWORD, Some(stolen)).unwrap();
     stream.write_all(&body).unwrap();
     let timeout = Some(Duration::from_secs(60));
     stream.set_read_timeout(timeout).unwrap();
@@ -254,9 +254,11 @@ fn a_revoked_device_does_not_learn_what_happens_later() {
     let entries = laptop.sync(1, Cursor::START, &quarter).unwrap();
     let time = start.elapsed();
     let cursor = cursor_after(Cursor::START, &entries);
+    let same = laptop.clone();
     let sending = thread::spawn(move || laptop.sync(2, cursor, &large));
     thread::sleep(time);
-    phone.revoke(stolen).unwrap();
+    // Not with the password: that takes a while, and the file could be done before.
+    same.revoke(stolen).unwrap();
     let secret = Op::Create {
         id: FileId(3),
         parent: FileId::ROOT,
@@ -514,7 +516,7 @@ fn the_work_for_a_device_ends_when_it_is_revoked() {
 
     // Waits until the server reads the first one.
     let mut writer = fs::File::options().write(true).open(pipe).unwrap();
-    phone.revoke(stolen).unwrap();
+    phone.sign_out(PASSWORD, Some(stolen)).unwrap();
     writer.write_all(b"bytes").unwrap();
     drop(writer);
     // Nobody writes the second one.
@@ -623,7 +625,7 @@ fn a_revoked_device_gets_no_chunk_that_it_asked_for_before() {
     let answer = thread::spawn(move || laptop.get(&chunk));
     // Waits until the server reads it.
     let mut writer = fs::File::options().write(true).open(pipe).unwrap();
-    phone.revoke(stolen).unwrap();
+    phone.sign_out(PASSWORD, Some(stolen)).unwrap();
     writer.write_all(b"bytes").unwrap();
     drop(writer);
     let answer = answer.join().unwrap();
@@ -671,7 +673,8 @@ fn a_device_that_keeps_the_server_busy_can_be_revoked() {
     thread::sleep(Duration::from_secs(3));
 
     let (sender, answer) = mpsc::channel();
-    thread::spawn(move || sender.send(Remote::new(&url, &phone).revoke(stolen)));
+    let phone = Remote::new(&url, &phone);
+    thread::spawn(move || sender.send(phone.sign_out(PASSWORD, Some(stolen))));
     let answer = answer.recv_timeout(Duration::from_secs(20));
     assert!(matches!(answer, Ok(Ok(()))), "{answer:?}");
     drop(requests);

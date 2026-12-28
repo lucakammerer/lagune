@@ -21,6 +21,13 @@ test("dist is up to date, otherwise run `npm run build`", (t) => {
   }
 });
 
+test("the page asks for all parts of the script at once", () => {
+  const web = new URL("..", import.meta.url);
+  const page = readFileSync(new URL("index.html", web), "utf8");
+  const asked = [...page.matchAll(/(?:modulepreload" href|module" src)="app\/([^"]+)"/g)].map(([, name]) => name);
+  assert.deepEqual(asked.sort(), readdirSync(new URL("dist/", web)).sort());
+});
+
 test("the name of the app stands in one place", () => {
   const web = fileURLToPath(new URL("..", import.meta.url));
   const name = readFileSync(join(web, "name.txt"), "utf8").trim();

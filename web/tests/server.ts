@@ -2,29 +2,56 @@
 // something. contract.test.ts asks it and the real one the same things, so that it stays honest.
 
 import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
 export const ROOT = "0".repeat(32);
-export const PASSWORD = "Ä password";
+export const PASSWORD = "Ä long password";
+/** The server takes no shorter ones, in characters. */
+const SHORTEST = 12;
 
-/** As in crates/server/src/web.rs, with the words for our fonts and for the preview of a PDF. */
-export const PAGE_POLICY =
-  "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; " +
-  "font-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; " +
-  "require-trusted-types-for 'script'; trusted-types 'none'";
+/** As in crates/server/src/web.rs. */
+const POLICY =
+  "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; " +
+  "manifest-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; " +
+  "require-trusted-types-for 'script'; trusted-types 'none'; frame-ancestors";
+export const PAGE_POLICY = `${POLICY} 'none'`;
+const DEMO_POLICY = `${POLICY} 'self'`;
+const SITE_POLICY =
+  "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; frame-src 'self'; base-uri 'none'; " +
+  "form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'";
 const FILE_POLICY = "default-src 'none'; frame-ancestors 'none'; sandbox";
 
-/** Which of our files has this address, and what it is. */
-function page(path: string): { file: string; type: string } | undefined {
-  if (path === "/app") return { file: "index.html", type: "text/html" };
-  if (path === "/app/style.css") return { file: "style.css", type: "text/css" };
-  if (path === "/shared/design.css") return { file: "design.css", type: "text/css" };
-  const [, script] = /^\/app\/([a-z]+\.js)$/.exec(path) ?? [];
-  if (script) return { file: `dist/${script}`, type: "text/javascript" };
-  const [, font] = /^\/shared\/fonts\/([a-z-]+\.woff2)$/.exec(path) ?? [];
-  return font ? { file: `fonts/${font}`, type: "font/woff2" } : undefined;
+const TYPES: Record<string, string> = {
+  css: "text/css",
+  html: "text/html",
+  jpg: "image/jpeg",
+  js: "text/javascript",
+  png: "image/png",
+  svg: "image/svg+xml",
+  webmanifest: "application/manifest+json",
+  webp: "image/webp",
+};
+
+const WEB = new URL("../", import.meta.url);
+
+/** Which of the files of the app has this name after `app/`, and what it is. */
+function ownFile(name: string): { file: URL; type: string } | undefined {
+  const type = TYPES[name.split(".").at(-1) ?? ""];
+  if (!type || !/^[\w.-]+$/.test(name)) return undefined;
+  const folder = name.endsWith(".js") ? "dist/" : name.endsWith(".css") ? "" : "icons/";
+  const file = new URL(folder + name, WEB);
+  return existsSync(file) ? { file, type } : undefined;
+}
+
+/** The same for the website, which is around the demo. */
+function siteFile(path: string, site: URL): { file: URL; type: string } | undefined {
+  const [, inside] = /^\/site\/([\w.-]+)$/.exec(path) ?? [];
+  const [, page = "index"] = /^\/([a-z]*)$/.exec(path) ?? (inside ? [] : [undefined, "?"]);
+  const file = new URL(inside ?? `${page || "index"}.html`, site);
+  const type = TYPES[file.pathname.split(".").at(-1) ?? ""];
+  return type && existsSync(file) ? { file, type } : undefined;
 }
 
 export const NAME = readFileSync(new URL("../name.txt", import.meta.url), "utf8").trim();
@@ -209,6 +236,14 @@ export function newId(): string {
   return randomBytes(16).toString("hex");
 }
 
+interface Session {
+  id: string;
+  name: string;
+  files: Files;
+  device: string;
+  seen: number;
+}
+
 export interface Server {
   url: string;
   ada: Files;
@@ -217,8 +252,11 @@ export interface Server {
   log: string[];
   /** The next changes never arrive, or their answers do not: one letter for each, `b` or `a`. */
   lose: string;
-  /** Before the disk is full, or everything breaks. */
+  /** To every change, for example that the disk is full, and what the server says about that. */
   answer: number | undefined;
+  why: string | undefined;
+  /** Of the demo: the copy of this visitor is gone. */
+  isOver: boolean;
   /** Every request is sent on to this page, as something in front of the server may do. */
   elsewhere: string | undefined;
   /** Too many downloads are open. */
@@ -226,6 +264,8 @@ export interface Server {
   /** So many deleted files are missing in the list. */
   leftOut: number;
   devices: { name: string; seen: number | null; current: boolean | null }[];
+  /** What the page has in it, so that its first frame needs no request. */
+  hasStart: boolean;
   /** Of the page `/bare`. */
   policy: string;
   /** No upload is read to its end before that. */
@@ -236,12 +276,23 @@ export interface Server {
   close(): void;
 }
 
-export async function start(): Promise<Server> {
+interface Options {
+  /** The app is at `/demo/`, without signing in, and the files are those of `ada`. The website is at `/`. */
+  isDemo?: boolean;
+  port?: number;
+  /** Where the website lies, with a slash at the end. */
+  site?: URL;
+}
+
+export async function start({ isDemo = false, port = 0, site = new URL("site/", WEB) }: Options = {}): Promise<Server> {
   const accounts = new Map([
-    ["ada", new Files()],
-    ["bob", new Files()],
+    ["ada", { files: new Files(), password: PASSWORD }],
+    ["bob", { files: new Files(), password: PASSWORD }],
   ]);
-  const sessions = new Map<string, { name: string; files: Files; device: string }>();
+  const sessions = new Map<string, Session>();
+  const filesOf = (name: string) => accounts.get(name)?.files ?? new Files();
+  const base = isDemo ? "/demo/" : "/";
+  let signedIn = 0;
 
   const upload = (files: Files, device: string, headers: IncomingMessage["headers"], bytes: Buffer) => {
     const { id, parent, name, seen } = json(String(headers["lagune-file"]));
@@ -316,6 +367,18 @@ export async function start(): Promise<Server> {
       const entries = [...files.tree.values()].filter((node) => node.parent === id);
       return { path: files.way(id).map(entry), entries: entries.map(entry), seen };
     }
+    if (what === "folders") {
+      // Those that are the nearest to the root first, and only so many.
+      const ids = [ROOT];
+      for (const at of ids) {
+        for (const node of files.tree.values()) if (node.parent === at && !node.bytes) ids.push(node.id);
+      }
+      const folders = ids.slice(1, 1001).map((id) => {
+        const { parent, name } = files.get(id);
+        return { id, parent, name };
+      });
+      return { folders, cut: ids.length > 1001 };
+    }
     if (what === "deleted") {
       return { files: files.deleted(), seen, ...(server.leftOut > 0 ? { left_out: server.leftOut } : {}) };
     }
@@ -351,6 +414,27 @@ export async function start(): Promise<Server> {
     return { path, versions, seen };
   };
 
+  const browsersOf = (own: Session) =>
+    [...sessions.values()]
+      .filter(({ name }) => name === own.name)
+      .map(({ id, device, seen }) => ({ id, name: device, seen, current: id === own.id }));
+
+  const signOut = (own: Session, { id, others }: Record<string, unknown>) => {
+    if (id === undefined && others !== true) throw new Refusal(400);
+    for (const [token, session] of sessions) {
+      if (session.name !== own.name) continue;
+      if (id === undefined ? session.id !== own.id : session.id === id) sessions.delete(token);
+    }
+  };
+
+  const changePassword = (own: Session, { old, new: fresh }: Record<string, unknown>) => {
+    if ([...String(fresh)].length < SHORTEST) throw new Refusal(400, "short");
+    const account = accounts.get(own.name);
+    if (!account || old !== account.password) throw new Refusal(403, "password");
+    account.password = String(fresh);
+    signOut(own, { others: true });
+  };
+
   const handle = async (request: IncomingMessage, response: ServerResponse) => {
     const url = new URL(request.url ?? "/", "http://localhost");
     const headers = {
@@ -367,30 +451,54 @@ export async function start(): Promise<Server> {
       response.writeHead(200, { ...headers, ...own }).end("<!doctype html><title>bare</title>");
       return;
     }
-    const own = page(url.pathname);
+    const policy = isDemo ? DEMO_POLICY : PAGE_POLICY;
+    const cookie = /(?:^|; )__Host-token=(\w+)/.exec(request.headers.cookie ?? "")?.[1] ?? "";
+    const visitor = { id: "", name: "demo", files: filesOf("ada"), device: "visitor", seen: 0 };
+    const session = isDemo ? visitor : sessions.get(cookie);
+    if (url.pathname === base) {
+      const { files, name = null } = server.hasStart ? (session ?? {}) : {};
+      const until = isDemo ? Math.floor(Date.now() / 1000) + 3600 : null;
+      const root = files ? look(files, "folder", ROOT, new URLSearchParams()) : null;
+      const folders = files ? look(files, "folders", "", new URLSearchParams()) : null;
+      const start = JSON.stringify({ demo: isDemo, account: name, root, folders, until });
+      const page = readFileSync(new URL("index.html", WEB), "utf8").replaceAll("{{name}}", NAME);
+      // The website learns what was on the screen in the demo.
+      const referrer = isDemo ? { "referrer-policy": "same-origin" } : {};
+      const own = { "content-type": "text/html", "content-security-policy": policy, ...referrer };
+      response.writeHead(200, { ...headers, ...own });
+      response.end(page.replace("{{start}}", () => start.replaceAll("<", "\\u003c")));
+      return;
+    }
+    const isApp = url.pathname.startsWith(`${base}app/`);
+    const own = isApp ? ownFile(url.pathname.slice(base.length + 4)) : isDemo ? siteFile(url.pathname, site) : undefined;
     if (own) {
       const { file, type } = own;
-      const policy = { "content-type": type, "content-security-policy": PAGE_POLICY };
-      response.writeHead(200, { ...headers, ...policy });
-      const bytes = readFileSync(new URL(`../${file}`, import.meta.url));
+      const rules = { "content-security-policy": isApp ? policy : SITE_POLICY, "cache-control": "no-cache" };
+      response.writeHead(200, { ...headers, "content-type": type, ...rules });
+      const bytes = readFileSync(file);
       response.end(type === "text/html" ? bytes.toString().replaceAll("{{name}}", NAME) : bytes);
+      return;
+    }
+    if (!url.pathname.startsWith(`${base}web/`)) {
+      response.writeHead(404, headers).end();
       return;
     }
     if (server.elsewhere) {
       response.writeHead(303, { location: server.elsewhere }).end();
       return;
     }
-    const isChange = request.method === "POST" && !/log(in|out)$/.test(url.pathname);
+    const isChange = request.method === "POST" && !/(log(in|out)|password|browsers.out)$/.test(url.pathname);
     const lost = isChange ? server.lose[0] : undefined;
     if (isChange) server.lose = server.lose.slice(1);
     let status = 200;
     let answer: object | Buffer = {};
     try {
       if (request.headers["sec-fetch-site"] !== "same-origin") throw new Refusal(403);
-      const [, , what = "", id = ""] = url.pathname.split("/");
-      const cookie = /(?:^|; )__Host-token=(\w+)/.exec(request.headers.cookie ?? "")?.[1] ?? "";
-      const session = sessions.get(cookie);
+      const [what = "", id = ""] = url.pathname.slice(`${base}web/`.length).split("/");
+      if (isDemo && server.isOver) throw new Refusal(401, "demo_over");
+      if (isDemo && ["login", "logout", "devices", "browsers", "password"].includes(what)) throw new Refusal(404);
       if (what !== "login" && !session) throw new Refusal(401);
+      if (session) session.seen = Math.floor(Date.now() / 1000);
       // A link cannot say for whom it is.
       const sender = request.headers["lagune-account"] ?? (request.method === "GET" ? undefined : "");
       const isOther = session && sender !== undefined && sender !== encodeURIComponent(session.name);
@@ -405,19 +513,25 @@ export async function start(): Promise<Server> {
         request.socket.destroy();
         return;
       }
-      if (isChange && server.answer) throw new Refusal(server.answer);
+      if (isChange && server.answer) throw new Refusal(server.answer, server.why);
       if (what === "login") {
         const { name, password, device } = json(bytes.toString());
-        const files = accounts.get(String(name));
-        if (!files || password !== PASSWORD) throw new Refusal(401);
+        const account = accounts.get(String(name));
+        if (!account || password !== account.password) throw new Refusal(401);
         const token = randomBytes(32).toString("hex");
         // Here the name is the device, so two browsers in a test need two names.
-        sessions.set(token, { name: String(name), files, device: String(device) });
+        const seen = Math.floor(Date.now() / 1000);
+        signedIn += 1;
+        const { files } = account;
+        sessions.set(token, { id: String(signedIn), name: String(name), files, device: String(device), seen });
         const rules = "Path=/; Secure; HttpOnly; SameSite=Strict";
         response.setHeader("set-cookie", `__Host-token=${token}; ${rules}`);
       } else if (session) {
         const { files, device } = session;
         if (what === "logout") sessions.delete(cookie);
+        else if (what === "browsers" && request.method === "GET") answer = { browsers: browsersOf(session) };
+        else if (what === "browsers") signOut(session, json(bytes.toString()));
+        else if (what === "password") changePassword(session, json(bytes.toString()));
         else if (what === "upload") upload(files, device, request.headers, bytes);
         else if (request.method === "POST") answer = change(files, device, what, json(bytes.toString()));
         else answer = look(files, what, id, url.searchParams);
@@ -447,14 +561,17 @@ export async function start(): Promise<Server> {
       response.destroy();
     });
   });
-  await new Promise<void>((resolve) => http.listen(0, "localhost", resolve));
+  await new Promise<void>((resolve) => http.listen(port, "localhost", resolve));
   const server: Server = {
     url: `http://localhost:${(http.address() as AddressInfo).port}`,
-    ada: accounts.get("ada") ?? new Files(),
-    bob: accounts.get("bob") ?? new Files(),
+    ada: filesOf("ada"),
+    bob: filesOf("bob"),
     log: [],
     lose: "",
     answer: undefined,
+    why: undefined,
+    isOver: false,
+    hasStart: true,
     elsewhere: undefined,
     isBusy: false,
     leftOut: 0,
@@ -486,7 +603,7 @@ const { fetch: realFetch } = globalThis;
 export async function browse(url: string, name = "ada", device = "Web browser"): Promise<typeof fetch> {
   const headers = { "sec-fetch-site": "same-origin", "lagune-account": encodeURIComponent(name), cookie: "" };
   const ask: typeof fetch = (path, init) =>
-    realFetch(`${url}${path}`, { ...init, headers: { ...headers, ...init?.headers } });
+    realFetch(new URL(String(path), `${url}/`), { ...init, headers: { ...headers, ...init?.headers } });
   const body = JSON.stringify({ name, password: PASSWORD, device });
   const json = { "content-type": "application/json" };
   const answer = await ask("/web/login", { method: "POST", headers: json, body });

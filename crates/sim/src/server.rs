@@ -208,6 +208,13 @@ impl Server {
         self.ops().any(|op| op.id() == id)
     }
 
+    /// The device that was the last one to delete `id`.
+    pub fn deleted_by(&self, id: FileId) -> Option<usize> {
+        let mut last_first = self.data.journal.iter().rev();
+        let entry = last_first.find(|(_, op)| *op == Op::Delete { id });
+        entry.map(|(device, _)| *device as usize)
+    }
+
     /// Whether `id` is here, but was deleted before.
     pub fn has_returned(&self, id: FileId) -> bool {
         self.has(id) && self.ops().any(|op| *op == Op::Delete { id })

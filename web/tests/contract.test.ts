@@ -4,8 +4,8 @@
 
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
-import { ascii, type Folder, parseDeleted, parseFolder, parseVersions } from "../src/api.ts";
-import { browse, newId, ROOT, start } from "./server.ts";
+import { ascii, type Folder, parseBranches, parseDeleted, parseFolder, parseStart, parseVersions } from "../src/api.ts";
+import { browse, newId, PASSWORD, ROOT, start } from "./server.ts";
 
 let url = process.env["LAGUNE_SERVER"] ?? "";
 let close = () => {};
@@ -208,6 +208,78 @@ test("older versions and deleted files come back", async () => {
   assert.equal(await (await here(`/web/file/${fresh.id}`)).text(), "new");
 });
 
+test("all folders come at once, without files", async () => {
+  const folder = await newFolder();
+  const inside = await newFolder(folder, "inside \u202e 😀");
+  await newFile(inside, "file", "x");
+  const { folders, cut } = parseBranches(await (await here("/web/folders")).json());
+  assert.equal(cut, false);
+  const ours = folders.filter(({ id }) => id === folder || id === inside);
+  assert.deepEqual(ours.toSorted((a, b) => Number(a.id === inside) - Number(b.id === inside)), [
+    { id: folder, parent: ROOT, name: ours.find(({ id }) => id === folder)?.name },
+    { id: inside, parent: folder, name: "inside \u202e 😀" },
+  ]);
+  assert.ok(!folders.some(({ name }) => name === "file"));
+});
+
+test("the page has in it what the first frame needs, and nothing can break out of it", async () => {
+  const name = `</script><script>alert(1)</script><!-- ${newId()}`.replaceAll("/", "∕");
+  await newFolder(ROOT, name);
+  const read = (html: string) => {
+    const [, json = ""] = /<script type="application\/json" id="start">([^<]*)<\/script>/.exec(html) ?? [];
+    return parseStart(json);
+  };
+  const page = await here("/");
+  assert.match(String(page.headers.get("content-security-policy")), /trusted-types 'none'/);
+  const start = read(await page.text());
+  assert.partialDeepStrictEqual(start, { isDemo: false, account: "ada", until: null });
+  assert.ok(start.root?.entries.some((entry) => entry.name === name));
+  assert.equal(start.root?.seen, (await look(ROOT)).seen);
+  assert.ok(start.branches?.folders.some((folder) => folder.name === name));
+  const nobody = read(await (await fetch(url)).text());
+  assert.deepEqual(nobody, { isDemo: false, account: undefined, root: undefined, branches: undefined, until: null });
+});
+
+interface Signed {
+  id: string;
+  name: string;
+  current: boolean;
+}
+
+const browsers = async (ask: typeof fetch): Promise<Signed[]> =>
+  Object(await (await ask("/web/browsers")).json()).browsers;
+
+test("a browser that is signed out gets nothing more", async () => {
+  const other = await browse(url, "ada", "other");
+  const third = await browse(url, "ada", "third");
+  const all = await browsers(here);
+  assert.deepEqual(all.filter(({ current }) => current).map(({ name }) => name), ["here"]);
+  for (const name of ["elsewhere", "other", "third"]) assert.ok(all.some((one) => one.name === name), name);
+  const id = all.find(({ name }) => name === "other")?.id;
+  assert.equal(await post(here, "browsers/out", { id }), "200");
+  assert.equal((await other("/web/browsers")).status, 401);
+  assert.equal((await third("/web/browsers")).status, 200);
+  assert.ok(!(await browsers(here)).some(({ name }) => name === "other"));
+  assert.equal(await post(here, "browsers/out", { others: true }), "200");
+  assert.equal((await third("/web/browsers")).status, 401);
+  assert.deepEqual((await browsers(here)).map(({ name }) => name), ["here"]);
+  elsewhere = await browse(url, "ada", "elsewhere");
+});
+
+test("another password signs out all other browsers, and needs the old one", async () => {
+  const fresh = `another ${PASSWORD}`;
+  assert.equal(await post(here, "password", { old: "wrong", new: fresh }), "403 password");
+  assert.equal(await post(here, "password", { old: PASSWORD, new: "eleven byte" }), "400 short");
+  assert.equal((await elsewhere("/web/recent")).status, 200, "nothing has happened yet");
+  assert.equal(await post(here, "password", { old: PASSWORD, new: fresh }), "200");
+  assert.equal((await elsewhere("/web/recent")).status, 401);
+  assert.equal((await here("/web/recent")).status, 200);
+  await assert.rejects(browse(url, "ada", "elsewhere"), /401/);
+  // For the tests after this one, and for the next run.
+  assert.equal(await post(here, "password", { old: fresh, new: PASSWORD }), "200");
+  elsewhere = await browse(url, "ada", "elsewhere");
+});
+
 test("nothing happens to an account that is not the one of the cookie", async () => {
   const folder = await newFolder();
   const { seen, path } = await look(folder);
@@ -221,8 +293,10 @@ test("nothing happens to an account that is not the one of the cookie", async ()
     assert.equal(await post(as(account), "create", { id, parent: folder, name: "b" }), refused);
     assert.equal(await post(as(account), "move", { id: folder, parent: ROOT, name: "c", seen }), refused);
     assert.equal(await post(as(account), "delete", { id: folder, seen }), refused);
+    assert.equal(await post(as(account), "browsers/out", { others: true }), refused);
+    assert.equal(await post(as(account), "password", { old: PASSWORD, new: `x${PASSWORD}` }), refused);
     assert.equal(await post(as(account), "logout", {}), refused);
-    for (const what of [`folder/${folder}`, "recent", "deleted", "devices", "search?q=a"]) {
+    for (const what of [`folder/${folder}`, "folders", "recent", "deleted", "devices", "browsers", "search?q=a"]) {
       assert.equal(await said(await as(account)(`/web/${what}`)), refused, what);
     }
   }
@@ -234,11 +308,11 @@ test("nothing happens to an account that is not the one of the cookie", async ()
 test("nobody gets an answer without a login, or from another page", async () => {
   const headers = { "sec-fetch-site": "same-origin" };
   const cross = { "sec-fetch-site": "cross-site" };
-  for (const what of [`folder/${ROOT}`, `file/${ROOT}`, `versions/${ROOT}`, "deleted"]) {
+  for (const what of [`folder/${ROOT}`, `file/${ROOT}`, `versions/${ROOT}`, "deleted", "folders", "browsers"]) {
     assert.equal((await fetch(`${url}/web/${what}`, { headers })).status, 401, what);
     assert.equal((await here(`/web/${what}`, { headers: cross })).status, 403, what);
   }
-  for (const what of ["upload", "create", "move", "delete", "restore", "logout"]) {
+  for (const what of ["upload", "create", "move", "delete", "restore", "logout", "browsers/out", "password"]) {
     const answer = await fetch(`${url}/web/${what}`, { method: "POST", headers, body: "{}" });
     assert.equal(answer.status, 401, what);
     const from = await here(`/web/${what}`, { method: "POST", headers: cross, body: "{}" });

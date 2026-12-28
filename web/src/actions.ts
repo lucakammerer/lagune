@@ -1,50 +1,25 @@
-// What can be done to a file or a folder. Each one is a small dialog that keeps what was typed until
-// it has worked.
+// What can be done to a file or a folder. Nothing asks whether it is meant: what was done says how to take
+// it back. Names are typed in the place where they are, and stay there until it has worked.
 
 import * as api from "./api.ts";
 import { type Asked, type Current, failure, whyNotInto } from "./folder.ts";
-import { problem, sorted, visible } from "./names.ts";
-import { ask, button, create, icon, newName, say, shown, warn } from "./page.ts";
+import { enter } from "./motion.ts";
+import { freeName, key, problem, sorted, visible } from "./names.ts";
+import { ask, button, create, icon, say, shown, tell, warn } from "./page.ts";
+import type { List } from "./rows.ts";
 import { language, words } from "./words.ts";
 
-/** Shows what is there now, or the sign-in if that is why nothing was done. */
-type Render = (why: api.Why | undefined) => void;
-
-/** What to say, or nothing if it is done. */
-async function result(
-  why: api.Why | undefined,
-  render: Render,
-  done: string,
-): Promise<string | undefined> {
-  render(why);
-  // Then the sign-in says so.
-  if (why === "signed out") return undefined;
-  if (why) return words.why[why];
-  say(done);
-  return undefined;
+/** What the actions need of the rest of the app. */
+export interface Place {
+  current: Current;
+  /** Shows what is there now, or the sign-in if that is why nothing was done. */
+  refresh(why?: api.Why): void;
+  /** Something is being done to this one. */
+  busy(id: string, isBusy: boolean): void;
 }
 
-/** Its user has to look at the new state before they decide again, and not only press the same button. */
-function askAnew(why: api.Why, render: Render): undefined {
-  render(why);
-  warn(words.why[why]);
-}
-
-/**
- * What its user sees when a question is opened counts until it is answered. If another device was faster,
- * they are told and see the new state, and what they see then counts for the next try.
- */
-function fromNow(current: Current) {
-  let { asked } = current;
-  return async (
-    act: (asked: Asked) => Promise<api.Why | undefined>,
-    signal: AbortSignal,
-  ): Promise<api.Why | undefined> => {
-    const why = await act({ ...asked, signal });
-    if (why === "changed") asked = { ...asked, seen: current.asked.seen };
-    return why;
-  };
-}
+/** So many requests of one change are on their way at the same time. */
+const AT_ONCE = 4;
 
 /** A name in which nobody sees anything is no name for somebody who types it. */
 function wrongName(name: string, parent: string): string | undefined {
@@ -52,99 +27,187 @@ function wrongName(name: string, parent: string): string | undefined {
   return wrong && words.problem[wrong];
 }
 
-function nameField(label: string, value: string): { field: HTMLElement; input: HTMLInputElement } {
-  const input = create("input", { className: "input", id: newName(), value, autocomplete: "off" });
-  input.spellcheck = false;
-  const field = create("label", { className: "field" }, create("span", { textContent: label }), input);
-  return { field, input };
+/**
+ * What its user saw when they opened the menu, `asked`, counts until it is done. If another device was
+ * faster, they are told and see the new state, and what they see then counts for the next try.
+ */
+function since(current: Current, asked: Asked) {
+  return async (act: (asked: Asked) => Promise<api.Why | undefined>): Promise<api.Why | undefined> => {
+    const why = await act(asked);
+    if (why === "changed") asked = { ...asked, seen: current.asked.seen };
+    return why;
+  };
 }
 
-export function newFolder(current: Current, render: Render): void {
-  const { field, input } = nameField(words.name, "");
-  const { id } = current;
-  const change = fromNow(current);
-  ask({
-    title: words.newFolder,
-    content: [field],
-    action: words.create,
-    act: async (signal) => {
-      const name = input.value;
-      const wrong = wrongName(name, id);
-      input.focus();
-      if (wrong) return wrong;
-      const why = await change((asked) => current.createFolder(name, asked), signal);
-      return result(why, render, words.created(shown(name)));
-    },
-  });
-  input.focus();
-}
-
-export function rename(current: Current, entry: api.Entry, render: Render): void {
-  const { field, input } = nameField(words.newName, entry.name);
-  const { id } = current;
-  const change = fromNow(current);
-  ask({
-    title: words.renameTitle(shown(entry.name)),
-    content: [field],
-    action: words.rename,
-    act: async (signal) => {
-      const name = input.value;
-      if (name === entry.name) return undefined;
-      const wrong = wrongName(name, id);
-      input.focus();
-      if (wrong) return wrong;
-      const why = await change((asked) => current.move(entry, id, name, asked), signal);
-      return result(why, render, words.renamed(shown(name)));
-    },
-  });
-  input.focus();
+export function rename(place: Place, list: List, entry: api.Entry, asked: Asked): void {
+  const { current } = place;
+  const { id } = asked;
+  const change = since(current, asked);
   // The end says what kind of file it is, and most people want to keep that.
   const dot = entry.name.lastIndexOf(".");
-  input.setSelectionRange(0, !entry.folder && dot > 0 ? dot : entry.name.length);
+  const end = !entry.folder && dot > 0 ? dot : entry.name.length;
+  const act = async (name: string) => {
+    if (name === entry.name) return undefined;
+    const wrong = wrongName(name, id);
+    if (wrong) return wrong;
+    const why = await change((asked) => current.move(entry, id, name, asked));
+    if (why) {
+      place.refresh(why);
+      return words.why[why];
+    }
+    tell(words.renamed(shown(name)));
+    return undefined;
+  };
+  list.edit(entry.id, entry.name, end, { act, done: () => place.refresh(), drop: () => {} });
 }
 
-export function remove(current: Current, entry: api.Entry, render: Render): void {
+/** `draft` is a row that is only here until the server has it, with the id that it gets there. */
+export function newFolder(place: Place, list: List, draft: api.Entry, drop: () => void): void {
+  const { current } = place;
+  const { id } = current;
+  const change = since(current, current.asked);
+  const act = async (name: string) => {
+    const wrong = wrongName(name, id);
+    if (wrong) return wrong;
+    const why = await change((asked) => current.createFolder(name, asked, draft.id));
+    if (why) {
+      place.refresh(why);
+      return words.why[why];
+    }
+    tell(words.created(shown(name)));
+    return undefined;
+  };
+  const end = () => {
+    drop();
+    place.refresh();
+  };
+  list.edit(draft.id, draft.name, draft.name.length, { act, done: end, drop: end });
+}
+
+export function draftFolder(folder: api.Folder): api.Entry {
+  const taken = new Set(folder.entries.map(({ name }) => key(name)));
+  const isTaken = (name: string) => taken.has(key(name));
+  const name = isTaken(words.newFolder) ? freeName(words.newFolder, isTaken) : words.newFolder;
+  return { id: api.newId(), name, folder: true, size: null, changed: null };
+}
+
+/** `folder` is the one it is in, as its user sees it. */
+export async function remove(place: Place, entry: api.Entry, id: string, folder: api.Folder): Promise<void> {
+  const { current } = place;
+  const path = [...folder.path, entry].map(({ name }) => name).join("/");
   const name = shown(entry.name);
-  const change = fromNow(current);
-  // The trash only has files.
-  const isEmpty = entry.files === 0;
-  ask({
-    title: words.removeTitle(name),
-    text: !entry.folder ? words.removeFile : isEmpty ? words.removeEmpty : words.removeFolder,
-    action: words.remove,
-    isDangerous: true,
-    act: async (signal) => {
-      const why = await change((asked) => current.remove(entry, asked), signal);
-      if (why === "changed" || why === "gone") return askAnew(why, render);
-      return result(why, render, entry.folder ? words.removedFolder(name) : words.removed(name));
-    },
-  });
+  place.busy(entry.id, true);
+  let before: Before | undefined;
+  let why = entry.folder ? await failure(async () => (before = await stateOf())) : undefined;
+  why ??= await current.remove(entry, { id, seen: folder.seen });
+  place.busy(entry.id, false);
+  if (api.isOut(why)) return;
+  place.refresh(why);
+  if (why) return warn(words.why[why]);
+  const undo = async () => {
+    const why = await current.all(() => (before ? bringBackFolder(entry, id, path, before) : bringBackFile(path)));
+    if (api.isOut(why)) return;
+    place.refresh(why);
+    if (why) warn(words.why[why]);
+    else tell(words.restored(name));
+  };
+  say(entry.folder ? words.removedFolder(name) : words.removed(name), { text: words.undo, act: undo });
 }
 
-/** For a file or a folder that was dropped on `folder`. */
-export async function moveInto(
-  current: Current,
-  entry: api.Entry,
-  folder: api.Entry,
-  render: Render,
-): Promise<void> {
-  const why = await current.move(entry, folder.id, entry.name);
-  const name = shown(folder.name);
-  render(why);
-  if (why === "signed out") return;
-  if (why) warn(why === "taken" ? words.takenIn(name) : words.why[why]);
-  else say(words.moved(shown(entry.name), name));
+/** For a file from a list that is not its folder. */
+export async function removeFound(place: Place, file: api.Found): Promise<void> {
+  let folder: api.Folder | undefined;
+  const why = await failure(async () => (folder = await api.folder(file.parent)));
+  if (api.isOut(why)) return;
+  if (!folder) return warn(words.why[why ?? "server"]);
+  const entry = folder.entries.find(({ id }) => id === file.id);
+  const isSame = entry && entry.changed === file.changed && entry.size === file.size && entry.name === file.name;
+  if (isSame) return remove(place, entry, file.parent, folder);
+  // It is not what they have in front of them.
+  place.refresh();
+  warn(words.why[entry ? "changed" : "gone"]);
+}
+
+/** What was there before a folder is deleted. The trash only has files, and also those of long ago. */
+interface Before {
+  branches: api.Branch[];
+  versions: Set<number>;
+}
+
+async function stateOf(): Promise<Before> {
+  const [{ folders }, { files }] = await Promise.all([api.folders(), api.deleted()]);
+  return { branches: folders, versions: new Set(files.map(({ version }) => version)) };
+}
+
+async function bringBackFile(path: string): Promise<void> {
+  const { files, seen } = await api.deleted();
+  const [last] = files.filter((file) => file.path === path).sort((a, b) => b.version - a.version);
+  if (!last) throw new api.Failed("gone");
+  await api.restore(path, last.version, seen);
+}
+
+/** First all of its folders, also the empty ones, and then the files that went with it. */
+async function bringBackFolder(entry: api.Entry, parent: string, path: string, before: Before): Promise<void> {
+  const { files, seen } = await api.deleted();
+  let level = [{ id: entry.id, name: entry.name, into: parent }];
+  while (level.length > 0) {
+    // The old ids are gone for good.
+    const made = level.map((folder) => ({ ...folder, now: api.newId() }));
+    await each(made, ({ now, into, name }) => api.createFolder({ id: now, parent: into, name }));
+    level = made.flatMap(({ id, now }) =>
+      before.branches.filter((branch) => branch.parent === id).map(({ id, name }) => ({ id, name, into: now })),
+    );
+  }
+  const its = files.filter((file) => file.path.startsWith(`${path}/`) && !before.versions.has(file.version));
+  await each(its, (file) => api.restore(file.path, file.version, seen));
+}
+
+async function each<T>(items: readonly T[], act: (item: T) => Promise<unknown>): Promise<void> {
+  const rest = [...items];
+  const work = async () => {
+    for (let next = rest.shift(); next !== undefined; next = rest.shift()) await act(next);
+  };
+  await Promise.all(Array.from({ length: AT_ONCE }, work));
+}
+
+/** For what was dropped on a folder, or chosen in the dialog. Says why it was not done. */
+async function moveTo(place: Place, entry: api.Entry, into: { id: string; name: string }, asked: Asked): Promise<api.Why | undefined> {
+  const { current } = place;
+  place.busy(entry.id, true);
+  const why = await current.move(entry, into.id, entry.name, asked);
+  place.busy(entry.id, false);
+  if (api.isOut(why)) return why;
+  place.refresh(why);
+  if (why) return why;
+  const undo = async () => {
+    let folder: api.Folder | undefined;
+    let why = await failure(async () => (folder = await api.folder(into.id)));
+    if (folder) why = await current.move(entry, asked.id, entry.name, { id: into.id, seen: folder.seen });
+    if (api.isOut(why)) return;
+    place.refresh(why);
+    if (why) warn(words.why[why]);
+    else tell(words.movedBack(shown(entry.name)));
+  };
+  say(words.moved(shown(entry.name), into.name), { text: words.undo, act: undo });
+  return undefined;
+}
+
+export async function drop(place: Place, entry: api.Entry, into: { id: string; name: string }): Promise<void> {
+  if (into.id === place.current.id || into.id === entry.id) return;
+  const why = await moveTo(place, entry, into, place.current.asked);
+  if (why && !api.isOut(why)) warn(why === "taken" ? words.takenIn(into.name) : words.why[why]);
 }
 
 /** Its user walks through the folders, one at a time, and says when they are there. */
-export function move(current: Current, entry: api.Entry, render: Render): void {
-  const from = current.id;
-  const way = create("nav", { className: "crumbs", ariaLabel: words.path });
-  const list = create("ul", { className: "plain folders", role: "list" });
-  const reason = create("p", { className: "m fine reason", role: "status" });
+export function move(place: Place, entry: api.Entry, asked: Asked): void {
+  const { current } = place;
+  const from = asked.id;
+  const change = since(current, asked);
+  const way = create("nav", { className: "way", ariaLabel: words.path });
+  const list = create("ul", { className: "places", role: "list" });
+  const reason = create("p", { className: "reason m", role: "status" });
   let into: { id: string; folder: api.Folder } | undefined;
   let loading = new AbortController();
-  const change = fromNow(current);
 
   const { submit, wrong, dialog } = ask({
     title: words.moveTitle(shown(entry.name)),
@@ -152,57 +215,101 @@ export function move(current: Current, entry: api.Entry, render: Render): void {
     action: words.moveHere,
     act: async (signal) => {
       if (!into || whyNotInto(entry, from, into)) return "";
-      const { id } = into;
-      const folder = shown(into.folder.path.at(-1)?.name ?? words.files);
-      const why = await change((asked) => current.move(entry, id, entry.name, asked), signal);
-      // It may have another name now.
-      if (why === "changed") return askAnew(why, render);
-      return result(why, render, words.moved(shown(entry.name), folder));
+      const { id, folder } = into;
+      const name = id === api.ROOT ? words.files : shown(folder.path.at(-1)?.name ?? "");
+      const why = await change((asked) => moveTo(place, entry, { id, name }, { ...asked, signal }));
+      if (!why || api.isOut(why)) return undefined;
+      // It may have another name now, so its user has to look at it before they decide again.
+      if (why === "changed") {
+        warn(words.why[why]);
+        return undefined;
+      }
+      return words.why[why];
     },
   });
-  dialog.classList.add("big");
   dialog.addEventListener("close", () => loading.abort());
 
-  const open = async (id: string, isFirst = false): Promise<void> => {
+  const open = async (id: string, direction = 0): Promise<void> => {
     loading.abort();
     loading = new AbortController();
     const { signal } = loading;
-    let folder: api.Folder | undefined;
-    const why = await failure(async () => (folder = await api.folder(id, signal))).catch(() => {});
+    let folder: api.Folder | undefined = direction === 0 ? current.known.get(id) : undefined;
+    const why = folder
+      ? undefined
+      : await failure(async () => (folder = await api.folder(id, signal))).catch(() => {});
     if (signal.aborted) return;
     wrong.textContent = why ? words.why[why] : "";
     if (!folder) return;
     into = { id, folder };
-    const parents = [{ id: api.ROOT, name: words.files }, ...folder.path];
-    const steps = parents.map((step, index, all) => {
+    const steps = [{ id: api.ROOT, name: words.files }, ...folder.path].map((step, index, all) => {
       const name = index === 0 ? step.name : shown(step.name);
-      const crumb = button("crumb", name, () => void open(step.id));
-      if (index === all.length - 1) crumb.ariaCurrent = "location";
-      return crumb;
+      const isLast = index === all.length - 1;
+      const crumb = button("cut", name, () => void open(step.id, isLast ? 0 : -1));
+      if (isLast) crumb.ariaCurrent = "location";
+      return index === 0 ? [crumb] : [icon("right"), crumb];
     });
-    way.replaceChildren(...steps);
-    const all = sorted(folder.entries, "name", "up", language);
-    const folders = all.filter((child) => child.folder && child.id !== entry.id);
+    way.replaceChildren(...steps.flat());
+    const folders = sorted(folder.entries, "name", "up", language).filter(
+      (child) => child.folder && child.id !== entry.id,
+    );
     const rows = folders.map((child) => {
-      const row = button("hit", "", () => void open(child.id));
-      row.append(icon("folder", "ic"), create("span", { className: "cut", textContent: shown(child.name) }));
+      const row = button("", "", () => void open(child.id, 1));
+      row.append(icon("folder"), create("span", { className: "cut", textContent: shown(child.name) }));
       return create("li", {}, row);
     });
-    if (rows.length === 0) rows.push(create("li", { className: "m none", textContent: words.noFolders }));
-    // Most people look for the way up in the list, not above it.
-    const above = parents.at(-2);
-    if (above) {
-      const row = button("hit", "", () => void open(above.id));
-      const text = words.backTo(above.id === api.ROOT ? above.name : shown(above.name));
-      row.append(icon("left"), create("span", { className: "cut", textContent: text }));
-      rows.unshift(create("li", {}, row));
-    }
+    if (rows.length === 0) rows.push(create("li", { className: "m", textContent: words.noFolders }));
     list.replaceChildren(...rows);
+    if (direction !== 0) {
+      for (const row of rows.slice(0, 8)) enter(row, { opacity: 0, transform: `translateX(${direction * 20}px)` }, { time: 340, easing: "sm" });
+    }
     const not = whyNotInto(entry, from, into);
     submit.disabled = not !== undefined;
     reason.textContent = not ? words.whyNotInto[not] : "";
-    if (!isFirst) (list.querySelector<HTMLElement>("button:has(.ic)") ?? list.querySelector("button"))?.focus();
+    if (direction !== 0) (list.querySelector("button") ?? way.querySelector<HTMLElement>("[aria-current]"))?.focus();
   };
   submit.disabled = true;
-  void open(from, true);
+  void open(from);
+}
+
+/** `seen` is that of the list it was chosen from. */
+export async function putBack(place: Place, file: api.Deleted, seen: string): Promise<void> {
+  const name = shown(file.path.split("/").at(-1) ?? "");
+  place.busy(String(file.version), true);
+  const why = await place.current.all(() => api.restore(file.path, file.version, seen));
+  place.busy(String(file.version), false);
+  if (api.isOut(why)) return;
+  place.refresh(why);
+  if (why) warn(words.why[why]);
+  else say(words.restored(name));
+}
+
+/** An older version is the current one again. `time` is how its user knows it. */
+export async function bringBack(
+  place: Place,
+  id: string,
+  { path, seen, versions }: api.Versions,
+  version: number,
+  time: string,
+): Promise<api.Why | undefined> {
+  const last = versions.find(({ current }) => current)?.version;
+  const why = await place.current.all(() => api.restore(path, version, seen));
+  if (api.isOut(why)) return why;
+  place.refresh(why);
+  if (why) {
+    warn(words.why[why]);
+    return why;
+  }
+  const undo = async () => {
+    const why = await place.current.all(async () => {
+      if (last === undefined) throw new api.Failed("gone");
+      const now = await api.versions(id);
+      await api.restore(now.path, last, now.seen);
+    });
+    if (api.isOut(why)) return;
+    place.refresh(why);
+    if (why) warn(words.why[why]);
+    else tell(words.takenBack);
+  };
+  say(words.broughtBack(time), { text: words.undo, act: undo });
+  return undefined;
 }

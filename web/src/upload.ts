@@ -98,7 +98,7 @@ export class Queue {
   /** After a failure or a stop. What has arrived without an answer is not there twice. */
   retry(item: Item): void {
     // Whoever signs in next may be somebody else.
-    if (item.why === "signed out" || (item.state !== "failed" && item.state !== "stopped")) return;
+    if (api.isOut(item.why as api.Why) || (item.state !== "failed" && item.state !== "stopped")) return;
     if (item.why === "name") return;
     this.#wait(item, "waiting");
   }
@@ -300,9 +300,9 @@ export class Queue {
     const { why, parent } = item;
     for (const other of this.items) {
       const isSame =
-        why === "signed out" ||
+        api.isOut(why as api.Why) ||
         (other.state === "waiting" &&
-          (why === "offline" || why === "full" || (why === "gone" && other.parent === parent)));
+          (why === "offline" || why === "full" || why === "demo full" || (why === "gone" && other.parent === parent)));
       if (!isSame || !isOpen(other)) continue;
       other.state = "failed";
       other.why = why;

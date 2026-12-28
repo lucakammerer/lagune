@@ -1,4 +1,5 @@
-// What the app and the server say to each other. The other side is crates/server/src/web.rs.
+// What the app and the server say to each other. The other side is crates/server/src/web.rs. All
+// addresses are relative to the page, because it may live anywhere.
 /** The id of the folder that has everything in it. */
 export const ROOT = "0".repeat(32);
 export class Failed extends Error {
@@ -15,12 +16,14 @@ export class Failed extends Error {
 export let account;
 /** Another one for everybody who signs in here. */
 let session = 0;
-let signedOut = () => { };
+let signedOut = (_why) => { };
+/** Nothing can be asked for any more until somebody is let in again. */
+export const isOut = (why) => why === "signed out" || why === "over";
 export function workAs(name) {
     account = name;
     session += 1;
 }
-/** `callback` hears that this window is not signed in any more, whatever has asked the server. */
+/** `callback` hears that this window is not let in any more, whatever has asked the server. */
 export function onSignedOut(callback) {
     signedOut = callback;
 }
@@ -29,34 +32,55 @@ export async function login(name, password) {
     // Every login is a device of its own. With the time, its user knows which one to lock out.
     const now = new Date();
     const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString();
-    const device = `Web browser, ${local.slice(0, 16).replace("T", " ")}`;
-    await send("/web/login", { name, password, device });
+    const device = ["Web browser", browserName(navigator.userAgent), local.slice(0, 16).replace("T", " ")];
+    await send("web/login", { name, password, device: device.filter((part) => part).join(", ") });
     workAs(name);
 }
+/** `Chrome, macOS`, or less if it is not one of the known ones. Only so that its user knows it again. */
+export function browserName(agent) {
+    const first = (names) => names.find(([pattern]) => pattern.test(agent))?.[1];
+    // Most of them say that they are Safari and Chrome too.
+    const browser = first([
+        [/Edg/, "Edge"],
+        [/OPR\//, "Opera"],
+        [/Firefox|FxiOS/, "Firefox"],
+        [/Chrome|CriOS/, "Chrome"],
+        [/Safari/, "Safari"],
+    ]);
+    const system = first([
+        [/iPhone/, "iPhone"],
+        [/iPad/, "iPad"],
+        [/Android/, "Android"],
+        [/Mac OS X/, "macOS"],
+        [/Windows/, "Windows"],
+        [/Linux/, "Linux"],
+    ]);
+    return [browser, system].filter((part) => part).join(", ");
+}
 export async function logout() {
-    await ask("/web/logout", { method: "POST" });
+    await ask("web/logout", { method: "POST" });
 }
 export async function folder(id, signal) {
-    return parseFolder(await read(`/web/folder/${id}`, signal));
+    return parseFolder(await read(`web/folder/${id}`, signal));
 }
 /** All versions of a file that is there, newest first, and the path under which they are kept. */
 export async function versions(id, signal) {
-    return parseVersions(await read(`/web/versions/${id}`, signal));
+    return parseVersions(await read(`web/versions/${id}`, signal));
 }
 /** What was deleted last comes first. */
 export async function deleted(signal) {
-    return parseDeleted(await read("/web/deleted", signal));
+    return parseDeleted(await read("web/deleted", signal));
 }
 /** The files that were changed last, newest first. */
 export async function recent(signal) {
-    return list(Object(await read("/web/recent", signal)).files).map(parseFound);
+    return list(Object(await read("web/recent", signal)).files).map(parseFound);
 }
 export async function search(text, signal) {
-    const url = `/web/search?q=${encodeURIComponent(text)}`;
+    const url = `web/search?q=${encodeURIComponent(text)}`;
     return list(Object(await read(url, signal)).found).map(parseFound);
 }
 export async function devices(signal) {
-    return list(Object(await read("/web/devices", signal)).devices).map((value) => {
+    return list(Object(await read("web/devices", signal)).devices).map((value) => {
         const { name, seen, current = null } = Object(value);
         if (typeof name !== "string" || (current !== null && typeof current !== "boolean")) {
             throw unknown();
@@ -64,23 +88,42 @@ export async function devices(signal) {
         return { name, seen: count(seen), current };
     });
 }
+export async function folders(signal) {
+    return parseBranches(await read("web/folders", signal));
+}
+export async function browsers(signal) {
+    return list(Object(await read("web/browsers", signal)).browsers).map((value) => {
+        const { id, name, seen, current } = Object(value);
+        if (typeof id !== "string" || typeof name !== "string" || typeof current !== "boolean")
+            throw unknown();
+        return { id, name, seen: count(seen), current };
+    });
+}
+/** Their sessions are worth nothing at once. */
+export async function signOutBrowser(which) {
+    await send("web/browsers/out", which);
+}
+/** All other browsers are signed out by that, and devices that sync are not. */
+export async function changePassword(old, fresh) {
+    await send("web/password", { old, new: fresh });
+}
 export async function createFolder(place) {
-    await send("/web/create", place);
+    await send("web/create", place);
 }
 /** Gives a file or a folder another name, another folder, or both. */
 export async function move(place, seen) {
-    await send("/web/move", { ...place, seen });
+    await send("web/move", { ...place, seen });
 }
 /** A folder goes with all that is in it. */
 export async function remove(id, seen) {
-    await send("/web/delete", { id, seen });
+    await send("web/delete", { id, seen });
 }
 /** Also replaces what is at `path` now, as its newest version. */
 export async function restore(path, version, seen) {
-    await send("/web/restore", { path, version, seen });
+    await send("web/restore", { path, version, seen });
 }
 export function fileUrl(id, version) {
-    return `/web/file/${id}${version === undefined ? "" : `?version=${version}`}`;
+    return `web/file/${id}${version === undefined ? "" : `?version=${version}`}`;
 }
 /** With so many bytes, everybody can tell what kind of file it is. A PDF has the most time for that. */
 export const HEAD = 1024;
@@ -120,7 +163,7 @@ export async function start(url, limitOf, signal) {
 export function upload(target, file, signal, progress) {
     return new Promise((resolve, reject) => {
         signal.throwIfAborted();
-        const url = new URL("/web/upload", location.href).href;
+        const url = new URL("web/upload", location.href).href;
         const request = new XMLHttpRequest();
         const stop = () => request.abort();
         request.open("POST", url);
@@ -155,6 +198,35 @@ export function ascii(target) {
 export function parseFolder(value) {
     const { path, entries } = Object(value);
     return { path: list(path).map(parseEntry), entries: list(entries).map(parseEntry), seen: seenOf(value) };
+}
+export function parseBranches(value) {
+    const { folders, cut = false } = Object(value);
+    const parsed = list(folders).map((value) => {
+        const { id, parent, name } = Object(value);
+        if (!isId(id) || !isId(parent) || typeof name !== "string")
+            throw unknown();
+        return { id, parent, name };
+    });
+    return { folders: parsed, cut: cut === true };
+}
+/** Whatever is missing or strange in it is asked for later, or the sign-in comes. */
+export function parseStart(json) {
+    const part = (value, parse) => {
+        try {
+            return value === null || value === undefined ? undefined : parse(value);
+        }
+        catch {
+            return undefined;
+        }
+    };
+    const { demo, account, root, folders, until } = Object(part(json, (text) => JSON.parse(String(text))));
+    return {
+        isDemo: demo === true,
+        account: typeof account === "string" ? account : demo === true ? "demo" : undefined,
+        root: part(root, parseFolder),
+        branches: part(folders, parseBranches),
+        until: part(until, count) ?? null,
+    };
 }
 function seenOf(value) {
     const { seen = "" } = Object(value);
@@ -285,18 +357,22 @@ async function stillIn(from) {
 function refusal(status, body) {
     const why = whyOf(status, body);
     // Without an account it is only a wrong password.
-    if (why === "signed out" && account !== undefined)
-        signedOut();
+    if (isOut(why) && account !== undefined)
+        signedOut(why);
     return new Failed(why);
 }
 export function whyOf(status, body) {
     switch (status) {
         case 400:
             // The app does not offer that, so another device has just moved one of the two.
+            if (/"short"/.test(body))
+                return "short";
             return /"itself"/.test(body) ? "changed" : "name";
-        // Nobody is, or somebody else.
+        // Nobody is signed in, or somebody else.
         case 401:
-            return "signed out";
+            return /"demo_over"/.test(body) ? "over" : "signed out";
+        case 403:
+            return /"password"/.test(body) ? "password" : "server";
         case 404:
             return "gone";
         case 409:
@@ -306,13 +382,15 @@ export function whyOf(status, body) {
         case 429:
             return "too often";
         case 503:
+            if (/"demo_busy"/.test(body))
+                return "crowded";
             return /"busy"/.test(body) ? "busy" : "offline";
         // A proxy says that it has got no answer, with the one above too.
         case 502:
         case 504:
             return "offline";
         case 507:
-            return "full";
+            return /"demo_full"/.test(body) ? "demo full" : "full";
         default:
             return "server";
     }

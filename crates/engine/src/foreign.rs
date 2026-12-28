@@ -5,7 +5,7 @@ use alloc::{
 use core::iter;
 
 use crate::{
-    FileId, Op, Tree,
+    FileId, Node, Op, Tree,
     ignore::{is_called, is_git_folder},
 };
 
@@ -37,33 +37,54 @@ pub(crate) fn without_foreign(remote: &Tree, ids: &mut BTreeSet<FileId>) -> Tree
     tree
 }
 
-/// The folders that Git takes for a repository although they are not called `.git`, or would if all
-/// that is on the server came here. Git runs the commands that the `config` in there names, so nothing
-/// that others do in one gets to the disk.
+/// The folders that Git takes for a repository although they are not called `.git`. It runs the commands
+/// that the `config` in there names, so others neither make a folder one nor change one.
 #[derive(Debug, Default)]
-pub struct Repositories(BTreeSet<FileId>);
+pub struct Repositories {
+    /// Those on the disk.
+    here: BTreeSet<FileId>,
+    /// Also those that would be one if all that is on the server came here.
+    all: BTreeSet<FileId>,
+}
 
 /// What makes a folder a repository: the first one, with either the second one, which says where the
 /// others are, or both of the others.
 const PARTS: [&str; 4] = ["HEAD", "commondir", "objects", "refs"];
 
-impl Repositories {
-    /// What only one of the two sides has counts too, because both come together in one folder.
-    pub fn new(remote: &Tree, local: &Tree) -> Self {
-        let mut found: BTreeMap<FileId, [bool; 4]> = BTreeMap::new();
-        for (_, node) in remote.iter().chain(local.iter()) {
-            if let Some(part) = PARTS.iter().position(|part| is_called(&node.name, part)) {
-                found.entry(node.parent).or_default()[part] = true;
-            }
+fn part(name: &str) -> Option<usize> {
+    PARTS.iter().position(|part| is_called(name, part))
+}
+
+fn repositories<'a>(nodes: impl Iterator<Item = (FileId, &'a Node)>) -> BTreeSet<FileId> {
+    let mut found: BTreeMap<FileId, [bool; 4]> = BTreeMap::new();
+    for (_, node) in nodes {
+        if let Some(part) = part(&node.name) {
+            found.entry(node.parent).or_default()[part] = true;
         }
-        let is_repository =
-            |[head, common, objects, refs]: &[bool; 4]| *head && (*common || *objects && *refs);
-        found.retain(|_, parts| is_repository(parts));
-        Self(found.into_keys().collect())
+    }
+    let is_repository =
+        |[head, common, objects, refs]: &[bool; 4]| *head && (*common || *objects && *refs);
+    found.retain(|_, parts| is_repository(parts));
+    found.into_keys().collect()
+}
+
+impl Repositories {
+    pub fn new(remote: &Tree, local: &Tree) -> Self {
+        Self {
+            here: repositories(local.iter()),
+            all: repositories(remote.iter().chain(local.iter())),
+        }
     }
 
-    /// The one in which `op` would change something in `local`, or which it would delete.
+    /// The one that `op` would change in `local`, or delete, or that a folder would become by it if the
+    /// rest came too.
     pub fn changed_by(&self, op: &Op, remote: &Tree, local: &Tree) -> Option<FileId> {
+        if let Op::Create { parent, name, .. } | Op::Move { parent, name, .. } = op
+            && self.all.contains(parent)
+            && part(name).is_some()
+        {
+            return Some(*parent);
+        }
         let above = |id: FileId| Some(local.get(id).or(remote.get(id))?.parent);
         let from = match op {
             Op::Delete { id } => Some(*id),
@@ -76,7 +97,7 @@ impl Repositories {
         let mut folders = [from, to].into_iter().flatten();
         folders.find_map(|folder| {
             let mut ways = iter::successors(Some(folder), |id| above(*id));
-            ways.find(|id| self.0.contains(id))
+            ways.find(|id| self.here.contains(id))
         })
     }
 }

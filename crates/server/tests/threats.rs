@@ -223,18 +223,20 @@ fn a_folder_does_not_become_a_repository_because_of_another_device() {
     stolen.sync(2, cursor, &batch).unwrap();
     for _ in 0..2 {
         let error = sync(&process, &folder).unwrap_err().to_string();
-        assert!(error.starts_with("\"docs\": Git takes"), "{error}");
+        assert!(error.starts_with("\"docs\": it is a repository"), "{error}");
         assert!(!has_run(&docs));
     }
     let names = fs::read_dir(&docs).unwrap().map(|it| it.unwrap().file_name());
-    assert_eq!(names.collect::<Vec<_>>(), ["note"]);
+    let mut names: Vec<_> = names.collect();
+    names.sort_unstable();
+    // Everything else gets here, or anybody could stop the sync of a folder like that.
+    assert_eq!(names, ["config", "note"]);
 
-    // Git would have done it.
+    // With the rest, Git would have done it.
     for folder in ["objects", "refs"] {
         fs::create_dir(docs.join(folder)).unwrap();
     }
     fs::write(docs.join("HEAD"), head).unwrap();
-    fs::write(docs.join("config"), &config).unwrap();
     assert!(has_run(&docs));
 }
 

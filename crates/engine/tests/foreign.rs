@@ -126,8 +126,8 @@ fn a_name_by_which_a_disk_opens_git_is_never_synced() {
     assert_eq!(fine.into_iter().find(|name| is_never(name)), None);
 }
 
-/// The folder `a` has the first of these names here, and others have the rest in it. Then nothing that
-/// they do in it may get here, whatever it is.
+/// The folder `a` has the first of these names here, and others have the rest in it. Then the rest may
+/// not get here. If all of them are here, nothing else that others do in it may either.
 #[test]
 fn others_make_no_folder_a_repository() {
     let start = [
@@ -162,15 +162,20 @@ fn others_make_no_folder_a_repository() {
                 id: FileId(4),
                 content: Content([5; 32]),
             };
+            let is_here = is_repository && here == names.len();
             let changes = [
                 create(9, 1, "config", file(9)),
                 move_to(3, 1, "config"),
-                move_to(4, 2, "HEAD"),
+                move_to(4, 2, "x too"),
                 edit,
                 Op::Delete { id: FileId(4) },
                 Op::Delete { id: FileId(1) },
             ];
             for op in changes {
+                let found = repositories.changed_by(&op, &remote, &local);
+                assert_eq!(found, is_here.then_some(FileId(1)), "{names:?}, {op:?}");
+            }
+            for op in [create(9, 1, "Refs", file(9)), move_to(3, 1, "HEAD.")] {
                 let found = repositories.changed_by(&op, &remote, &local);
                 assert_eq!(found, is_repository.then_some(FileId(1)), "{names:?}, {op:?}");
             }
@@ -178,7 +183,7 @@ fn others_make_no_folder_a_repository() {
             remote = changed(&remote, &[create(10, 1, "info", Kind::Folder)]);
             let deep = create(11, 10, "exclude", file(9));
             let found = repositories.changed_by(&deep, &remote, &local);
-            assert_eq!(found, is_repository.then_some(FileId(1)), "{names:?}");
+            assert_eq!(found, is_here.then_some(FileId(1)), "{names:?}");
             for op in [move_to(1, 2, "c"), create(12, 2, "config", file(9))] {
                 assert_eq!(repositories.changed_by(&op, &remote, &local), None);
             }

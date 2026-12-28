@@ -71,7 +71,7 @@ pub struct Device {
     asides: VecDeque<Aside>,
     /// What could not get out of the way. The plan does without that.
     held: Held,
-    /// Where nothing in these plans may change the folder.
+    /// Where these plans may not change everything.
     repositories: Repositories,
     /// What is left of the plans for both sides.
     downloads: VecDeque<Op>,
@@ -731,7 +731,7 @@ impl Device {
         false
     }
 
-    /// The repository in which `op` would change something in the folder, see [`Repositories`].
+    /// The repository that `op` would change or make in the folder, see [`Repositories`].
     fn repository(&self, op: &Op) -> Option<FileId> {
         let (remote, local) = (&self.remote, self.folder.local());
         self.repositories.changed_by(op, remote, local)
@@ -743,8 +743,8 @@ impl Device {
             FileId::ROOT => op.id(),
             _ => repository,
         };
-        let reason = "Git takes this folder for a repository and runs what its files say, so nothing \
-                      that others change in it comes here";
+        let reason = "it is a repository for Git, or would be with what others put there, and Git runs \
+                      what a repository says. So that does not come here";
         let error = io::Error::new(ErrorKind::PermissionDenied, reason);
         self.leave_out(id, Error::Disk(error))
     }

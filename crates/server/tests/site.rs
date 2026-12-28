@@ -1520,3 +1520,22 @@ fn uploads_that_send_nothing_leave_space_for_others() {
     assert_eq!(other.upload(2, "file", &bytes), done());
     drop(open);
 }
+
+/// The first one has the space for all of it, also as long as nearly nothing of it is there.
+#[test]
+fn of_two_uploads_that_do_not_fit_together_one_arrives() {
+    const FREE: u64 = 12_000_000;
+    let space = Space::measured(1, || Ok(FREE));
+    let (address, _) = start("site-two", Limits::default(), space);
+    let visitors = [7, 8].map(|it| Visitor::new(&address, &format!("203.0.113.{it}")));
+    for visitor in &visitors {
+        assert_eq!(visitor.folder(1), done());
+    }
+    let [first, second] = &visitors;
+    let bytes = vec![7; 8_000_000];
+    let mut slow = start_upload(first, 2, bytes.len());
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(second.upload(3, "large", &bytes), refused(507, "full"));
+    slow.write_all(&bytes[1..]).unwrap();
+    assert_eq!(status(&mut slow), "HTTP/1.1 200");
+}

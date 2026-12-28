@@ -3051,8 +3051,7 @@ fn is_denied<T>(result: Result<T, client::Error>) -> bool {
     matches!(result, Err(client::Error::Refused(Refusal::Denied)))
 }
 
-/// Otherwise the token from a stolen cookie would sync for ever, and that of a computer could look at the
-/// files in a browser.
+/// Each token works only on the routes of its kind, and stays good there.
 #[test]
 fn a_browser_is_no_device_and_a_device_is_no_browser() {
     let folder = empty_folder("kinds");

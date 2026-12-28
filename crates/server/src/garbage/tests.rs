@@ -281,8 +281,8 @@ impl World {
     }
 
     /// All chunks of every version, also of those that were replaced or deleted, unless that was too
-    /// long ago. Takes them from the entries of the journal, not from the table that the collection
-    /// reads.
+    /// long ago. From when they may go, they stay for [`KEPT`]. Takes them from the entries of the
+    /// journal, not from the table that the collection reads.
     fn reachable(&self) -> HashSet<Hash> {
         let look = Request {
             device: i64::MAX,
@@ -296,7 +296,7 @@ impl World {
             let mut later = entries.iter().zip(&self.times).skip(entry + 1);
             let replaced = later.find(|((_, op), _)| op.id() == id);
             let age = replaced.map(|(_, time)| self.now - time);
-            let kept = self.days.map(|days| i64::from(days) * DAY);
+            let kept = self.days.map(|days| i64::from(days) * DAY + KEPT);
             age.is_none_or(|age| kept.is_none_or(|kept| age < kept))
         };
         let versions = entries.iter().enumerate();
@@ -451,6 +451,56 @@ fn collection_goes_on_after_a_version_is_gone() {
     for day in [84, 114] {
         server.collect(day * DAY, None).unwrap_err();
         assert!(is_there(server, b"a"), "after {day} days");
+    }
+    drop(world);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// The version was garbage once, came back, and was replaced again before a collection could see that. When
+/// it was noticed first does not count any more.
+#[test]
+fn a_version_that_came_back_stays_as_long_as_any_other() {
+    let folder = empty_folder("came-back");
+    let mut world = World::new(&folder, 0, Some(20));
+    world.send(create(b"a"), b"a");
+    world.send(edit(b"b"), b"b");
+    world.server().collect(20 * DAY, Some(20)).unwrap();
+    world.now = 21 * DAY;
+    world.send(edit(b"a"), b"a");
+    world.send(edit(b"c"), b"c");
+    // The server was off until then.
+    for (day, is_left) in [(42, true), (50, true), (71, true), (72, false)] {
+        world.server().collect(day * DAY, Some(20)).unwrap();
+        assert_eq!(is_there(world.server(), b"a"), is_left, "after {day} days");
+    }
+    drop(world);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// It does not know the table `gone`, so it leaves a version in there that somebody makes again.
+#[test]
+fn collection_goes_on_after_an_older_server_ran_in_between() {
+    let folder = empty_folder("older-server");
+    let mut world = World::new(&folder, 0, Some(20));
+    world.send(create(b"a"), b"a");
+    world.send(edit(b"b"), b"b");
+    for day in [20, 50] {
+        world.server().collect(day * DAY, Some(20)).unwrap();
+    }
+    assert!(!is_there(world.server(), b"a"));
+    world.now = 51 * DAY;
+    world.send(edit(b"a"), b"a");
+    let left = lock(&world.server().journal).database.execute(
+        "INSERT INTO gone VALUES (?1)",
+        [blake3::hash(b"a").as_bytes()],
+    );
+    assert_eq!(left.unwrap(), 1);
+    world.now = 52 * DAY;
+    world.send(edit(b"b"), b"b");
+    for (day, is_left) in [(80, true), (110, false), (111, false)] {
+        world.server().collect(day * DAY, Some(20)).unwrap();
+        assert_eq!(is_there(world.server(), b"a"), is_left, "after {day} days");
+        assert!(is_there(world.server(), b"b"));
     }
     drop(world);
     fs::remove_dir_all(folder).unwrap();

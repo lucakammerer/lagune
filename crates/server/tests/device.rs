@@ -3445,11 +3445,13 @@ fn a_file_that_is_too_large_leaves_space_for_small_ones() {
         "{result:?}"
     );
     let taken = size(&accounts_folder) - there;
-    computer.write("small", "small");
+    // Half of what was free, and more than what is left between two chunks.
+    let small = "small ".repeat(800_000);
+    computer.write("small", &small);
     let _ = computer.device.as_mut().unwrap().sync();
     let problems = computer.device.as_ref().unwrap().problems();
     assert!(
-        observer.has("small"),
+        observer.has(&small),
         "{taken} bytes are taken by a file that is not there: {problems:?}"
     );
 }

@@ -2696,7 +2696,10 @@ fn two_uploads_that_do_not_fit_together_do_not_fill_the_disk_for_nothing() {
     let files = [1, 2].map(|number| some_bytes(number, 14_000_000));
     let mut uploads = [1, 2].map(|id| {
         let place = place(id, &format!("large {id}"));
-        start_upload(&process.address, &browser.cookie, &place, 14_000_000).unwrap()
+        let upload = start_upload(&process.address, &browser.cookie, &place, 14_000_000).unwrap();
+        let patience = Some(Duration::from_secs(5));
+        upload.set_write_timeout(patience).unwrap();
+        upload
     });
     for start in (0..14_000_000).step_by(1_000_000) {
         for (upload, file) in uploads.iter_mut().zip(&files) {

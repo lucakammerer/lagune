@@ -129,3 +129,32 @@ test("a file comes back from the trash under the next free name, and that is sai
   const now = [...server.ada.tree.values()].filter(({ name }) => name.startsWith("Noten"));
   assert.deepEqual(now.map(({ name, bytes }) => `${name}: ${String(bytes).slice(0, 6)}`).sort(), ["Noten (2).csv: Fach;N", "Noten.csv: theirs"]);
 });
+
+test("two files of the same place are two rows, and each comes back as itself", async (t) => {
+  const { page, server, ids } = await openIn(t, "Studium");
+  const folder = ids["Studium"] ?? "";
+  // One went alone and one with its folder, so there is one of them in the trash and one in an unfolded folder.
+  server.ada.delete("MacBook Pro", ids["Studium/Noten.csv"] ?? "");
+  const [second, third] = [put(server, folder, "Noten.csv", "second"), "third"];
+  server.ada.delete("MacBook Pro", second);
+  put(server, folder, "Noten.csv", third);
+  server.ada.delete("MacBook Pro", folder);
+  await page.getByRole("link", { name: "Papierkorb" }).click();
+  const rows = row(page, "Noten.csv");
+  await rows.nth(1).waitFor();
+  assert.equal(await rows.count(), 2);
+  await page.getByRole("button", { name: /^Dateien in .Studium. zeigen$/ }).click();
+  await rows.nth(2).waitFor();
+  const seen = () => page.locator("[data-id]").evaluateAll((all) => all.map((one) => (one instanceof HTMLElement ? one.dataset["id"] : "")));
+  const before = await seen();
+  assert.equal(new Set(before).size, before.length);
+
+  // The row that has the focus goes, and the focus does not go with it.
+  const { version } = server.ada.deleted().files.find((file) => "size" in file && file.size === "second".length) as { version: number };
+  await page.locator(`[data-id="${version}"]`).getByRole("button", { name: /zurücklegen$/ }).press("Enter");
+  await page.locator(`[data-id="${version}"]`).waitFor({ state: "detached" });
+  assert.deepEqual(await seen(), before.filter((id) => id !== String(version)));
+  assert.ok(await page.evaluate(() => document.activeElement?.closest("[data-id]")), "nothing has the focus");
+  const back = [...server.ada.tree.values()].filter(({ name }) => name === "Noten.csv");
+  assert.deepEqual(back.map(({ bytes }) => String(bytes)), ["second"]);
+});

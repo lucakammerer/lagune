@@ -212,7 +212,7 @@ fn every_file_that_is_gone_is_listed_where_it_was_last() {
     assert_eq!(files(&server), last);
     assert_eq!(deleted(&server), []);
 
-    // Of several files with the same path, the last one. The others are among its versions.
+    // What a program replaced is among the versions of what has its place.
     let other = FileId(5);
     let twice = [
         file(C, FileId::ROOT, "c", "5"),

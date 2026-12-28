@@ -38,6 +38,8 @@ struct Removed {
     parts: Vec<usize>,
     /// Whether it went with the folder it was in.
     is_part: bool,
+    /// Whether a computer put another file in its place at once, as many programs do when they save.
+    is_replaced: bool,
 }
 
 impl Removed {
@@ -88,6 +90,14 @@ impl Trash {
             };
             if op.content().is_some() || is_folder && !matches!(op, Op::Delete { .. }) {
                 versions.insert(id, entry);
+            }
+            if let Op::Create { parent, name, .. } | Op::Move { parent, name, .. } = op
+                && let Some(before) = all.last_mut()
+                && (before.entry, before.device) == (seen, *device)
+                && (before.parent, &before.name) == (*parent, name)
+            {
+                // Computers send the two together. A browser deletes only what its user wants to be gone.
+                before.is_replaced = !is_folder && !starts.contains(&seen);
             }
             if let Op::Create { kind, .. } = op {
                 // A conflict can bring something back with its id.
@@ -143,6 +153,7 @@ impl Trash {
                 path: is_whole.then_some(path),
                 parts,
                 is_part: false,
+                is_replaced: false,
             });
         })?;
         Ok(Self {
@@ -260,8 +271,9 @@ struct Count {
     came_back: bool,
 }
 
-/// Everything that is gone, where it was last. If there is a file by now, the deleted one is among its
-/// versions, for example because it was restored.
+/// Everything that is gone, where it was last. Of the same path there can be several, and there can be another
+/// file by now. Only what is the same as that one or as a later one is left out, and what a program replaced:
+/// that is an earlier version.
 ///
 /// Leaves out what has a path of more than `longest` bytes. A few thousand files, each in a folder of the one
 /// before, would need all memory otherwise.
@@ -287,20 +299,20 @@ pub fn deletions(database: &Connection, longest: usize) -> Result<Deletions, Err
     }
 
     let mut deletions = Deletions::default();
-    let mut content = database.prepare_cached(
+    let mut sizes = database.prepare_cached(
         "SELECT size FROM journal JOIN contents USING (content) WHERE entry = ?1",
     )?;
-    let mut paths = HashSet::new();
+    // What is there now, or is in the list already.
+    let mut paths: HashMap<String, HashSet<[u8; 32]>> = HashMap::new();
     for (index, removed) in trash.all.iter().enumerate().rev() {
-        let (Kind::File(_), Some(version)) = (removed.kind, removed.version) else {
+        let (Kind::File(Content(content)), Some(version)) = (removed.kind, removed.version) else {
             continue;
         };
         let mut count = folder_of[index].and_then(|folder| counts.get_mut(&folder));
         if count.as_ref().is_some_and(|count| count.came_back) {
             continue;
         }
-        let size: Option<Option<i64>> =
-            content.query_row([version], |row| row.get(0)).optional()?;
+        let size: Option<Option<i64>> = sizes.query_row([version], |row| row.get(0)).optional()?;
         if let Some(count) = &mut count {
             count.files += 1;
             count.size = count.size.zip(size.flatten()).map(|(all, one)| all + one);
@@ -311,11 +323,18 @@ pub fn deletions(database: &Connection, longest: usize) -> Result<Deletions, Err
         }
         let deletion = trash.deletion(index);
         if is_known(database, new_id(deletion, removed.id))? {
-            paths.extend(removed.path.clone());
             continue;
         }
         if let Some(path) = &removed.path {
-            if find(&trash.tree, path).is_some() || !paths.insert(path.clone()) {
+            let later = paths.entry(path.clone()).or_insert_with(|| {
+                let there = find(&trash.tree, path).and_then(|id| trash.tree.get(id));
+                let content = there.and_then(|there| match there.kind {
+                    Kind::File(Content(content)) => Some(content),
+                    Kind::Folder => None,
+                });
+                content.into_iter().collect()
+            });
+            if removed.is_replaced && !later.is_empty() || !later.insert(content) {
                 continue;
             }
             let deleted = Deleted {
@@ -343,7 +362,7 @@ pub fn deletions(database: &Connection, longest: usize) -> Result<Deletions, Err
             continue;
         }
         // Programs make and delete the same folder again and again.
-        let is_new = paths.insert(path.clone());
+        let is_new = paths.insert(path.clone(), HashSet::new()).is_none();
         let is_there = || {
             let mut names = path.split('/');
             let at = names.try_fold(FileId::ROOT, |parent, name| trash.tree.at(parent, name));

@@ -274,7 +274,7 @@ export class Files {
 
   deleted(): { files: object[]; folders: object[] } {
     const tree: Tree = new Map();
-    const files = new Map<string, { version: number } & Record<string, unknown>>();
+    const files = new Map<string, { path: string; bytes: Buffer; version: number } & Record<string, unknown>>();
     let last: Entry | undefined;
     const versions = new Map<string, Entry>();
     for (const entry of this.journal) {
@@ -283,24 +283,30 @@ export class Files {
       const old = tree.get(entry.id);
       if (entry.now) {
         tree.set(entry.id, entry.now);
-        files.delete(this.path(entry.id, tree));
+        files.delete(entry.id);
       } else if (old) {
         const path = this.path(entry.id, tree);
         tree.delete(entry.id);
         if (!old.bytes || !last) continue;
-        files.delete(path);
-        files.set(path, { path, version: last.number, size: old.bytes.length, changed: entry.time, device: last.device });
+        const about = { version: last.number, size: old.bytes.length, changed: entry.time, device: last.device };
+        files.set(entry.id, { path, bytes: old.bytes, ...about });
       }
     }
     const all: ({ version: number; folder?: number } & Record<string, unknown>)[] = [];
     const folders: object[] = [];
+    // The same again is left out, also if it is there now.
+    const known = [...tree.values()].map(({ id, bytes }) => ({ path: this.path(id), bytes }));
     for (const { nodes, own, versions, deletion, path, device, time } of this.deletions.toReversed()) {
       if (this.#back.has(deletion)) continue;
       const inside = nodes.filter(({ bytes }) => bytes);
       const left = inside.flatMap(({ id }) => {
-        const file = [...files.values()].find(({ version }) => version === versions.get(id));
+        const file = files.get(id);
         const deletion = own.get(id) ?? "";
-        return file && !this.#back.has(deletion) ? [{ ...file, deletion }] : [];
+        if (!file || this.#back.has(deletion)) return [];
+        const { bytes, ...said } = file;
+        if (known.some((one) => one.path === file.path && one.bytes?.equals(bytes))) return [];
+        known.push({ path: file.path, bytes });
+        return [{ ...said, deletion }];
       });
       const isFolder = !nodes[0]?.bytes && (inside.length === 0 || left.length > 0);
       all.push(...left.map((file) => (isFolder ? { ...file, folder: folders.length } : file)));

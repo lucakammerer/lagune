@@ -1785,13 +1785,75 @@ fn a_deleted_file_comes_back_alone() {
     let len = laptop.journal().len();
     assert_eq!(come_back(&files[&names[1]]), b);
     assert_eq!(laptop.journal().len(), len);
-    assert!(gone().keys().eq([&names[2]]));
+    // The `b` before the one that came back is still gone, and nothing has its place any more.
+    assert!(gone().keys().eq([&names[1], &names[2]]));
 
     // Nothing of the folder is missing after it came back whole, also not what had come back alone.
     let whole = json!({ "deletion": browser.json("deleted")["folders"][0]["deletion"] });
     let (status, back) = browser.ask("undelete", &whole);
     assert_eq!(status, 200, "{back}");
     assert!(gone().is_empty());
+}
+
+/// All that can come back is in the list, also two files of the same path. But if a program saves by putting
+/// a new file in the place of the old one, that is no deletion for its user.
+#[test]
+fn an_older_deleted_file_is_still_in_the_list() {
+    let folder = empty_folder("undelete-older");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    for bytes in [&b"older"[..], b"newer", b"saved"] {
+        laptop.put(bytes);
+    }
+    laptop.change(&vec![file(1, 0, "note", b"older")]);
+    let older = delete(&browser, 1);
+    laptop.change(&vec![file(2, 0, "note", b"saved")]);
+    let gone_too = (Op::Delete { id: FileId(2) }, Vec::new());
+    laptop.change(&vec![gone_too, file(3, 0, "note", b"newer")]);
+    let newer = delete(&browser, 3);
+    let gone = || {
+        let deleted = browser.json("deleted");
+        let files = deleted["files"].as_array().unwrap().iter();
+        files.map(|it| it["deletion"].clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(gone(), [newer.clone(), older.clone()]);
+
+    let come_back = |deletion: &Value| {
+        let (status, back) = browser.ask("undelete", &json!({ "deletion": deletion }));
+        assert_eq!((status, &back["path"]), (200, &json!("note")), "{back}");
+        u128::from_str_radix(back["id"].as_str().unwrap(), 16).unwrap()
+    };
+    let id = come_back(&newer);
+    // What a program replaced is only among the versions.
+    assert_eq!(gone(), std::slice::from_ref(&older));
+    let versions = browser.json(&format!("versions/{id:032x}"));
+    assert_eq!(versions["versions"].as_array().unwrap().len(), 3);
+
+    laptop.change(&vec![place_op(id, 0, "other")]);
+    let left = gone();
+    let [saved, last] = &left[..] else {
+        panic!("{left:?}");
+    };
+    assert_eq!(last, &older);
+    // A folder has no versions of it.
+    assert_eq!(browser.post("create", &at(4, 0, "note")), done());
+    assert_eq!(gone(), left);
+    laptop.change(&vec![place_op(4, 0, "folder")]);
+    for (deletion, bytes) in [(saved, b"saved"), (last, b"older")] {
+        let id = come_back(deletion);
+        assert_eq!(browser.bytes(&format!("file/{id:032x}")), bytes);
+        laptop.change(&vec![place_op(id, 4, str::from_utf8(bytes).unwrap())]);
+    }
+    assert!(gone().is_empty());
+
+    // The same twice is once.
+    for id in [5, 6] {
+        laptop.change(&vec![file(id, 0, "again", b"newer")]);
+        delete(&browser, id);
+    }
+    assert_eq!(gone().len(), 1);
 }
 
 /// Without what is another one afterwards.

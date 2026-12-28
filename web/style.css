@@ -5,7 +5,7 @@
 button, a { -webkit-user-drag: none; }
 .plain { list-style: none; margin: 0; padding: 0; }
 /* It has the focus only so that a screen reader says it. */
-h1:focus, .panel:focus { outline: none; }
+h1:focus, .panel:focus, :root:not(.keys) .insp h3:focus { outline: none; }
 .skip { position: fixed; z-index: 40; top: 8px; left: 8px; }
 .skip:not(:focus) { clip-path: inset(50%); }
 /* Not below the app, where it would make the page a little higher than the window. */
@@ -97,11 +97,14 @@ h1:focus, .panel:focus { outline: none; }
 .thumb img { width: 100%; height: 150px; object-fit: contain; }
 .thumb pre { width: 100%; height: 150px; margin: 0; padding: 12px; overflow: hidden; font: 11px/1.5 var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 .versions { border-top: 1px solid var(--line); padding-top: 12px; }
-.versions .row { gap: 8px; }
+/* What is known of a version has the whole width below it, so it needs only one line. */
+.versions .row { flex-wrap: wrap; gap: 2px 8px; }
+.versions .row > .m:last-child:not(.link) { flex-basis: 100%; overflow-wrap: anywhere; }
+.versions .link { text-decoration: none; }
+.versions .link:hover { text-decoration: underline; }
 .version { text-align: left; padding: 0; border-radius: 6px; }
-.version span { display: block; overflow-wrap: anywhere; }
-.version > :first-child { text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; }
-.version:hover > :first-child { text-decoration-color: currentColor; }
+.version { text-decoration: underline; text-decoration-color: color-mix(in srgb, currentColor 35%, transparent); text-underline-offset: 3px; }
+.version:hover { text-decoration-color: currentColor; }
 
 /* The large preview */
 

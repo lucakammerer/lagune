@@ -26,7 +26,7 @@ export interface Handlers {
   close(): void;
   openMenu(anchor: Element): void;
   /** Says itself what came of it. */
-  restore(path: string, version: number): Promise<void>;
+  restore(path: string, version: number, seen: string): Promise<void>;
 }
 
 /** Everything in it ends with `signal`. */
@@ -63,7 +63,7 @@ export function fileColumn(file: api.Entry, handlers: Handlers, signal: AbortSig
     box,
     open,
     download,
-    create("h3", { textContent: words.versions, ariaLevel: "2" }),
+    create("h3", { textContent: words.older, ariaLevel: "2" }),
     older,
   );
   // The row of the menu knows by this where the focus comes from.
@@ -78,14 +78,14 @@ async function showVersions(
   signal: AbortSignal,
 ): Promise<void> {
   place.replaceChildren(create("p", { className: "m", textContent: words.loading }));
-  let found: { path: string; versions: api.Version[] } | undefined;
+  let found: api.Versions | undefined;
   const why = await failure(async () => (found = await api.versions(file.id, signal))).catch(() => {});
   if (signal.aborted) return;
   if (!found) {
     place.replaceChildren(create("p", { className: "m", textContent: words.why[why || "server"] }));
     return;
   }
-  const { path, versions } = found;
+  const { path, versions, seen } = found;
   const rows = versions.map((version) => {
     const { changed } = version;
     const time = changed === null ? words.unknownDate : date(changed, language, true);
@@ -95,17 +95,18 @@ async function showVersions(
       /^Web browser, /.test(version.device ?? "") ? words.browser : version.device && shown(version.device),
       version.size !== null && size(version.size, language),
     ].filter((text) => text);
-    const restore = () => handlers.restore(path, version.version);
-    const open = button("version", "", () => look(file, version.current ? undefined : { version, time, restore }));
-    open.append(create("span", { textContent: time }));
-    if (details.length > 0) {
-      open.append(create("span", { className: "m fine", textContent: details.join(", ") }));
-    }
+    const restore = () => handlers.restore(path, version.version, seen);
+    const open = button("version", time, () => look(file, version.current ? undefined : { version, time, restore }));
     const row = create("li", { className: "row" }, open);
     if (!version.current) {
       const again = button("link m", words.restore, () => void restore());
       again.ariaLabel = words.restoreThis(time);
       row.append(again);
+    }
+    if (details.length > 0) {
+      const more = create("div", { id: newName(), className: "m fine", textContent: details.join(", ") });
+      open.setAttribute("aria-describedby", more.id);
+      row.append(more);
     }
     return row;
   });

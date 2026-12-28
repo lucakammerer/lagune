@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { choose, EVIL, file, focused, heading, names, open, openIn, pick, row, said, SHOTS, signIn, text } from "./chrome.ts";
 import { PNG } from "./samples.ts";
-import { NAME, newId } from "./server.ts";
+import { NAME, newId, ROOT } from "./server.ts";
 
 test("a file opens beside the list, with its preview and its older versions", async (t) => {
   const { page, server, ids } = await openIn(t, "Studium");
@@ -313,6 +313,32 @@ test("what another device has changed is shown before anything happens to it", a
   await page.getByRole("alert").getByText("Ein anderes Gerät war schneller.").waitFor();
   await page.keyboard.press("Enter");
   await file(page, "Neu.csv").waitFor();
+
+  // An old version of it, and one from the trash.
+  const id = ids["Studium/Noten.csv"] ?? "";
+  await file(page, "Neu.csv").click();
+  const column = page.getByRole("complementary", { name: "Neu.csv" });
+  const again = column.getByRole("button", { name: /wiederherstellen$/ });
+  await again.first().waitFor();
+  const before = await again.count();
+  server.ada.put("Server", { id, parent: ids["Studium"] ?? "", name: "Neu.csv", bytes: text("theirs") });
+  await again.first().click();
+  await said(page, "Ein anderes Gerät war schneller.");
+  await page.waitForFunction((count) => document.querySelectorAll(".versions .link").length === count, before + 1);
+  assert.equal(String(server.ada.tree.get(id)?.bytes), "theirs");
+  await again.first().click();
+  await said(page, "Neu.csv wiederhergestellt.");
+
+  await page.getByRole("link", { name: "Papierkorb" }).click();
+  await row(page, "Alt.txt").waitFor();
+  server.ada.put("Server", { id: newId(), parent: ROOT, name: "Alt.txt", bytes: text("new") });
+  await page.getByRole("button", { name: /Alt\.txt.? wiederherstellen/ }).click();
+  await said(page, "Ein anderes Gerät war schneller.");
+  assert.equal(await row(page, "Alt.txt").count(), 0);
+  assert.deepEqual([...server.ada.tree.values()].filter(({ name }) => name === "Alt.txt").map(({ bytes }) => String(bytes)), ["new"]);
+  await page.goBack();
+  await heading(page, "Studium").waitFor();
+  await page.keyboard.press("Escape");
 
   // The folder itself.
   server.ada.delete("Server", ids["Studium"] ?? "");

@@ -66,7 +66,6 @@ const de = {
   deviceSeen: (device: string, ago: string) => `${name(device)} zuletzt ${ago}`,
   seen: (ago: string) => `zuletzt ${ago}`,
   seenNow: "gerade verbunden",
-  neverSeen: "Stand unbekannt",
 
   // What can be done
   open: "Öffnen",
@@ -75,7 +74,7 @@ const de = {
   download: "Herunterladen",
   rename: "Umbenennen",
   move: "Verschieben",
-  versions: "Versionen",
+  older: "Ältere Versionen",
   remove: "Löschen",
   pin: "Anheften",
   unpin: "Nicht mehr anheften",
@@ -235,7 +234,6 @@ const en: Words = {
   deviceSeen: (device, ago) => `${name(device)} last seen ${ago}`,
   seen: (ago) => `last seen ${ago}`,
   seenNow: "just connected",
-  neverSeen: "state unknown",
 
   open: "Open",
   openInTab: "Open in new tab",
@@ -243,7 +241,7 @@ const en: Words = {
   download: "Download",
   rename: "Rename",
   move: "Move",
-  versions: "Versions",
+  older: "Older versions",
   remove: "Delete",
   pin: "Pin",
   unpin: "Unpin",

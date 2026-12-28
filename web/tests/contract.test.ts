@@ -162,7 +162,7 @@ test("older versions and deleted files come back", async () => {
   assert.equal(await upload(elsewhere, { id: file, seen }, "second"), "200");
   const versions = async (id: string) =>
     parseVersions(await (await here(`/web/versions/${id}`)).json());
-  const { path, versions: both } = await versions(file);
+  const { path, versions: both, seen: before } = await versions(file);
   assert.equal(path, `${name}/a`);
   assert.deepEqual(
     both.map(({ size, device, current }) => ({ size, device, current })),
@@ -173,21 +173,39 @@ test("older versions and deleted files come back", async () => {
   );
   const [second, first] = both.map(({ version }) => version);
   assert.equal(await (await here(`/web/file/${file}?version=${first}`)).text(), "one");
-  assert.equal(await post(here, "restore", { path, version: first }), "200");
+  const third = { id: file, seen: before };
+  assert.equal(await upload(elsewhere, third, "a third"), "200");
+  assert.equal(await post(here, "restore", { path, version: first, seen: before }), "409 changed");
+  assert.equal(await (await here(`/web/file/${file}`)).text(), "a third");
+  const now = (await versions(file)).seen;
+  assert.equal(await post(here, "restore", { path, version: first, seen: now }), "200");
+  // The same once more, because the answer was lost.
+  assert.equal(await post(here, "restore", { path, version: first, seen: now }), "200");
   assert.equal(await (await here(`/web/file/${file}`)).text(), "one");
-  assert.equal((await versions(file)).versions.length, 3);
+  assert.equal((await versions(file)).versions.length, 4);
 
   assert.equal(await post(here, "delete", { id: folder, seen: (await look(ROOT)).seen }), "200");
   const deleted = async () => parseDeleted(await (await here("/web/deleted")).json());
-  const [last] = await deleted();
+  const { files: [last], seen: then } = await deleted();
   assert.partialDeepStrictEqual(last, { path, size: 3 });
-  assert.equal(await post(here, "restore", { path, version: last?.version }), "200");
-  assert.ok(!(await deleted()).some((file) => file.path === path));
+  assert.equal(await post(here, "restore", { path, version: last?.version }), "400");
+  assert.equal(await post(here, "restore", { path, version: last?.version, seen: then }), "200");
+  assert.ok(!(await deleted()).files.some((file) => file.path === path));
   const again = (await look(ROOT)).entries.find((entry) => entry.name === name);
   const back = (await look(again?.id ?? "")).entries[0];
   assert.equal(await (await here(`/web/file/${back?.id}`)).text(), "one");
-  assert.equal(await post(here, "restore", { path, version: second }), "200");
-  assert.equal(await post(here, "restore", { path: `${name}/never`, version: first }), "404");
+  const { seen: latest } = await versions(back?.id ?? "");
+  assert.equal(await post(here, "restore", { path, version: second, seen: latest }), "200");
+  assert.equal(await post(here, "restore", { path: `${name}/never`, version: first, seen: latest }), "404");
+
+  // A deleted one, where somebody else has put something new meanwhile.
+  assert.equal(await post(here, "delete", { id: back?.id, seen: (await look(ROOT)).seen }), "200");
+  const { files: gone, seen: old } = await deleted();
+  const version = gone.find((file) => file.path === path)?.version;
+  const fresh = { id: newId(), parent: again?.id ?? "", name: "a" };
+  assert.equal(await upload(elsewhere, fresh, "new"), "200");
+  assert.equal(await post(here, "restore", { path, version, seen: old }), "409 changed");
+  assert.equal(await (await here(`/web/file/${fresh.id}`)).text(), "new");
 });
 
 test("nobody gets an answer without a login, or from another page", async () => {

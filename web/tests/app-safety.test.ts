@@ -82,7 +82,7 @@ test("the app works on a phone", async (t) => {
   await page.goBack();
   await heading(page, "Studium").waitFor();
   await row(page, "Mitschrift").getByRole("button").tap();
-  await page.getByRole("menuitem", { name: "Versionen" }).tap();
+  await page.getByRole("menuitem", { name: "Ältere Versionen" }).tap();
   await page.getByText(/^Aktuell,/).waitFor();
   await page.getByText("Eigenvektor").waitFor();
   await fits("file");
@@ -147,7 +147,7 @@ test("names of any length fit, in English too", async (t) => {
     }
     await page.keyboard.press("Escape");
     await page.goto(`${server.url}/app#${parent}/${fileId}`);
-    await page.getByRole("complementary").filter({ hasText: "Versions" }).waitFor();
+    await page.getByRole("complementary").filter({ hasText: "Older versions" }).waitFor();
   }
 });
 

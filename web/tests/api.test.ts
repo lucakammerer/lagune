@@ -88,12 +88,12 @@ test("refuses what is not a folder", () => {
 
 test("refuses what is not a list of versions", () => {
   const version = { version: 3, size: 5, changed: 1_766_000_000, device: "laptop" };
-  const versions = { path: "a/b", versions: [{ ...version, current: true }] };
+  const versions = { path: "a/b", versions: [{ ...version, current: true }], seen: "7" };
   assert.deepEqual(parseVersions(versions), versions);
   const files = [{ ...version, path: "a/b" }, { path: "c", version: 1 }];
   const nobody = { size: null, changed: null, device: null };
-  assert.deepEqual(parseDeleted({ files }), [files[0], { ...files[1], ...nobody }]);
-  for (const wrong of [{}, null, { path: "a" }, { path: 1, versions: [] }]) {
+  assert.deepEqual(parseDeleted({ files, seen: "7" }), { files: [files[0], { ...files[1], ...nobody }], seen: "7" });
+  for (const wrong of [{}, null, { path: "a" }, { path: 1, versions: [] }, { path: "a", versions: [], files: [], seen: 7 }]) {
     assert.throws(() => parseVersions(wrong), { why: "server" });
     assert.throws(() => parseDeleted(wrong), { why: "server" });
   }

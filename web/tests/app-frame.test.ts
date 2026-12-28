@@ -133,7 +133,7 @@ test("the line about the devices says only what the server knows", async (t) => 
     [[old], "MacBook Pro zuletzt vor 3 Tagen", "zuletzt vor 3 Tagen"],
     [[{ ...old, current: null }], "", "zuletzt vor 3 Tagen"],
     [[{ ...old, seen: now }], "", "gerade verbunden"],
-    [[{ ...old, seen: null, current: null }], "", "Stand unbekannt"],
+    [[{ ...old, seen: null, current: null }], "", undefined],
     [[], "", undefined],
   ] as const) {
     server.devices = [...devices];
@@ -202,6 +202,26 @@ test("going back closes what is open, one thing at a time", async (t) => {
   await column.getByRole("button", { name: "Schließen", exact: true }).click();
   await column.waitFor({ state: "detached" });
   await heading(page, "Studium").waitFor();
+});
+
+test("the name of an open file has a frame only for the keyboard", async (t) => {
+  const { page } = await openIn(t, "Studium");
+  const name = page.getByRole("complementary").getByRole("heading", { name: "Noten.csv" });
+  const check = async (outline: string, what: string) => {
+    await name.waitFor();
+    await page.waitForFunction(() => document.activeElement?.matches(".insp h3"));
+    assert.equal(await name.evaluate((name) => getComputedStyle(name).outlineStyle), outline, what);
+  };
+  await file(page, "Noten.csv").click();
+  await check("none", "mouse");
+  await page.reload();
+  await check("none", "reload");
+  await page.keyboard.press("Escape");
+  await name.waitFor({ state: "detached" });
+  await page.waitForFunction(() => document.activeElement?.matches("tr a"));
+  assert.equal(await file(page, "Noten.csv").evaluate((link) => getComputedStyle(link).outlineStyle), "solid");
+  await page.keyboard.press("Enter");
+  await check("solid", "keyboard");
 });
 
 test("a file far down in the list opens beside its row", async (t) => {

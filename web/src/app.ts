@@ -211,14 +211,14 @@ function showSide(): void {
   });
   const known = devices.map(({ name, seen, current }) => {
     const text = create("span", { className: "cut", textContent: shown(name) });
-    if (current) {
-      const said = create("small", { textContent: words.current });
-      return create("li", { className: "nav still" }, icon("device"), text, said);
+    const row = create("li", { className: "nav still" }, icon("device"), text);
+    if (current) row.append(create("small", { textContent: words.current }));
+    else if (seen !== null) {
+      const said = isNow(seen) ? words.seenNow : words.seen(ago(seen, language));
+      // There is no room for this beside the name.
+      row.append(create("div", {}, text, create("small", { textContent: said })));
     }
-    const said = seen === null ? words.neverSeen : isNow(seen) ? words.seenNow : words.seen(ago(seen, language));
-    // There is no room for this beside the name.
-    const both = create("div", {}, text, create("small", { textContent: said }));
-    return create("li", { className: "nav still" }, icon("device"), both);
+    return row;
   });
   const nav = create("nav", { ariaLabel: words.menu, className: "side-nav" }, ...main);
   if (pinned.length > 0) nav.append(label(words.pinned), ...pinned);
@@ -464,10 +464,10 @@ async function show(isSame = false, isQuiet = false): Promise<void> {
     listed = JSON.stringify(files);
     render = () => showRecent(files, address.file);
   } else {
-    let files: api.Deleted[] = [];
-    why = await failure(async () => (files = await api.deleted(signal))).catch(ended(signal));
-    listed = JSON.stringify(files);
-    render = () => showTrash(files);
+    let trash: api.Trash = { files: [], seen: "" };
+    why = await failure(async () => (trash = await api.deleted(signal))).catch(ended(signal));
+    listed = JSON.stringify(trash.files);
+    render = () => showTrash(trash);
   }
   if (signal.aborted || isSignedOut(why)) return;
   const now = address.view === "folder" ? current.folder?.seen : listed;
@@ -766,8 +766,8 @@ function showFolder(open: string | undefined, near = open): void {
     openColumn(note, chosen, {
       close: closeFile,
       openMenu: (anchor) => fileMenu(chosen, anchor),
-      restore: async (path, version) => {
-        const why = await current.restore(path, version);
+      restore: async (path, version, seen) => {
+        const why = await current.restore(path, version, seen);
         refresh(why);
         if (why !== "signed out") say(why ? words.why[why] : words.restored(shown(chosen.name)));
       },
@@ -899,7 +899,7 @@ function fileMenu(entry: api.Entry, place: Place): void {
     [
       { text: words.open, icon: "look", act: () => look(entry) },
       { text: words.download, icon: "down", act: () => downloadLink(entry.id, entry.name).click() },
-      { text: words.versions, icon: "clock", act: () => openFile(open) },
+      { text: words.older, icon: "clock", act: () => openFile(open) },
     ],
     first,
     last,
@@ -971,7 +971,7 @@ function showRecent(files: api.Found[], open: string | undefined): void {
   openColumn(note, chosen, {
     close: closeFile,
     openMenu: (anchor) => foundMenu(chosen, anchor),
-    restore: (path, version) => restore(path, version, chosen.name),
+    restore: (path, version, seen) => restore(path, version, seen, chosen.name),
   });
 }
 
@@ -988,14 +988,14 @@ function foundMenu(file: api.Found, place: Place): void {
 }
 
 /** From a list that is not a folder. */
-async function restore(path: string, version: number, name: string): Promise<void> {
-  const why = await failure(() => api.restore(path, version));
+async function restore(path: string, version: number, seen: string, name: string): Promise<void> {
+  const why = await failure(() => api.restore(path, version, seen));
   if (isSignedOut(why)) return;
   await show(true);
   say(why ? words.why[why] : words.restored(shown(name)));
 }
 
-function showTrash(files: api.Deleted[]): void {
+function showTrash({ files, seen }: api.Trash): void {
   if (files.length === 0) {
     page("deleted", { title: words.trash }, empty(words.emptyTrash, undefined, toFiles()));
     return;
@@ -1006,7 +1006,7 @@ function showTrash(files: api.Deleted[]): void {
     const again = async () => {
       const next = keepFocus(back);
       back.disabled = true;
-      await restore(file.path, file.version, name);
+      await restore(file.path, file.version, seen, name);
       if (!next()) document.getElementById("heading")?.focus();
     };
     const back = button("btn alt again", words.restore, () => void again());
@@ -1089,6 +1089,14 @@ function setUp(): void {
     view.classList.remove("dropping");
     if (canDrop(event) && current.folder) upload([...event.dataTransfer.files], current.id, current.folder);
   });
+  // The name of a file gets the focus so that a screen reader says it. The frame around it is only for
+  // whoever uses the keyboard. The browser also shows it after a reload, when it cannot know yet.
+  const useKeys = (isOn: boolean) => document.documentElement.classList.toggle("keys", isOn);
+  document.addEventListener("pointerdown", () => useKeys(false), { capture: true });
+  document.addEventListener("keydown", ({ key, target }) => {
+    // That of a phone types too.
+    if (key === "Tab" || !(target instanceof HTMLInputElement)) useKeys(true);
+  }, { capture: true });
   document.addEventListener("keydown", (event) => {
     // One at a time: what lies above the file goes first.
     if (event.key === "Escape" && !event.repeat && !event.defaultPrevented) {

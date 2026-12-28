@@ -47,6 +47,18 @@ export interface Version {
   current: boolean;
 }
 
+/** `seen` is that of a folder, for whoever restores something out of this list. */
+export interface Versions {
+  path: string;
+  versions: Version[];
+  seen: string;
+}
+
+export interface Trash {
+  files: Deleted[];
+  seen: string;
+}
+
 export interface Deleted {
   path: string;
   /** The one that was there last. */
@@ -114,15 +126,12 @@ export async function folder(id: string, signal?: AbortSignal): Promise<Folder> 
 }
 
 /** All versions of a file that is there, newest first, and the path under which they are kept. */
-export async function versions(
-  id: string,
-  signal?: AbortSignal,
-): Promise<{ path: string; versions: Version[] }> {
+export async function versions(id: string, signal?: AbortSignal): Promise<Versions> {
   return parseVersions(await read(`/web/versions/${id}`, signal));
 }
 
 /** What was deleted last comes first. */
-export async function deleted(signal?: AbortSignal): Promise<Deleted[]> {
+export async function deleted(signal?: AbortSignal): Promise<Trash> {
   return parseDeleted(await read("/web/deleted", signal));
 }
 
@@ -160,8 +169,9 @@ export async function remove(id: string, seen: string): Promise<void> {
   await send("/web/delete", { id, seen });
 }
 
-export async function restore(path: string, version: number): Promise<void> {
-  await send("/web/restore", { path, version });
+/** Also replaces what is at `path` now, as its newest version. */
+export async function restore(path: string, version: number, seen: string): Promise<void> {
+  await send("/web/restore", { path, version, seen });
 }
 
 export function fileUrl(id: string, version?: number): string {
@@ -243,9 +253,14 @@ export function ascii(target: Target): string {
 
 /** The page may be older than the server, if it has been open for long. */
 export function parseFolder(value: unknown): Folder {
-  const { path, entries, seen = "" } = Object(value);
+  const { path, entries } = Object(value);
+  return { path: list(path).map(parseEntry), entries: list(entries).map(parseEntry), seen: seenOf(value) };
+}
+
+function seenOf(value: unknown): string {
+  const { seen = "" } = Object(value);
   if (typeof seen !== "string") throw unknown();
-  return { path: list(path).map(parseEntry), entries: list(entries).map(parseEntry), seen };
+  return seen;
 }
 
 function parseEntry(value: unknown): Entry {
@@ -262,11 +277,12 @@ function parseFound(value: unknown): Found {
   return { ...parseEntry(value), parent, path };
 }
 
-export function parseVersions(value: unknown): { path: string; versions: Version[] } {
+export function parseVersions(value: unknown): Versions {
   const { path, versions } = Object(value);
   if (typeof path !== "string") throw unknown();
   return {
     path,
+    seen: seenOf(value),
     versions: list(versions).map((value) => {
       const { version, size, changed, device, current } = Object(value);
       if (!Number.isSafeInteger(version) || typeof current !== "boolean") throw unknown();
@@ -276,12 +292,13 @@ export function parseVersions(value: unknown): { path: string; versions: Version
   };
 }
 
-export function parseDeleted(value: unknown): Deleted[] {
-  return list(Object(value).files).map((value) => {
+export function parseDeleted(value: unknown): Trash {
+  const files = list(Object(value).files).map((value) => {
     const { path, version, size, changed, device } = Object(value);
     if (typeof path !== "string" || !Number.isSafeInteger(version)) throw unknown();
     return { path, version, size: count(size), changed: count(changed), device: text(device) };
   });
+  return { files, seen: seenOf(value) };
 }
 
 function list(value: unknown): unknown[] {

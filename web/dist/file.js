@@ -42,7 +42,7 @@ export function fileColumn(file, handlers, signal) {
     const title = create("h3", { textContent: name, ariaLevel: "2", tabIndex: -1 });
     const older = create("div", { className: "versions" });
     void showVersions(older, file, handlers, signal);
-    const column = create("aside", { className: "insp", ariaLabel: name }, create("div", { className: "insp-head" }, title, more, shut), box, open, download, create("h3", { textContent: words.versions, ariaLevel: "2" }), older);
+    const column = create("aside", { className: "insp", ariaLabel: name }, create("div", { className: "insp-head" }, title, more, shut), box, open, download, create("h3", { textContent: words.older, ariaLevel: "2" }), older);
     // The row of the menu knows by this where the focus comes from.
     column.dataset["id"] = file.id;
     return column;
@@ -57,7 +57,7 @@ async function showVersions(place, file, handlers, signal) {
         place.replaceChildren(create("p", { className: "m", textContent: words.why[why || "server"] }));
         return;
     }
-    const { path, versions } = found;
+    const { path, versions, seen } = found;
     const rows = versions.map((version) => {
         const { changed } = version;
         const time = changed === null ? words.unknownDate : date(changed, language, true);
@@ -67,17 +67,18 @@ async function showVersions(place, file, handlers, signal) {
             /^Web browser, /.test(version.device ?? "") ? words.browser : version.device && shown(version.device),
             version.size !== null && size(version.size, language),
         ].filter((text) => text);
-        const restore = () => handlers.restore(path, version.version);
-        const open = button("version", "", () => look(file, version.current ? undefined : { version, time, restore }));
-        open.append(create("span", { textContent: time }));
-        if (details.length > 0) {
-            open.append(create("span", { className: "m fine", textContent: details.join(", ") }));
-        }
+        const restore = () => handlers.restore(path, version.version, seen);
+        const open = button("version", time, () => look(file, version.current ? undefined : { version, time, restore }));
         const row = create("li", { className: "row" }, open);
         if (!version.current) {
             const again = button("link m", words.restore, () => void restore());
             again.ariaLabel = words.restoreThis(time);
             row.append(again);
+        }
+        if (details.length > 0) {
+            const more = create("div", { id: newName(), className: "m fine", textContent: details.join(", ") });
+            open.setAttribute("aria-describedby", more.id);
+            row.append(more);
         }
         return row;
     });

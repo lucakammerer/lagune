@@ -88,7 +88,7 @@ test("after a change, the folder shows it", async (t) => {
   assert.deepEqual(names(current), ["new"]);
   assert.equal(await current.remove(folder), undefined);
   assert.deepEqual(names(current), []);
-  assert.equal(await current.restore("Documents/new/b.txt", 2), undefined);
+  assert.equal(await current.restore("Documents/new/b.txt", 2, current.folder?.seen ?? ""), undefined);
   assert.deepEqual(names(current), ["new"]);
 });
 

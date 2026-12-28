@@ -179,7 +179,8 @@ export class Files {
     return [...files.values()].reverse();
   }
 
-  restore(path: string, number: number): string {
+  restore(device: string, path: string, number: number, seen: unknown): string {
+    if (typeof seen !== "string") throw new Refusal(400);
     const version = this.versions(path).find((entry) => entry.number === number);
     if (!version?.now.bytes) throw new Refusal(404);
     const { bytes } = version.now;
@@ -196,6 +197,7 @@ export class Files {
     const there = this.at(parent, name);
     if (there && !there.bytes) throw new Refusal(409, "taken");
     if (there?.bytes?.equals(bytes)) return there.id;
+    if (there) this.unchanged(device, seen, new Set([there.id]));
     const id = there?.id ?? newId();
     this.put(null, { id, parent, name, bytes });
     return id;
@@ -280,7 +282,7 @@ export async function start(): Promise<Server> {
       files.unchanged(device, body["seen"], new Set([...inside, ...old]), id);
       files.delete(device, id);
     } else if (what === "restore") {
-      return { id: files.restore(String(body["path"]), Number(body["version"])) };
+      return { id: files.restore(device, String(body["path"]), Number(body["version"]), body["seen"]) };
     } else {
       throw new Refusal(404);
     }
@@ -297,14 +299,14 @@ export async function start(): Promise<Server> {
       return { ...own, files: inside.length };
     };
     const version = query.get("version");
+    const seen = String(files.journal.length);
     const text = query.get("q") ?? "";
     if (what === "folder") {
       files.folder(id);
       const entries = [...files.tree.values()].filter((node) => node.parent === id);
-      const seen = String(files.journal.length);
       return { path: files.way(id).map(entry), entries: entries.map(entry), seen };
     }
-    if (what === "deleted") return { files: files.deleted() };
+    if (what === "deleted") return { files: files.deleted(), seen };
     const found = (node: Node) => ({ ...entry(node), parent: node.parent, path: files.path(node.id) });
     if (what === "recent") {
       const all = [...files.tree.values()].filter(({ bytes }) => bytes);
@@ -333,7 +335,7 @@ export async function start(): Promise<Server> {
       if (current) isNewest = false;
       return { version: number, size: now.bytes?.length, changed: now.changed, device, current };
     });
-    return { path, versions };
+    return { path, versions, seen };
   };
 
   const handle = async (request: IncomingMessage, response: ServerResponse) => {

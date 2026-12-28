@@ -111,8 +111,9 @@ export class Current {
     });
   }
 
-  restore(path: string, version: number): Promise<api.Why | undefined> {
-    return this.#change(() => api.restore(path, version));
+  /** `seen` is that of the list it was chosen from. */
+  restore(path: string, version: number, seen: string): Promise<api.Why | undefined> {
+    return this.#change(() => api.restore(path, version, seen));
   }
 
   /**

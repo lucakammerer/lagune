@@ -58,8 +58,9 @@ export async function move(place, seen) {
 export async function remove(id, seen) {
     await send("/web/delete", { id, seen });
 }
-export async function restore(path, version) {
-    await send("/web/restore", { path, version });
+/** Also replaces what is at `path` now, as its newest version. */
+export async function restore(path, version, seen) {
+    await send("/web/restore", { path, version, seen });
 }
 export function fileUrl(id, version) {
     return `/web/file/${id}${version === undefined ? "" : `?version=${version}`}`;
@@ -130,10 +131,14 @@ export function ascii(target) {
 }
 /** The page may be older than the server, if it has been open for long. */
 export function parseFolder(value) {
-    const { path, entries, seen = "" } = Object(value);
+    const { path, entries } = Object(value);
+    return { path: list(path).map(parseEntry), entries: list(entries).map(parseEntry), seen: seenOf(value) };
+}
+function seenOf(value) {
+    const { seen = "" } = Object(value);
     if (typeof seen !== "string")
         throw unknown();
-    return { path: list(path).map(parseEntry), entries: list(entries).map(parseEntry), seen };
+    return seen;
 }
 function parseEntry(value) {
     const { id, name, folder, size, changed, files } = Object(value);
@@ -155,6 +160,7 @@ export function parseVersions(value) {
         throw unknown();
     return {
         path,
+        seen: seenOf(value),
         versions: list(versions).map((value) => {
             const { version, size, changed, device, current } = Object(value);
             if (!Number.isSafeInteger(version) || typeof current !== "boolean")
@@ -165,12 +171,13 @@ export function parseVersions(value) {
     };
 }
 export function parseDeleted(value) {
-    return list(Object(value).files).map((value) => {
+    const files = list(Object(value).files).map((value) => {
         const { path, version, size, changed, device } = Object(value);
         if (typeof path !== "string" || !Number.isSafeInteger(version))
             throw unknown();
         return { path, version, size: count(size), changed: count(changed), device: text(device) };
     });
+    return { files, seen: seenOf(value) };
 }
 function list(value) {
     if (!Array.isArray(value))

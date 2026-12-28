@@ -1014,6 +1014,8 @@ fn slow_downloads_of_three_addresses_leave_places_for_others() {
             stream.write_all(head.as_bytes()).unwrap();
             stream.set_read_timeout(Some(LONG)).unwrap();
             assert_eq!(status(&mut stream), "HTTP/1.1 200");
+            let short = Duration::from_millis(10);
+            stream.set_read_timeout(Some(short)).unwrap();
             open.push(stream);
         }
     }

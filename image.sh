@@ -314,9 +314,10 @@ through() {
   ask -D - -o /dev/null $url/ | grep -qi '^strict-transport-security' || fail "$1: the server does not know of TLS"
   if [ "$1" = caddy ]; then
     program_in_alpine
-    # That one has signed in too.
+    # That one has signed in too, so the tries are counted anew, with one that succeeds as above.
     docker restart lagune > /dev/null
     healthy lagune
+    is "$1: signs in again" "$(sign_in "$password")" 200
   fi
   # The visitor claims another address each time.
   tries=1

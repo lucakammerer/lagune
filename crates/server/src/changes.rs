@@ -179,7 +179,7 @@ impl Server {
             batch,
         };
         let _reserved = self.reserve(&request.batch)?;
-        journal.check_quota(&request)?;
+        journal.check_quota(&request, false)?;
         let is_deletion = matches!(request.batch.last(), Some((Op::Delete { .. }, _)));
         journal.apply(&request, &sizes, is_deletion)?;
         Ok(journal.now()?.end())

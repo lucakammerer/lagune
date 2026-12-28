@@ -562,8 +562,10 @@ impl Server {
             cursor: now.end(),
             batch: all,
         };
-        // Without a look at the limits of the demo or at the space that is left: this is little, whoever has
-        // deleted something by mistake cannot make any, and each deletion comes back only once.
+        // Without a look at the space that is left: this is little, and whoever has deleted something by
+        // mistake cannot make any. But every folder in a deletion can be a deletion too, and come back as well,
+        // so a visitor of the demo needs a limit.
+        journal.check_quota(&request, true)?;
         journal.apply(&request, &sizes, false)?;
         Ok(Some(Undeleted {
             tree,

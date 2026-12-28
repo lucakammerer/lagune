@@ -576,7 +576,7 @@ fn a_visitor_has_only_so_many_changes() {
 fn a_visitor_can_always_bring_back_what_they_deleted() {
     let limits = Limits {
         changes: 6,
-        all_changes: 6,
+        all_changes: 9,
         ..Limits::default()
     };
     let (address, _) = start("site-undelete", limits, Space::default());
@@ -603,7 +603,7 @@ fn a_visitor_can_always_bring_back_what_they_deleted() {
     assert_eq!(visitor.names(), names);
     let full = refused(507, "demo_full");
     assert_eq!(visitor.folder(4), full);
-    // Once for each deletion, so nobody can go on like this for ever.
+    // The second time changes nothing.
     for _ in 0..2 {
         let back = ask("undelete", &json!({ "deletion": deleted["deletion"] }));
         let inside = visitor.json(&format!("folder/{}", back["id"].as_str().unwrap()));

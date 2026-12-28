@@ -1,4 +1,4 @@
-//! What an independent review of the web app has tried. About half of it was possible then.
+//! What two independent reviews of the web app have tried. About half of it was possible then.
 
 mod common;
 #[path = "common/cursor.rs"]
@@ -10,6 +10,7 @@ use std::{
     net::TcpStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
@@ -20,6 +21,7 @@ use common::{PASSWORD, Process, create_account, empty_folder};
 use cursor::cursor_after;
 use engine::{Content, FileId, Kind, Op, Tree};
 use protocol::{Batch, Cursor};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use server::Accounts;
 
@@ -685,4 +687,152 @@ fn what_is_possible_with_a_full_disk() {
         read.is_some_and(whole),
         "it does not start, or the file cannot be read"
     );
+}
+
+fn rename(id: u128, name: &str) -> (Op, Vec<Hash>) {
+    let op = Op::Move {
+        id: FileId(id),
+        parent: FileId::ROOT,
+        name: name.into(),
+    };
+    (op, Vec::new())
+}
+
+/// The content of a file, wherever it is.
+fn content_of(laptop: &mut Laptop, id: u128) -> Option<Content> {
+    laptop.sync(&Batch::new());
+    match laptop.tree.get(FileId(id))?.kind {
+        Kind::File(content) => Some(content),
+        Kind::Folder => None,
+    }
+}
+
+/// Another folder has the name now, so another file has the path. Only the folder has a new entry in the
+/// journal, not the file in it.
+#[test]
+fn a_restore_notices_that_another_folder_is_there() {
+    let place = empty_folder("again-folders");
+    create_account(&place, "ada");
+    let process = Process::start(&place);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    for bytes in [&b"old"[..], b"new", b"another"] {
+        laptop.remote.put(bytes).unwrap();
+    }
+    let edit = |id: u128| {
+        let op = Op::Edit {
+            id: FileId(id),
+            content: content(b"new"),
+        };
+        (op, vec![blake3::hash(b"new")])
+    };
+    laptop.change(&vec![
+        folder(1, 0, "swapped"),
+        file(2, 1, "x", b"old"),
+        folder(3, 0, "other"),
+        file(4, 3, "x", b"another"),
+        folder(5, 0, "deleted"),
+        file(6, 5, "x", b"old"),
+        folder(7, 0, "third"),
+        file(8, 7, "x", b"another"),
+    ]);
+    laptop.change(&vec![edit(2), delete(6), delete(5)]);
+    let versions = browser.json(&format!("versions/{:032x}", 2));
+    let trash = browser.json("deleted");
+    assert_eq!(trash["files"].as_array().unwrap().len(), 1);
+    // Meanwhile somebody renames folders on the laptop.
+    laptop.change(&vec![
+        rename(1, "swapped before"),
+        rename(3, "swapped"),
+        rename(7, "deleted"),
+    ]);
+    let restore = |path: &str, version: &Value, seen: &Value| {
+        let ask = json!({ "path": path, "version": version, "seen": seen });
+        browser.post("restore", &ask)
+    };
+    let answers = [
+        restore(
+            "swapped/x",
+            &versions["versions"][1]["version"],
+            &versions["seen"],
+        ),
+        restore("deleted/x", &trash["files"][0]["version"], &trash["seen"]),
+    ];
+    let now = [4, 8].map(|id| content_of(&mut laptop, id) == Some(content(b"another")));
+    println!("folders: {answers:?}, untouched {now:?}");
+    for id in [4, 8] {
+        let versions = browser.json(&format!("versions/{id:032x}"));
+        let sizes = versions["versions"].as_array().unwrap().iter();
+        let is_there = sizes.map(|it| &it["size"]).any(|size| *size == 7);
+        println!("the bytes of {id} are a version still: {is_there}");
+        assert!(is_there, "LOST");
+    }
+    assert_eq!((answers, now), ([409, 409], [true, true]));
+}
+
+fn only_account(folder: &Path) -> PathBuf {
+    let mut entries = fs::read_dir(folder).unwrap();
+    let account = entries.find_map(|entry| {
+        let path = entry.unwrap().path();
+        path.is_dir().then_some(path)
+    });
+    account.unwrap()
+}
+
+/// As `one_account_does_not_take_all_threads` in `network.rs`, for the browser. The first one is there
+/// to show that the test is right.
+#[test]
+fn uploads_of_one_account_do_not_take_all_threads() {
+    let mut held_up = Vec::new();
+    for what in ["versions", "upload"] {
+        let place = empty_folder(&format!("again-threads-{what}"));
+        create_account(&place, "ada");
+        let process = Process::start(&place);
+        let ada = Browser::new(&process, "ada");
+        assert_eq!(ada.upload(1, "file", b"bytes"), 200);
+        let laptop = Laptop::new(&process, "ada");
+        let journal = only_account(&place).join("journal.sqlite");
+        let journal = Connection::open(journal).unwrap();
+        create_account(&place, "bob");
+        let bob = Browser::new(&process, "bob");
+        assert_eq!(bob.get("recent").0, 200);
+
+        let (_, token) = client::login(&process.url(), "ada", PASSWORD, "another").unwrap();
+        // SQLite waits 5 seconds for this, and the server has the journal meanwhile.
+        journal.execute_batch("BEGIN IMMEDIATE").unwrap();
+        for number in 1..=4 {
+            let remote = Remote::new(&process.url(), &token);
+            thread::spawn(move || {
+                let _ = remote.sync(number, Cursor::START, &Batch::new());
+            });
+        }
+        thread::sleep(Duration::from_millis(500));
+        let requests: Vec<_> = (0..600)
+            .map(|number| {
+                let mut stream = TcpStream::connect(&process.address).unwrap();
+                let head = match what {
+                    "upload" => {
+                        let place = at(100 + number, 0, &number.to_string());
+                        let head = ada.head("POST /web/upload");
+                        format!("{head}\r\ncloud-file: {place}\r\ncontent-length: 5")
+                    }
+                    _ => ada.head(&format!("GET /web/versions/{:032x}", 1)),
+                };
+                write!(stream, "{head}\r\nhost: cloud\r\n\r\n").unwrap();
+                stream
+            })
+            .collect();
+        thread::sleep(Duration::from_secs(1));
+        let (sender, answer) = mpsc::channel();
+        let start = Instant::now();
+        thread::spawn(move || sender.send(bob.get("recent").0));
+        let quick = answer.recv_timeout(Duration::from_secs(3));
+        let answer = quick.or_else(|_| answer.recv_timeout(Duration::from_secs(60)));
+        println!("{what}: bob {answer:?} after {:?}", start.elapsed());
+        if quick != Ok(200) {
+            held_up.push(what);
+        }
+        drop((requests, laptop, journal));
+    }
+    assert!(held_up.is_empty(), "{held_up:?}");
 }

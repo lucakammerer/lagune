@@ -77,7 +77,12 @@ fn ask(address: &str, from: &str, what: &str, headers: Headers, body: &[u8]) -> 
         headers: headers
             .map(|(name, value)| (name.to_string(), value.to_str().unwrap().into()))
             .collect(),
-        body: answer.body_mut().read_to_vec().unwrap(),
+        body: answer
+            .body_mut()
+            .with_config()
+            .limit(u64::MAX)
+            .read_to_vec()
+            .unwrap(),
     }
 }
 
@@ -408,6 +413,23 @@ fn the_demo_is_only_for_people_and_only_the_demo() {
         let answer = visitor.ask(&format!("POST /{path}"), &[], b"");
         assert_eq!(answer.status, 404, "{path}");
     }
+    // Somebody has mistyped it.
+    for path in [
+        "/nothing",
+        "/demo/nothing",
+        "/en/nothing",
+        "/demo/web/nothing",
+    ] {
+        let headers = [("sec-fetch-site", "none")];
+        let answer = ask(
+            &address,
+            "203.0.113.7",
+            &format!("GET {path}"),
+            &headers,
+            b"",
+        );
+        assert_eq!(answer.status, 404, "{path}");
+    }
 
     // A page of somebody else cannot do anything in the name of its visitor.
     let body = at(1, "folder").to_string();
@@ -512,7 +534,10 @@ fn a_visitor_has_only_so_much_space() {
     assert_eq!(stored, 1, "{results:?}");
     assert!(results.iter().all(|it| *it == done() || *it == full));
     // A small one needs more than its bytes, so many of them are not for nothing either.
-    let small = (100..200).take_while(|id| visitor.upload(*id, &id.to_string(), b"x") == done());
+    let small = (100..200).take_while(|id| {
+        let name = id.to_string();
+        visitor.upload(*id, &name, name.as_bytes()) == done()
+    });
     let small = small.count();
     assert!((1..15).contains(&small), "{small}");
     // What was uploaded is there, and others have what they had.
@@ -815,6 +840,12 @@ fn a_restart_ends_all_visits() {
     }
     fs::write(folder.join("letter.txt"), "mine").unwrap();
     assert_eq!(copies(&folder).len(), 3);
+    // The cookie only has the second.
+    let (_, visited) = cookie.rsplit_once('.').unwrap();
+    let visited = Duration::from_secs(visited.parse().unwrap());
+    wait_until("the clock stands still", || {
+        SystemTime::UNIX_EPOCH.elapsed().unwrap() >= visited + Duration::from_secs(1)
+    });
     let process = Process::spawn(site(&folder));
     assert_eq!(copies(&folder).len(), 2);
     for name in others {

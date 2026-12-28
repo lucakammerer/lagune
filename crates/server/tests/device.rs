@@ -1209,7 +1209,7 @@ fn a_device_that_forgot_its_last_number_is_heard_at_once() {
     let [state, backup] = ["state", "backup"].map(|name| first.folder.join(name));
     fs::copy(&state, &backup).unwrap();
     first.start();
-    let start = Instant::now();
+    let (start, clock) = (Instant::now(), SystemTime::now());
     for _ in 0..500 {
         first.sync();
     }
@@ -1222,9 +1222,22 @@ fn a_device_that_forgot_its_last_number_is_heard_at_once() {
     fs::copy(&backup, &state).unwrap();
     first.start();
     first.write("new", "new");
+    // If it is ignored, this says whether the clock or the numbers were the reason.
+    let mut paths = fs::read_dir(folder.join("server")).unwrap();
+    let account = paths.find_map(|it| Some(it.unwrap().path()).filter(|it| it.is_dir()));
+    let journal = Connection::open(account.unwrap().join("journal.sqlite")).unwrap();
+    let latest = "SELECT max(latest) FROM devices";
+    let latest: i64 = journal.query_row(latest, (), |row| row.get(0)).unwrap();
+    drop(journal);
+    let (waited, now) = (start.elapsed(), SystemTime::now());
     let start = Instant::now();
-    first.sync();
+    let result = first.device.as_mut().unwrap().sync();
     let one = start.elapsed();
+    assert!(
+        result.is_ok(),
+        "{result:?}, {many:?} for many, then {waited:?}, by the clock {:?}, now {now:?}, latest {latest}",
+        now.duration_since(clock)
+    );
     assert_eq!(Observer::new(&process).journal().len(), 1);
     assert!(one < many / 10, "{one:?} of {many:?}");
 }

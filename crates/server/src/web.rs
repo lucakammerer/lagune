@@ -105,6 +105,8 @@ pub fn routes(base: &str, accounts: &Arc<Accounts>) -> Router<Arc<Accounts>> {
     if is_demo {
         router = router.layer(from_fn_with_state(accounts.clone(), limit_visitors));
     }
+    // Without this, whoever mistypes an address of any page would get what a foreign page gets.
+    router = router.fallback(|| async { StatusCode::NOT_FOUND });
     let policy = app_policy(is_demo);
     for &(address, kind, content) in APP {
         let content = Bytes::from_static(content);

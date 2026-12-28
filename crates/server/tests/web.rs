@@ -1715,8 +1715,9 @@ fn a_window_of_another_account_changes_nothing() {
                 APP,
                 ("cookie", &*browser.cookie),
                 ("content-type", "application/json"),
-                ("lagune-file", &*body),
             ];
+            // A header has only ASCII, and the password has more.
+            headers.extend(bytes.as_ref().map(|_| ("lagune-file", &*body)));
             headers.extend(account.map(|account| ("lagune-account", account)));
             let bytes = bytes.as_deref().unwrap_or(body.as_bytes());
             outcome(ask(&process, &format!("POST /web/{path}"), &headers, bytes))

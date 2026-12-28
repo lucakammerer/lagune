@@ -941,9 +941,11 @@ fn an_address_has_only_so_many_requests_at_once() {
     wait_until("they still count", || slow.get("folders").status == 200);
 
     // Nobody needs such a long head.
-    let long = "x".repeat(40_000);
+    let long = "x".repeat(100_000);
     let mut stream = TcpStream::connect(&address).unwrap();
-    let head = format!("GET / HTTP/1.1\r\nHost: lagune.example\r\nX-Long: {long}\r\n\r\n");
+    let head = format!(
+        "GET / HTTP/1.1\r\nHost: lagune.example\r\nConnection: close\r\nX-Long: {long}\r\n\r\n"
+    );
     // It may hang up before it has all of it.
     let _ = stream.write_all(head.as_bytes());
     let mut answer = Vec::new();

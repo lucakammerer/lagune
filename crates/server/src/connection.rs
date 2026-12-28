@@ -23,7 +23,8 @@ use tokio::{
 /// connection that nobody needs (Traefik 90 seconds), or they would send something on one that ends.
 pub const HEAD: Duration = Duration::from_secs(120);
 
-/// How long it may be, in bytes. By itself `hyper` would take 400 KB from anybody.
+/// How much of it `hyper` reads before it refuses, in bytes. What comes together with the end of that counts
+/// too, so a head of twice this can pass. By itself it would take 400 KB from anybody.
 const LONGEST_HEAD: usize = 32 * 1024;
 
 /// What the system keeps of an answer for one connection of the demo, in bytes. By itself it takes up to 4 MB

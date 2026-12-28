@@ -1209,35 +1209,31 @@ fn a_device_that_forgot_its_last_number_is_heard_at_once() {
     let [state, backup] = ["state", "backup"].map(|name| first.folder.join(name));
     fs::copy(&state, &backup).unwrap();
     first.start();
-    let (start, clock) = (Instant::now(), SystemTime::now());
+    let start = Instant::now();
     for _ in 0..500 {
         first.sync();
     }
     let many = start.elapsed();
-    // A number is the time in milliseconds, but always a new one. So those of a fast computer are ahead of
-    // the clock by now, and nobody restores a backup that soon.
-    thread::sleep(Duration::from_millis(600).saturating_sub(many));
-
-    first.device = None;
-    fs::copy(&backup, &state).unwrap();
-    first.start();
-    first.write("new", "new");
-    // If it is ignored, this says whether the clock or the numbers were the reason.
+    // A number is the time in milliseconds, but always a new one. So if the last requests took less than a
+    // millisecond each, their numbers are ahead of the clock by now, and nobody restores a backup that soon.
     let mut paths = fs::read_dir(folder.join("server")).unwrap();
     let account = paths.find_map(|it| Some(it.unwrap().path()).filter(|it| it.is_dir()));
     let journal = Connection::open(account.unwrap().join("journal.sqlite")).unwrap();
     let latest = "SELECT max(latest) FROM devices";
     let latest: i64 = journal.query_row(latest, (), |row| row.get(0)).unwrap();
     drop(journal);
-    let (waited, now) = (start.elapsed(), SystemTime::now());
+    let latest = SystemTime::UNIX_EPOCH + Duration::from_millis(latest.try_into().unwrap());
+    let ahead = latest.duration_since(SystemTime::now()).unwrap_or_default();
+    assert!(ahead < Duration::from_millis(500), "{ahead:?}");
+    thread::sleep(ahead + Duration::from_millis(1));
+
+    first.device = None;
+    fs::copy(&backup, &state).unwrap();
+    first.start();
+    first.write("new", "new");
     let start = Instant::now();
-    let result = first.device.as_mut().unwrap().sync();
+    first.sync();
     let one = start.elapsed();
-    assert!(
-        result.is_ok(),
-        "{result:?}, {many:?} for many, then {waited:?}, by the clock {:?}, now {now:?}, latest {latest}",
-        now.duration_since(clock)
-    );
     assert_eq!(Observer::new(&process).journal().len(), 1);
     assert!(one < many / 10, "{one:?} of {many:?}");
 }

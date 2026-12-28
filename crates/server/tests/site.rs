@@ -863,6 +863,7 @@ fn whoever_changes_something_at_the_end_leaves_nothing() {
     let limits = Limits {
         life: 3,
         requests_of_one: u32::MAX,
+        percent_of_one: 100,
         ..Limits::default()
     };
     let (address, folder) = start("site-end", limits, Space::default());

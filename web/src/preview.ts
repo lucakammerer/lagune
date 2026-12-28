@@ -51,7 +51,7 @@ export function look(bytes: Uint8Array<ArrayBuffer>, whole: boolean, name: strin
   return text === undefined ? { kind: "none" } : { kind: "text", text, whole };
 }
 
-function isPdf(name: string): boolean {
+export function isPdf(name: string): boolean {
   return /\.pdf$/i.test(name);
 }
 

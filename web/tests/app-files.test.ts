@@ -37,6 +37,10 @@ test("a file opens with its preview and its older versions", async (t) => {
   assert.equal(now(), "# Woche 9\n");
   await page.waitForFunction(() => document.querySelectorAll(".vs button").length === 3);
   assert.equal(await versions.first().getAttribute("aria-pressed"), "true", "it shows what is there now");
+  // The server does not know who has brought it back.
+  await window.getByRole("term").filter({ hasText: "Geändert" }).waitFor();
+  await window.locator("dt.unseen").waitFor({ state: "attached" });
+  assert.equal(await window.getByText("Unbekannt").count(), 0);
   await undo(page).click();
   await said(page, "Die vorherige Version ist wieder aktuell.");
   assert.match(now(), /Eigenvektor/);
@@ -98,6 +102,38 @@ test("previews of an image, a PDF and text, and nothing of somebody else runs", 
   assert.equal(await row(page, "drawing.svg").locator("canvas, img").count(), 0);
   assert.equal(await page.title(), `Studium · ${NAME}`);
   assert.deepEqual(errors, []);
+});
+
+test("a PDF is a white page until it is there, and another version comes when it can be seen", async (t) => {
+  const { page, server, ids } = await openIn(t, "Studium");
+  const id = ids["Studium/Zusammenfassung.pdf"] ?? "";
+  const node = server.ada.tree.get(id);
+  assert.ok(node?.bytes);
+  server.ada.put("Server", { ...node, bytes: Buffer.concat([node.bytes, Buffer.from("\n")]) });
+  await page.reload();
+  // What lies on top in the middle of the stage, in every frame.
+  await page.evaluate(() => {
+    const seen: string[] = ((window as unknown as { seen: string[] }).seen = []);
+    const step = () => {
+      const stage = document.querySelector("dialog[open] .pv");
+      const sheets = [...(stage?.querySelectorAll(".sheet") ?? [])];
+      const top = sheets.at(-1);
+      const what = !stage ? "" : !top ? "nothing" : top.querySelector(".paper") ? "paper" : top.querySelector("iframe.drawn") ? "page" : top.querySelector("iframe") ? "dark" : "else";
+      if (seen.at(-1) !== what) seen.push(what);
+      requestAnimationFrame(step);
+    };
+    step();
+  });
+  const seen = () => page.evaluate(() => (window as unknown as { seen: string[] }).seen);
+  await file(page, "Zusammenfassung.pdf").click();
+  const window_ = look(page, "Zusammenfassung.pdf");
+  await window_.locator("iframe.drawn").waitFor();
+  await page.waitForFunction(() => !document.querySelector(".paper"));
+  assert.deepEqual((await seen()).filter((what) => what), ["paper", "page"]);
+  await window_.locator(".vs button").nth(1).click();
+  await page.waitForFunction(() => document.querySelectorAll(".pv iframe").length === 2);
+  await page.waitForFunction(() => document.querySelectorAll(".pv iframe").length === 1);
+  assert.deepEqual((await seen()).filter((what) => what), ["paper", "page"], "there was always a page");
 });
 
 test("a browser without a viewer for PDFs says so", async (t) => {

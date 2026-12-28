@@ -2,13 +2,22 @@
 // an address of its own, so going back closes it, as people expect of what fills a phone.
 import * as api from "./api.js";
 import { failure } from "./folder.js";
-import { enter } from "./motion.js";
+import { enter, leave } from "./motion.js";
 import { date, size } from "./names.js";
 import { button, create, icon, iconButton, newName, openDialog, shown, shut, windowOf } from "./page.js";
-import { load } from "./preview.js";
+import { isPdf, load } from "./preview.js";
 import { language, words } from "./words.js";
 /** In milliseconds. What is there sooner does not have to say that it comes. */
 const PATIENCE = 300;
+/**
+ * In milliseconds, from when a PDF is in its frame. Chrome does not say when its viewer has drawn the page:
+ * `load` comes long before, no message is answered, and nothing can be measured. It took 160 ms at most,
+ * and 500 ms for the first one, for which the viewer has to start. Until then the viewer is dark, so
+ * something else lies above it.
+ */
+const DRAWN = 320;
+const DRAWN_FIRST = 800;
+let hasViewer = false;
 /** Those that look like a page of a book, and not like a program. */
 const PROSE = /\.(md|txt|markdown|text)$/i;
 export function downloadLink(id, name, version) {
@@ -23,8 +32,6 @@ export class Look {
     #versions;
     /** The one that is shown, or nothing for that of now. */
     #version;
-    /** Until the window has its full size, nothing heavy happens in it. */
-    #hasOpened;
     #title = create("h2", { id: newName(), className: "cut" });
     #before;
     #after;
@@ -55,11 +62,9 @@ export class Look {
         this.#fill();
         openDialog(dialog, isAnimated ? () => handlers.thumb(this.#item.id) : undefined);
         dialog.focus();
-        const window = dialog.querySelector(".win");
         if (!isAnimated)
             for (const one of dialog.getAnimations({ subtree: true }))
                 one.cancel();
-        this.#hasOpened = Promise.allSettled(window?.getAnimations().map(({ finished }) => finished) ?? []);
         void this.#show(0);
         void this.#loadVersions();
     }
@@ -165,14 +170,16 @@ export class Look {
         const device = deleted ? deleted.device : chosen?.device;
         // As api.ts names those that sign in here.
         const from = /^Web browser(,|$)/.test(device ?? "") ? words.browser : device && shown(device);
-        const isKnown = deleted !== undefined || this.#versions !== undefined;
         const facts = [
             [deleted ? words.deleted : words.changed, changed === null ? words.unknown : date(changed, language)],
             [words.size, bytes === null ? words.unknown : size(bytes, language)],
-            // Its line is there from the beginning, so that nothing jumps.
-            [words.device, from || (isKnown ? words.unknown : "\u00a0")],
+            // The server does not say who has brought a version back. The line keeps its place, so that nothing jumps.
+            [words.device, from || ""],
         ];
-        this.#facts.replaceChildren(...facts.flatMap(([term, text]) => [create("dt", { textContent: term }), create("dd", { textContent: text })]));
+        this.#facts.replaceChildren(...facts.flatMap(([term, text]) => {
+            const className = text ? "" : "unseen";
+            return [create("dt", { className, textContent: term }), create("dd", { className, textContent: text || "\u00a0" })];
+        }));
     }
     async #loadVersions() {
         if (this.#item.deleted)
@@ -272,9 +279,15 @@ export class Look {
         const { name, deleted } = this.#item;
         const version = deleted?.version ?? this.#version;
         const bytes = this.#versions?.versions.find((one) => one.version === version)?.size ?? this.#item.size;
+        // Another version takes the place of the one that is shown, and that stays until it can.
+        const stays = direction === 0 && this.#stage.querySelector(".sheet") !== null;
+        const clear = () => {
+            for (const old of this.#stage.querySelectorAll(".sheet, .wait"))
+                old.remove();
+        };
         const put = (className, ...content) => {
             const sheet = create("div", { className: `sheet ${className}`.trim() }, ...content);
-            this.#stage.querySelector(".sheet")?.remove();
+            clear();
             this.#stage.prepend(sheet);
             if (direction !== 0)
                 enter(sheet, { opacity: 0, transform: `translateX(${direction * 60}px)` }, { time: 420, easing: "sm" });
@@ -285,7 +298,16 @@ export class Look {
             return sheet;
         };
         const note = (text, ...more) => put("mid", create("p", { className: "m", role: "status", textContent: text }), ...more);
-        const waiting = setTimeout(() => note(words.loading), PATIENCE);
+        // The page of a PDF is white, and there from the beginning.
+        const paper = !stays && isPdf(name) && navigator.pdfViewerEnabled ? create("div", { className: "paper" }) : undefined;
+        const page = paper && put("whole", paper);
+        const waiting = setTimeout(() => {
+            const text = create("p", { className: "wait", role: "status", textContent: words.loading });
+            if (stays || paper)
+                this.#stage.append(text);
+            else
+                note(words.loading);
+        }, PATIENCE);
         signal.addEventListener("abort", () => clearTimeout(waiting));
         let preview;
         try {
@@ -327,17 +349,38 @@ export class Look {
         const url = URL.createObjectURL(preview.blob);
         signal.addEventListener("abort", () => URL.revokeObjectURL(url));
         if (preview.kind === "pdf") {
-            await this.#hasOpened;
-            if (signal.aborted)
-                return;
             clearTimeout(waiting);
+            this.#stage.querySelector(".wait")?.remove();
             // The viewer of the browser. The policy lets nothing but our own bytes into a frame.
             // Its own buttons would do the same as ours beside it.
             const src = `${url}#toolbar=0&navpanes=0&view=FitH`;
             const frame = create("iframe", { src, title: words.preview(shown(name)) });
             // Chrome draws a dark edge around the page, which is out of sight then. A scrollbar must not be.
             frame.classList.toggle("edge", "userAgentData" in navigator && !hasWideScrollbars());
-            return void put("whole", frame);
+            const sheet = page ?? create("div", { className: "sheet whole" });
+            const isDrawn = drawn(frame);
+            // The first one in it is the lowest.
+            sheet.prepend(frame);
+            if (!page)
+                this.#stage.prepend(sheet);
+            // Chrome does not draw what is all covered, and then it would be dark for a moment when it is seen.
+            const above = paper ? [paper] : [...this.#stage.querySelectorAll(".sheet")].filter((one) => one !== sheet);
+            for (const one of above)
+                one.classList.add("veil");
+            await isDrawn;
+            frame.classList.add("drawn");
+            if (signal.aborted) {
+                // Nobody has seen it.
+                if (!page)
+                    sheet.remove();
+                return;
+            }
+            if (paper)
+                leave(paper, { opacity: 0 }, 140);
+            else
+                for (const old of above)
+                    leave(old, { opacity: 0 }, 1);
+            return;
         }
         const image = create("img", { src: url, alt: shown(name) });
         const isFine = await image.decode().then(() => true, () => false);
@@ -349,6 +392,28 @@ export class Look {
         else
             note(words.damaged);
     }
+}
+/** When a page can be seen in it, as well as that can be known. */
+function drawn(frame) {
+    return new Promise((resolve) => {
+        // The browser may never say it, if it does not like the file.
+        const late = setTimeout(resolve, 2 * DRAWN_FIRST);
+        const loaded = () => {
+            clearTimeout(late);
+            setTimeout(resolve, hasViewer ? DRAWN : DRAWN_FIRST);
+            hasViewer = true;
+            try {
+                // In Chrome, this is what is there before the viewer, and it is dark too.
+                const body = frame.contentDocument?.body;
+                if (body)
+                    body.style.backgroundColor = "#fff";
+            }
+            catch {
+                // In other browsers, the viewer is not ours.
+            }
+        };
+        frame.addEventListener("load", loaded, { once: true });
+    });
 }
 /** Whether they take a place of their own, as with a mouse on most systems, and do not lie above what is scrolled. */
 function hasWideScrollbars() {

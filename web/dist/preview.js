@@ -36,7 +36,7 @@ export function look(bytes, whole, name) {
     const text = isPdf(name) ? undefined : decode(bytes, whole);
     return text === undefined ? { kind: "none" } : { kind: "text", text, whole };
 }
-function isPdf(name) {
+export function isPdf(name) {
     return /\.pdf$/i.test(name);
 }
 /** By the first bytes, each as one character. The name only helps with a PDF that begins late. */

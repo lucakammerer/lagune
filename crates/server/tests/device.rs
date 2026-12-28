@@ -3394,3 +3394,62 @@ fn a_device_that_was_away_for_longer_than_versions_stay_still_syncs() {
         [files.clone(), files.clone(), files]
     );
 }
+
+/// How much is in a folder and all those in it.
+fn size(folder: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return 0;
+    };
+    let sizes = entries.flatten().map(|entry| match entry.file_type() {
+        Ok(kind) if kind.is_dir() => size(&entry.path()),
+        _ => entry.metadata().map_or(0, |it| it.len()),
+    });
+    sizes.sum()
+}
+
+/// A file for which there is not enough space must not take the space of all others.
+#[test]
+fn a_file_that_is_too_large_leaves_space_for_small_ones() {
+    let (process, folder) = start("too-large");
+    let mut computer = Computer::new(&process, &folder, "first");
+    let mut observer = Observer::new(&process);
+    drop(process);
+    let accounts_folder = folder.join("server");
+    let there = size(&accounts_folder);
+    let same = accounts_folder.clone();
+    // Ten MB, and what is stored there makes it less, as on a real disk.
+    let space = Space::measured(1, move || {
+        Ok((there + 10_000_000).saturating_sub(size(&same)))
+    });
+    let accounts = Accounts::open(&accounts_folder).unwrap();
+    let address = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    let address = address.unwrap().to_string();
+    computer.url = format!("http://{address}");
+    observer.server = Remote::new(&computer.url, &observer.token);
+    thread::spawn(move || server::serve(accounts.with_space(space), &address, None));
+    let start = Instant::now();
+    while observer.server.devices().is_err() {
+        assert!(start.elapsed() < LONG, "the server does not start");
+        thread::sleep(Duration::from_millis(10));
+    }
+    computer.start();
+
+    let mut large = vec![0; 30_000_000];
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"large");
+    hasher.finalize_xof().fill(&mut large);
+    fs::write(computer.path("large"), large).unwrap();
+    let result = computer.device.as_mut().unwrap().sync();
+    assert!(
+        matches!(result, Err(Error::Refused(Refusal::Full))),
+        "{result:?}"
+    );
+    let taken = size(&accounts_folder) - there;
+    computer.write("small", "small");
+    let _ = computer.device.as_mut().unwrap().sync();
+    let problems = computer.device.as_ref().unwrap().problems();
+    assert!(
+        observer.has("small"),
+        "{taken} bytes are taken by a file that is not there: {problems:?}"
+    );
+}

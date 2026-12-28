@@ -920,3 +920,119 @@ fn two_hundred_copies_fit_into_the_memory() {
     let answer = ask(&process.address, "203.0.113.250", "GET /demo/", &[], b"");
     assert_eq!(answer.status, 503);
 }
+
+/// Sites below the same domain belong to others. A cookie without `__Host-` can also come from one of
+/// them, for all names of the domain and with a longer path, which browsers send first. Then what a visitor
+/// uploads is in a copy that somebody else can read.
+#[test]
+fn no_other_site_can_set_the_cookie_of_a_visitor() {
+    let (address, _) = start("site-neighbour", Limits::default(), Space::default());
+    let attacker = Visitor::new(&address, "203.0.113.8");
+    let victim = Visitor::new(&address, "203.0.113.7");
+    let both = format!("{}; {}", attacker.cookie, victim.cookie);
+    let place = at(1, "private").to_string();
+    let headers = [APP, DEMO, ("cookie", &*both), ("lagune-file", &*place)];
+    let what = "POST /demo/web/upload";
+    ask(&address, &victim.from, what, &headers, b"private");
+    let read = attacker.get(&format!("file/{:032x}", 1));
+    assert!(
+        victim.cookie.starts_with("__Host-"),
+        "{} lets a neighbour choose the copy, who then reads {:?}",
+        victim.cookie.split('=').next().unwrap(),
+        String::from_utf8_lossy(&read.body)
+    );
+}
+
+/// One visitor makes the longest list there can be, and asks for it many times without reading it.
+#[test]
+fn answers_that_nobody_reads_fit_into_the_memory() {
+    let folder = empty_folder("site-long-lists");
+    let process = Process::spawn(site(&folder));
+    let visitor = Visitor::new(&process.address, "203.0.113.7");
+    let within = |id: u128, parent: &str, name: String| json!({ "id": format!("{id:032x}"), "parent": parent, "name": name });
+    // JSON makes six bytes of each.
+    let long = "\u{1}".repeat(250);
+    let mut parent = ROOT.to_string();
+    for id in 1..=15 {
+        assert_eq!(visitor.post("create", &within(id, &parent, long.clone())), done());
+        parent = format!("{id:032x}");
+    }
+    for id in 1000..1984 {
+        let name = format!("{id}{}", "\u{1}".repeat(200));
+        let place = within(id, &parent, name).to_string();
+        let answer = visitor.ask("POST /demo/web/upload", &[("lagune-file", &place)], b"");
+        assert_eq!(answer.outcome(), done());
+    }
+    let seen = visitor.json(&format!("folder/{ROOT}"))["seen"].clone();
+    let delete = json!({ "id": format!("{:032x}", 1), "seen": seen });
+    assert_eq!(visitor.post("delete", &delete), done());
+    let len = visitor.get("deleted").body.len();
+
+    let mut open = Vec::new();
+    for _ in 0..40 {
+        let mut stream = TcpStream::connect(&process.address).unwrap();
+        let head = format!(
+            "GET /demo/web/deleted HTTP/1.1\r\nHost: lagune.example\r\nX-Forwarded-For: {}\r\n\
+             Sec-Fetch-Site: same-origin\r\nCookie: {}\r\n\r\n",
+            visitor.from, visitor.cookie
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        open.push(stream);
+    }
+    thread::sleep(Duration::from_secs(10));
+    let status = fs::read_to_string(format!("/proc/{}/status", process.child.id())).unwrap();
+    let line = status.lines().find(|line| line.starts_with("VmHWM:")).unwrap();
+    let kilobytes: u64 = line.split_whitespace().nth(1).unwrap().parse().unwrap();
+    assert!(
+        kilobytes < 512 * 1024,
+        "{} MB for {} connections of one visitor with {len} bytes each",
+        kilobytes / 1024,
+        open.len()
+    );
+}
+
+/// As in `a_download_that_nobody_reads_ends`, but whoever has the places reads a little all the time.
+#[test]
+fn slow_downloads_of_three_addresses_leave_places_for_others() {
+    let limits = Limits {
+        patience: Duration::from_secs(5),
+        ..Limits::default()
+    };
+    let (address, _) = start("site-drip", limits, Space::default());
+    let bytes = vec![7; 19_000_000];
+    let mut open = Vec::new();
+    for number in 0..3 {
+        let visitor = Visitor::new(&address, &format!("203.0.113.{number}"));
+        assert_eq!(visitor.upload(1, "large", &bytes), done());
+        for _ in 0..8 {
+            let mut stream = TcpStream::connect(&address).unwrap();
+            let head = format!(
+                "GET /demo/web/file/{:032x} HTTP/1.1\r\nHost: lagune.example\r\n\
+                 X-Forwarded-For: {}\r\nSec-Fetch-Site: same-origin\r\nCookie: {}\r\n\r\n",
+                1, visitor.from, visitor.cookie
+            );
+            stream.write_all(head.as_bytes()).unwrap();
+            stream.set_read_timeout(Some(LONG)).unwrap();
+            assert_eq!(status(&mut stream), "HTTP/1.1 200");
+            open.push(stream);
+        }
+    }
+    let (stop, stopped) = mpsc::channel::<()>();
+    let slow = thread::spawn(move || {
+        let mut buffer = vec![0; 100_000];
+        while stopped.recv_timeout(Duration::from_secs(1)).is_err() {
+            for stream in &mut open {
+                let _ = stream.read(&mut buffer);
+            }
+        }
+    });
+    // Twice as long as somebody may read nothing.
+    thread::sleep(Duration::from_secs(10));
+    let start = Instant::now();
+    let other = Visitor::new(&address, "203.0.113.99");
+    let sample = other.json("recent")["files"][0]["id"].clone();
+    let sample = other.get(&format!("file/{}", sample.as_str().unwrap()));
+    stop.send(()).unwrap();
+    slow.join().unwrap();
+    assert_eq!(sample.outcome(), done(), "after {:?}", start.elapsed());
+}

@@ -1715,8 +1715,9 @@ fn a_window_of_another_account_changes_nothing() {
                 APP,
                 ("cookie", &*browser.cookie),
                 ("content-type", "application/json"),
-                ("lagune-file", &*body),
             ];
+            // A header has only ASCII, and the password has more.
+            headers.extend(bytes.as_ref().map(|_| ("lagune-file", &*body)));
             headers.extend(account.map(|account| ("lagune-account", account)));
             let bytes = bytes.as_deref().unwrap_or(body.as_bytes());
             outcome(ask(&process, &format!("POST /web/{path}"), &headers, bytes))
@@ -2404,7 +2405,9 @@ fn a_new_password_signs_out_all_other_browsers() {
 #[test]
 fn a_password_may_be_tried_ten_times() {
     let folder = empty_folder("password-tries");
-    create_account(&folder, "ada");
+    let accounts = folder.join("lagune");
+    fs::create_dir(&accounts).unwrap();
+    create_account(&accounts, "ada");
     let mut command = Command::new(env!("CARGO_BIN_EXE_lagune-server"));
     command.arg("start").arg(&folder).arg("127.0.0.1:0");
     let process = Process::spawn(command);

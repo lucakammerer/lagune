@@ -248,7 +248,8 @@ impl Demo {
         Ok(format!("{secret}.{now}"))
     }
 
-    /// Who has this cookie. Nobody if their hour is over, or if it is from before the last start.
+    /// Who has this cookie. Nobody if their hour is over, or if it is from before the second of the last
+    /// start. From that second they get the samples again, because nothing of theirs is left.
     ///
     /// The result is what the rest of the server takes for a token: a hash of the secret, and then when
     /// the visit began. Only this is ever stored.

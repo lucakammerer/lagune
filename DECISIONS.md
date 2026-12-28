@@ -474,3 +474,5 @@ The simulated device and server do this already. The real ones have to do the sa
 - **`a_full_disk_is_said_to_be_full`** now also expects the word `full`.
 - **`tests/demo.rs` is `tests/start.rs`**, because `start` has no samples any more. The password has at least 12 characters instead of 16. What the samples look like is in `tests/site.rs`. A start that is killed is complete if the account is there, and its leftovers are called `.lagune-unfinished`.
 - **The tests start the server with `LAGUNE_KEEP_FREE_MB=0`**, because their disk in the gate has only 2 GB. The limit has tests of its own.
+- **`src/garbage/tests.rs`** waits for the lock like the others when it opens a server again, because one of its tests starts `mkfifo`. The checks are the same.
+- **`a_device_that_forgot_its_last_number_is_heard_at_once`** says what the clock and the numbers were if the server ignores the device. It was red twice, and the message did not say why. The checks are the same.

@@ -19,12 +19,24 @@ use protocol::{Batch, Cursor, RESTORED, Refusal};
 
 use super::KEPT;
 use crate::{Error, Request, Server, history, lock};
+#[path = "../../tests/common/lock.rs"]
+mod opening;
 
 const DAY: i64 = 24 * 60 * 60;
 const DEVICES: usize = 3;
 /// So few that files share them, and that one which was garbage is needed again.
 const CHUNKS: [&[u8]; 6] = [b"a", b"b", b"c", b"d", b"e", b"f"];
 const NAMES: [&str; 3] = ["x", "y", "z"];
+
+fn open(folder: &Path) -> Server {
+    let open = || {
+        Server::open(folder).map_err(|error| match error {
+            Error::Storage(error) => error,
+            other => panic!("{other:?}"),
+        })
+    };
+    opening::wait_for_lock(open).unwrap()
+}
 
 /// In memory if possible, because every step waits for the disk. Removed at the end, but not if the
 /// test failed.
@@ -106,7 +118,7 @@ impl World {
     fn new(folder: &Path, seed: u128, days: Option<u32>) -> Self {
         Self {
             folder: folder.into(),
-            server: Some(Server::open(folder).unwrap()),
+            server: Some(open(folder)),
             rng: Rand64::new(seed),
             now: 0,
             days,
@@ -256,7 +268,7 @@ impl World {
         self.devices = Default::default();
         self.collection = Collection::Nothing;
         self.server = None;
-        self.server = Some(Server::open(&self.folder).unwrap());
+        self.server = Some(open(&self.folder));
     }
 
     fn step(&mut self) {
@@ -343,7 +355,7 @@ fn collect_during(
 #[test]
 fn what_a_change_under_way_needs_is_not_removed() {
     let folder = empty_folder("under-way");
-    let server = Server::open(&folder).unwrap();
+    let server = open(&folder);
     let chunks = vec![server.store.put(b"some ").unwrap(), blake3::hash(b"bytes")];
     let now = history::seconds();
     server.collect(now, Some(1)).unwrap();
@@ -448,7 +460,7 @@ fn a_version_that_was_replaced_while_the_clock_was_wrong_is_not_old() {
 #[test]
 fn a_version_that_lost_its_list_keeps_its_chunks() {
     let folder = empty_folder("lost-list");
-    let server = Server::open(&folder).unwrap();
+    let server = open(&folder);
     server.store.put(b"a").unwrap();
     let op = Op::Create {
         id: FileId(1),
@@ -600,7 +612,7 @@ fn memory() -> usize {
 #[cfg(target_os = "linux")]
 fn nothing_of_a_request_that_is_done_stays_in_memory() {
     let folder = empty_folder("held-memory");
-    let server = Server::open(&folder).unwrap();
+    let server = open(&folder);
     let op = Op::Delete { id: FileId(1) };
     let batch = vec![(op, vec![blake3::hash(b"a"); 2 << 20])];
     let before = memory();
@@ -615,7 +627,7 @@ fn nothing_of_a_request_that_is_done_stays_in_memory() {
 #[test]
 fn garbage_stays_for_thirty_days_after_it_was_noticed() {
     let folder = empty_folder("thirty-days");
-    let server = Server::open(&folder).unwrap();
+    let server = open(&folder);
     server.store.put(b"a").unwrap();
     for (now, is_left) in [(5, true), (KEPT + 4, true), (KEPT + 5, false)] {
         server.collect(now, None).unwrap();
@@ -641,7 +653,7 @@ fn a_lost_journal_does_not_take_the_chunks_with_it() {
     let folder = empty_folder("lost-journal");
     let journal = folder.join("journal.sqlite");
     let backup = folder.join("backup.sqlite");
-    let server = Server::open(&folder).unwrap();
+    let server = open(&folder);
     server.store.put(b"a").unwrap();
     let op = Op::Create {
         id: FileId(1),
@@ -660,7 +672,7 @@ fn a_lost_journal_does_not_take_the_chunks_with_it() {
     drop(server);
 
     fs::rename(&journal, &backup).unwrap();
-    let server = Server::open(&folder).unwrap();
+    let server = open(&folder);
     for now in [10 * KEPT, 11 * KEPT - 1] {
         server.collect(now, None).unwrap();
         assert!(is_there(&server, b"a"), "at {now}");
@@ -668,7 +680,7 @@ fn a_lost_journal_does_not_take_the_chunks_with_it() {
     drop(server);
 
     fs::rename(&backup, &journal).unwrap();
-    let server = Server::open(&folder).unwrap();
+    let server = open(&folder);
     for now in [11 * KEPT, 13 * KEPT] {
         server.collect(now, None).unwrap();
         assert!(is_there(&server, b"a"), "at {now}");
@@ -683,14 +695,14 @@ fn an_old_journal_does_not_take_the_chunks_with_it() {
     let folder = empty_folder("old-journal");
     let journal = folder.join("journal.sqlite");
     let [backup, right] = ["backup", "right"].map(|name| folder.join(name));
-    let server = Server::open(&folder).unwrap();
+    let server = open(&folder);
     // An upload that takes long, or one that was given up and is tried again later.
     server.store.put(b"a").unwrap();
     server.collect(0, None).unwrap();
     drop(server);
     fs::copy(&journal, &backup).unwrap();
 
-    let server = Server::open(&folder).unwrap();
+    let server = open(&folder);
     let op = Op::Create {
         id: FileId(1),
         parent: FileId::ROOT,
@@ -708,7 +720,7 @@ fn an_old_journal_does_not_take_the_chunks_with_it() {
 
     fs::rename(&journal, &right).unwrap();
     fs::rename(&backup, &journal).unwrap();
-    let server = Server::open(&folder).unwrap();
+    let server = open(&folder);
     request.number = 2;
     request.cursor = request.cursor.after(&entries[0]);
     request.batch.clear();
@@ -721,7 +733,7 @@ fn an_old_journal_does_not_take_the_chunks_with_it() {
     drop(server);
 
     fs::rename(&right, &journal).unwrap();
-    let server = Server::open(&folder).unwrap();
+    let server = open(&folder);
     server.collect(13 * KEPT, None).unwrap();
     assert!(is_there(&server, b"a"));
     fs::remove_dir_all(folder).unwrap();

@@ -52,6 +52,9 @@ pub struct Users {
     pub known: Ids,
     /// What a user deleted that was wanted. The other devices may not know that yet.
     deleted: Ids,
+    /// Which users deleted something since the last pause, without those whose deletion lost, see
+    /// [`Users::overrule`].
+    deletions: BTreeMap<FileId, BTreeSet<usize>>,
     /// What everybody had after the last pause.
     pub settled: Items,
     /// What every change was about.
@@ -104,6 +107,7 @@ impl Users {
             disputed: Ids::new(),
             known: Ids::new(),
             deleted: Ids::new(),
+            deletions: BTreeMap::new(),
             settled: Items::new(),
             changes: Vec::new(),
             latest: BTreeSet::new(),
@@ -239,6 +243,9 @@ impl Users {
         let wanted = self.wanted.keys();
         let deleted = wanted.filter(|id| old.contains_key(id) && !new.contains_key(id));
         self.deleted.extend(deleted);
+        for id in old.keys().filter(|id| !new.contains_key(id)) {
+            self.deletions.entry(*id).or_default().insert(device);
+        }
         self.wanted
             .retain(|id, _| !old.contains_key(id) || new.contains_key(id));
         for (id, new) in new {
@@ -267,6 +274,26 @@ impl Users {
         self.returned.extend(returning);
         self.note_collisions();
         true
+    }
+
+    /// The user of `device` has deleted `id`, but what another one did in or around it brings it back. That
+    /// deletion is forgotten as soon as a device knows both, so it does not count any more if the reason goes
+    /// away. One by another user does, and so does a later one.
+    pub fn overrule(&mut self, device: usize, id: FileId) {
+        if let Some(users) = self.deletions.get_mut(&id) {
+            users.remove(&device);
+        }
+    }
+
+    /// Whether everybody who deleted this has lost to what others did in or around it.
+    pub fn is_overruled(&self, id: FileId) -> bool {
+        let users = self.deletions.get(&id);
+        users.is_some_and(BTreeSet::is_empty)
+    }
+
+    /// Everybody has the same from now on.
+    pub fn forget_deletions(&mut self) {
+        self.deletions.clear();
     }
 
     fn note_collisions(&mut self) {

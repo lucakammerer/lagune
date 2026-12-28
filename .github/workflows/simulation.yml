@@ -3,8 +3,6 @@
 name: simulation
 
 on:
-  push:
-    branches: [work/gates]
   schedule:
     - cron: "17 1 * * 6"
   workflow_dispatch:
@@ -27,11 +25,11 @@ jobs:
     timeout-minutes: 150
     env:
       # In seconds, for each process. A little more than needed, because a process does not always get its processor.
-      LENGTH: 90
+      LENGTH: 6000
       # At least, for each process.
-      HISTORIES: 10000
+      HISTORIES: 100000
       # At least, in seconds, for each computer.
-      PROCESSOR_TIME: 324
+      PROCESSOR_TIME: 21600
       COMPUTER: ${{ matrix.computer }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

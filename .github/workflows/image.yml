@@ -6,7 +6,7 @@ name: image
 
 on:
   push:
-    branches: [main, work/gates]
+    branches: [main]
     tags: ["v*"]
   # On another branch it only builds, tries and waits for the gate.
   workflow_dispatch:

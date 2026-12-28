@@ -612,6 +612,47 @@ fn a_file_on_a_detour_has_its_name_back() {
     }
 }
 
+/// Two files in different folders have swapped places, which the restored server has forgotten. The device sends
+/// the detour again, but then its user has given that file another name. So the last that the other device has
+/// in common with the server is the detour. It has done only that part too when the file is deleted. It keeps the
+/// file, because the forgotten move counts as one by its user, but with a name that a user gave it.
+#[test]
+fn a_detour_that_is_sent_again_names_nothing() {
+    let mut detours = 0;
+    let cases: [_; 4] = std::array::from_fn(|case| case);
+    for (steps, seed) in with_seeds(cases) {
+        let mut world = world(Engine::default(), seed, &["a=0", "d/b=1", "d/c=2"]);
+        world.disks[0].swap("a", "d/b");
+        sync(&mut world);
+        world.restore();
+        world.disks[0].swap("d/b", "d/c");
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        for _ in 0..steps {
+            world.step(1, None).unwrap();
+        }
+        let mut items = world.disks[1].iter();
+        let on_detour = items.find(|(path, _)| path.contains(DETOUR));
+        let on_detour = on_detour.map(|(_, entry)| entry.id);
+        drop(items);
+        if let Some(id) = on_detour {
+            let mut items = world.disks[0].iter();
+            let path = items.find(|(_, entry)| entry.id == id).unwrap().0;
+            let path = path.to_string();
+            drop(items);
+            world.disks[0].remove(&path);
+            detours += 1;
+        }
+        world.catch_up(0).unwrap();
+        sync(&mut world);
+        let now = on_server(&world);
+        assert!(!now.iter().any(|path| path.contains(DETOUR)), "{now:?}");
+        all_have(&world, &now);
+    }
+    assert!(detours > 0);
+}
+
 /// The user had deleted the rules after the backup and writes new ones. The device sends both at once, so
 /// it must not wait until it has the old ones again. No other device is there to delete those.
 #[test]

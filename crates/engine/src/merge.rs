@@ -468,8 +468,14 @@ impl Synced {
 
         // What may still be from before, if the last changes did not arrive here.
         let [mut old_places, mut old_contents] = [const { BTreeSet::new() }; 2];
+        let mut old_names = BTreeMap::new();
         for op in journal {
             let id = op.id();
+            if let Op::Create { name, .. } | Op::Move { name, .. } = op
+                && !is_detour(id, name)
+            {
+                old_names.insert(id, name);
+            }
             let Some(node) = self.nodes.get(&id) else {
                 continue;
             };
@@ -486,13 +492,19 @@ impl Synced {
         let ids = self.nodes.iter().map(|(&id, _)| id);
         let ids: BTreeSet<_> = ids.chain(common.iter().map(|(id, _)| id)).collect();
         for id in ids {
-            let (known, old) = (remote.get(id), common.get(id));
+            let known = remote.get(id);
+            // The common part can end within a detour that was sent again. No server ever showed that.
+            let old = common.get(id).map(|old| {
+                let name = old_names.get(&id).filter(|_| is_detour(id, &old.name));
+                let name = name.map_or(&old.name, |name| *name).clone();
+                Node { name, ..*old }
+            });
             let Some(node) = self.nodes.get(&id) else {
                 if known.is_none()
                     && let Some(old) = old
                 {
                     // Deleted since then. What has its place now is no new version of it.
-                    self.nodes.insert(id, old.clone());
+                    self.nodes.insert(id, old);
                     self.left.insert(id);
                 }
                 continue;
@@ -512,7 +524,7 @@ impl Synced {
                 continue;
             };
             let kind = if keeps_content { node.kind } else { old.kind };
-            let from = if keeps_place { node } else { old };
+            let from = if keeps_place { node } else { &old };
             let new = Node {
                 kind,
                 ..from.clone()

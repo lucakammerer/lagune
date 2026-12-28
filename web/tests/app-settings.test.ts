@@ -1,6 +1,7 @@
 // The settings: how the app looks, the password, and the browsers that are signed in. In Chrome.
 
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { Page } from "playwright-core";
 import { dialogs, file, heading, openIn, openSettings, said, signOut } from "./chrome.ts";
@@ -86,6 +87,11 @@ test("a new password needs the old one, and signs all other browsers out", async
   await page.keyboard.press("Enter");
   await page.getByText("Das neue Passwort braucht mindestens 12 Zeichen.").waitFor();
   assert.equal(await fresh.evaluate((input) => input === document.activeElement), true);
+  assert.equal(await page.getByText("Mindestens 12 Zeichen.", { exact: true }).isVisible(), false, "it is said once");
+  await page.getByLabel("Passwörter anzeigen").check();
+  assert.equal(await fresh.getAttribute("type"), "text");
+  await page.getByLabel("Passwörter anzeigen").uncheck();
+  assert.equal(await fresh.getAttribute("type"), "password");
   await fresh.fill("lang genug für alle");
   await page.keyboard.press("Enter");
   await page.getByText("Das bisherige Passwort ist falsch.").waitFor();
@@ -94,6 +100,13 @@ test("a new password needs the old one, and signs all other browsers out", async
   await old.fill(PASSWORD);
   await page.keyboard.press("Enter");
   await said(page, "Das Passwort ist geändert. Alle anderen Browser sind abgemeldet.");
+  // Above the settings, which are still open.
+  const isOnTop = () => {
+    const toast = document.querySelector(".toast:not(.gone)");
+    const box = toast?.getBoundingClientRect();
+    return !!box && !!toast?.contains(document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2));
+  };
+  await page.waitForFunction(isOnTop);
   assert.equal((await other("/web/folders")).status, 401);
   await close(page);
   await signOut(page);
@@ -104,4 +117,28 @@ test("a new password needs the old one, and signs all other browsers out", async
   await page.getByLabel("Passwort").fill("lang genug für alle");
   await page.keyboard.press("Enter");
   await heading(page, "Dateien").waitFor();
+});
+
+test("without a device the settings say how a computer gets the folder, with this server in the commands", async (t) => {
+  const { page, server } = await openIn(t);
+  server.devices = [];
+  await page.reload();
+  await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+  const readme = readFileSync(new URL("../../README.md", import.meta.url), "utf8");
+  await page.locator("#sync").click();
+  await page.getByRole("dialog", { name: "Geräte" }).getByRole("button", { name: "Rechner verbinden" }).click();
+  const window = page.getByRole("dialog", { name: "Rechner verbinden" });
+  await window.getByText("Das Programm dafür gibt es für Linux.").waitFor();
+  const commands = await window.locator("pre").allTextContents();
+  assert.equal(commands.length, 3);
+  assert.equal(commands[1], `lagune login ${server.url} ada laptop`);
+  for (const line of commands.join("\n").replace(`${server.url} ada`, "http://localhost:8000 du").split("\n")) {
+    assert.ok(readme.includes(`\n${line}\n`), `not in the README: ${line}`);
+  }
+  await window.getByRole("button", { name: "Den Rechner anmelden: Befehl kopieren" }).click();
+  await said(page, "Kopiert.");
+  assert.equal(await page.evaluate(() => navigator.clipboard.readText()), commands[1]);
+  await close(page);
+  await openSettings(page);
+  assert.deepEqual(await dialogs(page).locator("pre").allTextContents(), commands);
 });

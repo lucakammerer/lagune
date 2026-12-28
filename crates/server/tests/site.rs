@@ -1630,11 +1630,9 @@ fn the_part_of_an_address_comes_back_with_its_copies() {
     let one = "2001:db8:1:1::1";
     for _ in 0..3 {
         let visitors = [(); 3].map(|()| Visitor::new(&address, one));
-        let changes = visitors.iter().map(|visitor| {
-            (1..)
-                .take_while(|id| visitor.folder(*id) == done())
-                .count()
-        });
+        let changes = visitors
+            .iter()
+            .map(|visitor| (1..).take_while(|id| visitor.folder(*id) == done()).count());
         assert_eq!(changes.sum::<usize>(), 10);
         wait_until("a copy stays", || copies(&folder).is_empty());
     }

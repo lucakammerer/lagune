@@ -47,7 +47,9 @@ jobs:
         run: |
           echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           docker tag "$IMAGE" "$IMAGE:${GITHUB_SHA::7}-$ARCH"
-          docker push "$IMAGE:${GITHUB_SHA::7}-$ARCH"
+          # The registry sometimes does not know a layer yet that it has just taken. The next try has most of them.
+          push() { docker push "$IMAGE:${GITHUB_SHA::7}-$ARCH"; }
+          push || { sleep 10; push; } || { sleep 30; push; }
           docker logout ghcr.io
 
   publish:

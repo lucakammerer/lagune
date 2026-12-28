@@ -13,7 +13,7 @@
       },
       "status": 200
     },
-    "ask": "GET /app",
+    "ask": "GET /",
     "headers": {}
   },
   {
@@ -220,6 +220,27 @@
       "text": "{\"entries\":[],\"path\":[{\"changed\":1766880000,\"folder\":true,\"id\":\"00000000000000000000000000000002\",\"name\":\"\\\"><img src=x onerror=\\\"document.title='attacked'\\\">\",\"size\":null}],\"seen\":\"0-7777777777777777777777777777777777777777777777777777777777777777\"}"
     },
     "ask": "GET /web/folder/00000000000000000000000000000002",
+    "headers": {
+      "lagune-account": "ada",
+      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "sec-fetch-site": "same-origin"
+    }
+  },
+  {
+    "answer": {
+      "headers": {
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'none'; frame-ancestors 'none'; sandbox",
+        "content-type": "application/json",
+        "cross-origin-opener-policy": "same-origin",
+        "cross-origin-resource-policy": "same-origin",
+        "referrer-policy": "no-referrer",
+        "x-content-type-options": "nosniff"
+      },
+      "status": 200,
+      "text": "{\"entries\":[{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000011\",\"name\":\"   \",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"0000000000000000000000000000000d\",\"name\":\" a.txt\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"0000000000000000000000000000000c\",\"name\":\"a.txt\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"0000000000000000000000000000000b\",\"name\":\"a​.txt\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"0000000000000000000000000000000e\",\"name\":\"line\\nbreak.txt\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000010\",\"name\":\"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long .exe\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"0000000000000000000000000000000f\",\"name\":\"שלום.txt\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000012\",\"name\":\"ㅤ\",\"size\":8}],\"path\":[{\"changed\":1766880000,\"folder\":true,\"id\":\"0000000000000000000000000000000a\",\"name\":\"Names\",\"size\":null}],\"seen\":\"0-7777777777777777777777777777777777777777777777777777777777777777\"}"
+    },
+    "ask": "GET /web/folders",
     "headers": {
       "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",

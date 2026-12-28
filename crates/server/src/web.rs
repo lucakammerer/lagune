@@ -991,17 +991,20 @@ async fn upload(
     let token = who.token;
     let same = accounts.clone();
     let (device, server) = aside(move || same.enter(&token)).await?;
+    let same = server.clone();
     let len = headers.get(header::CONTENT_LENGTH);
     let len: Option<i64> = len.and_then(|len| len.to_str().ok()?.parse().ok());
     let bytes = len.map(i64::unsigned_abs);
     // This waits for the journal, so it needs a place as any other question.
     let work = move |_, server: &Server| {
         foresee(server, &place, len)?;
-        Ok((place, server.begin(bytes)?))
+        // Whoever only waits for their turn must not have the space already.
+        drop(server.begin(bytes)?);
+        Ok(place)
     };
     let foreseen = with_files(accounts.clone(), token, None, work);
-    let (place, mut sending) = match foreseen.await {
-        Ok(foreseen) => foreseen,
+    let place = match foreseen.await {
+        Ok(place) => place,
         Err(error) => {
             read_the_rest(body);
             return Err(error.into());
@@ -1018,6 +1021,13 @@ async fn upload(
     let Some(reserved) = reserved else {
         read_the_rest(body);
         return Err(Error::from(Limit::Busy).into());
+    };
+    let mut sending = match aside(move || same.begin(bytes)).await {
+        Ok(sending) => sending,
+        Err(error) => {
+            read_the_rest(body);
+            return Err(error.into());
+        }
     };
     let end = accounts.demo.as_ref().map(Demo::end_of_upload);
     aside(move || {

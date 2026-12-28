@@ -100,8 +100,22 @@ test("refuses what is not a list of versions", () => {
   assert.deepEqual(parseVersions(versions), versions);
   const files = [{ ...version, path: "a/b" }, { path: "c", version: 1 }];
   const nobody = { size: null, changed: null, device: null };
-  assert.deepEqual(parseDeleted({ files, seen: "7" }), { files: [files[0], { ...files[1], ...nobody }], leftOut: 0, seen: "7" });
-  assert.equal(parseDeleted({ files, left_out: 3 }).leftOut, 3);
+  const all = { files: [files[0], { ...files[1], ...nobody }], folders: [], leftOut: 0, seen: "7" };
+  assert.deepEqual(parseDeleted({ files, folders: [], seen: "7" }), all);
+  assert.equal(parseDeleted({ files, folders: [], left_out: 3 }).leftOut, 3);
+  const gone = { deletion: "5-9f", path: "d", files: 2, changed: 1_766_000_000, device: "laptop" };
+  const inside = { ...files[0], folder: 0 };
+  assert.deepEqual(parseDeleted({ files: [inside], folders: [{ ...gone, size: 7 }], seen: "7" }),
+    { ...all, files: [inside], folders: [gone] });
+  for (const wrong of [
+    { files },
+    { files: [{ ...inside, folder: 1 }], folders: [gone] },
+    { files: [{ ...inside, folder: "map" }], folders: [gone] },
+    { files, folders: [{ ...gone, deletion: 5 }] },
+    { files, folders: [{ ...gone, path: undefined }] },
+  ]) {
+    assert.throws(() => parseDeleted(wrong), { why: "server" });
+  }
   for (const wrong of [{}, null, { path: "a" }, { path: 1, versions: [] }, { path: "a", versions: [], files: [], seen: 7 }]) {
     assert.throws(() => parseVersions(wrong), { why: "server" });
     assert.throws(() => parseDeleted(wrong), { why: "server" });
@@ -109,7 +123,7 @@ test("refuses what is not a list of versions", () => {
   for (const wrong of [{ version: "3" }, { version: 1.5 }, { device: 4 }, { current: 1 }]) {
     const one = { ...version, current: true, path: "a", ...wrong };
     assert.throws(() => parseVersions({ path: "a", versions: [one] }), { why: "server" });
-    if (!("current" in wrong)) assert.throws(() => parseDeleted({ files: [one] }), { why: "server" });
+    if (!("current" in wrong)) assert.throws(() => parseDeleted({ files: [one], folders: [] }), { why: "server" });
   }
 });
 
@@ -150,7 +164,7 @@ test("a browser has a name that its user knows again", () => {
 test("every refusal has a word", () => {
   for (const [status, body, why] of [
     [400, "", "name"],
-    [400, '{"error": "itself"}', "changed"],
+    [400, '{"error": "itself"}', "inside itself"],
     [401, "", "signed out"],
     [404, "", "gone"],
     [409, `{"error":"taken"}`, "taken"],

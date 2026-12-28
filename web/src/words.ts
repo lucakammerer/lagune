@@ -34,6 +34,8 @@ const de = {
   close: "Schließen",
   cancel: "Abbrechen",
   undo: "Rückgängig",
+  notTakenBack: (reason: string) => `Nicht zurückgenommen. ${reason}`,
+  takingBack: "Wird zurückgenommen",
   stillRunning: "Wird noch ausgeführt.",
   notDone: (reason: string) => `Das hat nicht geklappt. ${reason}`,
   maybeDone: "Keine Verbindung zum Server. Vielleicht wurde es trotzdem ausgeführt.",
@@ -56,8 +58,6 @@ const de = {
   changed: "Geändert",
   deleted: "Gelöscht",
   size: "Größe",
-  ascending: "Aufsteigend",
-  descending: "Absteigend",
   newFolder: "Neuer Ordner",
   upload: "Hochladen",
   fileCount: (number: number) => (number === 1 ? "1 Datei" : `${count(number)} Dateien`),
@@ -66,6 +66,7 @@ const de = {
   showMore: "Mehr anzeigen",
   empty: "Noch keine Dateien",
   emptyFolder: "Zieh Dateien in dieses Fenster oder klick auf Hochladen.",
+  emptyFolderPhone: "Tipp oben auf den Pfeil, um Dateien hochzuladen.",
   emptyRecent: "Was du hochlädst oder änderst, steht dann hier.",
   emptyTrash: "Der Papierkorb ist leer",
   emptyTrashText: "Gelöschte Dateien liegen erst einmal hier.",
@@ -83,6 +84,18 @@ const de = {
   seenNow: "gerade verbunden",
   neverSeen: "noch nie verbunden",
   noDevices: "Noch kein Gerät ist verbunden.",
+  connect: "Rechner verbinden",
+  connectText:
+    "Ein Ordner auf dem Rechner bleibt dann gleich mit diesem Server. Das Programm dafür gibt es für Linux. Diese Befehle gehören dort ins Terminal.",
+  connectGet: "Das Programm holen",
+  connectSignIn: "Den Rechner anmelden",
+  connectSignInText:
+    "Danach wartet der Befehl auf dein Passwort. Beim Tippen ist es zu sehen. Unter dem letzten Wort steht der Rechner hier in der Liste, du kannst es ändern.",
+  connectSync: "Den Ordner abgleichen, bis du es beendest",
+  copy: "Kopieren",
+  copyThis: (text: string) => `${text}: Befehl kopieren`,
+  copied: "Kopiert.",
+  notCopied: "Das Kopieren hat nicht geklappt. Markier den Befehl und kopier ihn selbst.",
   isCurrent: "aktuell",
   behind: "nicht auf dem neuesten Stand",
 
@@ -93,16 +106,27 @@ const de = {
   rename: "Umbenennen",
   move: "Verschieben",
   remove: "In den Papierkorb",
-  removeFolder: "Löschen",
   putBack: "Zurücklegen",
   putBackThis: (text: string) => `${name(text)} zurücklegen`,
+  showInside: (text: string) => `Dateien in ${name(text)} zeigen`,
   created: (text: string) => `${name(text)} ist angelegt.`,
   renamed: (text: string) => `Umbenannt in ${name(text)}.`,
+  notRenamed: (text: string, reason: string) => `${name(text)} heißt noch wie vorher. ${reason}`,
+  notCreated: (text: string, reason: string) => `${name(text)} ist nicht angelegt. ${reason}`,
   moved: (text: string, folder: string) => `${name(text)} liegt jetzt in ${name(folder)}.`,
   movedBack: (text: string) => `${name(text)} liegt wieder am alten Platz.`,
   removed: (text: string) => `${name(text)} liegt im Papierkorb.`,
-  removedFolder: (text: string) => `${name(text)} ist gelöscht.`,
   restored: (text: string) => `${name(text)} liegt wieder am alten Platz.`,
+  restoredAs: (text: string, now: string) =>
+    `${name(text)} ist wieder da, heißt jetzt aber ${name(now)}, weil der Name vergeben war.`,
+  restoredIn: (text: string, way: string) => `${name(text)} liegt jetzt in ${name(way)}.`,
+  /** The folder it was in is gone too, and came back without the rest. */
+  restoredAlone: (text: string, way: string) =>
+    `${name(text)} liegt wieder in ${name(way)}. Was sonst in diesem Ordner war, liegt noch im Papierkorb.`,
+  contentGone: (text: string, missing: number) =>
+    `${name(text)} kann nicht ganz zurückkommen, weil der Server ${
+      missing === 1 ? "eine Datei darin" : `${count(missing)} Dateien darin`
+    } nicht mehr hat. Die anderen lassen sich im Papierkorb einzeln zurücklegen.`,
   moveTitle: (text: string) => `${name(text)} verschieben`,
   moveHere: "Hierher verschieben",
   takenIn: (folder: string) => `In ${name(folder)} gibt es schon etwas mit diesem Namen.`,
@@ -189,6 +213,7 @@ const de = {
   oldPassword: "Bisheriges Passwort",
   newPassword: "Neues Passwort",
   newPasswordRule: "Mindestens 12 Zeichen.",
+  showPasswords: "Passwörter anzeigen",
   passwordChanged: "Das Passwort ist geändert. Alle anderen Browser sind abgemeldet.",
   browsers: "Angemeldete Browser",
   thisBrowser: "dieser Browser",
@@ -210,6 +235,9 @@ const de = {
   takeBack: "Letzte Änderung zurücknehmen",
 
   // The demo
+  demo: "Demo",
+  demoEnds: (minutes: number) =>
+    `Diese Demo endet in ${minutes === 1 ? "einer Minute" : `${count(minutes)} Minuten`}. Dann wird alles darin gelöscht.`,
   demoOver: "Diese Demo ist abgelaufen",
   demoOverText: "Eine Demo bleibt höchstens eine Stunde. Was du hochgeladen hast, ist gelöscht.",
   startAnew: "Neu beginnen",
@@ -219,6 +247,7 @@ const de = {
     name: "Der Server nimmt diesen Namen nicht an.",
     taken: "Hier gibt es schon etwas mit diesem Namen.",
     changed: "Ein anderes Gerät war schneller. Es wurde nichts verändert, du siehst jetzt den neuen Stand.",
+    "inside itself": "Ein Ordner passt nicht in sich selbst.",
     gone: "Das gibt es nicht mehr.",
     "signed out": "Du wurdest abgemeldet.",
     over: "Diese Demo ist abgelaufen.",
@@ -226,6 +255,7 @@ const de = {
     short: "Das neue Passwort braucht mindestens 12 Zeichen.",
     "too often": "Das waren zu viele Versuche. Versuch es in ein paar Minuten noch einmal.",
     busy: "Gerade werden zu viele Dateien geladen. Versuch es gleich noch einmal.",
+    "too many here": "Von deinem Anschluss aus wird die Demo gerade zu viel genutzt. Versuch es in ein paar Minuten noch einmal.",
     crowded: "Gerade nutzen zu viele Leute die Demo. Versuch es in ein paar Minuten noch einmal.",
     full: "Der Speicher des Servers ist voll. Lösch etwas anderes auf dem Server oder mach ihn größer.",
     "demo full": "In der Demo ist Platz für 20 MB. Der ist aufgebraucht.",
@@ -270,6 +300,8 @@ const en: Words = {
   close: "Close",
   cancel: "Cancel",
   undo: "Undo",
+  notTakenBack: (reason) => `Not taken back. ${reason}`,
+  takingBack: "Taking it back",
   stillRunning: "This is still being done.",
   notDone: (reason) => `That did not work. ${reason}`,
   maybeDone: "No connection to the server. It may have been done all the same.",
@@ -290,8 +322,6 @@ const en: Words = {
   changed: "Changed",
   deleted: "Deleted",
   size: "Size",
-  ascending: "Ascending",
-  descending: "Descending",
   newFolder: "New folder",
   upload: "Upload",
   fileCount: (number) => (number === 1 ? "1 file" : `${count(number)} files`),
@@ -300,6 +330,7 @@ const en: Words = {
   showMore: "Show more",
   empty: "No files yet",
   emptyFolder: "Drag files into this window or click Upload.",
+  emptyFolderPhone: "Tap the arrow above to upload files.",
   emptyRecent: "What you upload or change is listed here.",
   emptyTrash: "The trash is empty",
   emptyTrashText: "Deleted files stay here for a while.",
@@ -317,6 +348,18 @@ const en: Words = {
   seenNow: "just connected",
   neverSeen: "never connected",
   noDevices: "No device is connected yet.",
+  connect: "Connect a computer",
+  connectText:
+    "A folder on that computer then stays the same as on this server. The program for it is there for Linux. These commands belong into its terminal.",
+  connectGet: "Get the program",
+  connectSignIn: "Sign the computer in",
+  connectSignInText:
+    "The command then waits for your password. You see it while you type. The last word is the name of the computer in this list, and you can change it.",
+  connectSync: "Sync the folder until you stop it",
+  copy: "Copy",
+  copyThis: (text) => `${text}: copy the command`,
+  copied: "Copied.",
+  notCopied: "Copying did not work. Select the command and copy it yourself.",
   isCurrent: "up to date",
   behind: "not up to date",
 
@@ -326,16 +369,24 @@ const en: Words = {
   rename: "Rename",
   move: "Move",
   remove: "Move to trash",
-  removeFolder: "Delete",
   putBack: "Put back",
   putBackThis: (text) => `Put back ${name(text)}`,
+  showInside: (text) => `Show the files in ${name(text)}`,
   created: (text) => `${name(text)} was created.`,
   renamed: (text) => `Renamed to ${name(text)}.`,
+  notRenamed: (text, reason) => `${name(text)} still has its name. ${reason}`,
+  notCreated: (text, reason) => `${name(text)} was not created. ${reason}`,
   moved: (text, folder) => `${name(text)} is in ${name(folder)} now.`,
   movedBack: (text) => `${name(text)} is back in its old place.`,
   removed: (text) => `${name(text)} is in the trash.`,
-  removedFolder: (text) => `${name(text)} is deleted.`,
   restored: (text) => `${name(text)} is back in its old place.`,
+  restoredAs: (text, now) => `${name(text)} is back, but its name is ${name(now)} now, because the old one was taken.`,
+  restoredIn: (text, way) => `${name(text)} is in ${name(way)} now.`,
+  restoredAlone: (text, way) => `${name(text)} is back in ${name(way)}. What else was in that folder is still in the trash.`,
+  contentGone: (text, missing) =>
+    `${name(text)} cannot come back whole, because the server does not have ${
+      missing === 1 ? "one file" : `${count(missing)} files`
+    } in it any more. You can put the others back one by one in the trash.`,
   moveTitle: (text) => `Move ${name(text)}`,
   moveHere: "Move here",
   takenIn: (folder) => `There is something with this name in ${name(folder)} already.`,
@@ -416,6 +467,7 @@ const en: Words = {
   oldPassword: "Current password",
   newPassword: "New password",
   newPasswordRule: "At least 12 characters.",
+  showPasswords: "Show the passwords",
   passwordChanged: "The password is changed. All other browsers are signed out.",
   browsers: "Signed in browsers",
   thisBrowser: "this browser",
@@ -436,6 +488,8 @@ const en: Words = {
   previousAndNext: "Previous and next file",
   takeBack: "Undo the last change",
 
+  demo: "Demo",
+  demoEnds: (minutes) => `This demo ends in ${minutes === 1 ? "one minute" : `${count(minutes)} minutes`}. Then everything in it is deleted.`,
   demoOver: "This demo has ended",
   demoOverText: "A demo stays for an hour at most. What you uploaded is deleted.",
   startAnew: "Start anew",
@@ -444,6 +498,7 @@ const en: Words = {
     name: "The server does not accept this name.",
     taken: "There is something with this name here already.",
     changed: "Another device was faster. Nothing was changed, and you now see the new state.",
+    "inside itself": "A folder does not fit into itself.",
     gone: "This does not exist any more.",
     "signed out": "You were signed out.",
     over: "This demo has ended.",
@@ -451,6 +506,7 @@ const en: Words = {
     short: "The new password needs at least 12 characters.",
     "too often": "Those were too many tries. Try again in a few minutes.",
     busy: "Too many files are being loaded right now. Try again in a moment.",
+    "too many here": "The demo is used too much from your connection right now. Try again in a few minutes.",
     crowded: "Too many people use the demo right now. Try again in a few minutes.",
     full: "The storage of the server is full. Delete something else on the server or give it more.",
     "demo full": "The demo has room for 20 MB, and that is used up.",
@@ -468,6 +524,11 @@ const en: Words = {
   },
 };
 
-export const language = localStorage.getItem("language") === "en" ? "en" : "de";
+/** What its user has chosen, otherwise what the website was in that led here. */
+const chosen = localStorage.getItem("language") ?? new URLSearchParams(location.search).get("lang");
+export const language = chosen === "en" ? "en" : "de";
+
+/** What the demo is a part of. */
+export const website = language === "en" ? "/en" : "/";
 
 export const words = language === "de" ? de : en;

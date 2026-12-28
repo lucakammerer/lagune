@@ -4,10 +4,9 @@ import * as api from "./api.js";
 import { failure, whyNotInto } from "./folder.js";
 import { enter } from "./motion.js";
 import { freeName, key, problem, sorted, visible } from "./names.js";
-import { ask, button, create, icon, say, shown, tell, warn } from "./page.js";
+import { ask, button, create, did, icon, shown, warn } from "./page.js";
+import { wayOf } from "./search.js";
 import { language, words } from "./words.js";
-/** So many requests of one change are on their way at the same time. */
-const AT_ONCE = 4;
 /** A name in which nobody sees anything is no name for somebody who types it. */
 function wrongName(name, parent) {
     const wrong = visible(name) === undefined ? "empty" : problem(name, parent);
@@ -25,6 +24,17 @@ function since(current, asked) {
         return why;
     };
 }
+/** Whether trying again can help. */
+const CANNOT = new Set(["changed", "gone", "inside itself", "outdated"]);
+/** What came of taking something back: `text` if it worked. `folder` is the one where that can be seen. */
+function came(place, why, text, folder) {
+    if (api.isOut(why))
+        return undefined;
+    place.refresh(why);
+    if (why)
+        return { text: words.why[why], kind: CANNOT.has(why) ? "over" : "failed" };
+    return { text, kind: folder !== undefined && place.isShown(folder) ? "seen" : "done" };
+}
 export function rename(place, list, entry, asked) {
     const { current } = place;
     const { id } = asked;
@@ -41,12 +51,13 @@ export function rename(place, list, entry, asked) {
         const why = await change((asked) => current.move(entry, id, name, asked));
         if (why) {
             place.refresh(why);
-            return words.why[why];
+            return api.isOut(why) ? "" : words.why[why];
         }
-        tell(words.renamed(shown(name)));
+        did(words.renamed(shown(name)), { isSeen: true });
         return undefined;
     };
-    list.edit(entry.id, entry.name, end, { act, done: () => place.refresh(), drop: () => { } });
+    const lost = (problem) => warn(words.notRenamed(shown(entry.name), problem));
+    void list.edit(entry.id, entry.name, end, { act, lost, done: () => place.refresh(), drop: () => { } });
 }
 /** `draft` is a row that is only here until the server has it, with the id that it gets there. */
 export function newFolder(place, list, draft, drop) {
@@ -60,16 +71,20 @@ export function newFolder(place, list, draft, drop) {
         const why = await change((asked) => current.createFolder(name, asked, draft.id));
         if (why) {
             place.refresh(why);
-            return words.why[why];
+            return api.isOut(why) ? "" : words.why[why];
         }
-        tell(words.created(shown(name)));
+        did(words.created(shown(name)), { isSeen: true });
         return undefined;
+    };
+    const lost = (problem) => {
+        drop();
+        warn(words.notCreated(shown(draft.name), problem));
     };
     const end = () => {
         drop();
         place.refresh();
     };
-    list.edit(draft.id, draft.name, draft.name.length, { act, done: end, drop: end });
+    void list.edit(draft.id, draft.name, draft.name.length, { act, lost, done: end, drop: end });
 }
 export function draftFolder(folder) {
     const taken = new Set(folder.entries.map(({ name }) => key(name)));
@@ -83,26 +98,58 @@ export async function remove(place, entry, id, folder) {
     const path = [...folder.path, entry].map(({ name }) => name).join("/");
     const name = shown(entry.name);
     place.busy(entry.id, true);
-    let before;
-    let why = entry.folder ? await failure(async () => (before = await stateOf())) : undefined;
-    why ??= await current.remove(entry, { id, seen: folder.seen });
+    let deletion = "";
+    const why = await current.remove(entry, { id, seen: folder.seen }, (one) => (deletion = one));
     place.busy(entry.id, false);
     if (api.isOut(why))
         return;
     place.refresh(why);
     if (why)
         return warn(words.why[why]);
-    const undo = async () => {
-        const why = await current.all(() => (before ? bringBackFolder(entry, id, path, before) : bringBackFile(path)));
-        if (api.isOut(why))
-            return;
-        place.refresh(why);
-        if (why)
-            warn(words.why[why]);
-        else
-            tell(words.restored(name));
-    };
-    say(entry.folder ? words.removedFolder(name) : words.removed(name), { text: words.undo, act: undo });
+    const back = () => undelete(place, deletion, { path, parent: id });
+    did(words.removed(shown(entry.name)), { back });
+}
+/** So many names are tried for something whose own one is taken. */
+const NAMES = 20;
+/** Brings back all that was deleted together. `path` is where it was, and `parent` the folder, if that is known. */
+async function undelete(place, deletion, { path, parent }) {
+    const name = path.split("/").at(-1) ?? "";
+    const tried = new Set();
+    let back;
+    let missing = 0;
+    const why = await place.current.all(async () => {
+        for (let next; !back;) {
+            try {
+                back = await api.undelete(deletion, next);
+            }
+            catch (error) {
+                if (!(error instanceof api.Failed))
+                    throw error;
+                missing = error.missing;
+                tried.add(next ?? name);
+                // It can also be a file that is where a folder above it was, and then no name helps.
+                const isName = error.why === "taken" && error.path?.split("/").at(-1) === (next ?? name);
+                if (!isName || tried.size > NAMES)
+                    throw error;
+                next = freeName(name, (one) => tried.has(one));
+            }
+        }
+    }, true);
+    if (!back) {
+        const outcome = came(place, why, "");
+        return outcome && missing > 0 ? { text: words.contentGone(shown(name), missing), kind: "over" } : outcome;
+    }
+    const isSame = back.made === 0 && (parent === undefined ? back.path === path : back.parent === parent);
+    // Whoever thinks of the old name would not find it.
+    if (back.name !== name) {
+        const outcome = came(place, undefined, words.restoredAs(shown(name), shown(back.name)));
+        return outcome && { ...outcome, kind: "done" };
+    }
+    if (isSame)
+        return came(place, undefined, words.restored(shown(name)), parent);
+    const way = wayOf(back.path);
+    const says = back.made > 0 ? words.restoredAlone(shown(name), way) : words.restoredIn(shown(name), way);
+    return came(place, undefined, says);
 }
 /** For a file from a list that is not its folder. */
 export async function removeFound(place, file) {
@@ -120,38 +167,6 @@ export async function removeFound(place, file) {
     place.refresh();
     warn(words.why[entry ? "changed" : "gone"]);
 }
-async function stateOf() {
-    const [{ folders }, { files }] = await Promise.all([api.folders(), api.deleted()]);
-    return { branches: folders, versions: new Set(files.map(({ version }) => version)) };
-}
-async function bringBackFile(path) {
-    const { files, seen } = await api.deleted();
-    const [last] = files.filter((file) => file.path === path).sort((a, b) => b.version - a.version);
-    if (!last)
-        throw new api.Failed("gone");
-    await api.restore(path, last.version, seen);
-}
-/** First all of its folders, also the empty ones, and then the files that went with it. */
-async function bringBackFolder(entry, parent, path, before) {
-    const { files, seen } = await api.deleted();
-    let level = [{ id: entry.id, name: entry.name, into: parent }];
-    while (level.length > 0) {
-        // The old ids are gone for good.
-        const made = level.map((folder) => ({ ...folder, now: api.newId() }));
-        await each(made, ({ now, into, name }) => api.createFolder({ id: now, parent: into, name }));
-        level = made.flatMap(({ id, now }) => before.branches.filter((branch) => branch.parent === id).map(({ id, name }) => ({ id, name, into: now })));
-    }
-    const its = files.filter((file) => file.path.startsWith(`${path}/`) && !before.versions.has(file.version));
-    await each(its, (file) => api.restore(file.path, file.version, seen));
-}
-async function each(items, act) {
-    const rest = [...items];
-    const work = async () => {
-        for (let next = rest.shift(); next !== undefined; next = rest.shift())
-            await act(next);
-    };
-    await Promise.all(Array.from({ length: AT_ONCE }, work));
-}
 /** For what was dropped on a folder, or chosen in the dialog. Says why it was not done. */
 async function moveTo(place, entry, into, asked) {
     const { current } = place;
@@ -163,20 +178,13 @@ async function moveTo(place, entry, into, asked) {
     place.refresh(why);
     if (why)
         return why;
-    const undo = async () => {
-        let folder;
-        let why = await failure(async () => (folder = await api.folder(into.id)));
-        if (folder)
-            why = await current.move(entry, asked.id, entry.name, { id: into.id, seen: folder.seen });
-        if (api.isOut(why))
-            return;
-        place.refresh(why);
-        if (why)
-            warn(words.why[why]);
-        else
-            tell(words.movedBack(shown(entry.name)));
+    // Not of the state of now: another device may have done something to it since, and that must stay.
+    const { id, seen } = asked;
+    const back = async () => {
+        const why = await current.move(entry, id, entry.name, { id: into.id, seen });
+        return came(place, why, words.movedBack(shown(entry.name)), id);
     };
-    say(words.moved(shown(entry.name), into.name), { text: words.undo, act: undo });
+    did(words.moved(shown(entry.name), into.name), { back });
     return undefined;
 }
 export async function drop(place, entry, into) {
@@ -262,8 +270,8 @@ export function move(place, entry, asked) {
     submit.disabled = true;
     void open(from);
 }
-/** `seen` is that of the list it was chosen from. */
-export async function putBack(place, file, seen) {
+/** Only this file, also if it went with a folder. */
+export async function putBack(place, file, { folders, seen }) {
     const name = shown(file.path.split("/").at(-1) ?? "");
     place.busy(String(file.version), true);
     const why = await place.current.all(() => api.restore(file.path, file.version, seen));
@@ -273,8 +281,33 @@ export async function putBack(place, file, seen) {
     place.refresh(why);
     if (why)
         warn(words.why[why]);
+    else {
+        const isAlone = file.folder !== undefined && (folders[file.folder]?.files ?? 0) > 1;
+        did(isAlone ? words.restoredAlone(name, wayOf(file.path)) : words.restored(name));
+    }
+}
+/** A folder with all that went with it. */
+export async function putBackFolder(place, row, { deletion, path }) {
+    place.busy(row, true);
+    const outcome = await undelete(place, deletion, { path });
+    place.busy(row, false);
+    if (!outcome)
+        return;
+    const { text, kind } = outcome;
+    if (kind === "seen" || kind === "done")
+        did(text);
     else
-        say(words.restored(name));
+        warn(text);
+}
+/**
+ * What there is right after an older version has become the current one, so that taking that back does not
+ * replace what another device saves later. Nothing if one has been faster: then only `last` is not enough.
+ */
+async function afterwards(id, last) {
+    let now;
+    await failure(async () => (now = await api.versions(id)));
+    const [newest, before] = now?.versions ?? [];
+    return newest?.current && before?.version === last ? now : undefined;
 }
 /** An older version is the current one again. `time` is how its user knows it. */
 export async function bringBack(place, id, { path, seen, versions }, version, time) {
@@ -287,21 +320,13 @@ export async function bringBack(place, id, { path, seen, versions }, version, ti
         warn(words.why[why]);
         return why;
     }
-    const undo = async () => {
-        const why = await place.current.all(async () => {
-            if (last === undefined)
-                throw new api.Failed("gone");
-            const now = await api.versions(id);
-            await api.restore(now.path, last, now.seen);
-        });
-        if (api.isOut(why))
-            return;
-        place.refresh(why);
-        if (why)
-            warn(words.why[why]);
-        else
-            tell(words.takenBack);
+    const after = await afterwards(id, last);
+    const back = async () => {
+        if (!after || last === undefined)
+            return { text: words.why.changed, kind: "over" };
+        const why = await place.current.all(() => api.restore(after.path, last, after.seen));
+        return came(place, why, words.takenBack);
     };
-    say(words.broughtBack(time), { text: words.undo, act: undo });
+    did(words.broughtBack(time), after ? { back } : {});
     return undefined;
 }

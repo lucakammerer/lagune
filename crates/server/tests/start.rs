@@ -127,10 +127,26 @@ fn a_folder_without_accounts_gets_one() {
             fs::remove_file(path).unwrap();
         }
     }
-    let output = start(&folder, PASSWORD).output().unwrap();
-    let message = refusal(&output);
-    assert!(message.contains("accounts.sqlite"), "{message}");
-    assert_eq!(message.lines().count(), 1);
+    let refuses = || {
+        let output = start(&folder, PASSWORD).output().unwrap();
+        let message = refusal(&output);
+        assert!(message.contains("accounts.sqlite"), "{message}");
+        assert_eq!(message.lines().count(), 1);
+    };
+    refuses();
+    // Also if the journal is missing too.
+    let mut journals = 0;
+    for account in fs::read_dir(&accounts).unwrap() {
+        for file in fs::read_dir(account.unwrap().path()).unwrap() {
+            let path = file.unwrap().path();
+            if path.is_file() {
+                journals += usize::from(path.ends_with("journal.sqlite"));
+                fs::remove_file(path).unwrap();
+            }
+        }
+    }
+    assert_eq!(journals, 1);
+    refuses();
 }
 
 /// It is there on every new disk, and nobody has put it there.

@@ -3,7 +3,7 @@
 //! needed at any moment.
 
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     io, mem,
     sync::{Arc, Mutex, Weak},
 };
@@ -31,16 +31,24 @@ const KEPT: i64 = 30 * DAY;
 #[derive(Default)]
 pub struct Uses {
     /// What the requests under way rely on, as long as somebody has the other end.
-    held: Vec<Weak<Mutex<Vec<Hash>>>>,
+    held: Vec<Weak<Mutex<Holding>>>,
     /// What the collection is about to remove.
     doomed: HashSet<Hash>,
     /// The same for [`Server::give_up`]. Not in one set: whoever puts a chunk in there has not looked yet
-    /// whether a version needs it, and the other one must not remove it before that.
-    given_up: HashSet<Hash>,
+    /// whether a version needs it, and the other one must not remove it before that. With how much of the
+    /// disk each of them needs.
+    given_up: HashMap<Hash, u64>,
 }
 
 /// Chunks that are not removed before this is gone.
-pub(crate) type Held = Arc<Mutex<Vec<Hash>>>;
+pub(crate) type Held = Arc<Mutex<Holding>>;
+
+#[derive(Default)]
+pub(crate) struct Holding {
+    chunks: Vec<Hash>,
+    /// Those that came with an upload that has failed since. If this one fails too, they are to go with it.
+    left: Vec<(Hash, u64)>,
+}
 
 /// A file on its way to the server.
 #[derive(Default)]
@@ -61,7 +69,7 @@ impl Server {
     pub fn collect(&self, now: i64, days: Option<u32>) -> Result<(), Error> {
         let chunks = self.store.list()?;
         for chunk in self.condemn(chunks, now, days)? {
-            self.remove(&chunk, |uses| &mut uses.doomed)?;
+            self.remove(&chunk, |uses| uses.doomed.remove(&chunk))?;
         }
         Ok(())
     }
@@ -86,8 +94,10 @@ impl Server {
         let mut held = lock(held);
         for chunk in chunks {
             uses.doomed.remove(chunk);
-            uses.given_up.remove(chunk);
-            held.push(*chunk);
+            if let Some(len) = uses.given_up.remove(chunk) {
+                held.left.push((*chunk, len));
+            }
+            held.chunks.push(*chunk);
         }
     }
 
@@ -98,11 +108,9 @@ impl Server {
     /// `mark`, it finds them held, or the version is there when `spare` looks. If they began it later, the
     /// chunk is not marked any more, and `remove` leaves it alone or was faster, so they find it missing.
     pub(crate) fn give_up(&self, sending: &mut Sending) -> Result<(), Error> {
-        let Sending { held, new, .. } = mem::take(sending);
-        drop(held);
-        let marked = self.mark(new);
+        let marked = self.mark(mem::take(sending));
         for (chunk, len) in self.spare(marked)? {
-            if self.remove(&chunk, |uses| &mut uses.given_up)?
+            if self.remove(&chunk, |uses| uses.given_up.remove(&chunk).is_some())?
                 && let Some(quota) = &self.quota
             {
                 quota.give_back(len);
@@ -122,14 +130,25 @@ impl Server {
         }
     }
 
-    /// The first step of [`Self::give_up`]: without what somebody holds, or somebody else removes.
-    fn mark(&self, mut chunks: Vec<(Hash, u64)>) -> Vec<(Hash, u64)> {
+    /// The first step of [`Self::give_up`]: without what somebody else removes, or holds. They get it with
+    /// the duty to remove it if they fail.
+    fn mark(&self, sending: Sending) -> Vec<(Hash, u64)> {
+        let Sending { held, new, .. } = sending;
+        let mut chunks: HashMap<_, _> = new.into_iter().collect();
         let mut uses = lock(&self.uses);
-        let held = uses.all_held();
-        chunks.retain(|(chunk, _)| {
-            !held.contains(chunk) && !uses.doomed.contains(chunk) && uses.given_up.insert(*chunk)
+        if let Some(held) = held {
+            chunks.extend(mem::take(&mut lock(&held).left));
+        }
+        for holding in uses.held.iter().filter_map(Weak::upgrade) {
+            let mut holding = lock(&holding);
+            let Holding { chunks: held, left } = &mut *holding;
+            let held = held.iter().collect::<HashSet<_>>().into_iter();
+            left.extend(held.filter_map(|chunk| chunks.remove_entry(chunk)));
+        }
+        chunks.retain(|chunk, len| {
+            !uses.doomed.contains(chunk) && uses.given_up.insert(*chunk, *len).is_none()
         });
-        chunks
+        chunks.into_iter().collect()
     }
 
     /// The second one: without what is in a version by now.
@@ -225,15 +244,12 @@ impl Server {
         Ok(doomed)
     }
 
-    /// Unless a request has needed the chunk since it got into `set`. Whether it is gone now.
-    fn remove(
-        &self,
-        chunk: &Hash,
-        set: impl FnOnce(&mut Uses) -> &mut HashSet<Hash>,
-    ) -> Result<bool, Error> {
+    /// Unless a request has needed the chunk since it was in the set from which `take` takes it. Whether it
+    /// is gone now.
+    fn remove(&self, chunk: &Hash, take: impl FnOnce(&mut Uses) -> bool) -> Result<bool, Error> {
         // Whoever needs it next has to wait until it is gone, and then finds it missing.
         let mut uses = lock(&self.uses);
-        let may_go = set(&mut uses).remove(chunk);
+        let may_go = take(&mut uses);
         if may_go {
             // It can be in both.
             uses.doomed.remove(chunk);
@@ -251,7 +267,7 @@ impl Server {
 impl Uses {
     fn all_held(&self) -> HashSet<Hash> {
         let held = self.held.iter().filter_map(Weak::upgrade);
-        held.flat_map(|held| lock(&held).clone()).collect()
+        held.flat_map(|held| lock(&held).chunks.clone()).collect()
     }
 }
 

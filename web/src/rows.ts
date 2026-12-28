@@ -28,6 +28,10 @@ export interface Row {
   sent?: number;
   /** A file or a folder can be dragged somewhere else. */
   isMovable?: boolean;
+  /** Of a folder that is gone: which one, and whether its files are shown below it. */
+  gone?: { deletion: string; isOpen: boolean };
+  /** It is below such a folder. */
+  isInside?: boolean;
 }
 
 export interface Handlers {
@@ -43,6 +47,8 @@ export interface Handlers {
 export interface Edit {
   /** Says what is wrong with the name, or nothing if it has it now. */
   act(name: string): Promise<string | undefined>;
+  /** Its user cannot read that any more, because the row or the whole list is gone. */
+  lost(problem: string): void;
   /** The row is a row again. */
   done(): void;
   drop(): void;
@@ -76,6 +82,10 @@ export class List {
   #all: Row[] = [];
   #most = ROWS;
   #editing: string | undefined;
+  /** Ends that, because its row or the list goes. */
+  #stop = () => {};
+  /** The name that was typed is on its way. */
+  #sending: Promise<void> | undefined;
 
   constructor(label: string, heads: { by: By; text: string }[], handlers: Handlers, sort?: (by: By) => void) {
     this.#handlers = handlers;
@@ -125,6 +135,8 @@ export class List {
 
   /** The rows that somebody can see come from where they were. `near` is one that has to be there. */
   show(rows: Row[], isMoving: boolean, near?: string): void {
+    // Another device has deleted it. Nobody could end that later.
+    if (this.#editing !== undefined && !rows.some(({ id }) => id === this.#editing)) this.#stop();
     const focused = this.#focused();
     const before = isMoving ? this.#places() : new Map<string, DOMRect>();
     const at = near === undefined ? -1 : rows.findIndex(({ id }) => id === near);
@@ -155,6 +167,7 @@ export class List {
       if (element === cursor) cursor = cursor.nextSibling;
       else this.#rows.insertBefore(element, cursor);
     }
+    this.#count();
     this.#watch();
     if (isMoving) {
       const now = places([...next.values()].map(({ element }) => element));
@@ -183,10 +196,6 @@ export class List {
   /** Something is being done to it on the server. */
   busy(id: string, isBusy: boolean): void {
     this.#shown.get(id)?.element.classList.toggle("busy", isBusy);
-  }
-
-  get isEmpty(): boolean {
-    return this.#all.length === 0;
   }
 
   /** Those that are in the document now. */
@@ -239,12 +248,24 @@ export class List {
     }
   }
 
+  /** The list goes. What is still wrong with a name is said somewhere else. */
+  leave(): void {
+    this.#stop();
+  }
+
   /**
-   * The name becomes a field in its place, until it has worked. Whoever goes somewhere else in the list means the same as with Enter.
+   * The name becomes a field in its place, until it has worked. Whoever goes somewhere else in the list means
+   * the same as with Enter, so another name may still be on its way.
    */
-  edit(id: string, value: string, end: number, { act, done, drop }: Edit): void {
+  async edit(id: string, value: string, end: number, { act, lost, done, drop }: Edit): Promise<void> {
+    await this.#sending;
     const shownRow = this.#shown.get(id);
-    if (!shownRow || this.#editing) return;
+    if (!shownRow || !this.element.isConnected) return drop();
+    if (this.#editing !== undefined) {
+      // That one was refused, and says why.
+      this.#shown.get(this.#editing)?.element.querySelector("input")?.focus();
+      return drop();
+    }
     const { element, link } = shownRow;
     const input = create("input", { className: "ren", value, autocomplete: "off", ariaLabel: words.name });
     input.spellcheck = false;
@@ -265,27 +286,39 @@ export class List {
       const hadFocus = place.contains(document.activeElement);
       isOver = true;
       this.#editing = undefined;
+      this.#stop = () => {};
       if (thumb) link.prepend(thumb);
       link.hidden = false;
       element.draggable = wasMovable;
       if (hadFocus) link.focus({ preventScroll: true });
       place.remove();
     };
+    this.#stop = () => {
+      const problem = wrong.textContent;
+      over();
+      if (!isRunning && problem) lost(problem);
+    };
     const send = async () => {
-      if (isRunning || isOver) return;
       isRunning = true;
       input.readOnly = true;
       const problem = await act(input.value).finally(() => {
         isRunning = false;
         input.readOnly = false;
       });
-      if (isOver) return;
+      if (isOver) return problem ? lost(problem) : done();
       if (problem === undefined) {
         over();
         return done();
       }
       wrong.textContent = problem;
       input.ariaInvalid = "true";
+    };
+    const start = () => {
+      if (isRunning || isOver) return;
+      const mine = send().finally(() => {
+        if (this.#sending === mine) this.#sending = undefined;
+      });
+      this.#sending = mine;
     };
     input.addEventListener("input", () => {
       wrong.textContent = "";
@@ -294,15 +327,17 @@ export class List {
     input.addEventListener("keydown", (event) => {
       event.stopPropagation();
       if (event.isComposing) return;
-      if (event.key === "Enter") void send();
+      if (event.key === "Enter") start();
       else if (event.key === "Escape" && !isRunning) {
         over();
+        // The others may have changed while this one had to stay.
+        this.show(this.#all, false);
         drop();
       }
     });
     input.addEventListener("blur", () => {
       // The whole window is behind another one, and its user comes back to it.
-      if (document.activeElement !== input && element.isConnected) void send();
+      if (document.activeElement !== input && element.isConnected) start();
     });
     input.focus({ preventScroll: true });
     input.setSelectionRange(0, end);
@@ -347,11 +382,18 @@ export class List {
       "div",
       { className: "f", role: "row" },
       names,
-      create("div", { className: "dt", role: "cell", textContent: time }),
+      // On a phone, there is no room for it beside the name.
+      create("div", { className: "dt", role: "cell" }, time, create("span", { className: "at", textContent: where ? ` · ${where}` : "" })),
       amount,
       create("div", { className: "mo", role: "cell" }, this.#button(row, name)),
     );
     if (sent) element.classList.add("up");
+    if (row.isInside) element.classList.add("inside");
+    if (row.gone) {
+      link.role = "button";
+      link.ariaExpanded = String(row.gone.isOpen);
+      link.ariaLabel = words.showInside(name);
+    }
     element.dataset["id"] = row.id;
     const made: Shown = { row, element, link, says, show: sent?.show };
     link.addEventListener("click", (event) => {
@@ -442,6 +484,16 @@ export class List {
     }
   }
 
+  /** A screen reader hears how many there are, also those that are not made yet. The head is one too. */
+  #count(): void {
+    this.element.setAttribute("aria-rowcount", String(this.#all.length + 1));
+    let index = 1;
+    for (const element of [this.#head, ...this.elements]) {
+      if (element.ariaRowIndex !== String(index)) element.ariaRowIndex = String(index);
+      index += 1;
+    }
+  }
+
   #showMore(): void {
     const from = this.#most;
     const hadFocus = this.#more === document.activeElement;
@@ -451,6 +503,7 @@ export class List {
       this.#shown.set(row.id, made);
       this.#rows.append(made.element);
     }
+    this.#count();
     this.#watch();
     if (hadFocus) this.#shown.get(this.#all[from]?.id ?? "")?.link.focus();
   }

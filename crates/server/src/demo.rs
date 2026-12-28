@@ -126,7 +126,8 @@ const ALL_ANSWERS: usize = 32 * MB;
 /// For files that need more than [`UPLOAD`]. The others, as all samples, do not wait for them.
 const LARGE_FILES: usize = 72 * MB;
 
-/// So many are remembered at once. After that, everybody begins anew who is doing nothing.
+/// So many visitors are remembered at once, and so many addresses. After that, everybody begins anew who is
+/// doing nothing.
 const MOST_GUESTS: usize = 10_000;
 
 /// About what a copy needs before anything is uploaded: its folders and what belongs to the journal.
@@ -231,9 +232,14 @@ pub struct Who {
 }
 
 /// What everybody has asked for since some time ago, and what they are doing now.
+#[derive(Default)]
 struct Guests {
-    since: Instant,
-    known: HashMap<Key, Guest>,
+    /// Since when the requests are counted.
+    since: Option<Instant>,
+    /// Two tables, because anybody can make up any number of visitors. That must not touch what an address
+    /// has done.
+    visitors: HashMap<Key, Guest>,
+    networks: HashMap<Key, Guest>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -252,10 +258,14 @@ struct Guest {
 impl Guests {
     /// `times` is as in [`networks`].
     fn get(&mut self, key: Key, times: u32) -> &mut Guest {
-        if self.known.len() >= MOST_GUESTS && !self.known.contains_key(&key) {
-            self.forget();
+        let known = match key {
+            Key::Visitor(_) => &mut self.visitors,
+            Key::Network(_) => &mut self.networks,
+        };
+        if known.len() >= MOST_GUESTS && !known.contains_key(&key) {
+            forget(known);
         }
-        self.known.entry(key).or_insert_with(|| {
+        known.entry(key).or_insert_with(|| {
             let share = |shares: Shares| match key {
                 Key::Visitor(_) => shares.visitor,
                 Key::Network(_) if times == 1 => shares.address,
@@ -270,15 +280,23 @@ impl Guests {
         })
     }
 
-    /// Everybody but those who still have a place.
-    fn forget(&mut self) {
-        self.since = Instant::now();
-        self.known.retain(|_, guest| {
-            guest.requests = 0;
-            let places = [&guest.files, &guest.answers, &guest.questions];
-            places.into_iter().any(|it| Arc::strong_count(it) > 1)
-        });
+    /// Has to be called all the time.
+    fn tidy(&mut self, window: Duration) {
+        if self.since.get_or_insert_with(Instant::now).elapsed() >= window {
+            self.since = Some(Instant::now());
+            forget(&mut self.visitors);
+            forget(&mut self.networks);
+        }
     }
+}
+
+/// Everybody but those who still have a place.
+fn forget(known: &mut HashMap<Key, Guest>) {
+    known.retain(|_, guest| {
+        guest.requests = 0;
+        let places = [&guest.files, &guest.answers, &guest.questions];
+        places.into_iter().any(|it| Arc::strong_count(it) > 1)
+    });
 }
 
 impl Demo {
@@ -315,10 +333,7 @@ impl Demo {
             views: Mutex::default(),
             copies: Mutex::default(),
             used: Arc::default(),
-            guests: Mutex::new(Guests {
-                since: Instant::now(),
-                known: HashMap::new(),
-            }),
+            guests: Mutex::default(),
             files: memory(ALL_FILES),
             large_files: memory(LARGE_FILES),
             answers: memory(ALL_ANSWERS),
@@ -554,12 +569,7 @@ impl Demo {
         for view in old {
             self.discard(&view.name);
         }
-        {
-            let mut guests = lock(&self.guests);
-            if guests.since.elapsed() >= self.limits.window {
-                guests.forget();
-            }
-        }
+        lock(&self.guests).tidy(self.limits.window);
         if let Err(error) = self.remove_discarded() {
             eprintln!("{error:?}");
         }
@@ -833,9 +843,13 @@ impl Quota {
 
     /// Fails if a file of `bytes` cannot fit.
     pub(crate) fn check(&self, bytes: u64) -> Result<(), Error> {
+        self.check_up_to(self.limits.bytes, bytes)
+    }
+
+    fn check_up_to(&self, limit: u64, bytes: u64) -> Result<(), Error> {
         let own = lock(&self.own);
         let after = (own.chunks + own.journal).saturating_add(bytes);
-        if after > self.limits.bytes {
+        if after > limit {
             return Err(Limit::Full.into());
         }
         Ok(())
@@ -861,15 +875,17 @@ impl Quota {
         lock(&self.own).chunks -= bytes;
     }
 
-    /// Fails if `len` more entries are too many for a journal that has `seen`.
-    pub(crate) fn check_entries(&self, seen: i64, len: usize) -> Result<(), Error> {
+    /// Fails if `len` more entries are too many for a journal that has `seen`. To undo a deletion, a visitor
+    /// has as many again, which is enough for everything that they can have deleted.
+    pub(crate) fn check_entries(&self, seen: i64, len: usize, is_undo: bool) -> Result<(), Error> {
         let bytes = u64::try_from(len).unwrap_or(u64::MAX).saturating_mul(ENTRY);
         let len = i64::try_from(len).unwrap_or(i64::MAX);
-        if seen.saturating_add(len) > self.first + self.limits.changes {
+        let more = if is_undo { self.limits.changes } else { 0 };
+        if seen.saturating_add(len) > self.first + self.limits.changes + more {
             return Err(Limit::Full.into());
         }
         let all = lock(&self.all);
-        self.check(bytes)?;
+        self.check_up_to(self.limits.bytes + more.unsigned_abs() * ENTRY, bytes)?;
         if all.changes.saturating_add(len) > self.limits.all_changes
             || all.bytes.saturating_add(bytes) > self.limits.all_bytes
         {
@@ -913,10 +929,7 @@ mod tests {
     /// Whoever has a /32 has more addresses than there is memory. Nobody else may notice that.
     #[test]
     fn many_addresses_shut_nobody_out() {
-        let mut guests = Guests {
-            since: Instant::now(),
-            known: HashMap::new(),
-        };
+        let mut guests = Guests::default();
         let key = |number: usize| {
             let address = u32::try_from(number).unwrap();
             Key::Network((Some(IpAddr::V4(address.into())), 32))
@@ -929,12 +942,26 @@ mod tests {
             let guest = guests.get(key(number), 1);
             assert_eq!(guest.requests, 0);
             guest.requests += 1;
-            assert!(guests.known.len() <= MOST_GUESTS);
+            assert!(guests.networks.len() <= MOST_GUESTS);
         }
         // A place that somebody has does not come back like this.
         assert_eq!(guests.get(key(0), 1).files.available_permits(), left);
         drop(place);
-        guests.forget();
-        assert!(guests.known.is_empty());
+        guests.tidy(Duration::ZERO);
+        assert!(guests.networks.is_empty());
+    }
+
+    #[test]
+    fn made_up_visitors_do_not_reset_what_an_address_has_done() {
+        let mut guests = Guests::default();
+        let address = Key::Network((Some(IpAddr::from([203, 0, 113, 7])), 32));
+        guests.get(address, 1).requests = 7;
+        for number in 0..=MOST_GUESTS {
+            let mut token = Token::default();
+            token[..8].copy_from_slice(&number.to_be_bytes());
+            guests.get(Key::Visitor(token), 1);
+            assert!(guests.visitors.len() <= MOST_GUESTS);
+        }
+        assert_eq!(guests.get(address, 1).requests, 7);
     }
 }

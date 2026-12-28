@@ -127,81 +127,182 @@ export function shown(name: string): string {
 
 // Messages
 
-interface Undo {
+/** What came of taking something back. */
+export interface Outcome {
   text: string;
-  /** Says itself what came of it. */
-  act: () => unknown;
+  /**
+   * - `seen`: it is there again, and everybody sees that.
+   * - `done`: it is there again, somewhere else than on the screen.
+   * - `failed`: nothing has changed, and trying again can help.
+   * - `over`: it cannot be taken back any more.
+   */
+  kind: "seen" | "done" | "failed" | "over";
 }
 
-let toast: { element: HTMLElement; undo: Undo | undefined; timer: ReturnType<typeof setTimeout> | undefined } | undefined;
+/** Nothing if its user has been signed out. */
+export type Undo = () => Promise<Outcome | undefined>;
+
+interface Toast {
+  element: HTMLElement;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+/** Of the last change, until there is another one. It counts longer than its message can be seen. */
+let undo: Undo | undefined;
+/** Begins to say so after a moment. */
+let undoing: { timer: ReturnType<typeof setTimeout> } | undefined;
+/** Says what was done, with a button that takes it back. Other messages stand above it. */
+let offer: Toast | undefined;
+let message: Toast | undefined;
 let telling: ReturnType<typeof setTimeout> | undefined;
 
-/** What lies above everything else. Nobody could see or press what is below an open window. */
-const highest = () =>
-  [...document.querySelectorAll<HTMLElement>("dialog.lay[open]")].at(-1) ?? element("notes", HTMLElement);
+/**
+ * The messages, for the eye and for a screen reader, are always in the highest window. Nobody could see,
+ * press or hear them behind it.
+ */
+function raise(): void {
+  const notes = element("notes", HTMLElement);
+  const place = [...document.querySelectorAll<HTMLElement>("dialog.lay[open]")].at(-1) ?? document.body;
+  if (notes.parentElement !== place) place.append(notes);
+}
 
 /** Only for a screen reader, which reads it wherever the focus is. */
 export function tell(text: string): void {
   const said = element("said", HTMLElement);
   said.textContent = "";
   clearTimeout(telling);
-  // Beside an open dialog nothing is read, and most of them close now.
+  // Most windows close now, and nothing is read in one that does.
   if (text) telling = setTimeout(() => (said.textContent = text), 100);
 }
 
-/** Says what has happened, and how to take it back. An empty text takes the last message away. */
-export function say(text: string, undo?: Undo, stays = false): void {
-  hide();
-  tell(text);
-  if (!text) return;
-  const element = create("div", { className: "toast" }, create("span", { textContent: text }));
-  if (undo) element.append(button("", undo.text, takeBack));
-  const mine = { element, undo, timer: undefined as ReturnType<typeof setTimeout> | undefined };
-  toast = mine;
-  highest().append(element);
-  enter(element, { opacity: 0, transform: "translateY(24px) scale(.95)" }, { time: 420 });
-  const end = () => {
-    if (toast === mine) hide();
+/** Stays for `time`, and with `isWaiting` then until its user does something. */
+function show(text: string, time: number, { act, isWaiting = false }: { act?: HTMLElement; isWaiting?: boolean } = {}): Toast {
+  const made: Toast = { element: create("div", { className: "toast" }, create("span", { textContent: text })) };
+  const { element: toast } = made;
+  if (act) toast.append(act);
+  element("notes", HTMLElement).append(toast);
+  enter(toast, { opacity: 0, transform: "translateY(24px) scale(.95)" }, { time: 420 });
+  const end = (event?: Event) => {
+    if (!toast.isConnected || toast.inert) return;
+    // It is pressed itself.
+    if (event?.target instanceof Node && toast.contains(event.target)) return listen();
+    if (offer === made) offer = hide(offer);
+    if (message === made) message = hide(message);
+  };
+  const listen = () => {
+    const ending = new AbortController();
+    const done = (event: Event) => {
+      ending.abort();
+      end(event);
+    };
+    for (const type of ["pointerdown", "keydown"]) addEventListener(type, done, { signal: ending.signal });
   };
   const wait = () => {
-    clearTimeout(mine.timer);
-    mine.timer = setTimeout(() => {
+    made.timer = setTimeout(() => {
       // Whoever is just about to press it gets the time for that.
-      if (element.matches(":hover, :focus-within")) return wait();
-      if (!stays) return end();
-      for (const type of ["pointerdown", "keydown"]) addEventListener(type, end, { once: true });
-    }, undo ? 6000 : stays ? 5000 : 3200);
+      if (toast.matches(":hover, :focus-within")) return wait();
+      if (isWaiting) listen();
+      else end();
+    }, time);
   };
   wait();
+  return made;
 }
 
-function hide(): void {
-  if (!toast) return;
-  clearTimeout(toast.timer);
-  const { element } = toast;
-  toast = undefined;
-  const hadFocus = element.contains(document.activeElement);
-  leave(element, { opacity: 0, transform: "translateY(12px)" }, 180);
+function hide(shown: Toast | undefined): undefined {
+  if (!shown) return;
+  clearTimeout(shown.timer);
+  const hadFocus = shown.element.contains(document.activeElement);
+  leave(shown.element, { opacity: 0, transform: "translateY(12px)" }, 180);
   if (hadFocus) refocus();
 }
 
-/** What the message offers, also for the keyboard. False if there is nothing to take back. */
+/** Says what has happened. An empty text takes the last message away. */
+export function say(text: string): void {
+  message = hide(message);
+  tell(text);
+  if (text) message = show(text, 3200);
+}
+
+/** Says what nobody should miss, mostly that something did not work. It stays until its user does something. */
+export function warn(text: string): void {
+  say("");
+  tell(text);
+  message = show(text, 5000, { isWaiting: true });
+}
+
+/**
+ * Says what its user has just changed. `back` takes that back until they change something else, wherever
+ * they go meanwhile and whatever else is said. With `isSeen`, everybody who can see has seen it.
+ */
+export function did(text: string, { back, isSeen = false }: { back?: Undo; isSeen?: boolean } = {}): void {
+  forgetUndo();
+  if (!back && !isSeen) return say(text);
+  tell(text);
+  if (!back) return;
+  undo = back;
+  offer = show(text, 10_000, { act: button("", words.undo, takeBack) });
+}
+
+export function forgetUndo(): void {
+  undo = undefined;
+  offer = hide(offer);
+  message = hide(message);
+}
+
+/** For signing out: the next one here must not hear what somebody else has done, or take it back. */
+export function endMessages(): void {
+  forgetUndo();
+  tell("");
+  clearTimeout(undoing?.timer);
+  undoing = undefined;
+  // Not even while they fade out.
+  for (const toast of document.querySelectorAll(".toast")) toast.remove();
+}
+
+/** The last change, also for the keyboard. False if there is nothing to take back. */
 export function takeBack(): boolean {
-  const undo = toast?.undo;
   if (!undo) return false;
-  hide();
-  void undo.act();
+  if (!undoing) void run(undo);
   return true;
+}
+
+/** Closing the page now could leave it half done. */
+export const isTakingBack = () => undoing !== undefined;
+
+async function run(back: Undo): Promise<void> {
+  offer = hide(offer);
+  message = hide(message);
+  const timer = setTimeout(() => {
+    if (undo !== back) return;
+    tell(words.takingBack);
+    offer = show(words.takingBack, 60_000, { isWaiting: true });
+  }, 400);
+  const mine = { timer };
+  undoing = mine;
+  const outcome = await back().finally(() => {
+    clearTimeout(timer);
+    if (undoing === mine) undoing = undefined;
+  });
+  // Something else was done meanwhile, and the offer is about that. Or somebody else is here.
+  const isLast = undo === back;
+  if (isLast) offer = hide(offer);
+  if (isLast && outcome?.kind !== "failed") undo = undefined;
+  if (!outcome) return;
+  const { text, kind } = outcome;
+  if (kind === "seen") tell(text);
+  else if (kind === "done") say(text);
+  else if (kind === "over" || !isLast) warn(text);
+  else {
+    const says = words.notTakenBack(text);
+    tell(says);
+    offer = show(says, 10_000, { act: button("", words.again, takeBack), isWaiting: true });
+  }
 }
 
 /** Nothing changes for anybody who watches if it says that already. */
 export function write(element: Element, text: string): void {
   if (element.textContent !== text) element.textContent = text;
-}
-
-/** Says that something did not work. That stays until its user has come back and does something. */
-export function warn(text: string): void {
-  say(text, undefined, true);
 }
 
 /** In milliseconds. Nobody has read anything and decided in a shorter time. */
@@ -220,7 +321,7 @@ export function guardPresses(): void {
   new MutationObserver((records) => {
     // These change all the time, and are never where somebody has pressed something else.
     const isElsewhere = ({ target }: MutationRecord) =>
-      target instanceof Element && target.closest("#uploads, #notes, #said, #sync, .th, .sz, .toast, .ghosts");
+      target instanceof Element && target.closest("#uploads, #notes, #sync, .th, .sz, .ghosts");
     // What is below a window is there as soon as that begins to go, and not only when it is gone.
     const hasGone = ({ type, addedNodes, removedNodes }: MutationRecord) =>
       type === "childList" && addedNodes.length === 0 && [...removedNodes].every((one) => one instanceof HTMLDialogElement && one.inert);
@@ -281,8 +382,12 @@ export function settle(dialog: HTMLElement): void {
   }, SETTLE);
 }
 
+/** In a frame, the keys belong to the page around it until somebody has pressed something in here. */
+export const hasKeys = () => self === top || document.hasFocus();
+
 /** If what had the focus is gone. `near` is the row that it was in, or nothing. */
 export function refocus(near?: string): void {
+  if (!hasKeys()) return;
   const view = document.querySelector<HTMLElement>("#stage > .view:not(.gone)");
   const row = near && view?.querySelector<HTMLElement>(`[data-id="${near}"] .go`);
   (row || view?.querySelector("h1") || document.querySelector<HTMLElement>("#login input"))?.focus({
@@ -304,7 +409,10 @@ export function openDialog(dialog: HTMLDialogElement, from?: () => Element | und
   });
   dialog.addEventListener("close", () => {
     // The browser can close it by itself, and then nothing of it is left to see.
-    if (!closing.has(dialog)) dialog.remove();
+    if (!closing.has(dialog)) {
+      raise();
+      dialog.remove();
+    }
     if (document.querySelector("dialog[open]")) return;
     // Somebody may be somewhere else already, and must not be taken back.
     if (document.activeElement === document.body || document.activeElement === null) refocus(near);
@@ -312,10 +420,16 @@ export function openDialog(dialog: HTMLDialogElement, from?: () => Element | und
   ends.set(dialog, start);
   document.body.append(dialog);
   dialog.showModal();
-  if (toast) highest().append(toast.element);
+  raise();
   if (scrim) enter(scrim, { opacity: 0 }, { time: 240, easing: "ease-out" });
   const [isFrom, isMenu] = [from?.() !== undefined, dialog.matches(".menu")];
   enter(content, start(), isFrom ? { time: 500, easing: "sm", fade: 90 } : { time: isMenu ? 300 : 380, fade: 70 });
+}
+
+/** For signing out. */
+export function dropDialogs(): void {
+  document.body.append(element("notes", HTMLElement));
+  for (const dialog of document.querySelectorAll("dialog")) dialog.remove();
 }
 
 const ends = new WeakMap<HTMLDialogElement, () => Look>();
@@ -340,11 +454,11 @@ export function shut(dialog: HTMLDialogElement): void {
   if (!dialog.open) return;
   const [content, scrim] = partsOf(dialog);
   const to = ends.get(dialog)?.() ?? { opacity: 0 };
-  if (toast && dialog.contains(toast.element)) element("notes", HTMLElement).append(toast.element);
   closing.add(dialog);
   dialog.classList.add("leaving");
   dialog.inert = true;
   dialog.close();
+  raise();
   const isMenu = content === dialog;
   const isBack = /translate/.test(to.transform ?? "");
   if (scrim) leave(scrim, { opacity: 0 }, 200, () => {});

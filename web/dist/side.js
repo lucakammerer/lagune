@@ -6,7 +6,7 @@ import { enter, glide } from "./motion.js";
 import { button, create, element, icon, ring, shown, write } from "./page.js";
 import { keyName } from "./settings.js";
 import { sorted } from "./names.js";
-import { language, words } from "./words.js";
+import { language, website, words } from "./words.js";
 const PLACES = [
     { place: { view: "folder", id: api.ROOT }, icon: "folder", text: words.allFiles, short: words.files },
     { place: { view: "recent" }, icon: "clock", text: words.recent, short: words.recent },
@@ -57,8 +57,10 @@ export class Side {
         });
         this.#tree.append(this.#thumb, ...main, this.#label, this.#folders, this.#cut);
         const inner = create("div", { className: "inner" }, brand, find, this.#tree, this.#status, open);
-        if (isDemo && !isFramed) {
-            const end = create("a", { className: "nv", href: "/", target: "_top" }, icon("back"), words.endDemo);
+        if (isDemo) {
+            const end = create("a", { className: "nv", href: website }, icon("back"), words.endDemo);
+            // On the website there is nothing to leave. Its place stays free, because this window becomes the whole page.
+            end.classList.toggle("unseen", isFramed);
             inner.append(end);
         }
         element("side", HTMLElement).replaceChildren(inner);

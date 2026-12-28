@@ -7,7 +7,7 @@ import { enter, glide } from "./motion.ts";
 import { button, create, element, type Icon, icon, ring, shown, write } from "./page.ts";
 import { keyName } from "./settings.ts";
 import { sorted } from "./names.ts";
-import { language, words } from "./words.ts";
+import { language, website, words } from "./words.ts";
 
 export interface Handlers {
   go(address: Address): void;
@@ -80,8 +80,10 @@ export class Side {
     });
     this.#tree.append(this.#thumb, ...main, this.#label, this.#folders, this.#cut);
     const inner = create("div", { className: "inner" }, brand, find, this.#tree, this.#status, open);
-    if (isDemo && !isFramed) {
-      const end = create("a", { className: "nv", href: "/", target: "_top" }, icon("back"), words.endDemo);
+    if (isDemo) {
+      const end = create("a", { className: "nv", href: website }, icon("back"), words.endDemo);
+      // On the website there is nothing to leave. Its place stays free, because this window becomes the whole page.
+      end.classList.toggle("unseen", isFramed);
       inner.append(end);
     }
     element("side", HTMLElement).replaceChildren(inner);

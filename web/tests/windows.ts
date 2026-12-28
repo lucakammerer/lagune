@@ -3,7 +3,7 @@
 import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
 import type { Page } from "playwright-core";
-import { file, heading, openIn, signIn, signOut, text } from "./chrome.ts";
+import { begins, file, heading, openIn, signIn, signOut, text } from "./chrome.ts";
 import { newId, ROOT, type Server } from "./server.ts";
 
 /** What stands in the files of ada. */
@@ -37,7 +37,7 @@ export async function openTwo(t: TestContext, isDeaf = false): Promise<Windows> 
       }
     });
   }
-  await second.goto(server.url);
+  await begins(second, () => second.goto(server.url));
   await second.getByRole("button", { name: /^Ordner in .Studium. zeigen$/ }).click();
   await second.locator("#side .tree").getByRole("link", { name: "Studium" }).click();
   await heading(second, "Studium").waitFor();

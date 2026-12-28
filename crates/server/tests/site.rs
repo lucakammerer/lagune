@@ -576,7 +576,7 @@ fn a_visitor_has_only_so_many_changes() {
 fn a_visitor_can_always_bring_back_what_they_deleted() {
     let limits = Limits {
         changes: 6,
-        all_changes: 6,
+        all_changes: 9,
         ..Limits::default()
     };
     let (address, _) = start("site-undelete", limits, Space::default());
@@ -603,7 +603,7 @@ fn a_visitor_can_always_bring_back_what_they_deleted() {
     assert_eq!(visitor.names(), names);
     let full = refused(507, "demo_full");
     assert_eq!(visitor.folder(4), full);
-    // Once for each deletion, so nobody can go on like this for ever.
+    // The second time changes nothing.
     for _ in 0..2 {
         let back = ask("undelete", &json!({ "deletion": deleted["deletion"] }));
         let inside = visitor.json(&format!("folder/{}", back["id"].as_str().unwrap()));
@@ -1520,6 +1520,7 @@ fn uploads_that_send_nothing_leave_space_for_others() {
     assert_eq!(other.upload(2, "file", &bytes), done());
     drop(open);
 }
+<<<<<<< HEAD
 
 /// The first one has the space for all of it, also as long as nearly nothing of it is there.
 #[test]
@@ -1538,4 +1539,30 @@ fn of_two_uploads_that_do_not_fit_together_one_arrives() {
     assert_eq!(second.upload(3, "large", &bytes), refused(507, "full"));
     slow.write_all(&bytes).unwrap();
     assert_eq!(status(&mut slow), "HTTP/1.1 200");
+}
+||||||| f86cfef
+=======
+>>>>>>> origin/work/server
+
+/// The changes of all visitors are in the memory of one process, so there is a limit for all. As for copies,
+/// one line must not be able to have all of it.
+#[test]
+fn one_line_cannot_use_up_the_changes_of_everybody() {
+    let limits = Limits {
+        changes: 20,
+        all_changes: 600,
+        ..Limits::default()
+    };
+    let (address, _) = start("site-one-line", limits, Space::default());
+    let other = Visitor::new(&address, "203.0.113.8");
+    assert_eq!(other.folder(1), done());
+    // 200 copies are for all, and one line gets 40 of them.
+    let mut changes = 0;
+    for network in 0..40 {
+        let visitor = Visitor::new(&address, &format!("2001:db8:1:{network}::1"));
+        changes += (1..=20)
+            .take_while(|id| visitor.folder(*id) == done())
+            .count();
+    }
+    assert_eq!(other.folder(2), done(), "one line has made {changes} changes");
 }

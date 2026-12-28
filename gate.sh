@@ -32,7 +32,7 @@ crates() { cargo test --workspace --exclude server --exclude sim --locked; }
 # The Git of Apple, because Homebrew's is too new.
 mac() {
   cargo clippy -p fsevents --all-targets --locked -- -D warnings
-  PATH=/usr/bin:$PATH cargo test --locked -p engine -p fsevents -p protocol -p storage
+  PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p engine -p fsevents -p protocol -p storage
 }
 # The app and the website, in the installed Google Chrome.
 web() {

@@ -3,6 +3,7 @@
 use std::{
     ffi::OsString,
     fs::{self, File},
+    io::Write,
     path::{Path, PathBuf},
     process::Command,
     sync::atomic::{AtomicBool, Ordering},
@@ -17,6 +18,10 @@ fn folder(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&path);
     fs::create_dir(&path).unwrap();
     path
+}
+
+fn start(path: &Path, since: u64) -> Stream {
+    Stream::start(path, Path::new("marker"), since).unwrap()
 }
 
 /// Waits until there was one of these for each of the paths.
@@ -38,7 +43,7 @@ fn wait_for(stream: &Stream, kind: Kind, paths: &[&str]) -> Vec<Event> {
 #[test]
 fn a_new_a_renamed_and_a_deleted_file() {
     let path = folder("changes");
-    let stream = Stream::start(&path, now()).unwrap();
+    let stream = start(&path, now());
     fs::create_dir(path.join("folder")).unwrap();
     File::create(path.join("folder/new")).unwrap();
     wait_for(&stream, Kind::Changed, &["folder", "folder/new"]);
@@ -53,55 +58,77 @@ fn a_new_a_renamed_and_a_deleted_file() {
 #[test]
 fn a_new_start_has_what_happened_in_between() {
     let path = folder("restart");
-    let stream = Stream::start(&path, now()).unwrap();
+    let stream = start(&path, now());
     for name in ["before", "moved", "deleted"] {
         fs::write(path.join(name), "").unwrap();
     }
     wait_for(&stream, Kind::Changed, &["before", "moved", "deleted"]);
     let id = now();
-    stream.flush();
+    stream.flush().unwrap();
     drop(stream);
 
     fs::write(path.join("between"), "").unwrap();
     fs::rename(path.join("moved"), path.join("there")).unwrap();
     fs::remove_file(path.join("deleted")).unwrap();
 
-    let stream = Stream::start(&path, id).unwrap();
+    let stream = start(&path, id);
     let paths = ["between", "moved", "there", "deleted"];
     let mut events = wait_for(&stream, Kind::Changed, &paths);
     fs::write(path.join("after"), "").unwrap();
     events.extend(wait_for(&stream, Kind::Changed, &["after"]));
-    let done = events.iter().filter(|event| event.kind == Kind::HistoryDone);
-    assert_eq!(done.count(), 1, "{events:?}");
-    assert!(events.iter().all(|event| event.id.is_none_or(|new| new > id)));
-    assert!(events.iter().all(|event| event.path != Path::new("before")));
+    let kinds = events.iter().map(|event| event.kind);
+    assert_eq!(kinds.filter(|&kind| kind == Kind::HistoryDone).count(), 1);
+    for event in events {
+        assert!(event.id.is_none_or(|new| new > id), "{event:?}");
+        assert_ne!(event.path, Path::new("before"));
+    }
 }
 
 /// Without that a device with a state from another computer would hear nothing.
 #[test]
 fn an_id_that_was_never_given_means_reading_everything() {
     let path = folder("future");
-    let stream = Stream::start(&path, u64::MAX - 1).unwrap();
+    let stream = start(&path, u64::MAX - 1);
     wait_for(&stream, Kind::Rescan, &[""]);
     fs::write(path.join("new"), "").unwrap();
     wait_for(&stream, Kind::Changed, &["new"]);
 }
 
 #[test]
-fn after_a_flush_everything_is_there() {
+fn after_a_flush_everything_is_there_and_nothing_about_it() {
     let path = folder("flush");
-    let stream = Stream::start(&path, now()).unwrap();
-    let mut late = Vec::new();
-    for number in 0..500 {
-        let name = number.to_string();
-        fs::write(path.join(&name), "").unwrap();
-        stream.flush();
-        let events = stream.wait(Duration::ZERO);
-        if events.iter().all(|event| event.path != Path::new(&name)) {
-            late.push(number);
+    let stream = start(&path, now());
+    for round in 0..200 {
+        let names: Vec<_> = (0..round % 20).map(|n| format!("{round}-{n}")).collect();
+        for name in &names {
+            fs::write(path.join(name), "").unwrap();
         }
+        stream.flush().unwrap();
+        let events = stream.wait(Duration::ZERO);
+        for name in &names {
+            let is_there = events.iter().any(|event| event.path == Path::new(name));
+            assert!(is_there, "{name} is not in {events:?}");
+        }
+        let is_marker = |event: &Event| event.path.to_str().unwrap().starts_with("marker");
+        assert!(!events.iter().any(is_marker), "{events:?}");
     }
-    assert!(late.is_empty(), "{late:?}");
+}
+
+/// So a scan can find such a change only when it looks at the file for another reason.
+#[test]
+fn what_is_written_is_reported_when_the_file_is_closed() {
+    let path = folder("open");
+    let mut file = File::create(path.join("file")).unwrap();
+    let stream = start(&path, now());
+    stream.flush().unwrap();
+    stream.wait(Duration::ZERO);
+    file.write_all(b"content").unwrap();
+    stream.flush().unwrap();
+    assert_eq!(stream.wait(Duration::ZERO), []);
+    drop(file);
+    stream.flush().unwrap();
+    let events = stream.wait(Duration::ZERO);
+    assert!(events.iter().any(|event| event.path == Path::new("file")));
 }
 
 /// In both forms, for the watched folder and in it. The path has to be the one that `read_dir` has.
@@ -110,7 +137,7 @@ fn names_with_umlauts() {
     for (number, name) in ["Ä und ü", "A\u{308} und u\u{308}"].into_iter().enumerate() {
         let path = folder(&format!("umlauts-{number}")).join(name);
         fs::create_dir(&path).unwrap();
-        let stream = Stream::start(&path, now()).unwrap();
+        let stream = start(&path, now());
         fs::write(path.join("Größe"), "").unwrap();
         fs::write(path.join("Gro\u{308}ße 2"), "").unwrap();
         wait_for(&stream, Kind::Changed, &["Größe", "Gro\u{308}ße 2"]);
@@ -138,7 +165,7 @@ fn a_stream_can_end_while_events_arrive() {
         });
         let mut heard = 0;
         for round in 0..500 {
-            let stream = Stream::start(&path, now()).unwrap();
+            let stream = start(&path, now());
             // Some end at once, some in the middle of it.
             heard += stream.wait(Duration::from_millis(round % 5)).len();
         }
@@ -151,7 +178,7 @@ fn a_stream_can_end_while_events_arrive() {
 fn the_watched_folder_moves() {
     let path = folder("root").join("here");
     fs::create_dir(&path).unwrap();
-    let stream = Stream::start(&path, now()).unwrap();
+    let stream = start(&path, now());
     fs::rename(&path, path.with_file_name("there")).unwrap();
     wait_for(&stream, Kind::RootChanged, &[""]);
 }
@@ -177,9 +204,9 @@ fn a_volume_is_mounted_in_the_folder() {
     let (image, place) = (path.join("image.dmg"), path.join("volume"));
     fs::create_dir(&place).unwrap();
     hdiutil(&["create", "-size", "10m", "-fs", "APFS"], &image);
-    let stream = Stream::start(&path, now()).unwrap();
-    let mountpoint = ["attach", "-nobrowse", "-mountpoint", place.to_str().unwrap()];
-    hdiutil(&mountpoint, &image);
+    let stream = start(&path, now());
+    let place_name = place.to_str().unwrap();
+    hdiutil(&["attach", "-nobrowse", "-mountpoint", place_name], &image);
     let volume = Volume(place);
     wait_for(&stream, Kind::Mount, &["volume"]);
     let own = database(&path).unwrap();

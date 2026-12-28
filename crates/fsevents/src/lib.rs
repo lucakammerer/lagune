@@ -6,18 +6,21 @@ mod sys;
 
 use std::{
     ffi::{CStr, CString, OsStr, c_char, c_void},
-    fs, io, mem,
+    fs::{self, File},
+    io, mem,
     os::{macos::fs::MetadataExt, unix::ffi::OsStrExt},
     path::{Path, PathBuf},
-    ptr, slice,
+    ptr, slice, str,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// If nobody takes the events, more than these become a single [`Kind::Rescan`].
 const LIMIT: usize = 1 << 16;
 /// How many seconds the system may collect changes before it tells us.
 const LATENCY: f64 = 0.1;
+/// It takes some milliseconds. After this time something is wrong.
+const FLUSH_LIMIT: Duration = Duration::from_secs(10);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Event {
@@ -31,7 +34,8 @@ pub struct Event {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     /// This file or folder was created, changed, moved or deleted. A move has an event for each of its
-    /// places, and a folder that moves has none for what is in it.
+    /// places, and a folder that moves has none for what is in it. What a program writes into a file is
+    /// reported when it closes the file.
     Changed,
     /// Events were lost. Anything in this folder can have changed, at any depth.
     Rescan,
@@ -83,12 +87,13 @@ pub struct Stream {
 unsafe impl Send for Stream {}
 
 impl Stream {
-    /// Everything with a later id than `since` is reported, see [`now`].
-    pub fn start(path: &Path, since: u64) -> io::Result<Self> {
-        Self::with_limit(path, since, LIMIT)
+    /// Everything with a later id than `since` is reported, see [`now`]. In the folder, [`Stream::flush`]
+    /// creates files that are called `marker` with a number behind it, and there are no events about these.
+    pub fn start(path: &Path, marker: &Path, since: u64) -> io::Result<Self> {
+        Self::with_limit(path, marker, since, LIMIT)
     }
 
-    fn with_limit(path: &Path, since: u64, limit: usize) -> io::Result<Self> {
+    fn with_limit(path: &Path, marker: &Path, since: u64, limit: usize) -> io::Result<Self> {
         // The events have the real path.
         let root = fs::canonicalize(path)?;
         let paths = array_of(&root)?;
@@ -105,8 +110,12 @@ impl Stream {
         }
         let shared = Arc::new(Shared {
             root,
+            marker: marker.into(),
             limit,
-            events: Mutex::new(events),
+            state: Mutex::new(State {
+                events,
+                ..State::default()
+            }),
             arrived: Condvar::new(),
         });
         let context = sys::Context {
@@ -154,17 +163,50 @@ impl Stream {
 
     /// Takes all events that are there. If there are none, it waits for one, but not longer than `timeout`.
     pub fn wait(&self, timeout: Duration) -> Vec<Event> {
-        let events = self.shared.events();
-        let arrived = &self.shared.arrived;
-        let result = arrived.wait_timeout_while(events, timeout, |events| events.is_empty());
-        let (mut events, _) = result.unwrap_or_else(PoisonError::into_inner);
-        mem::take(&mut *events)
+        mem::take(&mut self.wait_while(timeout, |state| state.events.is_empty()).events)
     }
 
-    /// Afterwards [`Stream::wait`] has everything that happened before.
-    pub fn flush(&self) {
-        // SAFETY: The stream is started, and this is not its queue, on which only `callback` and `stop` run.
-        unsafe { sys::FSEventStreamFlushSync(self.stream) }
+    /// Afterwards [`Stream::wait`] has everything that happened before. If it fails, nobody knows that, and
+    /// everything has to be read.
+    pub fn flush(&self) -> io::Result<()> {
+        // The system only sends on what it has already heard from the kernel, and the newest changes are not
+        // among that. They come in order, so all of them are there when that of the marker is.
+        let mut state = self.shared.state();
+        let number = now().max(state.last_marker + 1);
+        state.last_marker = number;
+        drop(state);
+        let mut marker = self.shared.marker.clone().into_os_string();
+        marker.push(number.to_string());
+        let marker = self.shared.root.join(marker);
+        File::create(&marker)?;
+        let start = Instant::now();
+        let is_done = loop {
+            // SAFETY: The stream is started, and this is not its queue, on which only `callback` and `stop`
+            // run.
+            unsafe { sys::FSEventStreamFlushSync(self.stream) };
+            let is_missing = |state: &mut State| state.seen_marker < number;
+            let is_done = !is_missing(&mut self.wait_while(Duration::from_millis(5), is_missing));
+            if is_done || start.elapsed() > FLUSH_LIMIT {
+                break is_done;
+            }
+        };
+        fs::remove_file(&marker)?;
+        if is_done {
+            Ok(())
+        } else {
+            Err(io::ErrorKind::TimedOut.into())
+        }
+    }
+
+    fn wait_while(
+        &self,
+        timeout: Duration,
+        condition: impl FnMut(&mut State) -> bool,
+    ) -> MutexGuard<'_, State> {
+        let state = self.shared.state();
+        let arrived = &self.shared.arrived;
+        let result = arrived.wait_timeout_while(state, timeout, condition);
+        result.unwrap_or_else(PoisonError::into_inner).0
     }
 }
 
@@ -181,18 +223,34 @@ impl Drop for Stream {
 
 struct Shared {
     root: PathBuf,
+    marker: PathBuf,
     limit: usize,
-    events: Mutex<Vec<Event>>,
+    state: Mutex<State>,
     arrived: Condvar,
 }
 
+#[derive(Default)]
+struct State {
+    events: Vec<Event>,
+    /// The numbers of the last file that `flush` created, and of the last one with an event.
+    last_marker: u64,
+    seen_marker: u64,
+}
+
 impl Shared {
-    fn events(&self) -> MutexGuard<'_, Vec<Event>> {
-        self.events.lock().unwrap_or_else(PoisonError::into_inner)
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn add(&self, events: &mut Vec<Event>, path: &[u8], flags: u32, id: u64) {
-        let below = Path::new(OsStr::from_bytes(path)).strip_prefix(&self.root).ok();
+    fn number_of_marker(&self, path: &Path) -> Option<u64> {
+        let marker = self.marker.as_os_str().as_bytes();
+        let number = path.as_os_str().as_bytes().strip_prefix(marker)?;
+        str::from_utf8(number).ok()?.parse().ok()
+    }
+
+    fn add(&self, state: &mut State, path: &[u8], flags: u32, id: u64) {
+        let path = Path::new(OsStr::from_bytes(path));
+        let below = path.strip_prefix(&self.root).ok();
         // An id of 0 is none, and that of `HistoryDone` has no meaning.
         let id = Some(id).filter(|&id| id != 0 && flags & sys::HISTORY_DONE == 0);
         for (flag, kind) in [
@@ -204,16 +262,18 @@ impl Shared {
         ] {
             if flags & flag != 0 {
                 let path = below.unwrap_or(Path::new("")).into();
-                self.push(events, Event { path, id, kind });
+                self.push(&mut state.events, Event { path, id, kind });
             }
         }
-        if flags == 0 || flags >= sys::ITEM {
+        if let Some(number) = below.and_then(|path| self.number_of_marker(path)) {
+            state.seen_marker = state.seen_marker.max(number);
+        } else if flags == 0 || flags >= sys::ITEM {
             let (path, kind) = match below {
                 Some(path) => (path.into(), Kind::Changed),
                 // It has another name for our folder, so we do not know where in it this is.
                 None => (PathBuf::new(), Kind::Rescan),
             };
-            self.push(events, Event { path, id, kind });
+            self.push(&mut state.events, Event { path, id, kind });
         }
     }
 
@@ -265,13 +325,13 @@ unsafe extern "C" fn callback(
             slice::from_raw_parts(ids, count),
         )
     };
-    let mut events = shared.events();
+    let mut state = shared.state();
     for ((&path, &flags), &id) in paths.iter().zip(flags).zip(ids) {
         // SAFETY: See above.
         let path = unsafe { CStr::from_ptr(path) };
-        shared.add(&mut events, path.to_bytes(), flags, id);
+        shared.add(&mut state, path.to_bytes(), flags, id);
     }
-    drop(events);
+    drop(state);
     shared.arrived.notify_all();
 }
 
@@ -313,20 +373,20 @@ mod tests {
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
         let start = now();
-        let stream = Stream::with_limit(&path, start, 8).unwrap();
+        let stream = Stream::with_limit(&path, Path::new("marker"), start, 8).unwrap();
         for number in 0..100 {
             fs::write(path.join(number.to_string()), "").unwrap();
         }
-        stream.flush();
+        stream.flush().unwrap();
         let events = stream.wait(Duration::ZERO);
         assert!(events.len() <= 8, "{events:?}");
-        assert_eq!(events[0].kind, Kind::Rescan);
+        assert_eq!(events[0].kind, Kind::Rescan, "{events:?}");
         assert_eq!(events[0].path, Path::new(""));
         assert!(events[0].id.unwrap() > start);
         // It was among the first ones, and somebody can wait for it.
         assert!(events.iter().any(|event| event.kind == Kind::HistoryDone));
         fs::write(path.join("later"), "").unwrap();
-        stream.flush();
+        stream.flush().unwrap();
         let events = stream.wait(Duration::ZERO);
         assert!(events.iter().any(|event| event.path == Path::new("later")));
     }

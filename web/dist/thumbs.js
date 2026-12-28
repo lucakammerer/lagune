@@ -90,7 +90,7 @@ async function make(place, source) {
     }
 }
 async function paint(source, signal) {
-    const preview = await load(source, signal, false);
+    const preview = await load(source, signal, "thumb");
     if (preview.kind !== "image")
         return undefined;
     const image = await createImageBitmap(preview.blob, { resizeWidth: 2 * WIDTH, resizeQuality: "medium" });

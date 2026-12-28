@@ -72,9 +72,6 @@ export class Look {
     get isOpen() {
         return !this.#isShut;
     }
-    get id() {
-        return this.#item.id;
-    }
     shut() {
         if (this.#isShut)
             return;
@@ -312,7 +309,7 @@ export class Look {
         let preview;
         try {
             const file = { id: this.#file, name, size: bytes, ...(version === undefined ? {} : { version }) };
-            preview = await load(file, signal, navigator.pdfViewerEnabled);
+            preview = await load(file, signal);
         }
         catch (error) {
             if (signal.aborted)

@@ -137,16 +137,8 @@ test("two presses on what takes a change back are one", async (t) => {
   await still(page);
   await undo(page).dblclick();
   await said(page, "Noten.csv liegt wieder am alten Platz.");
-  assert.equal(server.log.filter((line) => line.startsWith("POST /web/restore")).length, 1);
+  assert.equal(server.log.filter((line) => line.startsWith("POST /web/undelete")).length, 1);
   assert.equal(names(server, ids["Studium"]).filter((name) => name.startsWith("Noten")).length, 1);
-});
-
-test("an empty folder is not said to be in the trash, where nothing of it is", async (t) => {
-  const { page } = await openIn(t);
-  await menuOf(page, "Leer").click();
-  assert.equal(await item(page, "In den Papierkorb").count(), 0);
-  await item(page, "Löschen").click();
-  await said(page, "Leer ist gelöscht.");
 });
 
 test("the address belongs to the list, also if somebody is on their way elsewhere", async (t) => {

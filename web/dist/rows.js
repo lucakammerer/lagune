@@ -108,6 +108,7 @@ export class List {
             else
                 this.#rows.insertBefore(element, cursor);
         }
+        this.#count();
         this.#watch();
         if (isMoving) {
             const now = places([...next.values()].map(({ element }) => element));
@@ -428,6 +429,16 @@ export class List {
             this.#seen.observe(this.#more);
         }
     }
+    /** A screen reader hears how many there are, also those that are not made yet. The head is one too. */
+    #count() {
+        this.element.setAttribute("aria-rowcount", String(this.#all.length + 1));
+        let index = 1;
+        for (const element of [this.#head, ...this.elements]) {
+            if (element.ariaRowIndex !== String(index))
+                element.ariaRowIndex = String(index);
+            index += 1;
+        }
+    }
     #showMore() {
         const from = this.#most;
         const hadFocus = this.#more === document.activeElement;
@@ -437,6 +448,7 @@ export class List {
             this.#shown.set(row.id, made);
             this.#rows.append(made.element);
         }
+        this.#count();
         this.#watch();
         if (hadFocus)
             this.#shown.get(this.#all[from]?.id ?? "")?.link.focus();

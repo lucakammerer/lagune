@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { look } from "../src/preview.ts";
-import { PDF, PNG } from "./samples.ts";
+import { look, pixelsOf } from "../src/preview.ts";
+import { HEADS, PDF, PNG } from "./samples.ts";
 
 const bytes = (text: string) => new TextEncoder().encode(text);
 const latin = (text: string) => Uint8Array.from(text, (letter) => letter.charCodeAt(0));
@@ -61,4 +61,19 @@ test("text in the ways in which programs write it", () => {
   assert.equal(text(bytes("a\0b")), "none");
   // The end of what was loaded may be in the middle of a character.
   assert.equal(text(bytes("Größe 😀").subarray(0, -2), false), "Größe ");
+});
+
+test("an image says how many pixels it has, and too many of them are not shown", () => {
+  for (const [type, head] of HEADS) {
+    const start = new Uint8Array(Buffer.from(head, "base64"));
+    assert.equal(pixelsOf(start, type), 40 * 30, `${type}, ${start.length} bytes`);
+    // One that ends too soon is damaged, which is for the browser to say.
+    assert.equal(pixelsOf(start.subarray(0, 9), type), 0);
+  }
+  const huge = new Uint8Array(PNG);
+  new DataView(huge.buffer).setUint32(16, 14_000);
+  new DataView(huge.buffer).setUint32(20, 14_000);
+  assert.equal(look(huge, true, "a.png").kind, "large");
+  assert.equal(look(PNG, true, "a.png", 63).kind, "large");
+  assert.equal(look(PNG, true, "a.png", 64).kind, "image");
 });

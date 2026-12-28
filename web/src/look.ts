@@ -335,7 +335,7 @@ export class Look {
     let preview: Awaited<ReturnType<typeof load>>;
     try {
       const file = { id: this.#file, name, size: bytes, ...(version === undefined ? {} : { version }) };
-      preview = await load(file, signal, navigator.pdfViewerEnabled);
+      preview = await load(file, signal);
     } catch (error) {
       if (signal.aborted) return;
       clearTimeout(waiting);

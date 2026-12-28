@@ -83,7 +83,7 @@ test("the same request twice is done once", async () => {
   const versions = await (await here(`/web/versions/${place.id}`)).json();
   assert.equal(parseVersions(versions).versions.length, 2);
   assert.equal(await post(here, "delete", { id: place.id, seen }), "200");
-  assert.match(await post(here, "delete", { id: place.id, seen }), /^(200|404)$/);
+  assert.equal(await post(here, "delete", { id: place.id, seen }), "200");
 });
 
 test("nothing is replaced that has this name already", async () => {
@@ -208,6 +208,44 @@ test("older versions and deleted files come back", async () => {
   assert.equal(await (await here(`/web/file/${fresh.id}`)).text(), "new");
 });
 
+test("a whole deletion comes back at once, where it was", async () => {
+  const above = await newFolder();
+  const folder = await newFolder(above, "folder");
+  await newFolder(folder, "empty");
+  await newFile(folder, "a", "one");
+  await newFile(folder, "b", "second");
+  const ask = async (what: string, body: object) => {
+    const headers = { "content-type": "application/json" };
+    const answer = await here(`/web/${what}`, { method: "POST", headers, body: JSON.stringify(body) });
+    return [answer.status, JSON.parse((await answer.text()) || "{}")];
+  };
+  const trash = async () => parseDeleted(await (await here("/web/deleted")).json());
+  const gone = { id: folder, seen: (await look(above)).seen };
+  const [, { deletion }] = await ask("delete", gone);
+  assert.equal(typeof deletion, "string");
+  assert.deepEqual(await ask("delete", gone), [200, { deletion }], "the answer was lost");
+  const { files, folders } = await trash();
+  const index = folders.findIndex((one) => one.deletion === deletion);
+  assert.partialDeepStrictEqual(folders[index], { files: 2, device: "here" });
+  assert.match(folders[index]?.path ?? "", /\/folder$/);
+  assert.equal(files.filter((file) => file.folder === index).length, 2);
+
+  // Another name of the folder above makes no difference, and nothing is replaced.
+  const place = { id: above, parent: ROOT, name: newId() };
+  assert.equal(await post(elsewhere, "move", { ...place, seen: (await look(ROOT)).seen }), "200");
+  const other = await newFolder(above, "folder");
+  const inTheWay = `${place.name}/folder`;
+  assert.deepEqual(await ask("undelete", { deletion }), [409, { error: "taken", path: inTheWay }]);
+  const [status, back] = await ask("undelete", { deletion, name: "folder (2)" });
+  assert.equal(status, 200);
+  assert.partialDeepStrictEqual(back, { parent: above, name: "folder (2)", path: `${inTheWay} (2)`, files: 2, made: 0 });
+  assert.partialDeepStrictEqual(await ask("undelete", { deletion }), [200, { id: back.id }], "twice is once");
+  assert.deepEqual((await look(back.id)).entries.map(({ name }) => name).sort(), ["a", "b", "empty"]);
+  assert.deepEqual((await look(above)).entries.map(({ id }) => id).sort(), [other, back.id].sort());
+  assert.ok(!(await trash()).folders.some((one) => one.deletion === deletion));
+  assert.equal(await post(here, "undelete", { deletion: "0-0" }), "404");
+});
+
 test("all folders come at once, without files", async () => {
   const folder = await newFolder();
   const inside = await newFolder(folder, "inside \u202e 😀");
@@ -312,7 +350,7 @@ test("nobody gets an answer without a login, or from another page", async () => 
     assert.equal((await fetch(`${url}/web/${what}`, { headers })).status, 401, what);
     assert.equal((await here(`/web/${what}`, { headers: cross })).status, 403, what);
   }
-  for (const what of ["upload", "create", "move", "delete", "restore", "logout", "browsers/out", "password"]) {
+  for (const what of ["upload", "create", "move", "delete", "undelete", "restore", "logout", "browsers/out", "password"]) {
     const answer = await fetch(`${url}/web/${what}`, { method: "POST", headers, body: "{}" });
     assert.equal(answer.status, 401, what);
     const from = await here(`/web/${what}`, { method: "POST", headers: cross, body: "{}" });

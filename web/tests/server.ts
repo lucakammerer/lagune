@@ -73,17 +73,38 @@ interface Entry {
   now: Node | undefined;
   /** Whether these bytes are new. */
   isVersion: boolean;
+  time: number;
+}
+
+/** All that went at once, and where it was. The first one is what somebody has deleted. */
+interface Deletion {
+  deletion: string;
+  device: string | null;
+  nodes: Node[];
+  /** The number of the last version of each file. */
+  versions: Map<string, number>;
+  /** The folders above it, from the outside in. */
+  above: Node[];
+  path: string;
+  time: number;
+  /** What it is since it has come back. */
+  back?: string;
 }
 
 class Refusal {
   readonly status: number;
   readonly error: string | undefined;
+  /** What else the answer says. */
+  readonly more: object;
 
-  constructor(status: number, error?: string) {
+  constructor(status: number, error?: string, more: object = {}) {
     this.status = status;
     this.error = error;
+    this.more = more;
   }
 }
+
+const seconds = () => Math.floor(Date.now() / 1000);
 
 type Tree = Map<string, Node>;
 
@@ -91,6 +112,7 @@ type Tree = Map<string, Node>;
 export class Files {
   tree: Tree = new Map();
   journal: Entry[] = [];
+  deletions: Deletion[] = [];
 
   /** Any device can do this, also one without a browser. */
   put(device: string | null, node: Omit<Node, "changed">, isVersion = true): void {
@@ -98,16 +120,67 @@ export class Files {
     if (!isVersion) now.changed = this.tree.get(node.id)?.changed ?? now.changed;
     this.tree.set(node.id, now);
     const number = this.journal.length + 1;
-    this.journal.push({ number, device, id: node.id, now, isVersion: isVersion && !!node.bytes });
+    this.journal.push({ number, device, id: node.id, now, isVersion: isVersion && !!node.bytes, time: seconds() });
   }
 
-  delete(device: string | null, id: string): void {
-    for (const node of [...this.tree.values()]) {
-      if (node.parent === id) this.delete(device, node.id);
+  /** Says which deletion that was. */
+  delete(device: string | null, id: string): string {
+    const nodes: Node[] = [this.get(id)];
+    for (const { id } of nodes) nodes.push(...[...this.tree.values()].filter(({ parent }) => parent === id));
+    const versions = new Map(this.journal.filter(({ isVersion }) => isVersion).map(({ id, number }) => [id, number]));
+    const deletion = `${this.journal.length + 1}-9f`;
+    const above = this.way(id).slice(0, -1);
+    this.deletions.push({ deletion, device, nodes, versions, above, path: this.path(id), time: seconds() });
+    for (const { id } of nodes.toReversed()) {
+      this.tree.delete(id);
+      const number = this.journal.length + 1;
+      this.journal.push({ number, device, id, now: undefined, isVersion: false, time: seconds() });
     }
-    this.tree.delete(id);
-    const number = this.journal.length + 1;
-    this.journal.push({ number, device, id, now: undefined, isVersion: false });
+    return deletion;
+  }
+
+  /** All of it, or nothing. */
+  undelete(which: string, name?: string, parent?: string): object {
+    const gone = this.deletions.find(({ deletion }) => deletion === which);
+    const [first] = gone?.nodes ?? [];
+    if (!gone || !first) throw new Refusal(404);
+    let made = 0;
+    const answer = () => {
+      const { id, parent, name } = this.get(gone.back);
+      const files = gone.nodes.filter(({ bytes }) => bytes).length;
+      return { id, parent, name, path: this.path(id), files, made };
+    };
+    if (gone.back !== undefined) return answer();
+    const missing: Node[] = [];
+    let into = parent ?? ROOT;
+    if (parent !== undefined) this.folder(parent);
+    else {
+      for (const folder of gone.above) {
+        const there = this.tree.get(folder.id) ?? (missing.length > 0 ? undefined : this.at(into, folder.name));
+        if (there?.bytes) throw new Refusal(409, "taken", { path: this.path(there.id) });
+        if (there) {
+          into = there.id;
+          missing.length = 0;
+        } else missing.push(folder);
+      }
+    }
+    const now = name ?? first.name;
+    const other = missing.length > 0 ? undefined : this.at(into, now);
+    if (other) throw new Refusal(409, "taken", { path: this.path(other.id) });
+    this.place(into, now);
+    for (const { name } of missing) {
+      const id = newId();
+      this.put(null, { id, parent: into, name, bytes: undefined });
+      into = id;
+      made += 1;
+    }
+    const ids = new Map(gone.nodes.map(({ id }) => [id, newId()]));
+    for (const { id, parent, name, bytes } of gone.nodes) {
+      const place = id === first.id ? { parent: into, name: now } : { parent: ids.get(parent) ?? "", name };
+      this.put(null, { id: ids.get(id) ?? "", ...place, bytes });
+    }
+    gone.back = ids.get(first.id) ?? "";
+    return answer();
   }
 
   get(id: unknown): Node {
@@ -183,9 +256,9 @@ export class Files {
       .join("/");
   }
 
-  deleted(): object[] {
+  deleted(): { files: object[]; folders: object[] } {
     const tree: Tree = new Map();
-    const files = new Map<string, object>();
+    const files = new Map<string, { version: number; folder?: number } & Record<string, unknown>>();
     let last: Entry | undefined;
     const versions = new Map<string, Entry>();
     for (const entry of this.journal) {
@@ -200,11 +273,22 @@ export class Files {
         tree.delete(entry.id);
         if (!old.bytes || !last) continue;
         files.delete(path);
-        const { changed } = old;
-        files.set(path, { path, version: last.number, size: old.bytes.length, changed, device: last.device });
+        files.set(path, { path, version: last.number, size: old.bytes.length, changed: entry.time, device: last.device });
       }
     }
-    return [...files.values()].reverse();
+    const all = [...files.values()].reverse();
+    const folders: object[] = [];
+    for (const { nodes, versions, deletion, path, device, time, back } of this.deletions.toReversed()) {
+      if (nodes[0]?.bytes || back !== undefined) continue;
+      const inside = nodes.filter(({ bytes }) => bytes);
+      const own = new Set(inside.map(({ id }) => versions.get(id)));
+      const left = all.filter(({ version, folder }) => own.has(version) && folder === undefined);
+      if (inside.length > 0 && left.length === 0) continue;
+      for (const file of left) file.folder = folders.length;
+      const size = inside.reduce((sum, { bytes }) => sum + (bytes?.length ?? 0), 0);
+      folders.push({ deletion, path, files: inside.length, size, changed: time, device });
+    }
+    return { files: all, folders };
   }
 
   restore(device: string, path: string, number: number, seen: unknown): string {
@@ -257,6 +341,8 @@ export interface Server {
   why: string | undefined;
   /** Of the demo: the copy of this visitor is gone. */
   isOver: boolean;
+  /** How long a visit of the demo is, in seconds. */
+  life: number;
   /** Every request is sent on to this page, as something in front of the server may do. */
   elsewhere: string | undefined;
   /** Too many downloads are open. */
@@ -329,19 +415,24 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       const place = files.place(body["parent"], body["name"], node.id);
       files.put(device, { ...node, ...place }, false);
     } else if (what === "delete") {
+      const before = files.deletions.findLast(({ nodes: [first], device: other }) => first?.id === body["id"] && other === device);
+      if (before && !files.tree.has(String(body["id"]))) return { deletion: before.deletion };
       const { id } = files.get(body["id"]);
       const inside = [...files.tree.keys()].filter((other) => files.isInside(other, id));
       // Also what was in it at that time and is somewhere else now.
-      const before: Tree = new Map();
+      const then: Tree = new Map();
       for (const entry of files.journal.slice(0, Number(body["seen"]))) {
-        if (entry.now) before.set(entry.id, entry.now);
-        else before.delete(entry.id);
+        if (entry.now) then.set(entry.id, entry.now);
+        else then.delete(entry.id);
       }
-      const old = [...before.keys()].filter((other) =>
-        files.way(other, before).some((above) => above.id === id),
+      const old = [...then.keys()].filter((other) =>
+        files.way(other, then).some((above) => above.id === id),
       );
       files.unchanged(device, body["seen"], new Set([...inside, ...old]), id);
-      files.delete(device, id);
+      return { deletion: files.delete(device, id) };
+    } else if (what === "undelete") {
+      const text = (value: unknown) => (value === undefined ? undefined : String(value));
+      return files.undelete(String(body["deletion"]), text(body["name"]), text(body["parent"]));
     } else if (what === "restore") {
       return { id: files.restore(device, String(body["path"]), Number(body["version"]), body["seen"]) };
     } else {
@@ -380,7 +471,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       return { folders, cut: ids.length > 1001 };
     }
     if (what === "deleted") {
-      return { files: files.deleted(), seen, ...(server.leftOut > 0 ? { left_out: server.leftOut } : {}) };
+      return { ...files.deleted(), seen, ...(server.leftOut > 0 ? { left_out: server.leftOut } : {}) };
     }
     if (what === "file" && server.isBusy) throw new Refusal(503, "busy");
     const found = (node: Node) => ({ ...entry(node), parent: node.parent, path: files.path(node.id) });
@@ -457,7 +548,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     const session = isDemo ? visitor : sessions.get(cookie);
     if (url.pathname === base) {
       const { files, name = null } = server.hasStart ? (session ?? {}) : {};
-      const until = isDemo ? Math.floor(Date.now() / 1000) + 3600 : null;
+      const until = isDemo ? Math.floor(Date.now() / 1000) + server.life : null;
       const root = files ? look(files, "folder", ROOT, new URLSearchParams()) : null;
       const folders = files ? look(files, "folders", "", new URLSearchParams()) : null;
       const start = JSON.stringify({ demo: isDemo, account: name, root, folders, until });
@@ -539,7 +630,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     } catch (error) {
       if (!(error instanceof Refusal)) throw error;
       status = error.status;
-      answer = error.error ? { error: error.error } : Buffer.of();
+      answer = error.error ? { error: error.error, ...error.more } : Buffer.of();
     }
     server.log.push(`${request.method} ${request.url} ${status}`);
     if (isChange) await server.late;
@@ -571,6 +662,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     answer: undefined,
     why: undefined,
     isOver: false,
+    life: 3600,
     hasStart: true,
     elsewhere: undefined,
     isBusy: false,

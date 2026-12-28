@@ -126,26 +126,6 @@ test("a deleted folder comes back with everything that was in it, and nothing el
   await file(page, "Leer und tief").waitFor();
 });
 
-test("a deleted folder that cannot come back whole says what is missing", async (t) => {
-  const { page, server, ids } = await openIn(t);
-  // As many as before, and those are of something else.
-  server.leftOut = 1;
-  await choose(page, "Studium", "In den Papierkorb");
-  await said(page, "Studium liegt im Papierkorb.");
-  server.leftOut = 3;
-  await undo(page).click();
-  await said(page, "Studium liegt wieder am alten Platz, aber 2 Dateien darin fehlen, weil ihr Pfad zu lang ist.");
-  // The side bar gets no more than 1,000 folders.
-  for (let index = 0; index < 1001; index += 1) {
-    server.ada.put("Server", { id: newId(), parent: ids["Fotos"] ?? "", name: `Ordner ${index}`, bytes: undefined });
-  }
-  await page.reload();
-  await choose(page, "Leer", "Löschen");
-  await said(page, "Leer ist gelöscht.");
-  await undo(page).click();
-  await said(page, "Leer liegt wieder am alten Platz. Leere Ordner darin können fehlen.");
-});
-
 test("a folder that is gone is in the trash as one, with its files, and comes back as one", async (t) => {
   const { page, server, ids } = await openIn(t);
   const below = () => [...server.ada.tree.values()].filter(({ bytes }) => bytes).map(({ id }) => server.ada.path(id)).sort();
@@ -176,7 +156,7 @@ test("a folder that is gone is in the trash as one, with its files, and comes ba
   await page.keyboard.press("Escape");
   await look(page, "Noten.csv").waitFor({ state: "detached" });
   await row(page, "Studium").first().getByRole("button", { name: /^.Studium. zurücklegen$/ }).click();
-  await said(page, "Studium liegt wieder am alten Platz. Leere Ordner darin können fehlen.");
+  await said(page, "Studium liegt wieder am alten Platz.");
   await page.locator(`${VIEW} .fs .f.inside`).first().waitFor({ state: "detached" });
   await row(page, "Alt.txt").first().waitFor();
   assert.deepEqual(below(), before);

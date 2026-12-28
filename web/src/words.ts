@@ -105,7 +105,6 @@ const de = {
   rename: "Umbenennen",
   move: "Verschieben",
   remove: "In den Papierkorb",
-  removeEmpty: "Löschen",
   putBack: "Zurücklegen",
   putBackThis: (text: string) => `${name(text)} zurücklegen`,
   showInside: (text: string) => `Dateien in ${name(text)} zeigen`,
@@ -116,14 +115,14 @@ const de = {
   moved: (text: string, folder: string) => `${name(text)} liegt jetzt in ${name(folder)}.`,
   movedBack: (text: string) => `${name(text)} liegt wieder am alten Platz.`,
   removed: (text: string) => `${name(text)} liegt im Papierkorb.`,
-  /** Of an empty folder nothing is in the trash. */
-  removedEmpty: (text: string) => `${name(text)} ist gelöscht.`,
   restored: (text: string) => `${name(text)} liegt wieder am alten Platz.`,
-  restoredFiles: (text: string) => `${name(text)} liegt wieder am alten Platz. Leere Ordner darin können fehlen.`,
-  restoredPartly: (text: string, missing: number) =>
-    missing === 1
-      ? `${name(text)} liegt wieder am alten Platz, aber 1 Datei darin fehlt, weil ihr Pfad zu lang ist.`
-      : `${name(text)} liegt wieder am alten Platz, aber ${count(missing)} Dateien darin fehlen, weil ihr Pfad zu lang ist.`,
+  restoredAs: (text: string, now: string) =>
+    `${name(text)} ist wieder da, heißt jetzt aber ${name(now)}, weil der Name vergeben war.`,
+  restoredIn: (text: string, way: string) => `${name(text)} liegt jetzt in ${name(way)}.`,
+  contentGone: (text: string, missing: number) =>
+    `${name(text)} kann nicht ganz zurückkommen, weil der Server ${
+      missing === 1 ? "eine Datei darin" : `${count(missing)} Dateien darin`
+    } nicht mehr hat. Die anderen lassen sich im Papierkorb einzeln zurücklegen.`,
   moveTitle: (text: string) => `${name(text)} verschieben`,
   moveHere: "Hierher verschieben",
   takenIn: (folder: string) => `In ${name(folder)} gibt es schon etwas mit diesem Namen.`,
@@ -233,6 +232,8 @@ const de = {
 
   // The demo
   demo: "Demo",
+  demoEnds: (minutes: number) =>
+    `Diese Demo endet in ${minutes === 1 ? "einer Minute" : `${count(minutes)} Minuten`}. Dann wird alles darin gelöscht.`,
   demoOver: "Diese Demo ist abgelaufen",
   demoOverText: "Eine Demo bleibt höchstens eine Stunde. Was du hochgeladen hast, ist gelöscht.",
   startAnew: "Neu beginnen",
@@ -363,7 +364,6 @@ const en: Words = {
   rename: "Rename",
   move: "Move",
   remove: "Move to trash",
-  removeEmpty: "Delete",
   putBack: "Put back",
   putBackThis: (text) => `Put back ${name(text)}`,
   showInside: (text) => `Show the files in ${name(text)}`,
@@ -374,13 +374,13 @@ const en: Words = {
   moved: (text, folder) => `${name(text)} is in ${name(folder)} now.`,
   movedBack: (text) => `${name(text)} is back in its old place.`,
   removed: (text) => `${name(text)} is in the trash.`,
-  removedEmpty: (text) => `${name(text)} is deleted.`,
   restored: (text) => `${name(text)} is back in its old place.`,
-  restoredFiles: (text) => `${name(text)} is back in its old place. Empty folders in it may be missing.`,
-  restoredPartly: (text, missing) =>
-    missing === 1
-      ? `${name(text)} is back in its old place, but 1 file in it is missing, because its path is too long.`
-      : `${name(text)} is back in its old place, but ${count(missing)} files in it are missing, because their paths are too long.`,
+  restoredAs: (text, now) => `${name(text)} is back, but its name is ${name(now)} now, because the old one was taken.`,
+  restoredIn: (text, way) => `${name(text)} is in ${name(way)} now.`,
+  contentGone: (text, missing) =>
+    `${name(text)} cannot come back whole, because the server does not have ${
+      missing === 1 ? "one file" : `${count(missing)} files`
+    } in it any more. You can put the others back one by one in the trash.`,
   moveTitle: (text) => `Move ${name(text)}`,
   moveHere: "Move here",
   takenIn: (folder) => `There is something with this name in ${name(folder)} already.`,
@@ -483,6 +483,7 @@ const en: Words = {
   takeBack: "Undo the last change",
 
   demo: "Demo",
+  demoEnds: (minutes) => `This demo ends in ${minutes === 1 ? "one minute" : `${count(minutes)} minutes`}. Then everything in it is deleted.`,
   demoOver: "This demo has ended",
   demoOverText: "A demo stays for an hour at most. What you uploaded is deleted.",
   startAnew: "Start anew",

@@ -28,8 +28,8 @@ export interface Row {
   sent?: number;
   /** A file or a folder can be dragged somewhere else. */
   isMovable?: boolean;
-  /** Of a folder that is gone: its path, and whether its files are shown below it. */
-  gone?: { path: string; isOpen: boolean };
+  /** Of a folder that is gone: which one, and whether its files are shown below it. */
+  gone?: { deletion: string; isOpen: boolean };
   /** It is below such a folder. */
   isInside?: boolean;
 }
@@ -167,6 +167,7 @@ export class List {
       if (element === cursor) cursor = cursor.nextSibling;
       else this.#rows.insertBefore(element, cursor);
     }
+    this.#count();
     this.#watch();
     if (isMoving) {
       const now = places([...next.values()].map(({ element }) => element));
@@ -483,6 +484,16 @@ export class List {
     }
   }
 
+  /** A screen reader hears how many there are, also those that are not made yet. The head is one too. */
+  #count(): void {
+    this.element.setAttribute("aria-rowcount", String(this.#all.length + 1));
+    let index = 1;
+    for (const element of [this.#head, ...this.elements]) {
+      if (element.ariaRowIndex !== String(index)) element.ariaRowIndex = String(index);
+      index += 1;
+    }
+  }
+
   #showMore(): void {
     const from = this.#most;
     const hadFocus = this.#more === document.activeElement;
@@ -492,6 +503,7 @@ export class List {
       this.#shown.set(row.id, made);
       this.#rows.append(made.element);
     }
+    this.#count();
     this.#watch();
     if (hadFocus) this.#shown.get(this.#all[from]?.id ?? "")?.link.focus();
   }

@@ -100,7 +100,7 @@ async function make(place: HTMLElement, source: Source): Promise<void> {
 }
 
 async function paint(source: Source, signal: AbortSignal): Promise<HTMLCanvasElement | undefined> {
-  const preview = await load(source, signal, false);
+  const preview = await load(source, signal, "thumb");
   if (preview.kind !== "image") return undefined;
   const image = await createImageBitmap(preview.blob, { resizeWidth: 2 * WIDTH, resizeQuality: "medium" });
   const canvas = create("canvas", { width: WIDTH, height: HEIGHT });

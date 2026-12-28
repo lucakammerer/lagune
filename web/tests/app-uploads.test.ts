@@ -54,3 +54,26 @@ test("an upload from the search window goes into the files that are shown then",
   assert.ok(!names(server, ids["Studium"]).includes("Vertrag.txt"), "it is in the folder from before");
   assert.ok(names(server).includes("Vertrag.txt"));
 });
+
+test("files that are dropped while another folder still loads go nowhere, and nobody is offered that", async (t) => {
+  const { page, server, ids } = await openIn(t, "Studium");
+  const before = server.ada.tree.size;
+  await slow(page, ids["Leer"] ?? "", 2000);
+  await folders(page).getByRole("link", { name: "Leer" }).click();
+  await page.getByText("Wird geladen").waitFor();
+  const data = await page.evaluateHandle(() => {
+    const data = new DataTransfer();
+    data.items.add(new File(["x"], "Vertrag.txt"));
+    return data;
+  });
+  for (const type of ["dragenter", "dragover"]) await page.dispatchEvent("#stage", type, { dataTransfer: data });
+  assert.equal(await page.getByText("Hier ablegen").count(), 0);
+  await page.dispatchEvent("#stage", "drop", { dataTransfer: data });
+  await page.getByText("Noch keine Dateien").waitFor();
+  await page.waitForTimeout(300);
+  assert.equal(server.ada.tree.size, before);
+  // Afterwards it can be used.
+  await page.dispatchEvent("#stage", "drop", { dataTransfer: data });
+  await said(page, "1 Datei hochgeladen.");
+  assert.deepEqual(names(server, ids["Leer"]), ["Vertrag.txt"]);
+});

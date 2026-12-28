@@ -82,6 +82,34 @@ test("a demo that is over says so, and begins anew", async (t) => {
   await row(page, "Studium").waitFor();
 });
 
+test("a demo says some minutes before that it ends, and then that it has", async (t) => {
+  const { page, server } = await openDemo(t);
+  await page.waitForTimeout(2500);
+  assert.equal(await page.locator(".toast").count(), 0, "there is still most of an hour");
+  server.life = 5 * 60 + 3;
+  await page.reload();
+  await page.locator(".toast").getByText("Diese Demo endet in 5 Minuten. Dann wird alles darin gelöscht.").waitFor();
+  // Nobody has to press anything to hear that it is over. Only the server knows that.
+  server.life = 8;
+  await page.reload();
+  await page.locator(".toast").getByText("Diese Demo endet in einer Minute.").waitFor();
+  assert.equal(await dialogs(page).count(), 0);
+  server.isOver = true;
+  await dialogs(page).getByRole("heading", { name: "Diese Demo ist abgelaufen" }).waitFor({ timeout: 12_000 });
+});
+
+test("a clock that is wrong does not end a demo", async (t) => {
+  const { page } = await openDemo(t);
+  await page.addInitScript(() => {
+    const { now } = Date;
+    Date.now = () => now() + 2 * 60 * 60 * 1000;
+  });
+  await page.reload();
+  await row(page, "Studium").waitFor();
+  await page.waitForTimeout(4000);
+  assert.equal(await page.locator(".toast, dialog").count(), 0);
+});
+
 test("a demo with no room or no place says which of them, and what is on the screen stays", async (t) => {
   const { page, server } = await openDemo(t);
   await file(page, "Studium").click();

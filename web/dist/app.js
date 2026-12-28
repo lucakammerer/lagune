@@ -40,8 +40,6 @@ let devices = [];
 /** The other lists, as long as nothing has changed since they were loaded. */
 let recent;
 let trash;
-/** All folders, as the server has said it last. */
-let branches;
 /** A folder that has no name yet. */
 let draft;
 /** What is on the screen now, also what is further down than anybody has scrolled. */
@@ -613,28 +611,28 @@ function rowsOf(address) {
         };
     });
 }
-/** Files whose folder is gone too are in that one, as they were before. */
+/** What went with a folder is in that one, as it was before. The last one that was deleted comes first. */
 function trashRows() {
-    const rows = [];
-    const gone = new Map([...goneFolders().values()].flatMap((folder) => folder.files.map((file) => [file, folder])));
-    for (const file of trash?.files ?? []) {
-        const folder = gone.get(file);
-        if (!folder) {
-            rows.push(deletedRow(file));
-            continue;
-        }
-        const { path } = folder;
-        // It is where the newest of its files would be.
-        if (folder.files[0] !== file)
-            continue;
-        const isOpen = unfolded.has(path) || folder.files.some(({ version }) => String(version) === address.file);
-        const entry = { id: api.ROOT, name: path.split("/").at(-1) ?? "", folder: true, size: null, changed: file.changed, files: folder.files.length };
-        const row = { id: `in-${file.version}`, entry, href: writeAddress({ view: "deleted" }), where: wayOf(path), act: { kind: "put back" } };
-        rows.push({ ...row, gone: { path, isOpen } });
-        if (isOpen)
-            rows.push(...folder.files.map((file) => ({ ...deletedRow(file), isInside: true })));
-    }
-    return rows;
+    if (!trash)
+        return [];
+    const { files, folders } = trash;
+    const alone = files.filter(({ folder }) => folder === undefined).map((file) => ({ time: file.changed, rows: [deletedRow(file)] }));
+    const together = folders.map((folder, index) => {
+        const { deletion, path, changed } = folder;
+        const its = files.filter((file) => file.folder === index);
+        const isOpen = unfolded.has(deletion) || its.some(({ version }) => String(version) === address.file);
+        const entry = { id: api.ROOT, name: path.split("/").at(-1) ?? "", folder: true, size: null, changed, files: folder.files };
+        const row = {
+            id: `in-${deletion}`,
+            entry,
+            href: writeAddress({ view: "deleted" }),
+            where: wayOf(path),
+            act: { kind: "put back" },
+            gone: { deletion, isOpen },
+        };
+        return { time: changed, rows: isOpen ? [row, ...its.map((file) => ({ ...deletedRow(file), isInside: true }))] : [row] };
+    });
+    return [...together, ...alone].sort((a, b) => (b.time ?? 0) - (a.time ?? 0)).flatMap(({ rows }) => rows);
 }
 function deletedRow({ path, version, size, changed }) {
     return {
@@ -646,36 +644,12 @@ function deletedRow({ path, version, size, changed }) {
         act: { kind: "put back" },
     };
 }
-/** The highest folders that are gone, by their path, with what was in them. None if not all folders are known. */
-function goneFolders() {
-    const found = new Map();
-    if (!branches || branches.cut)
-        return found;
-    const inside = Map.groupBy(branches.folders, ({ parent }) => parent);
-    for (const file of trash?.files ?? []) {
-        const names = file.path.split("/").slice(0, -1);
-        let parent = api.ROOT;
-        for (const [at, name] of names.entries()) {
-            const next = inside.get(parent)?.find((one) => one.name === name);
-            if (next) {
-                parent = next.id;
-                continue;
-            }
-            const path = names.slice(0, at + 1).join("/");
-            const folder = found.get(path) ?? { path, parent, files: [] };
-            folder.files.push(file);
-            found.set(path, folder);
-            break;
-        }
-    }
-    return found;
-}
-/** Those of them whose files are shown, by their path. */
+/** The folders in the trash whose files are shown. */
 const unfolded = new Set();
 function openRow({ id, entry, gone }) {
     if (gone) {
-        if (!unfolded.delete(gone.path))
-            unfolded.add(gone.path);
+        if (!unfolded.delete(gone.deletion))
+            unfolded.add(gone.deletion);
         return render(true);
     }
     if (entry.folder)
@@ -692,8 +666,8 @@ function actOn(row, at) {
         return pending?.stop();
     }
     if (act.kind === "put back") {
-        const folder = row.gone && goneFolders().get(row.gone.path);
-        return trash && folder ? actions.putBackFolder(place, row.id, folder, trash.seen) : putBack(row.id);
+        const folder = row.gone && trash?.folders.find(({ deletion }) => deletion === row.gone?.deletion);
+        return folder ? actions.putBackFolder(place, row.id, folder) : putBack(row.id);
     }
     if (!api.isId(row.id) || row.id === draft?.id)
         return undefined;
@@ -712,9 +686,7 @@ function actOn(row, at) {
             { text: words.move, icon: "move", act: () => actions.move(place, entry, asked) },
         ]);
     }
-    // Of an empty folder nothing would be in the trash.
-    const text = entry.files === 0 ? words.removeEmpty : words.remove;
-    groups.push([{ text, icon: "trash", isDangerous: true, act: () => remove(row.id, folder) }]);
+    groups.push([{ text: words.remove, icon: "trash", isDangerous: true, act: () => remove(row.id, folder) }]);
     openMenu(at, words.more(shown(entry.name)), ...groups);
     return undefined;
 }
@@ -817,12 +789,9 @@ async function loadBranches() {
     // A newer answer is on its way.
     if (!found || mine !== asked)
         return;
-    branches = found;
     side.show(found, true);
     side.goTo(address, true);
     showBar();
-    if (address.view === "deleted" && trash && isPut())
-        render(true);
 }
 // The open file
 /** The one that the address names, or none. */
@@ -902,6 +871,10 @@ function closeFile() {
 // Uploading
 /** Whether the folder that the address names is the one on the screen. Before that, its name is there alone. */
 const isHere = () => address.view === "folder" && isPut() && current.id === address.id && current.folder !== undefined;
+/** So many files are chosen, but their folder has not answered yet. */
+let coming = 0;
+/** How many would be lost if the page was closed now. */
+const notThere = () => uploading() + coming;
 /** Into the folder whose name is on the screen now, also if its user goes elsewhere while they choose. */
 function choose() {
     if (address.view !== "folder")
@@ -915,13 +888,20 @@ function choose() {
         // The window of the system stays open, whoever signs in meanwhile.
         if (api.account !== account)
             return lose(files.length);
-        const why = folder ? undefined : await failure(async () => (folder = await api.folder(id)));
-        if (api.isOut(why))
-            return lose(files.length);
+        if (!folder) {
+            coming += files.length;
+            const why = await failure(async () => (folder = await api.folder(id)));
+            // Then `quit` has counted them.
+            if (api.account !== account)
+                return;
+            coming -= files.length;
+            if (api.isOut(why))
+                return;
+            if (why)
+                return warn(words.notDone(words.why[why]));
+        }
         if (folder)
             upload(files, id, folder);
-        else
-            warn(words.notDone(words.why[why ?? "server"]));
     });
     chosen.click();
 }
@@ -965,6 +945,9 @@ function quit() {
     current.close();
     // The next one to sign in here may be somebody else, who must not get the rest of the files.
     endUploads();
+    if (coming > 0)
+        lose(coming);
+    coming = 0;
     showing.abort();
     look = undefined;
     if (signedIn() === api.account)
@@ -977,7 +960,7 @@ function quit() {
     element("bar", HTMLElement).replaceChildren();
     element("tabs", HTMLElement).replaceChildren();
     view = undefined;
-    draft = recent = trash = branches = undefined;
+    draft = recent = trash = undefined;
     unfolded.clear();
     rows = [];
     devices = [];
@@ -1032,7 +1015,7 @@ function signIn(message = "") {
 }
 /** What is still on its way would be lost, as when the page is closed. */
 function wantSignOut() {
-    const number = uploading();
+    const number = notThere();
     if (number === 0)
         return void signOut();
     ask({
@@ -1054,6 +1037,29 @@ async function signOut() {
     signIn();
     // The next one here must not be sent to a folder of somebody else.
     history.replaceState(null, "", writeAddress(ROOT));
+}
+const MINUTE = 60_000;
+/** So long before the end of a demo its visitor hears of it, in time to take something along. */
+const NOTICE = 5 * MINUTE;
+/** `until` is when it ends, in milliseconds. Whether it really has, only the server knows. */
+function watchEnd(until) {
+    let isSaid = false;
+    const look = () => {
+        if (document.querySelector(".over"))
+            return;
+        const left = until - api.now();
+        // On the website, somebody may just be reading what is around it.
+        if (hasKeys() && left <= 0)
+            void lookQuietly();
+        else if (hasKeys() && left <= NOTICE && !isSaid) {
+            isSaid = true;
+            warn(words.demoEnds(Math.ceil(left / MINUTE)));
+        }
+        // The computer may sleep meanwhile, and the first answer may say that its clock is wrong.
+        setTimeout(look, left > NOTICE ? Math.min(left - NOTICE, MINUTE) : Math.min(Math.max(left, 5000), MINUTE));
+    };
+    // Then the first answer of the server has come.
+    setTimeout(look, 2000);
 }
 /** The copy of this visitor is gone, and only a new page makes a new one. */
 function showOver() {
@@ -1111,6 +1117,7 @@ async function begin(name, how) {
     farthest = Math.max(farthest, at);
     history.replaceState({ at, over: over && address.file !== undefined }, "", location.hash || writeAddress(address));
     let root;
+    let branches;
     ({ root, branches } = isFirst ? start : { root: undefined, branches: undefined });
     if (!root || !branches) {
         const why = await failure(async () => {
@@ -1222,11 +1229,13 @@ function setUp() {
     });
     api.onSignedOut((why) => (why === "over" ? showOver() : void follow(true)));
     addEventListener("beforeunload", (event) => {
-        if (uploading() > 0 || isTakingBack())
+        if (notThere() > 0 || isTakingBack())
             event.preventDefault();
     });
     if (isDemo)
         addEventListener("pagehide", saveDemo);
+    if (isDemo && start.until !== null)
+        watchEnd(start.until * 1000);
 }
 setUp();
 const known = signedIn();

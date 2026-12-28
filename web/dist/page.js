@@ -188,7 +188,7 @@ export function say(text) {
     if (text)
         message = show(text, 3200);
 }
-/** Says that something did not work. That stays until its user has come back and does something. */
+/** Says what nobody should miss, mostly that something did not work. It stays until its user does something. */
 export function warn(text) {
     say("");
     tell(text);
@@ -219,6 +219,9 @@ export function endMessages() {
     tell("");
     clearTimeout(undoing?.timer);
     undoing = undefined;
+    // Not even while they fade out.
+    for (const toast of document.querySelectorAll(".toast"))
+        toast.remove();
 }
 /** The last change, also for the keyboard. False if there is nothing to take back. */
 export function takeBack() {

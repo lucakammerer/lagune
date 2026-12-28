@@ -7,6 +7,7 @@ import { enter } from "./motion.ts";
 import { freeName, key, problem, sorted, visible } from "./names.ts";
 import { ask, button, create, did, icon, type Outcome, say, shown, warn } from "./page.ts";
 import type { List } from "./rows.ts";
+import { wayOf } from "./search.ts";
 import { language, words } from "./words.ts";
 
 /** What the actions need of the rest of the app. */
@@ -19,9 +20,6 @@ export interface Place {
   /** Something is being done to this one. */
   busy(id: string, isBusy: boolean): void;
 }
-
-/** So many requests of one change are on their way at the same time. */
-const AT_ONCE = 4;
 
 /** A name in which nobody sees anything is no name for somebody who types it. */
 function wrongName(name: string, parent: string): string | undefined {
@@ -115,22 +113,56 @@ export async function remove(place: Place, entry: api.Entry, id: string, folder:
   const path = [...folder.path, entry].map(({ name }) => name).join("/");
   const name = shown(entry.name);
   place.busy(entry.id, true);
-  let before: Before | undefined;
-  let why = entry.folder ? await failure(async () => (before = await stateOf())) : undefined;
-  why ??= await current.remove(entry, { id, seen: folder.seen });
+  let deletion = "";
+  const why = await current.remove(entry, { id, seen: folder.seen }, (one) => (deletion = one));
   place.busy(entry.id, false);
   if (api.isOut(why)) return;
   place.refresh(why);
   if (why) return warn(words.why[why]);
-  const back = async (): Promise<Outcome | undefined> => {
-    let missing = 0;
-    const why = await current.all(async () => {
-      if (before) missing = await bringBackFolder(entry, id, path, before);
-      else await bringBackFile(path);
-    });
-    return came(place, why, missing > 0 ? words.restoredPartly(name, missing) : words.restored(name), id);
-  };
-  did(entry.files === 0 ? words.removedEmpty(name) : words.removed(name), { back });
+  const back = () => undelete(place, deletion, { path, parent: id });
+  did(words.removed(shown(entry.name)), { back });
+}
+
+/** So many names are tried for something whose own one is taken. */
+const NAMES = 20;
+
+/** Brings back all that was deleted together. `path` is where it was, and `parent` the folder, if that is known. */
+async function undelete(
+  place: Place,
+  deletion: string,
+  { path, parent }: { path: string; parent?: string },
+): Promise<Outcome | undefined> {
+  const name = path.split("/").at(-1) ?? "";
+  const tried = new Set<string>();
+  let back: api.Restored | undefined;
+  let missing = 0;
+  const why = await place.current.all(async () => {
+    for (let next: string | undefined; !back; ) {
+      try {
+        back = await api.undelete(deletion, next);
+      } catch (error) {
+        if (!(error instanceof api.Failed)) throw error;
+        missing = error.missing;
+        tried.add(next ?? name);
+        // It can also be a file that is where a folder above it was, and then no name helps.
+        const isName = error.why === "taken" && error.path?.split("/").at(-1) === (next ?? name);
+        if (!isName || tried.size > NAMES) throw error;
+        next = freeName(name, (one) => tried.has(one));
+      }
+    }
+  }, true);
+  if (!back) {
+    const outcome = came(place, why, "");
+    return outcome && missing > 0 ? { text: words.contentGone(shown(name), missing), kind: "over" } : outcome;
+  }
+  const isSame = back.made === 0 && (parent === undefined ? back.path === path : back.parent === parent);
+  // Whoever thinks of the old name would not find it.
+  if (back.name !== name) {
+    const outcome = came(place, undefined, words.restoredAs(shown(name), shown(back.name)));
+    return outcome && { ...outcome, kind: "done" };
+  }
+  if (isSame) return came(place, undefined, words.restored(shown(name)), parent);
+  return came(place, undefined, words.restoredIn(shown(name), wayOf(back.path)));
 }
 
 /** For a file from a list that is not its folder. */
@@ -145,55 +177,6 @@ export async function removeFound(place: Place, file: api.Found): Promise<void> 
   // It is not what they have in front of them.
   place.refresh();
   warn(words.why[entry ? "changed" : "gone"]);
-}
-
-/** What was there before a folder is deleted. The trash only has files, and also those of long ago. */
-interface Before {
-  branches: api.Branch[];
-  /** There are more folders than these. */
-  isCut: boolean;
-  versions: Set<number>;
-  leftOut: number;
-}
-
-async function stateOf(): Promise<Before> {
-  const [{ folders, cut }, { files, leftOut }] = await Promise.all([api.folders(), api.deleted()]);
-  return { branches: folders, isCut: cut, versions: new Set(files.map(({ version }) => version)), leftOut };
-}
-
-async function bringBackFile(path: string): Promise<void> {
-  const { files, seen } = await api.deleted();
-  const [last] = files.filter((file) => file.path === path).sort((a, b) => b.version - a.version);
-  if (!last) throw new api.Failed("gone");
-  await api.restore(path, last.version, seen);
-}
-
-/**
- * First all of its folders, also the empty ones, and then the files that went with it. Says how many of them
- * it cannot bring back, because their path is too long for the list.
- */
-async function bringBackFolder(entry: api.Entry, parent: string, path: string, before: Before): Promise<number> {
-  const { files, leftOut, seen } = await api.deleted();
-  let level = [{ id: entry.id, name: entry.name, into: parent }];
-  while (level.length > 0) {
-    // The old ids are gone for good.
-    const made = level.map((folder) => ({ ...folder, now: api.newId() }));
-    await each(made, ({ now, into, name }) => api.createFolder({ id: now, parent: into, name }));
-    level = made.flatMap(({ id, now }) =>
-      before.branches.filter((branch) => branch.parent === id).map(({ id, name }) => ({ id, name, into: now })),
-    );
-  }
-  const its = files.filter((file) => file.path.startsWith(`${path}/`) && !before.versions.has(file.version));
-  await each(its, (file) => api.restore(file.path, file.version, seen));
-  return Math.max(0, leftOut - before.leftOut);
-}
-
-async function each<T>(items: readonly T[], act: (item: T) => Promise<unknown>): Promise<void> {
-  const rest = [...items];
-  const work = async () => {
-    for (let next = rest.shift(); next !== undefined; next = rest.shift()) await act(next);
-  };
-  await Promise.all(Array.from({ length: AT_ONCE }, work));
 }
 
 /** For what was dropped on a folder, or chosen in the dialog. Says why it was not done. */
@@ -306,41 +289,15 @@ export async function putBack(place: Place, file: api.Deleted, seen: string): Pr
   else did(words.restored(name));
 }
 
-/** A folder that is gone. `parent` is the one it was in, which is still there, and `files` are in the trash. */
-export interface Gone {
-  path: string;
-  parent: string;
-  files: api.Deleted[];
-}
-
-export async function putBackFolder(
-  place: Place,
-  row: string,
-  { path, parent, files }: Gone,
-  seen: string,
-): Promise<void> {
-  const name = shown(path.split("/").at(-1) ?? "");
+/** A folder with all that went with it. */
+export async function putBackFolder(place: Place, row: string, { deletion, path }: api.GoneFolder): Promise<void> {
   place.busy(row, true);
-  const why = await place.current.all(async () => {
-    const ids = new Map<string, string>();
-    const folders = files.map((file) => file.path.split("/").slice(0, -1));
-    // First the folders, one level after the other. Two files at once would each make the one they are in.
-    for (let depth = path.split("/").length; folders.some(({ length }) => length >= depth); depth += 1) {
-      const level = new Set(folders.filter(({ length }) => length >= depth).map((names) => names.slice(0, depth).join("/")));
-      await each([...level], async (one) => {
-        const at = one.lastIndexOf("/");
-        const id = api.newId();
-        await api.createFolder({ id, parent: ids.get(one.slice(0, Math.max(0, at))) ?? parent, name: one.slice(at + 1) });
-        ids.set(one, id);
-      });
-    }
-    await each(files, (file) => api.restore(file.path, file.version, seen));
-  });
+  const outcome = await undelete(place, deletion, { path });
   place.busy(row, false);
-  if (api.isOut(why)) return;
-  place.refresh(why);
-  if (why) warn(words.why[why]);
-  else did(words.restoredFiles(name));
+  if (!outcome) return;
+  const { text, kind } = outcome;
+  if (kind === "seen" || kind === "done") did(text);
+  else warn(text);
 }
 
 /**

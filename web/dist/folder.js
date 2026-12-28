@@ -119,24 +119,13 @@ export class Current {
     move(entry, parent, name, asked = this.asked) {
         return this.#change(() => api.move({ id: entry.id, parent, name }, asked.seen), asked);
     }
-    async remove(entry, asked = this.asked) {
-        let isRepeated = false;
-        return this.#change(async () => {
-            try {
-                await api.remove(entry.id, asked.seen);
-            }
-            catch (error) {
-                // Then the first try has arrived, and only its answer was lost.
-                if (isRepeated && error instanceof api.Failed && error.why === "gone")
-                    return;
-                isRepeated = true;
-                throw error;
-            }
-        }, asked);
+    /** `heard` gets what brings it back. */
+    remove(entry, asked = this.asked, heard = (_deletion) => { }) {
+        return this.#change(async () => heard(await api.remove(entry.id, asked.seen)), asked);
     }
-    /** Several changes that belong together, for example everything that brings a folder back. */
-    all(act) {
-        return this.#change(act, this.asked, false);
+    /** Something that is not about one entry of this folder. With `isSafe`, the same request twice does no harm. */
+    all(act, isSafe = false) {
+        return this.#change(act, this.asked, isSafe);
     }
     /**
      * Why it was not done, or nothing if it was. Afterwards the folder is loaded anew: after a success

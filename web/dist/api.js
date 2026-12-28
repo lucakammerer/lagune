@@ -4,9 +4,15 @@
 export const ROOT = "0".repeat(32);
 export class Failed extends Error {
     why;
-    constructor(why, cause) {
+    /** So many files have no content any more, so nothing has come back. */
+    missing;
+    /** What is in the way. */
+    path;
+    constructor(why, cause, { missing = 0, path } = {}) {
         super(why, { cause });
         this.why = why;
+        this.missing = missing;
+        this.path = path;
     }
 }
 /**
@@ -19,6 +25,10 @@ let session = 0;
 let signedOut = (_why) => { };
 /** In the demo nobody signs in, so nobody can have tried that too often. */
 let isForVisitors = false;
+/** In milliseconds. The clock of this computer may be wrong, and the server says with every answer how late it is. */
+let ahead = 0;
+/** The time of the server. */
+export const now = () => Date.now() - ahead;
 /** Nothing can be asked for any more until somebody is let in again. */
 export const isOut = (why) => why === "signed out" || why === "over";
 export function workAs(name, isDemo = false) {
@@ -117,9 +127,23 @@ export async function createFolder(place) {
 export async function move(place, seen) {
     await send("web/move", { ...place, seen });
 }
-/** A folder goes with all that is in it. */
+/** A folder goes with all that is in it. The answer says which deletion that was, for `undelete`. */
 export async function remove(id, seen) {
-    await send("web/delete", { id, seen });
+    const { deletion } = Object(await jsonOf(await send("web/delete", { id, seen })));
+    if (typeof deletion !== "string")
+        throw unknown();
+    return deletion;
+}
+/**
+ * Brings back all that went with it, or nothing: into the same folder as before, whatever its name is now.
+ * Never replaces anything. The same request twice brings it back once.
+ */
+export async function undelete(deletion, name) {
+    const value = await jsonOf(await send("web/undelete", { deletion, ...(name === undefined ? {} : { name }) }));
+    const { id, parent, name: now, path, made } = Object(value);
+    if (!isId(id) || !isId(parent) || typeof now !== "string" || typeof path !== "string")
+        throw unknown();
+    return { id, parent, name: now, path, made: count(made) ?? 0 };
 }
 /** Also replaces what is at `path` now, as its newest version. */
 export async function restore(path, version, seen) {
@@ -269,12 +293,20 @@ export function parseVersions(value) {
 }
 export function parseDeleted(value) {
     const files = list(Object(value).files).map((value) => {
-        const { path, version, size, changed, device } = Object(value);
+        const { path, version, size, changed, device, folder } = Object(value);
         if (typeof path !== "string" || !Number.isSafeInteger(version))
             throw unknown();
-        return { path, version, size: count(size), changed: count(changed), device: text(device) };
+        const file = { path, version, size: count(size), changed: count(changed), device: text(device) };
+        const index = count(folder);
+        return index === null ? file : { ...file, folder: index };
     });
-    return { files, leftOut: count(Object(value).left_out) ?? 0, seen: seenOf(value) };
+    const folders = list(Object(value).folders).map((value) => {
+        const { deletion, path, files, changed, device } = Object(value);
+        if (typeof deletion !== "string" || typeof path !== "string")
+            throw unknown();
+        return { deletion, path, files: count(files) ?? 0, changed: count(changed), device: text(device) };
+    });
+    return { files, folders, leftOut: count(Object(value).left_out) ?? 0, seen: seenOf(value) };
 }
 function list(value) {
     if (!Array.isArray(value))
@@ -307,11 +339,13 @@ export function newId() {
 }
 async function send(url, body) {
     const headers = { "content-type": "application/json" };
-    await ask(url, { method: "POST", headers, body: JSON.stringify(body) });
+    return ask(url, { method: "POST", headers, body: JSON.stringify(body) });
 }
 async function read(url, signal) {
+    return jsonOf(await ask(url, signal ? { signal } : {}), signal);
+}
+async function jsonOf(answer, signal) {
     const from = session;
-    const answer = await ask(url, signal ? { signal } : {});
     let json;
     try {
         json = await answer.text();
@@ -334,6 +368,9 @@ async function ask(url, request) {
     let body = "";
     try {
         answer = await fetch(url, { ...request, headers: { ...request.headers, ...sender() }, redirect: "error" });
+        const date = Date.parse(answer.headers.get("date") ?? "");
+        if (!Number.isNaN(date))
+            ahead = Date.now() - date;
         if (!answer.ok)
             body = await answer.text().catch(() => "");
     }
@@ -362,7 +399,14 @@ function refusal(status, body) {
     // Without an account it is only a wrong password.
     if (isOut(why) && account !== undefined)
         signedOut(why);
-    return new Failed(why);
+    try {
+        const { missing, path } = Object(JSON.parse(body));
+        return new Failed(why, undefined, { missing: count(missing) ?? 0, path: typeof path === "string" ? path : undefined });
+    }
+    catch {
+        // Most of them say no more than that.
+        return new Failed(why);
+    }
 }
 export function whyOf(status, body, isDemo = false) {
     switch (status) {

@@ -156,23 +156,14 @@ export class Current {
     return this.#change(() => api.move({ id: entry.id, parent, name }, asked.seen), asked);
   }
 
-  async remove(entry: api.Entry, asked = this.asked): Promise<api.Why | undefined> {
-    let isRepeated = false;
-    return this.#change(async () => {
-      try {
-        await api.remove(entry.id, asked.seen);
-      } catch (error) {
-        // Then the first try has arrived, and only its answer was lost.
-        if (isRepeated && error instanceof api.Failed && error.why === "gone") return;
-        isRepeated = true;
-        throw error;
-      }
-    }, asked);
+  /** `heard` gets what brings it back. */
+  remove(entry: api.Entry, asked = this.asked, heard = (_deletion: string) => {}): Promise<api.Why | undefined> {
+    return this.#change(async () => heard(await api.remove(entry.id, asked.seen)), asked);
   }
 
-  /** Several changes that belong together, for example everything that brings a folder back. */
-  all(act: () => Promise<void>): Promise<api.Why | undefined> {
-    return this.#change(act, this.asked, false);
+  /** Something that is not about one entry of this folder. With `isSafe`, the same request twice does no harm. */
+  all(act: () => Promise<unknown>, isSafe = false): Promise<api.Why | undefined> {
+    return this.#change(act, this.asked, isSafe);
   }
 
   /**
@@ -181,7 +172,7 @@ export class Current {
    * before they decide again. If the folder itself is gone, this is the next one above, so `id` can
    * be another one afterwards.
    */
-  async #change(act: () => Promise<void>, asked: Asked, isRepeated = true): Promise<api.Why | undefined> {
+  async #change(act: () => Promise<unknown>, asked: Asked, isRepeated = true): Promise<api.Why | undefined> {
     const { id, folder } = this;
     const { signal } = this.#session;
     if (!folder) throw new Error("no folder is shown");

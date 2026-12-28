@@ -77,6 +77,11 @@ fn is_denied<T>(result: Result<T, Error>) -> bool {
     matches!(result, Err(Error::Refused(Refusal::Denied)))
 }
 
+/// Signs out `device` with the right password.
+fn sign_out(accounts: &Accounts, token: &Token, device: i64) -> Result<bool, Error> {
+    accounts.sign_out(token, "password", None, Some(device))
+}
+
 /// Not by asking for it, and not by claiming to have a file with it. That the server already has it
 /// is a secret too: it would tell whether somebody has a certain file.
 #[test]
@@ -110,7 +115,10 @@ fn no_account_gets_a_chunk_of_another_by_its_hash() {
 
     // Nor can it lock out the devices of the other one.
     let (device, _) = accounts.enter(&ada).unwrap();
-    accounts.revoke(&bob, device).unwrap();
+    assert!(is_denied(accounts.revoke(&bob, device)));
+    for one in [Some(device), None] {
+        accounts.sign_out(&bob, "password", None, one).unwrap();
+    }
     assert_eq!(accounts.devices(&ada).unwrap(), [(device, "laptop".into())]);
     assert!(
         !accounts
@@ -138,10 +146,11 @@ fn a_revoked_token_is_worth_nothing_and_its_number_never_comes_back() {
 
     // The second time is that of a device that got no answer.
     for _ in 0..2 {
-        accounts.revoke(&phone, device).unwrap();
+        assert!(sign_out(&accounts, &phone, device).unwrap());
         assert!(is_denied(accounts.enter(&stolen)));
         assert!(is_denied(accounts.devices(&stolen)));
         assert!(is_denied(accounts.revoke(&stolen, device)));
+        assert!(is_denied(sign_out(&accounts, &stolen, device)));
         accounts.enter(&phone).unwrap();
         drop(accounts);
         accounts = Accounts::open(&path).unwrap();
@@ -173,7 +182,7 @@ fn a_request_under_way_changes_nothing_after_the_device_was_revoked() {
     let [phone, stolen] =
         ["phone", "laptop"].map(|name| accounts.login("ada", "password", name).unwrap());
     let (device, server) = accounts.enter(&stolen).unwrap();
-    accounts.revoke(&phone, device).unwrap();
+    assert!(sign_out(&accounts, &phone, device).unwrap());
     let folder = Op::Create {
         id: FileId(1),
         parent: FileId::ROOT,
@@ -208,8 +217,8 @@ fn a_request_under_way_changes_nothing_after_the_device_was_revoked() {
     assert_eq!(server.versions("a").unwrap().len(), 2);
 }
 
-/// The owner and the thief revoke each other at the same moment. Whoever was first wins, and the other
-/// one is denied like any revoked device.
+/// Two devices sign out each other at the same moment. Whoever was first wins, and the other one is denied
+/// like any revoked device.
 #[test]
 fn a_device_that_was_just_revoked_revokes_nobody() {
     let path = empty_folder("each-other");
@@ -227,7 +236,7 @@ fn a_device_that_was_just_revoked_revokes_nobody() {
         let start = Barrier::new(2);
         let revoke = |token: &Token, device| {
             start.wait();
-            accounts.revoke(token, device)
+            sign_out(&accounts, token, device)
         };
         let results = thread::scope(|scope| {
             let other = scope.spawn(|| revoke(&by_laptop, phone));
@@ -244,6 +253,28 @@ fn a_device_that_was_just_revoked_revokes_nobody() {
         let left = [by_phone, by_laptop].map(|token| accounts.enter(&token).is_ok());
         assert_eq!(left.iter().filter(|&&is_left| is_left).count(), 1);
     }
+}
+
+/// The owner sets a new password while somebody who knows only the old one signs out all others.
+#[test]
+fn a_password_that_was_just_replaced_signs_out_nobody() {
+    let path = empty_folder("just-replaced");
+    let accounts = Accounts::open(&path).unwrap();
+    accounts.create("ada", "password").unwrap();
+    let [phone, laptop] =
+        ["phone", "laptop"].map(|name| accounts.login("ada", "password", name).unwrap());
+    let other = Connection::open(path.join("accounts.sqlite")).unwrap();
+    let replace = "BEGIN IMMEDIATE; UPDATE accounts SET password = 'new'";
+    other.execute_batch(replace).unwrap();
+    let is_out = thread::scope(|scope| {
+        let is_out = scope.spawn(|| accounts.sign_out(&phone, "password", None, None));
+        // Until the password was right, and only the deletion waits.
+        thread::sleep(Duration::from_secs(2));
+        other.execute_batch("COMMIT").unwrap();
+        is_out.join().unwrap()
+    });
+    assert!(!is_out.unwrap());
+    accounts.enter(&laptop).unwrap();
 }
 
 /// The new account must not get the files of one that the backup does not know, and the new device not

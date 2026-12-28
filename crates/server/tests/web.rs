@@ -306,6 +306,7 @@ fn only_the_app_gets_an_answer_with_the_cookie() {
         "GET /web/devices",
         "GET /web/browsers",
         "POST /web/browsers/out",
+        "POST /web/devices/out",
         "POST /web/password",
         "POST /web/logout",
         // Or a page of somebody else could sign in as them, and get what is uploaded then.
@@ -519,7 +520,8 @@ fn a_revoked_browser_uploads_nothing() {
     let laptop = device(&process, "ada");
     let devices = laptop.devices().unwrap();
     let browser = devices.iter().find(|(_, name)| name == BROWSER);
-    laptop.revoke(browser.unwrap().0).unwrap();
+    let browser = browser.unwrap().0;
+    laptop.sign_out(PASSWORD, Some(browser)).unwrap();
     stream.write_all(b"bytes").unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
@@ -611,7 +613,8 @@ fn a_revoked_browser_gets_no_more_of_a_file() {
 
     let devices = laptop.devices().unwrap();
     let browser = devices.iter().find(|(_, name)| name != "laptop");
-    laptop.revoke(browser.unwrap().0).unwrap();
+    let browser = browser.unwrap().0;
+    laptop.sign_out(PASSWORD, Some(browser)).unwrap();
     let mut rest = Vec::new();
     let _ = stream.read_to_end(&mut rest);
     assert!(rest.len() < whole.len(), "it got everything");
@@ -636,7 +639,8 @@ fn a_revoked_browser_cannot_go_on_with_its_upload() {
 
     let devices = laptop.devices().unwrap();
     let browser = devices.iter().find(|(_, name)| name != "laptop");
-    laptop.revoke(browser.unwrap().0).unwrap();
+    let browser = browser.unwrap().0;
+    laptop.sign_out(PASSWORD, Some(browser)).unwrap();
     // Enough for another chunk, whatever had arrived. The server may hang up before it has all of it.
     let _ = stream.write_all(&some_bytes(2, 12_000_000));
     let patience = Some(Duration::from_secs(20));
@@ -669,7 +673,8 @@ fn a_revoked_browser_creates_not_even_an_empty_file() {
 
     let devices = laptop.devices().unwrap();
     let browser = devices.iter().find(|(_, name)| name != "laptop");
-    laptop.revoke(browser.unwrap().0).unwrap();
+    let browser = browser.unwrap().0;
+    laptop.sign_out(PASSWORD, Some(browser)).unwrap();
     stream.write_all(b"0\r\n\r\n").unwrap();
     let mut answer = String::new();
     stream.read_to_string(&mut answer).unwrap();
@@ -2239,10 +2244,11 @@ fn nobody_reaches_the_files_of_others() {
     // Nothing happens to a browser of Ada either.
     let browsers = &ada.json("browsers")["browsers"];
     assert_eq!(browsers.as_array().unwrap().len(), 1);
-    assert_eq!(
-        bob.post("browsers/out", &json!({ "id": browsers[0]["id"] })),
-        done()
-    );
+    let sign_out = json!({ "password": PASSWORD, "id": browsers[0]["id"] });
+    assert_eq!(bob.post("browsers/out", &sign_out), done());
+    let device = &ada.json("devices")["devices"][0]["id"];
+    let sign_out = json!({ "password": PASSWORD, "id": device });
+    assert_eq!(bob.post("devices/out", &sign_out), done());
     assert_ne!(bob.json("browsers")["browsers"][0], browsers[0]);
     assert_eq!(bob.json("folders"), json!({ "folders": [], "cut": false }));
     assert_eq!(ada.json("folders")["folders"][0]["name"], "folder");
@@ -2274,12 +2280,14 @@ fn nobody_reaches_the_files_of_others() {
             assert_eq!(stranger.get(&path).status, 401, "{path}");
         }
         let seen = &json!("0-");
+        let others = json!({ "password": PASSWORD, "others": true });
         for (path, body) in [
             ("create", at(5, 0, "new")),
             ("move", move_to(seen, 2, 0, "new")),
             ("delete", after(seen, 2)),
             ("restore", restore.clone()),
-            ("browsers/out", json!({ "others": true })),
+            ("browsers/out", others.clone()),
+            ("devices/out", others),
             (
                 "password",
                 json!({ "old": PASSWORD, "new": "a new password" }),
@@ -2312,6 +2320,7 @@ fn a_window_of_another_account_changes_nothing() {
     let gone = &browser.json("deleted")["files"][0];
     let seen = &browser.seen();
     let restore = json!({ "path": gone["path"], "version": gone["version"], "seen": seen });
+    let others = json!({ "password": PASSWORD, "others": true });
     let changes = [
         ("create", at(4, 0, "folder"), None),
         ("move", move_to(seen, 1, 0, "moved"), None),
@@ -2320,7 +2329,8 @@ fn a_window_of_another_account_changes_nothing() {
         // More than fits into the connection, and the browser still has to get the answer.
         ("upload", at(5, 0, "new"), Some(some_bytes(5, 20_000_000))),
         ("upload", after(seen, 1), Some(b"other bytes".to_vec())),
-        ("browsers/out", json!({ "others": true }), None),
+        ("browsers/out", others.clone(), None),
+        ("devices/out", others, None),
         (
             "password",
             json!({ "old": PASSWORD, "new": "a new password" }),
@@ -2943,17 +2953,26 @@ fn a_browser_that_is_signed_out_does_nothing_more() {
         assert!((0..60).contains(&(now() - browser["seen"].as_i64().unwrap())));
     }
     assert_eq!([&list[0]["current"], &list[1]["current"]], [true, false]);
-    let sign_out = |id: &Value| own.post("browsers/out", &json!({ "id": id }));
+    let sign_out = |id: &Value| {
+        let ask = json!({ "password": PASSWORD, "id": id });
+        own.post("browsers/out", &ask)
+    };
     // No browser, and then the device that syncs: neither is one of them.
     let device = laptop.remote.devices().unwrap();
     let device = device.iter().find(|(_, name)| name == "laptop").unwrap().0;
     for id in ["", "x", "7", &device.to_string()] {
         assert_eq!(sign_out(&json!(id)), done(), "{id}");
     }
-    for body in [json!({}), json!({ "id": 7 }), json!({ "others": "yes" })] {
-        assert_eq!(own.post("browsers/out", &body).0, 422, "{body}");
+    for (body, status) in [
+        (json!({}), 422),
+        (json!({ "others": true }), 422),
+        (json!({ "password": PASSWORD, "id": 7 }), 422),
+        (json!({ "password": PASSWORD, "others": "yes" }), 422),
+        (json!({ "password": PASSWORD }), 400),
+        (json!({ "password": PASSWORD, "others": false }), 400),
+    ] {
+        assert_eq!(own.post("browsers/out", &body).0, status, "{body}");
     }
-    assert_eq!(own.post("browsers/out", &json!({ "others": false })).0, 400);
     assert_eq!(
         own.json("browsers")["browsers"].as_array().unwrap().len(),
         2
@@ -3004,10 +3023,8 @@ fn a_new_password_signs_out_all_other_browsers() {
     assert_eq!(change("wrong", "short"), refused(400, "short"));
     assert!(is_in(&own) && is_in(&second) && is_in(&third));
 
-    assert_eq!(
-        second.post("browsers/out", &json!({ "others": true })),
-        done()
-    );
+    let others = json!({ "password": PASSWORD, "others": true });
+    assert_eq!(second.post("browsers/out", &others), done());
     assert!(!is_in(&own) && is_in(&second) && !is_in(&third));
     let own = Browser::new(&process, "ada");
     let change = |old: &str, new: &str| {
@@ -3023,6 +3040,177 @@ fn a_new_password_signs_out_all_other_browsers() {
         change(PASSWORD, "yet another one"),
         refused(403, "password")
     );
+
+    // Whoever thinks that somebody knew the old one wants all computers out too.
+    let ask = json!({ "old": new, "new": "yet another one", "devices": true });
+    assert_eq!(own.post("password", &ask), done());
+    assert!(is_denied(laptop.sync(&Batch::new())));
+    assert!(is_in(&own) && is_in(&bob));
+}
+
+fn is_denied<T>(result: Result<T, client::Error>) -> bool {
+    matches!(result, Err(client::Error::Refused(Refusal::Denied)))
+}
+
+/// Each token works only on the routes of its kind, and stays good there.
+#[test]
+fn a_browser_is_no_device_and_a_device_is_no_browser() {
+    let folder = empty_folder("kinds");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+
+    let (name, token) = browser.cookie.split_once('=').unwrap();
+    let token = Hash::from_hex(token).unwrap();
+    let as_device = Remote::new(&process.url(), token.as_bytes());
+    assert!(is_denied(as_device.sync(1, Cursor::START, &Batch::new())));
+    assert!(is_denied(as_device.put(b"bytes")));
+    assert!(is_denied(as_device.signed_in()));
+    assert!(is_denied(as_device.sign_out(PASSWORD, None)));
+
+    let as_browser = Browser {
+        process: &process,
+        cookie: format!("{name}={}", Hash::from_bytes(laptop.token)),
+        account: "ada".into(),
+    };
+    for path in ["folders", "devices", "browsers"] {
+        assert_eq!(as_browser.get(path).status, 401, "{path}");
+    }
+    assert_eq!(as_browser.upload(&at(1, 0, "file"), b"bytes").0, 401);
+
+    assert_eq!(laptop.journal(), []);
+    assert_eq!(browser.get("folders").status, 200);
+}
+
+/// Somebody may have forgotten to sign out on the computer of somebody else. A computer that was off for
+/// a year goes on.
+#[test]
+fn a_browser_ends_without_use_and_after_half_a_year() {
+    let folder = empty_folder("expiry");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let mut laptop = Laptop::new(&process, "ada");
+    let database = rusqlite::Connection::open(folder.join("accounts.sqlite")).unwrap();
+    // How many days ago all browsers signed in, and were used last.
+    let backdate = |began: i64, heard: i64| {
+        let [began, heard] = [began, heard].map(|days| now() - days * 86_400);
+        let sql = "UPDATE devices SET began = ?1, heard = ?2 WHERE is_browser";
+        database.execute(sql, (began, heard)).unwrap();
+    };
+    for (began, heard, status) in [
+        (29, 29, 200),
+        (179, 29, 200),
+        (31, 31, 401),
+        (179, 31, 401),
+        (181, 0, 401),
+    ] {
+        let browser = Browser::new(&process, "ada");
+        backdate(began, heard);
+        assert_eq!(browser.get("folders").status, status, "{began} {heard}");
+    }
+
+    let late = Browser::new(&process, "ada");
+    let place = place(20, "late");
+    let mut upload = start_upload(&process.address, &late.cookie, &place, 5).unwrap();
+    // Until the server has looked at the cookie.
+    thread::sleep(Duration::from_secs(1));
+    backdate(31, 31);
+    upload.write_all(b"bytes").unwrap();
+    let mut answer = String::new();
+    upload.read_to_string(&mut answer).unwrap();
+    assert!(answer.starts_with("HTTP/1.1 401"), "{answer}");
+
+    let own = Browser::new(&process, "ada");
+    let list = own.json("browsers");
+    assert_eq!(list["browsers"].as_array().unwrap().len(), 1);
+    let count = "SELECT count(*) FROM devices WHERE is_browser";
+    let count: i64 = database.query_row(count, (), |row| row.get(0)).unwrap();
+    assert_eq!(count, 1, "the others stay in the database");
+    let sql = "UPDATE devices SET heard = ?1 WHERE NOT is_browser";
+    database.execute(sql, [now() - 400 * 86_400]).unwrap();
+    assert_eq!(laptop.journal(), []);
+}
+
+/// Version 0.1.0 did not note when a browser has signed in, so its time begins with the first start.
+#[test]
+fn who_was_signed_in_before_there_was_an_end_stays() {
+    let folder = empty_folder("before-expiry");
+    create_account(&folder, "ada");
+    let mut process = Process::start(&folder);
+    let cookie = Browser::new(&process, "ada").cookie;
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.change(&vec![new_folder(1, 0, "folder")]);
+    drop(process);
+    let accounts = folder.join("accounts.sqlite");
+    let change = |sql: &str| {
+        let database = rusqlite::Connection::open(&accounts).unwrap();
+        database.execute_batch(sql).unwrap();
+    };
+    change("ALTER TABLE devices DROP COLUMN began; UPDATE devices SET heard = 1;");
+
+    process = Process::start(&folder);
+    let status = |process: &Process| {
+        let headers = [APP, ADA, ("cookie", &*cookie)];
+        ask(process, "GET /web/folders", &headers, b"").status
+    };
+    assert_eq!(status(&process), 200);
+    laptop.remote = Remote::new(&process.url(), &laptop.token);
+    assert_eq!(laptop.journal().len(), 1);
+    drop(process);
+
+    // Only the first start, or it would never end.
+    change("UPDATE devices SET began = began - 181 * 86400 WHERE is_browser;");
+    process = Process::start(&folder);
+    assert_eq!(status(&process), 401);
+}
+
+/// Whoever has only a token could lock out its owner otherwise.
+#[test]
+fn others_are_signed_out_only_with_the_password() {
+    let folder = empty_folder("sign-out");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let [own, other] = [(); 2].map(|()| Browser::new(&process, "ada"));
+    let [mut laptop, mut phone, mut desktop] = [(); 3].map(|()| Laptop::new(&process, "ada"));
+    let numbers = laptop.remote.signed_in().unwrap();
+    assert_eq!(numbers.len(), 5);
+    let list = own.json("devices");
+    let ids = list["devices"].as_array().unwrap().iter();
+    let ids: Vec<_> = ids.map(|it| it["id"].clone()).collect();
+    assert_eq!(ids.len(), 3);
+
+    for path in ["browsers/out", "devices/out"] {
+        for mut body in [json!({ "others": true }), json!({ "id": ids[0] })] {
+            body["password"] = "a guess".into();
+            assert_eq!(own.post(path, &body), refused(403, "password"), "{path}");
+        }
+    }
+    assert!(is_denied(laptop.remote.sign_out("a guess", None)));
+    for it in &numbers {
+        let device = Some(it.device);
+        assert!(is_denied(laptop.remote.sign_out("a guess", device)));
+    }
+    assert_eq!(laptop.remote.signed_in().unwrap().len(), 5);
+
+    let mut syncs = || {
+        [&mut laptop, &mut phone, &mut desktop].map(|it| !is_denied(it.sync(&Batch::new())))
+    };
+    assert_eq!(syncs(), [true; 3]);
+    let sign_out = json!({ "password": PASSWORD, "id": ids[0] });
+    assert_eq!(own.post("devices/out", &sign_out), done());
+    assert_eq!(syncs().iter().filter(|&&it| it).count(), 2);
+    let sign_out = json!({ "password": PASSWORD, "others": true });
+    assert_eq!(own.post("devices/out", &sign_out), done());
+    assert_eq!(syncs(), [false; 3]);
+    let is_in = |browser: &Browser| browser.get("folders").status == 200;
+    assert!(is_in(&own) && is_in(&other), "a browser is no device");
+
+    // A device signs out browsers too, but not itself.
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.remote.sign_out(PASSWORD, None).unwrap();
+    assert!(!is_in(&own) && !is_in(&other));
+    laptop.sync(&Batch::new()).unwrap();
 }
 
 /// Nobody can guess the password there either, for example with a browser that somebody left open.
@@ -3036,8 +3224,9 @@ fn a_password_may_be_tried_ten_times() {
     command.arg("start").arg(&folder).arg("127.0.0.1:0");
     let process = Process::spawn(command);
     let cookie = login(&process, "ada");
-    let body = json!({ "old": "wrong", "new": "a new password" }).to_string();
-    let try_it = |from: &str| {
+    let change = json!({ "old": "wrong", "new": "a new password" });
+    let others = json!({ "password": "wrong", "others": true });
+    let try_it = |path: &str, body: &Value, from: &str| {
         let headers = [
             APP,
             ADA,
@@ -3045,14 +3234,29 @@ fn a_password_may_be_tried_ten_times() {
             ("content-type", "application/json"),
             ("x-forwarded-for", from),
         ];
-        ask(&process, "POST /web/password", &headers, body.as_bytes())
+        let path = format!("POST /web/{path}");
+        ask(&process, &path, &headers, body.to_string().as_bytes())
     };
-    for _ in 0..10 {
-        assert_eq!(try_it("203.0.113.7").status, 403);
+    for (path, body, from) in [
+        ("password", &change, "203.0.113.7"),
+        ("browsers/out", &others, "203.0.113.8"),
+        ("devices/out", &others, "203.0.113.9"),
+    ] {
+        for _ in 0..10 {
+            assert_eq!(try_it(path, body, from).status, 403, "{path}");
+        }
+        let answer = try_it(path, body, from);
+        assert_eq!(answer.status, 429, "{path}");
+        assert_eq!(answer.headers["retry-after"], "600");
     }
-    let answer = try_it("203.0.113.7");
-    assert_eq!(answer.status, 429);
-    assert_eq!(answer.headers["retry-after"], "600");
+
+    // All of them without an address count as one.
+    let laptop = device(&process, "ada");
+    for _ in 0..8 {
+        assert!(is_denied(laptop.sign_out("wrong", None)));
+    }
+    let refused = laptop.sign_out(PASSWORD, None).unwrap_err();
+    assert!(refused.to_string().contains("429"), "{refused}");
 }
 
 /// More than there is on any disk has to stay free.
@@ -3259,7 +3463,8 @@ fn an_account_from_before_the_web_app_works() {
     for (database, change) in [
         (
             folder.join("accounts.sqlite"),
-            "ALTER TABLE devices DROP COLUMN heard; ALTER TABLE devices DROP COLUMN is_browser;",
+            "ALTER TABLE devices DROP COLUMN began; ALTER TABLE devices DROP COLUMN heard;
+             ALTER TABLE devices DROP COLUMN is_browser;",
         ),
         (
             account(&folder).join("journal.sqlite"),

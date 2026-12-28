@@ -487,7 +487,7 @@ fn a_device_that_is_revoked_learns_that_nobody_waits_for_its_question() {
     // Until the server has seen both tokens.
     thread::sleep(Duration::from_secs(1));
     let remote = Remote::new(&process.url(), &phone);
-    remote.revoke(stolen).unwrap();
+    remote.sign_out(PASSWORD, Some(stolen)).unwrap();
     for byte in body {
         slow.write_all(&[byte]).unwrap();
         // It fails if the server hangs up, which is what it should do.

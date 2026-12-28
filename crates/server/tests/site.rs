@@ -412,6 +412,7 @@ fn the_demo_is_only_for_people_and_only_the_demo() {
         "devices",
         "browsers",
         "browsers/out",
+        "devices/out",
         "password",
     ];
     for path in of_accounts {
@@ -423,7 +424,15 @@ fn the_demo_is_only_for_people_and_only_the_demo() {
         }
     }
     for path in [
-        "login", "sync", "put", "get", "revoke", "restore", "devices",
+        "login",
+        "sync",
+        "put",
+        "get",
+        "revoke",
+        "sign-out",
+        "signed-in",
+        "restore",
+        "devices",
     ] {
         let answer = visitor.ask(&format!("POST /{path}"), &[], b"");
         assert_eq!(answer.status, 404, "{path}");

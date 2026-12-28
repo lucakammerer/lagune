@@ -7,7 +7,7 @@ use axum::{
     body::{Body, Bytes, HttpBody},
     extract::{self, DefaultBodyLimit, FromRequest, State},
     http::{
-        HeaderMap, StatusCode,
+        Extensions, HeaderMap, StatusCode,
         header::{AUTHORIZATION, CONNECTION, ORIGIN, RETRY_AFTER},
     },
     middleware::{Next, from_fn},
@@ -16,7 +16,7 @@ use axum::{
 };
 use blake3::Hash;
 use futures_util::StreamExt;
-use protocol::{LIMIT, Refusal, Token, decode, encode};
+use protocol::{LIMIT, Refusal, SignedIn, Token, decode, encode};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
@@ -27,6 +27,7 @@ use crate::{
     Accounts, Error, Limits, Request, Server, Space,
     connection::{self, HEAD},
     demo::{Demo, Who},
+    history::age,
     is_missing,
     places::{Place, within},
     sign_ins, web,
@@ -142,6 +143,11 @@ fn listen(
         .route("/restore", post(restore).layer(limited()))
         .route("/devices", post(devices).layer(limited()))
         .route("/revoke", post(revoke).layer(limited()))
+        .route("/signed-in", post(signed_in).layer(limited()))
+        .route(
+            "/sign-out",
+            post(sign_out).layer(DefaultBodyLimit::max(SMALL)),
+        )
         // A batch can be large, and only devices that are logged in get this far.
         .layer(DefaultBodyLimit::disable())
         .route("/login", post(login))
@@ -226,13 +232,15 @@ pub async fn turn_to_hash() -> Result<impl Send + 'static, Error> {
     Ok((turn, stay))
 }
 
-async fn login(State(accounts): Shared, Login(body): Login) -> Answer {
+async fn login(State(accounts): Shared, extensions: Extensions, Login(body): Login) -> Answer {
     let turn = turn_to_hash().await?;
     answer(
         body,
         move |(name, password, device): (String, String, String)| {
             let _turn = turn;
-            let token = accounts.login(&name, &password, &device)?;
+            let token = accounts.login(&name, &password, &device);
+            sign_ins::note(&accounts, &name, &device, &extensions, &token);
+            let token = token?;
             Ok((accounts.find(&token)?.0, token))
         },
     )
@@ -331,6 +339,32 @@ async fn devices(State(accounts): Shared, Question(token, body): Question) -> An
 
 async fn revoke(State(accounts): Shared, Question(token, body): Question) -> Answer {
     answer(body, move |device| accounts.revoke(&token, device)).await
+}
+
+async fn signed_in(State(accounts): Shared, Question(token, body): Question) -> Answer {
+    answer(body, move |()| {
+        let known = accounts.known(&token, None)?.into_iter();
+        let known = known.map(|it| SignedIn {
+            device: it.device,
+            name: it.name,
+            age: it.time.map(age),
+        });
+        Ok(known.collect::<Vec<_>>())
+    })
+    .await
+}
+
+/// Another device or browser of the account, or all others.
+async fn sign_out(State(accounts): Shared, Question(token, body): Question) -> Answer {
+    let turn = turn_to_hash().await?;
+    answer(body, move |(password, device): (String, Option<i64>)| {
+        let _turn = turn;
+        match accounts.sign_out(&token, &password, None, device)? {
+            true => Ok(()),
+            false => Err(Refusal::Denied.into()),
+        }
+    })
+    .await
 }
 
 /// What a device asks about the files of its account. For `places` and `work` see [`with_place`].
@@ -474,7 +508,7 @@ impl FromRequest<Arc<Accounts>> for Question {
             .and_then(|token| Hash::from_hex(token).ok());
         let check = |token: Hash| {
             let accounts = accounts.clone();
-            aside(move || Ok((token, accounts.find(token.as_bytes())?)))
+            aside(move || Ok((token, accounts.check_device(token.as_bytes())?)))
         };
         // So that the device asks the next one on another connection.
         let hang_up = |error: Error| ([(CONNECTION, "close")], error).into_response();

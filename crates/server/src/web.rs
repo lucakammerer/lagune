@@ -106,7 +106,14 @@ pub fn routes(base: &str, accounts: &Arc<Accounts>) -> Router<Arc<Accounts>> {
             .route(&at("web/logout"), post(logout))
             .route(&at("web/devices"), get(devices))
             .route(&at("web/browsers"), get(browsers))
-            .route(&at("web/browsers/out"), post(sign_out).layer(small()))
+            .route(
+                &at("web/browsers/out"),
+                post(sign_out_browsers).layer(small()),
+            )
+            .route(
+                &at("web/devices/out"),
+                post(sign_out_devices).layer(small()),
+            )
             .route(&at("web/password"), post(password).layer(small()));
     }
     router = router
@@ -576,6 +583,7 @@ async fn login(State(accounts): Shared, request: Request) -> Result<Response, Fa
     let is_plain = is_here(request.headers()) && is_own_origin(request.headers());
     let [name, rules] = cookie_rules(SESSION, is_plain);
     let (parts, body) = request.into_parts();
+    let extensions = parts.extensions.clone();
     let body = match read_login(body).await {
         Ok(body) => Body::from(body),
         Err(wrong) => return Ok(wrong),
@@ -587,7 +595,9 @@ async fn login(State(accounts): Shared, request: Request) -> Result<Response, Fa
     let turn = turn_to_hash().await?;
     let token = aside(move || {
         let _turn = turn;
-        accounts.login_browser(&login.name, &login.password, &login.device)
+        let token = accounts.login_browser(&login.name, &login.password, &login.device);
+        sign_ins::note(&accounts, &login.name, &login.device, &extensions, &token);
+        token
     })
     .await?;
     let token = Hash::from_bytes(token);
@@ -649,31 +659,66 @@ async fn browsers(
     }))
 }
 
+/// One of the lists, or all others in it.
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum Out {
-    One { id: String },
-    Others { others: bool },
+struct Out {
+    password: String,
+    id: Option<String>,
+    #[serde(default)]
+    others: bool,
 }
 
-async fn sign_out(State(accounts): Shared, Ask(who, out): Ask<Out>) -> Result<StatusCode, Failure> {
-    let browser = match out {
-        // What is no number is no browser, and one that is not there is signed out already.
-        Out::One { id } => match id.parse() {
+async fn sign_out_browsers(
+    State(accounts): Shared,
+    Ask(who, out): Ask<Out>,
+) -> Result<Response, Failure> {
+    sign_out(accounts, who, out, true).await
+}
+
+async fn sign_out_devices(
+    State(accounts): Shared,
+    Ask(who, out): Ask<Out>,
+) -> Result<Response, Failure> {
+    sign_out(accounts, who, out, false).await
+}
+
+async fn sign_out(
+    accounts: Arc<Accounts>,
+    who: Who,
+    out: Out,
+    is_browser: bool,
+) -> Result<Response, Failure> {
+    let one = match out.id {
+        // What is no number is not in the list, and what is not there is signed out already.
+        Some(id) => match id.parse() {
             Ok(id) => Some(id),
-            Err(_) => return Ok(StatusCode::OK),
+            Err(_) => return Ok(StatusCode::OK.into_response()),
         },
-        Out::Others { others: true } => None,
-        Out::Others { others: false } => return Ok(StatusCode::BAD_REQUEST),
+        None if out.others => None,
+        None => return Ok(StatusCode::BAD_REQUEST.into_response()),
     };
-    aside(move || accounts.sign_out(&who.token, browser)).await?;
-    Ok(StatusCode::OK)
+    let turn = turn_to_hash().await?;
+    let is_out = aside(move || {
+        let _turn = turn;
+        accounts.sign_out(&who.token, &out.password, Some(is_browser), one)
+    });
+    Ok(done_or_wrong_password(is_out.await?))
+}
+
+fn done_or_wrong_password(is_done: bool) -> Response {
+    match is_done {
+        true => StatusCode::OK.into_response(),
+        false => why(StatusCode::FORBIDDEN, "password"),
+    }
 }
 
 #[derive(Deserialize)]
 struct Password {
     old: String,
     new: String,
+    /// Whether to sign out all devices that sync too.
+    #[serde(default)]
+    devices: bool,
 }
 
 async fn password(
@@ -686,12 +731,9 @@ async fn password(
     let turn = turn_to_hash().await?;
     let is_changed = aside(move || {
         let _turn = turn;
-        accounts.change_password(&who.token, &ask.old, &ask.new)
+        accounts.change_password(&who.token, &ask.old, &ask.new, ask.devices)
     });
-    Ok(match is_changed.await? {
-        true => StatusCode::OK.into_response(),
-        false => why(StatusCode::FORBIDDEN, "password"),
-    })
+    Ok(done_or_wrong_password(is_changed.await?))
 }
 
 #[derive(Serialize)]
@@ -1436,6 +1478,8 @@ struct Devices {
 
 #[derive(Serialize)]
 struct Device {
+    /// As for a [`Browser`].
+    id: String,
     name: String,
     seen: Option<i64>,
     /// `false` if it has not even heard of the newest state. Otherwise nobody here knows: it says what it
@@ -1448,7 +1492,9 @@ async fn devices(State(accounts): Shared, Session(who): Session) -> Result<Respo
     let work = move |_, server: &Server| {
         // In this order, or a device could look late that has heard of something newer.
         let (_, end) = server.look()?;
-        let devices = same.known(&who.token)?.into_iter().map(|device| Device {
+        let devices = same.known(&who.token, Some(false))?.into_iter();
+        let devices = devices.map(|device| Device {
+            id: device.device.to_string(),
             name: device.name,
             seen: device.time,
             current: device

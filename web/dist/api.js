@@ -94,11 +94,11 @@ export async function search(text, signal) {
 }
 export async function devices(signal) {
     return list(Object(await read("web/devices", signal)).devices).map((value) => {
-        const { name, seen, current = null } = Object(value);
-        if (typeof name !== "string" || (current !== null && typeof current !== "boolean")) {
+        const { id, name, seen, current = null } = Object(value);
+        if (typeof id !== "string" || typeof name !== "string" || (current !== null && typeof current !== "boolean")) {
             throw unknown();
         }
-        return { name, seen: count(seen), current };
+        return { id, name, seen: count(seen), current };
     });
 }
 export async function folders(signal) {
@@ -112,13 +112,16 @@ export async function browsers(signal) {
         return { id, name, seen: count(seen), current };
     });
 }
-/** Their sessions are worth nothing at once. */
-export async function signOutBrowser(which) {
-    await send("web/browsers/out", which);
+/** They get nothing any more from then on. The server wants the password, so that no thief can do it. */
+export async function signOutBrowser(which, password) {
+    await send("web/browsers/out", { ...which, password });
 }
-/** All other browsers are signed out by that, and devices that sync are not. */
-export async function changePassword(old, fresh) {
-    await send("web/password", { old, new: fresh });
+export async function signOutDevice(which, password) {
+    await send("web/devices/out", { ...which, password });
+}
+/** All other browsers are signed out by that, and with `devices` also all devices that sync. */
+export async function changePassword(old, fresh, devices) {
+    await send("web/password", { old, new: fresh, devices });
 }
 export async function createFolder(place) {
     await send("web/create", place);

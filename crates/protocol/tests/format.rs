@@ -1,6 +1,8 @@
 use blake3::Hash;
 use engine::{Content, FileId, Kind, Op};
-use protocol::{Batch, Cursor, Deleted, RESTORED, Refusal, Version, decode, encode, is_plausible};
+use protocol::{
+    Batch, Cursor, Deleted, RESTORED, Refusal, SignedIn, Version, decode, encode, is_plausible,
+};
 
 /// Devices and the server are not updated at the same time. If somebody only changes the order of
 /// the operations, an old device could read a deletion where a new one wrote something else.
@@ -107,4 +109,16 @@ fn a_device_may_send_any_number_of_changes() {
     assert!(is_plausible(&made_up(100_000)));
     assert!(!is_plausible(&made_up(100_001)));
     assert!(!is_plausible(b"nonsense"));
+}
+
+#[test]
+fn signing_out_never_changes() {
+    let device = SignedIn {
+        device: 2,
+        name: "ä".into(),
+        age: Some(5),
+    };
+    assert_eq!(encode(&device), [4, 2, 0xc3, 0xa4, 1, 5]);
+    // The password, and the device or `None` for all others.
+    assert_eq!(encode(&("ä", Some(2_i64))), [2, 0xc3, 0xa4, 1, 4]);
 }

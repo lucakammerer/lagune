@@ -12,6 +12,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
+        mpsc::{self, TryRecvError},
     },
     thread,
     time::{Duration, Instant, SystemTime},
@@ -20,6 +21,7 @@ use std::{
 use client::Remote;
 use engine::Content;
 use protocol::{Batch, Cursor};
+use rustix::process::{Pid, Signal, kill_process};
 use server::Accounts;
 
 const PASSWORD: &str = "Ä password";
@@ -39,6 +41,32 @@ fn server() {
 
 /// Ends with `kill -9`.
 struct Process(Child);
+
+impl Process {
+    /// With [`Signal::STOP`] it does nothing until [`Signal::CONT`].
+    fn signal(&self, signal: Signal) {
+        kill_process(Pid::from_child(&self.0), signal).unwrap();
+    }
+
+    /// Lets it only work for a moment now and then until `work` is done, so that others come in between on
+    /// any computer.
+    fn slowed_during(&self, work: impl FnOnce()) {
+        // This ends when `work` does, also if that panics.
+        let (until_then, is_over) = mpsc::channel::<()>();
+        thread::scope(|scope| {
+            scope.spawn(move || {
+                while is_over.try_recv() != Err(TryRecvError::Disconnected) {
+                    self.signal(Signal::STOP);
+                    thread::sleep(Duration::from_millis(10));
+                    self.signal(Signal::CONT);
+                    thread::sleep(Duration::from_millis(1));
+                }
+            });
+            let _until_then = until_then;
+            work();
+        });
+    }
+}
 
 impl Drop for Process {
     fn drop(&mut self) {
@@ -575,9 +603,18 @@ fn a_pause_begins_between_two_changes_in_the_folder() {
     desktop.wait_for_status(&["Everything is synced."]);
 
     let count = || fs::read_dir(laptop.path("")).unwrap().count();
-    let _on_laptop = laptop.sync();
-    wait_until("it gets nothing", || count() > 10);
+    let on_laptop = laptop.sync();
+    // In small steps, so that it is still in the middle when the pause begins, however fast it is.
+    let start = Instant::now();
+    while count() <= 10 {
+        assert!(start.elapsed() < Duration::from_secs(60), "it gets nothing");
+        on_laptop.signal(Signal::CONT);
+        thread::sleep(Duration::from_millis(1));
+        on_laptop.signal(Signal::STOP);
+    }
+    assert!(count() < FOLDERS, "a step was too large");
     laptop.run("pause");
+    on_laptop.signal(Signal::CONT);
     let paused = wait_until_still("it goes on", count);
     assert!(paused < FOLDERS, "it got everything");
     laptop.wait_for_status(&["Not everything is synced", "Changes left"]);
@@ -982,7 +1019,6 @@ In the folder:
 /// file of its user, or one that they deleted.
 #[test]
 fn plan_takes_nothing_that_sync_does_for_a_change_by_the_user() {
-    // So many that a plan comes while they arrive, also on a fast computer.
     const FILES: usize = 1000;
     let (folder, _process, address) = start("cli-plan-meanwhile");
     let url = format!("http://{address}");
@@ -990,7 +1026,7 @@ fn plan_takes_nothing_that_sync_does_for_a_change_by_the_user() {
     for computer in [&laptop, &desktop] {
         assert!(computer.login(&url, PASSWORD).status.success());
     }
-    let _on_laptop = laptop.sync();
+    let on_laptop = laptop.sync();
     let _on_desktop = desktop.sync();
     let create = |number: usize| desktop.write(&number.to_string(), &number.to_string());
     let rename = |number: usize| {
@@ -1009,19 +1045,22 @@ fn plan_takes_nothing_that_sync_does_for_a_change_by_the_user() {
         laptop.run("pause");
         (0..FILES).for_each(change);
         wait_until("not everything is sent", || desktop.plan() == NOTHING);
-        laptop.run("resume");
         let mut halfway = 0;
-        wait_until("not everything arrives", || {
-            let plan = laptop.plan();
-            if plan == NOTHING {
-                return true;
-            }
-            let mut lines = plan.lines();
-            assert_eq!(lines.next(), Some("In the folder:"), "{plan}");
-            assert!(lines.all(|line| line.contains(what)), "{plan}");
-            halfway += usize::from(plan.lines().count() <= FILES);
-            false
-        });
+        let all_arrive = || {
+            laptop.run("resume");
+            wait_until("not everything arrives", || {
+                let plan = laptop.plan();
+                if plan == NOTHING {
+                    return true;
+                }
+                let mut lines = plan.lines();
+                assert_eq!(lines.next(), Some("In the folder:"), "{plan}");
+                assert!(lines.all(|line| line.contains(what)), "{plan}");
+                halfway += usize::from(plan.lines().count() <= FILES);
+                false
+            });
+        };
+        on_laptop.slowed_during(all_arrive);
         assert!(halfway > 0, "it was never in the way");
         assert_eq!(laptop.files(), desktop.files());
     }

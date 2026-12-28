@@ -1536,6 +1536,6 @@ fn of_two_uploads_that_do_not_fit_together_one_arrives() {
     let mut slow = start_upload(first, 2, bytes.len());
     thread::sleep(Duration::from_secs(1));
     assert_eq!(second.upload(3, "large", &bytes), refused(507, "full"));
-    slow.write_all(&bytes[1..]).unwrap();
+    slow.write_all(&bytes).unwrap();
     assert_eq!(status(&mut slow), "HTTP/1.1 200");
 }

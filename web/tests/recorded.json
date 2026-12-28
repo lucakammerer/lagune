@@ -3,8 +3,8 @@
     "answer": {
       "file": "index.html",
       "headers": {
-        "cache-control": "no-cache",
-        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; font-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'",
+        "cache-control": "no-store",
+        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; manifest-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'; frame-ancestors 'none'",
         "content-type": "text/html",
         "cross-origin-opener-policy": "same-origin",
         "cross-origin-resource-policy": "same-origin",
@@ -21,7 +21,7 @@
       "file": "style.css",
       "headers": {
         "cache-control": "no-cache",
-        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; font-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'",
+        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; manifest-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'; frame-ancestors 'none'",
         "content-type": "text/css",
         "cross-origin-opener-policy": "same-origin",
         "cross-origin-resource-policy": "same-origin",
@@ -38,7 +38,7 @@
       "file": "dist/app.js",
       "headers": {
         "cache-control": "no-cache",
-        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; font-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'",
+        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; manifest-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'; frame-ancestors 'none'",
         "content-type": "text/javascript",
         "cross-origin-opener-policy": "same-origin",
         "cross-origin-resource-policy": "same-origin",
@@ -55,7 +55,7 @@
       "file": "dist/api.js",
       "headers": {
         "cache-control": "no-cache",
-        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src blob:; font-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'; require-trusted-types-for 'script'; trusted-types 'none'",
+        "content-security-policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' blob:; manifest-src 'self'; frame-src blob:; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'; frame-ancestors 'none'",
         "content-type": "text/javascript",
         "cross-origin-opener-policy": "same-origin",
         "cross-origin-resource-policy": "same-origin",
@@ -179,8 +179,8 @@
     },
     "ask": "GET /web/folder/00000000000000000000000000000000",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -200,8 +200,8 @@
     },
     "ask": "GET /web/folder/00000000000000000000000000000001",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -221,8 +221,8 @@
     },
     "ask": "GET /web/folder/00000000000000000000000000000002",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -238,12 +238,12 @@
         "x-content-type-options": "nosniff"
       },
       "status": 200,
-      "text": "{\"entries\":[{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000011\",\"name\":\"   \",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"0000000000000000000000000000000d\",\"name\":\" a.txt\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"0000000000000000000000000000000c\",\"name\":\"a.txt\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"0000000000000000000000000000000b\",\"name\":\"a​.txt\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"0000000000000000000000000000000e\",\"name\":\"line\\nbreak.txt\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000010\",\"name\":\"long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long long .exe\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"0000000000000000000000000000000f\",\"name\":\"שלום.txt\",\"size\":8},{\"changed\":1766880000,\"folder\":false,\"id\":\"00000000000000000000000000000012\",\"name\":\"ㅤ\",\"size\":8}],\"path\":[{\"changed\":1766880000,\"folder\":true,\"id\":\"0000000000000000000000000000000a\",\"name\":\"Names\",\"size\":null}],\"seen\":\"0-7777777777777777777777777777777777777777777777777777777777777777\"}"
+      "text": "{\"cut\":false,\"folders\":[{\"id\":\"00000000000000000000000000000002\",\"name\":\"\\\"><img src=x onerror=\\\"document.title='attacked'\\\">\",\"parent\":\"00000000000000000000000000000000\"},{\"id\":\"00000000000000000000000000000001\",\"name\":\"Documents\",\"parent\":\"00000000000000000000000000000000\"},{\"id\":\"0000000000000000000000000000000a\",\"name\":\"Names\",\"parent\":\"00000000000000000000000000000000\"}]}"
     },
     "ask": "GET /web/folders",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -263,8 +263,8 @@
     },
     "ask": "GET /web/folder/0000000000000000000000000000000a",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -283,8 +283,8 @@
     },
     "ask": "GET /web/folder/00000000000000000000000000000063",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -305,8 +305,8 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000003",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -327,8 +327,8 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000004",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -349,8 +349,8 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000005",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -371,8 +371,8 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000006",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -393,8 +393,8 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000007",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -415,8 +415,8 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000008",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -437,8 +437,8 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000009",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -459,8 +459,8 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000010",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -479,8 +479,8 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000063",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -500,9 +500,9 @@
     "ask": "POST /web/upload",
     "body": "first\n",
     "headers": {
+      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "lagune-account": "ada",
       "lagune-file": "{\"id\":\"01010101010101010101010101010101\",\"parent\":\"00000000000000000000000000000001\",\"name\":\"neu \\\"\\u00e4\\\" \\ud83d\\ude00.txt\"}",
-      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -523,9 +523,9 @@
     "ask": "POST /web/upload",
     "body": "second\n",
     "headers": {
+      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "lagune-account": "ada",
       "lagune-file": "{\"id\":\"02020202020202020202020202020202\",\"parent\":\"00000000000000000000000000000001\",\"name\":\"neu \\\"\\u00e4\\\" \\ud83d\\ude00.txt\"}",
-      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -546,9 +546,9 @@
     "ask": "POST /web/upload",
     "body": "first\n",
     "headers": {
+      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "lagune-account": "ada",
       "lagune-file": "{\"id\":\"01010101010101010101010101010101\",\"parent\":\"00000000000000000000000000000000\",\"name\":\"hello.txt\"}",
-      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -568,9 +568,9 @@
     "ask": "POST /web/upload",
     "body": "first\n",
     "headers": {
+      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "lagune-account": "ada",
       "lagune-file": "{\"id\":\"01010101010101010101010101010101\",\"parent\":\"00000000000000000000000000000001\",\"name\":\"neu \\\"\\u00e4\\\" \\ud83d\\ude00.txt\"}",
-      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -590,8 +590,8 @@
     },
     "ask": "GET /web/folder/00000000000000000000000000000001",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -612,8 +612,8 @@
     },
     "ask": "GET /web/file/01010101010101010101010101010101",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -634,8 +634,8 @@
     "ask": "POST /web/logout",
     "body": "",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -654,8 +654,8 @@
     },
     "ask": "GET /web/folder/00000000000000000000000000000000",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -692,8 +692,8 @@
     },
     "ask": "GET /web/folder/00000000000000000000000000000001",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -712,8 +712,8 @@
     },
     "ask": "GET /web/file/00000000000000000000000000000003",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -733,8 +733,8 @@
     "ask": "POST /web/logout",
     "body": "",
     "headers": {
-      "lagune-account": "ada",
       "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
+      "lagune-account": "ada",
       "sec-fetch-site": "same-origin"
     }
   },
@@ -754,9 +754,9 @@
     "ask": "POST /web/upload",
     "body": "first\n",
     "headers": {
+      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "lagune-account": "ada",
       "lagune-file": "{\"id\":\"01010101010101010101010101010101\",\"parent\":\"00000000000000000000000000000001\",\"name\":\"neu \\\"\\u00e4\\\" \\ud83d\\ude00.txt\"}",
-      "cookie": "__Host-token=7777777777777777777777777777777777777777777777777777777777777777",
       "sec-fetch-site": "same-origin"
     }
   },

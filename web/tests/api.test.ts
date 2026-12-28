@@ -55,6 +55,14 @@ test("reads folders as the server writes them", () => {
   });
 });
 
+test("reads the tree of the folders as the server writes it", () => {
+  const { folders, cut } = parseBranches(JSON.parse(find("GET /web/folders").answer.text ?? ""));
+  assert.equal(cut, false);
+  assert.deepEqual(folders.map(({ id }) => id).sort(), [id(1), id(2), id(10)]);
+  assert.ok(folders.every(({ parent }) => parent === ROOT));
+  assert.ok(folders.some(({ name }) => name === `"><img src=x onerror="document.title='attacked'">`));
+});
+
 test("writes the place of an upload as the server reads it", () => {
   const name = `neu "ä" 😀.txt`;
   const sent = ascii({ id: "01".repeat(16), parent: id(1), name });

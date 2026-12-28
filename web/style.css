@@ -154,7 +154,9 @@ h1:focus, .panel:focus, :root:not(.keys) .insp h3:focus { outline: none; }
 .uploads ::-webkit-progress-bar { background: var(--soft); }
 .uploads ::-webkit-progress-value { background: var(--accent); }
 .uploads ::-moz-progress-bar { background: var(--accent); }
-.uploads ul { max-height: 240px; margin-top: 12px; overflow: auto; }
+.uploads > p:not(:empty) { margin-top: 12px; }
+.uploads ul { max-height: 240px; overflow: auto; }
+.uploads ul:not(:empty) { margin-top: 12px; }
 
 /* A small window with a file beside the list, which is as narrow as on a phone then */
 

@@ -40,5 +40,11 @@ jobs:
           name: lagune-server-mac
           path: target/release/lagune-server
           retention-days: 5
+      # Git takes a and A in its rules for the same where the file system does, and the engine never does.
+      - name: Keep the files of the tests where a and A are two names
+        run: |
+          hdiutil create -quiet -type SPARSE -fs 'Case-sensitive APFS' -size 2g -volname tests "$RUNNER_TEMP/tests"
+          mkdir -p target/tmp
+          hdiutil attach -quiet -nobrowse -mountpoint target/tmp "$RUNNER_TEMP/tests.sparseimage"
       - run: ./gate.sh mac
       - run: cargo clean --workspace && cargo clean --workspace --release

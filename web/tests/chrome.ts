@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
 import { after, before, type TestContext } from "node:test";
-import { type Browser, type BrowserContextOptions, chromium, type Page } from "playwright-core";
+import { type Browser, type BrowserContextOptions, chromium, type Page, type Request } from "playwright-core";
 import { PDF, PNG } from "./samples.ts";
 import { newId, PASSWORD, ROOT, type Server, start } from "./server.ts";
 
@@ -105,6 +105,20 @@ export async function openDemo(t: TestContext, options: BrowserContextOptions = 
   return { page, server, ids, errors };
 }
 
+/**
+ * Does `act`, after which the app begins, and waits for what it loads ahead as soon as it has nothing to do.
+ * On a slow computer that could come in the middle of the test, and then the app would learn from it what
+ * the test has just done on the server.
+ */
+export async function begins(page: Page, act: () => Promise<unknown>): Promise<void> {
+  const asked = new Set<Request>();
+  const add = (request: Request) => void asked.add(request);
+  page.on("request", add);
+  await Promise.all([page.waitForRequest("**/web/recent"), act()]);
+  page.off("request", add);
+  await Promise.all([...asked].map((request) => request.response()));
+}
+
 export async function signIn(page: Page, name = "ada"): Promise<void> {
   await page.getByLabel("Name").fill(name);
   await page.getByLabel(/Passwor[dt]/).fill(PASSWORD);
@@ -121,7 +135,7 @@ export async function signOut(page: Page): Promise<void> {
 /** Signed in, in the folder with this path. */
 export async function openIn(t: TestContext, path = "", options: BrowserContextOptions = {}): Promise<App> {
   const app = await open(t, options, path);
-  await signIn(app.page);
+  await begins(app.page, () => signIn(app.page));
   return app;
 }
 

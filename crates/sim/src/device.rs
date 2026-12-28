@@ -12,7 +12,7 @@ use protocol::Cursor;
 
 use crate::{
     DETOUR, Engine,
-    disk::{Disk, Entry, Item, Items},
+    disk::{CHOSEN_DETOUR, Disk, Entry, Item, Items},
     path,
     real::Real,
     server,
@@ -666,23 +666,35 @@ impl Device {
         // The engine forgets these deletions as soon as it merges.
         let here = |id| self.local.get(id).filter(|_| !self.ignored.contains(&id));
         let there = |id| self.remote.get(id);
-        let overruled = self.kept(&self.remote, &there, &here);
-        let revived = self.kept(&self.local, &here, &there);
+        let overruled = self.kept(&self.remote, &there, &here, &|_| true);
+        // If both have moved something, it goes to where the server has it. So it is no reason here. After a
+        // move that was undone, only `shared` still has the old place.
+        let counts = |id| {
+            let is_old = |new: &Node| {
+                let shared = self.shared.get(&id).and_then(Option::as_ref);
+                let synced = self.synced.get(id).map(place);
+                shared == Some(&place(new)) || synced == Some(place(new))
+            };
+            there(id).is_none_or(is_old)
+        };
+        let revived = self.kept(&self.local, &here, &there, &counts);
         self.overruled.extend(overruled);
         self.revived.extend(revived);
     }
 
     /// What only the `other` side has deleted, but that comes back because of this `side`: folders in which it has
-    /// changed something, and everything in a folder that it has moved. All of it is in `tree`.
+    /// changed something that `counts`, and everything in a folder that it has moved. All of it is in `tree`.
     fn kept<'a>(
         &self,
         tree: &Tree,
         side: &dyn Fn(FileId) -> Option<&'a Node>,
         other: &dyn Fn(FileId) -> Option<&'a Node>,
+        counts: &dyn Fn(FileId) -> bool,
     ) -> Vec<FileId> {
         let is_moved = |id: FileId, new: &Node| {
             let is_new = |old: &Node| {
-                let is_on_detour = old.parent == new.parent && new.name.starts_with(DETOUR);
+                let has_name = new.name.starts_with(DETOUR) && new.name != CHOSEN_DETOUR;
+                let is_on_detour = old.parent == new.parent && has_name;
                 place(old) != place(new) && !is_on_detour
             };
             self.synced.get(id).is_some_and(is_new)
@@ -699,7 +711,7 @@ impl Device {
             iter::successors(Some(node.parent), above).take_while(is_deleted)
         };
         let nodes = || tree.iter().filter_map(|(id, _)| Some((id, side(id)?)));
-        let changed = nodes().filter(|(id, new)| is_changed(*id, new));
+        let changed = nodes().filter(|(id, new)| is_changed(*id, new) && counts(*id));
         let folders = changed.flat_map(|(_, new)| around(new));
         let inside = nodes().filter(|(id, node)| {
             let is_in_moved = |id| side(id).is_some_and(|folder| is_moved(id, folder));

@@ -546,7 +546,8 @@ impl World {
         }
         for id in std::mem::take(&mut self.devices[device].revived) {
             if let Some(other) = self.server.deleted_by(id) {
-                self.users.overrule(other, id);
+                // It has a new number after every login, see `go_back`.
+                self.users.overrule(other % self.devices.len(), id);
             }
         }
         Ok(())
@@ -833,8 +834,12 @@ impl World {
         if let Some((id, item)) = back.next() {
             return Err(format!("{id:?} came back, nobody disputes it: {item:?}"));
         }
-        // The id of a copy shortly follows that of the file and its content. Two copies of the same version
-        // also follow each other, so if there is a copy of one of them, it can be of any.
+        // The id of a copy follows from that of the file and its content. If something has that id already, it is
+        // the next free one. So a copy can only be of a file if everything in between is or was taken.
+        let is_taken = |id: FileId| {
+            let is_known = known.contains(&id) || disputed.contains(&id);
+            is_known || now.contains_key(&id) || self.server.had(id)
+        };
         for (copy, item) in now.iter().filter(|(id, _)| !known.contains(id)) {
             let Some(bytes) = &item.bytes else {
                 continue;
@@ -844,9 +849,14 @@ impl World {
             };
             let first = copy.0.wrapping_sub(u128::from_le_bytes(half));
             let range = FileId(first.saturating_sub(1 << 32))..=FileId(first);
+            let is_source = |id: &FileId| {
+                let mut before = 1..=first - id.0;
+                before.all(|before| is_taken(FileId(copy.0.wrapping_sub(before))))
+            };
             let mut files = known.range(range);
-            if files.clone().all(|id| !disputed.contains(id))
-                && let Some(id) = files.next()
+            let mut sources = files.clone().filter(|id| is_source(id));
+            if sources.all(|id| !disputed.contains(id))
+                && let Some(id) = files.next_back()
             {
                 return Err(format!(
                     "nobody disputes {id:?}, but {item:?} is a copy of it"

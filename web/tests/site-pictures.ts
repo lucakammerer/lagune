@@ -1,6 +1,9 @@
 // Makes the pictures of the website from its mark: node web/tests/site-pictures.ts
+// With the address of a running `lagune-server site` it takes the picture for the README too:
+// node web/tests/site-pictures.ts http://localhost:8000
 
-import { readFileSync } from "node:fs";
+import { mkdirSync, readFileSync } from "node:fs";
+import { argv } from "node:process";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 
@@ -32,5 +35,13 @@ for (const [name, width, height, body] of PAGES) {
     if (isAlone) svg.setAttribute("style", "display: block; width: 100vw; height: 100vh");
   }, name.startsWith("icon"));
   await page.screenshot({ path: at(name) });
+}
+if (argv[2]) {
+  const viewport = { width: 1440, height: 900 };
+  const page = await browser.newPage({ viewport, colorScheme: "light", locale: "de-DE", timezoneId: "Europe/Berlin" });
+  await page.goto(new URL("/demo/", argv[2]).href, { waitUntil: "networkidle" });
+  const docs = fileURLToPath(new URL("../../docs/", import.meta.url));
+  mkdirSync(docs, { recursive: true });
+  await page.screenshot({ path: `${docs}lagune.png` });
 }
 await browser.close();

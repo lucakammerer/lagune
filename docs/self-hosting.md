@@ -35,7 +35,7 @@ The proxy runs on the same computer and passes everything on to `127.0.0.1:8000`
 
 Lagune expects from the proxy:
 
-- the address of the visitor as the last entry of `X-Forwarded-For`. There are ten tries to sign in for each address within ten minutes, with IPv6 for each /64.
+- the address of the visitor as the last entry of `X-Forwarded-For`. There are ten tries to sign in for each address within ten minutes. With IPv6 a /64 is one address, and a /48 has 40 tries and a /32 160.
 - `X-Forwarded-Proto` and `Host` as the visitor used them.
 - no limit for the size of a request, and none for how long it takes. A file is one request in the browser, and the server may verify a large file for minutes.
 
@@ -81,7 +81,7 @@ Traefik ends every request whose body takes longer than 60 seconds. At 10 Mbit/s
 --entrypoints.https.transport.respondingTimeouts.readTimeout=12h
 ```
 
-Not `0`: without any limit strangers could keep connections open for ever.
+Not `0`: without any limit strangers could keep connections to the proxy open for ever.
 
 ### More than one proxy
 

@@ -1,10 +1,11 @@
 # A tag such as v0.1.0 makes a release with the program `lagune` for Linux. image.yml makes the image of the same tag.
+# There is no release unless gate.yml was green for the same commit.
 name: release
 
 on:
   push:
     tags: ["v*"]
-  # Without a tag it only builds.
+  # Without a tag it only builds and waits for the gate.
   workflow_dispatch:
 
 permissions:
@@ -78,8 +79,20 @@ jobs:
           path: lagune-linux-*
           retention-days: 5
 
+  gate:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: .github/gated.sh "$GITHUB_SHA"
+        env:
+          GH_TOKEN: ${{ github.token }}
+
   release:
-    needs: [notes, program]
+    needs: [notes, program, gate]
     if: github.event.repository.private == false && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 5

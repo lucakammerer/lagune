@@ -564,27 +564,36 @@ impl Journal {
         })
     }
 
-    /// `sizes` is from [`Server::verify`].
     fn answer(
         &mut self,
         request: &Request,
         sizes: &[Option<u64>],
     ) -> Result<Vec<(i64, Op)>, Error> {
-        self.check_quota(request, false)?;
         self.apply(request, sizes, Note::Nothing)
     }
 
-    /// Whether a visitor of the demo may do that. They may undo a deletion when they may do nothing else.
-    fn check_quota(&self, request: &Request, is_undo: bool) -> Result<(), Error> {
-        match &self.quota {
-            Some(quota) if !request.batch.is_empty() => {
-                quota.check_entries(request.cursor.seen, request.batch.len(), is_undo)
-            }
-            _ => Ok(()),
+    /// `sizes` is from [`Server::verify`]. A visitor of the demo may undo a deletion when they may do nothing
+    /// else.
+    fn apply(
+        &mut self,
+        request: &Request,
+        sizes: &[Option<u64>],
+        note: Note,
+    ) -> Result<Vec<(i64, Op)>, Error> {
+        let Some(quota) = self.quota.clone() else {
+            return self.write(request, sizes, note);
+        };
+        if !request.batch.is_empty() {
+            let is_undo = matches!(note, Note::Undo(_));
+            quota.take_entries(request.cursor.seen, request.batch.len(), is_undo)?;
         }
+        let entries = self.write(request, sizes, note);
+        // Also if it failed, or what was taken for it would be gone.
+        quota.measure(self.now()?.end().seen);
+        entries
     }
 
-    fn apply(
+    fn write(
         &mut self,
         request: &Request,
         sizes: &[Option<u64>],
@@ -652,9 +661,6 @@ impl Journal {
             }
         }
         transaction.commit()?;
-        if let Some(quota) = &self.quota {
-            quota.measure(cursors.last().map_or(0, |end| end.seen));
-        }
         self.current = Some((tree, cursors));
 
         let mut entries = self.database.prepare_cached(

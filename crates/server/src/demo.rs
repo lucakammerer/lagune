@@ -950,9 +950,9 @@ impl Quota {
         all.replace(&self.networks, before, own.used());
     }
 
-    /// Fails if `len` more entries are too many for a journal that has `seen`. To undo a deletion, a visitor
-    /// has as many again, which is enough for everything that they can have deleted.
-    pub(crate) fn check_entries(&self, seen: i64, len: usize, is_undo: bool) -> Result<(), Error> {
+    /// What `len` more entries need in a journal that has `seen`, until [`Self::measure`] knows it. To undo a
+    /// deletion, a visitor has as many again, which is enough for everything that they can have deleted.
+    pub(crate) fn take_entries(&self, seen: i64, len: usize, is_undo: bool) -> Result<(), Error> {
         let changes = u64::try_from(len).unwrap_or(u64::MAX);
         let more = if is_undo { self.limits.changes } else { 0 };
         let after = self.changes(seen).saturating_add(changes);
@@ -963,7 +963,14 @@ impl Quota {
             self.limits.bytes + more * ENTRY,
             changes.saturating_mul(ENTRY),
         );
-        self.check_in(&lock(&self.all), limit, bytes, changes)
+        // Others from the same address can be here at the same time.
+        let mut all = lock(&self.all);
+        self.check_in(&all, limit, bytes, changes)?;
+        self.count(&mut all, |own| {
+            own.journal += bytes;
+            own.changes += changes;
+        });
+        Ok(())
     }
 
     /// How many of the `entries` in the journal are not from the samples.

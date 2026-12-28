@@ -609,8 +609,7 @@ impl Server {
         };
         // Without a look at the space that is left: this is little, and whoever has deleted something by
         // mistake cannot make any. But every folder in a deletion can be a deletion too, and come back as well,
-        // so a visitor of the demo needs a limit.
-        journal.check_quota(&request, true)?;
+        // so a visitor of the demo has a limit.
         journal.apply(&request, &sizes, Note::Undo(&all_origins))?;
         Ok(Some(Undeleted {
             tree,

@@ -1617,3 +1617,63 @@ fn one_line_cannot_use_up_the_changes_of_everybody() {
     assert_eq!(changes, 120);
     fs::remove_dir_all(folder).unwrap();
 }
+
+/// Whoever has used up the part of their address gets it back when the copies there end.
+#[test]
+fn the_part_of_an_address_comes_back_with_its_copies() {
+    let limits = Limits {
+        life: 5,
+        all_changes: 100,
+        ..Limits::default()
+    };
+    let (address, folder) = start("site-part-again", limits, Space::default());
+    let one = "2001:db8:1:1::1";
+    for _ in 0..3 {
+        let visitors = [(); 3].map(|()| Visitor::new(&address, one));
+        let changes = visitors
+            .iter()
+            .map(|visitor| (1..).take_while(|id| visitor.folder(*id) == done()).count());
+        assert_eq!(changes.sum::<usize>(), 10);
+        wait_until("a copy stays", || copies(&folder).is_empty());
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// Each of them looks at what is left before it writes, and the others must not have the same.
+#[test]
+fn undos_at_the_same_time_stay_in_the_part_of_their_address() {
+    const VISITORS: usize = 10;
+    const FOLDERS: u128 = 285;
+    let limits = Limits {
+        requests_of_one: u32::MAX,
+        ..Limits::default()
+    };
+    let part = limits.all_changes * limits.percent_of_one / 100;
+    let (address, folder) = start("site-undos-at-once", limits, Space::default());
+    let barrier = std::sync::Barrier::new(VISITORS);
+    let back = thread::scope(|scope| {
+        let undo = || {
+            let visitor = Visitor::new(&address, "203.0.113.7");
+            assert_eq!(visitor.folder(1), done());
+            for id in 2..=FOLDERS {
+                let mut place = at(id, &id.to_string());
+                place["parent"] = format!("{:032x}", 1).into();
+                assert_eq!(visitor.post("create", &place), done());
+            }
+            let seen = visitor.json(&format!("folder/{ROOT}"))["seen"].clone();
+            let body = json!({ "id": format!("{:032x}", 1), "seen": seen }).to_string();
+            let headers = [("content-type", "application/json")];
+            let answer = visitor.ask("POST /demo/web/delete", &headers, body.as_bytes());
+            let undo = json!({ "deletion": answer.json()["deletion"] });
+            barrier.wait();
+            visitor.post("undelete", &undo).0 == 200
+        };
+        let threads = [(); VISITORS].map(|()| scope.spawn(undo));
+        let back = threads.into_iter().filter_map(|it| it.join().ok());
+        back.filter(|back| *back).count()
+    });
+    let folders = u64::try_from(FOLDERS).unwrap();
+    let used = folders * u64::try_from(2 * VISITORS + back).unwrap();
+    fs::remove_dir_all(folder).unwrap();
+    assert!(used <= part, "{used} changes of {part}");
+}

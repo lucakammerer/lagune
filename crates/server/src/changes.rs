@@ -179,7 +179,6 @@ impl Server {
             batch,
         };
         let _reserved = self.reserve(&request.batch)?;
-        journal.check_quota(&request, false)?;
         let note = match request.batch.last() {
             Some((Op::Delete { .. }, _)) => Note::Deletion,
             _ => Note::Nothing,

@@ -1520,7 +1520,6 @@ fn uploads_that_send_nothing_leave_space_for_others() {
     assert_eq!(other.upload(2, "file", &bytes), done());
     drop(open);
 }
-<<<<<<< HEAD
 
 /// The first one has the space for all of it, also as long as nearly nothing of it is there.
 #[test]
@@ -1540,9 +1539,6 @@ fn of_two_uploads_that_do_not_fit_together_one_arrives() {
     slow.write_all(&bytes).unwrap();
     assert_eq!(status(&mut slow), "HTTP/1.1 200");
 }
-||||||| f86cfef
-=======
->>>>>>> origin/work/server
 
 /// The changes of all visitors are in the memory of one process, so there is a limit for all. As for copies,
 /// one line must not be able to have all of it.

@@ -428,7 +428,7 @@ function put(how: How): void {
   const away = how === "deeper" ? -36 : how === "higher" ? 36 : 0;
   const isMoving = how === "deeper" || how === "higher";
   for (const one of old) {
-    leave(one, { opacity: 0, transform: isMoving ? `translateX(${away}px)` : "none" }, 150);
+    leave(one, { opacity: 0, transform: isMoving ? `translateX(${away}px)` : "none" }, 110);
   }
   stage.append(element);
   view = { place: placeOf(address), element, inside, heading, list: undefined };

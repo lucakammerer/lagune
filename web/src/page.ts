@@ -315,7 +315,7 @@ export function openDialog(dialog: HTMLDialogElement, from?: () => Element | und
   if (toast) highest().append(toast.element);
   if (scrim) enter(scrim, { opacity: 0 }, { time: 240, easing: "ease-out" });
   const [isFrom, isMenu] = [from?.() !== undefined, dialog.matches(".menu")];
-  enter(content, start(), isFrom ? { time: 500, easing: "sm", fade: 90 } : { time: isMenu ? 300 : 380, fade: 130 });
+  enter(content, start(), isFrom ? { time: 500, easing: "sm", fade: 90 } : { time: isMenu ? 300 : 380, fade: 70 });
 }
 
 const ends = new WeakMap<HTMLDialogElement, () => Look>();

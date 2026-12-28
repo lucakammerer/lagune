@@ -117,6 +117,8 @@ h1:focus, h2:focus, dialog:focus, #stage:focus { outline: 0; }
 
 #app { position: fixed; inset: 0; z-index: 2; display: grid; grid-template-columns: 256px minmax(0, 1fr); background: var(--frame); transition: grid-template-columns 0.5s var(--sm); view-transition-name: window; }
 .blend #app { view-transition-name: none; }
+/* The whole page fades already, and nothing in it is to be there twice. */
+.blend *, .blend ::before, .blend ::after { transition: none !important; }
 #app.wide { grid-template-columns: 0 minmax(0, 1fr); }
 #side { min-width: 0; overflow: hidden; }
 #side .inner { width: 256px; height: 100%; padding: 12px 10px; display: flex; flex-direction: column; transition: transform 0.5s var(--sm), opacity 0.25s, visibility 0s; }
@@ -425,6 +427,7 @@ dialog.leaving { display: block; z-index: 70; pointer-events: none; }
   .qi { border-left: 0; border-top: 1px solid var(--line); max-height: 44dvh; }
   .vs button, .vs .thumb { height: 44px; }
   .pp { padding: 30px 26px; }
+  .sr-row { min-height: 60px; }
   .pal { top: 12px; }
   .pal input { height: 44px; }
   .pal kbd { display: none; }

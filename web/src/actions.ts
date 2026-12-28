@@ -24,6 +24,12 @@ async function result(
   return undefined;
 }
 
+/** Its user has to look at the new state before they decide again, and not only press the same button. */
+function askAnew(why: api.Why, render: Render): undefined {
+  render(why);
+  warn(words.why[why]);
+}
+
 /**
  * What its user sees when a question is opened counts until it is answered. If another device was faster,
  * they are told and see the new state, and what they see then counts for the next try.
@@ -109,13 +115,8 @@ export function remove(current: Current, entry: api.Entry, render: Render): void
     isDangerous: true,
     act: async (signal) => {
       const why = await change((asked) => current.remove(entry, asked), signal);
-      // Nobody should delete by pressing the same button again what they have not seen.
-      if (why !== "changed" && why !== "gone") {
-        return result(why, render, entry.folder ? words.removedFolder(name) : words.removed(name));
-      }
-      render(why);
-      warn(words.why[why]);
-      return undefined;
+      if (why === "changed" || why === "gone") return askAnew(why, render);
+      return result(why, render, entry.folder ? words.removedFolder(name) : words.removed(name));
     },
   });
 }
@@ -154,6 +155,8 @@ export function move(current: Current, entry: api.Entry, render: Render): void {
       const { id } = into;
       const folder = shown(into.folder.path.at(-1)?.name ?? words.files);
       const why = await change((asked) => current.move(entry, id, entry.name, asked), signal);
+      // It may have another name now.
+      if (why === "changed") return askAnew(why, render);
       return result(why, render, words.moved(shown(entry.name), folder));
     },
   });

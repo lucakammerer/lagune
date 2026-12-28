@@ -166,6 +166,25 @@ test("two presses of Enter in a question are one request", async (t) => {
   assert.equal(server.log.filter((line) => line.startsWith("POST /web/create")).length, 1);
 });
 
+test("a click without a press before it always counts, as from a screen reader", async (t) => {
+  const { page, server } = await openIn(t);
+  // Before the app hears of it.
+  await page.addInitScript(() => {
+    const hide = (event: Event) => {
+      if (document.documentElement.dataset["quiet"]) event.stopImmediatePropagation();
+    };
+    addEventListener("pointerdown", hide, { capture: true });
+  });
+  await page.reload();
+  const back = await openTrash(page, server);
+  await twice(page, again(page, "d.txt"));
+  assert.deepEqual(back(), ["d.txt"], "the second one was ignored");
+  await page.evaluate(() => (document.documentElement.dataset["quiet"] = "yes"));
+  await again(page, "c.txt").click();
+  await said(page, "c.txt wiederhergestellt.");
+  assert.deepEqual(back(), ["c.txt", "d.txt"]);
+});
+
 test("what is on its way cannot be cancelled, and nothing is sent after that", async (t) => {
   const { page, server, ids } = await openIn(t, "Studium");
   const dialog = page.getByRole("dialog");
@@ -196,7 +215,7 @@ test("what is on its way cannot be cancelled, and nothing is sent after that", a
   release();
   await page.waitForTimeout(200);
   await page.keyboard.press("Escape");
-  await said(page, "Das hat nicht geklappt. Keine Verbindung zum Server.");
+  await said(page, "Keine Verbindung zum Server. Vielleicht wurde es trotzdem ausgeführt.");
   await page.waitForTimeout(1200);
   assert.equal(requests, 1);
   assert.ok(server.ada.tree.has(ids["Studium/Tafelbild.png"] ?? ""));

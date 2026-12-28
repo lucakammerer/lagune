@@ -350,6 +350,23 @@ test("what another device has changed is shown before anything happens to it", a
   await page.keyboard.press("Enter");
   await file(page, "Neu.csv").waitFor();
 
+  // It is not moved with the name from before.
+  await choose(page, "Neu.csv", "Verschieben");
+  const dialog = page.getByRole("dialog");
+  await dialog.getByRole("button", { name: "Übungsblätter" }).click();
+  const rename = (name: string) =>
+    server.ada.put("Server", { id: ids["Studium/Noten.csv"] ?? "", parent: ids["Studium"] ?? "", name, bytes: text("x") });
+  rename("Von anderen.csv");
+  const here = dialog.getByRole("button", { name: "Hierher verschieben" });
+  await page.waitForFunction(() => document.querySelector("dialog .btn:not(.alt):enabled"));
+  await here.click();
+  await said(page, "Ein anderes Gerät war schneller.");
+  await dialog.waitFor({ state: "detached" });
+  await file(page, "Von anderen.csv").waitFor();
+  assert.ok(names(server, ids["Studium"]).includes("Von anderen.csv"));
+  rename("Neu.csv");
+  await page.reload();
+
   // An old version of it, and one from the trash.
   const id = ids["Studium/Noten.csv"] ?? "";
   await file(page, "Neu.csv").click();

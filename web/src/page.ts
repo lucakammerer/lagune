@@ -189,6 +189,8 @@ export function guardPresses(): void {
   addEventListener("click", (event) => {
     // That of a key has no place, and has been here already.
     if (event.isTrusted && event.detail > 0 && isIgnored) stop(event);
+    // The next one may come without a press before it, from a screen reader.
+    isIgnored = false;
   }, { capture: true });
   addEventListener("keydown", (event) => {
     if (!event.isTrusted) return;
@@ -324,7 +326,8 @@ export function ask(question: {
     });
     if (problem === undefined) dialog.close();
     else if (dialog.open) wrong.textContent = problem;
-    else warn(words.notDone(problem));
+    // Nobody has asked the server again, so nobody knows.
+    else warn(problem === words.why.offline ? words.maybeDone : words.notDone(problem));
   });
   openDialog(dialog);
   return { dialog, submit, wrong };

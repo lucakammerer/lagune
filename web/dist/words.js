@@ -26,6 +26,7 @@ const de = {
     cancel: "Abbrechen",
     stillRunning: "Wird noch ausgeführt.",
     notDone: (reason) => `Das hat nicht geklappt. ${reason}`,
+    maybeDone: "Keine Verbindung zum Server. Vielleicht wurde es trotzdem ausgeführt.",
     noName: "Name ohne sichtbare Zeichen",
     // Signing in
     signIn: "Anmelden",
@@ -202,6 +203,7 @@ const en = {
     cancel: "Cancel",
     stillRunning: "This is still being done.",
     notDone: (reason) => `That did not work. ${reason}`,
+    maybeDone: "No connection to the server. It may have been done all the same.",
     noName: "Name without visible characters",
     signIn: "Sign in",
     user: "Name",

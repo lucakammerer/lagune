@@ -37,7 +37,11 @@ export async function openTwo(t: TestContext, isDeaf = false): Promise<Windows> 
       }
     });
   }
+  // What the app asks for as soon as it has nothing to do. On a slow computer that could come after the
+  // switch, and then this window would learn from it, and not from what the test does.
+  const ahead = Promise.all(["devices", "recent"].map((what) => second.waitForResponse(`**/web/${what}`)));
   await second.goto(server.url);
+  await ahead;
   await second.getByRole("button", { name: /^Ordner in .Studium. zeigen$/ }).click();
   await second.locator("#side .tree").getByRole("link", { name: "Studium" }).click();
   await heading(second, "Studium").waitFor();

@@ -24,6 +24,7 @@ import {
   icon,
   iconButton,
   isTakingBack,
+  mark,
   openBeside,
   openMenu,
   type Place,
@@ -98,8 +99,8 @@ let side: Side;
 let bar: Bar;
 
 function brand(tag: "a" | "div"): HTMLElement {
-  const mark = create("span", { className: "mark" }, icon("mark"));
-  const made = create(tag, { className: "brand" }, mark, create("span", { textContent: NAME }));
+  const sign = create("span", { className: "mark" }, mark());
+  const made = create(tag, { className: "brand" }, sign, create("span", { textContent: NAME }));
   if (made instanceof HTMLAnchorElement) {
     made.href = writeAddress(ROOT);
     made.addEventListener("click", (event) => {

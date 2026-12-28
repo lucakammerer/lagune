@@ -23,7 +23,6 @@ const ICONS = {
     folder: "M3.5 6h6l2 2.5h9V19h-17z",
     grid: "M5 5h5.5v5.5H5zM13.5 5H19v5.5h-5.5zM5 13.5h5.5V19H5zM13.5 13.5H19V19h-5.5z",
     list: "M9 7h11M9 12h11M9 17h11M4.5 7h.01M4.5 12h.01M4.5 17h.01",
-    mark: "M17.5 5.6A8.5 8.5 0 1020 9.7",
     more: "M6 12h.01M12 12h.01M18 12h.01",
     move: "M3.5 6h6l2 2.5h9V19h-17zM9 13.75h6M12.5 11.25l2.5 2.5-2.5 2.5",
     ok: "M5.5 12.5l4.5 4.5 9-10",
@@ -59,6 +58,12 @@ export function icon(name, className = "") {
     // Its dots are as thick as they are wide.
     const width = name === "more" ? { "stroke-width": "2.6" } : {};
     return drawing("0 0 24 24", className, ["path", { d: ICONS[name], ...width }]);
+}
+/** As in icons/icon.svg, in the colours of `.mark`. */
+export function mark() {
+    const d = "M8 13.2A3.2 3.2 0 0111.2 10h6.9c.9 0 1.7.4 2.3 1l2.5 2.7h13.9A3.2 3.2 0 0140 16.9v5.3c-8 0-8-4.5-16-4.5S16 22.2 8 22.2z" +
+        "M8 26.2c8 0 8-4.5 16-4.5s8 4.5 16 4.5v8.6a3.2 3.2 0 01-3.2 3.2H11.2A3.2 3.2 0 018 34.8z";
+    return drawing("0 0 48 48", "", ["path", { d }]);
 }
 /** How much of something has arrived. */
 export function ring() {

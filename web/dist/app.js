@@ -11,7 +11,7 @@ import { hideLogin, isSigningIn, showLogin } from "./login.js";
 import { downloadLink, Look } from "./look.js";
 import { enter, leave, rise } from "./motion.js";
 import { ago, sorted } from "./names.js";
-import { ask, button, create, dropDialogs, element, endMessages, guardPresses, icon, iconButton, isTakingBack, openBeside, openMenu, hasKeys, refocus, say, shown, shut, takeBack, warn, write, } from "./page.js";
+import { ask, button, create, dropDialogs, element, endMessages, guardPresses, iconButton, isTakingBack, mark, openBeside, openMenu, hasKeys, refocus, say, shown, shut, takeBack, warn, write, } from "./page.js";
 import { List } from "./rows.js";
 import { folderOf, search, wayOf } from "./search.js";
 import { connect, deviceLines, isNow, settings } from "./settings.js";
@@ -56,8 +56,8 @@ const drop = (element, folder) => letDrop(element, folder, (entry, into) => void
 let side;
 let bar;
 function brand(tag) {
-    const mark = create("span", { className: "mark" }, icon("mark"));
-    const made = create(tag, { className: "brand" }, mark, create("span", { textContent: NAME }));
+    const sign = create("span", { className: "mark" }, mark());
+    const made = create(tag, { className: "brand" }, sign, create("span", { textContent: NAME }));
     if (made instanceof HTMLAnchorElement) {
         made.href = writeAddress(ROOT);
         made.addEventListener("click", (event) => {

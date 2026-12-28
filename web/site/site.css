@@ -12,6 +12,8 @@
   --press: light-dark(rgb(0 0 0 / 0.085), rgb(255 255 255 / 0.11));
   --accent: light-dark(#0b737c, #63c9d1);
   --tint: light-dark(#e4f2f3, #17383b);
+  --mark: #36b3a8;
+  --ink-mark: #0b3b40;
   --card: 0 0 0 0.5px var(--line), 0 8px 26px rgb(0 0 0 / 0.07);
   --deep: 0 0 0 0.5px var(--line), 0 24px 70px rgb(0 0 0 / 0.16);
   --round: 14px;
@@ -56,8 +58,8 @@ main:focus { outline: 0; }
 .top nav { display: flex; gap: 26px; }
 .top nav a:hover { color: var(--accent); }
 .name { gap: 10px; font-weight: 600; font-size: 17px; }
-.mark { width: 26px; height: 26px; border-radius: 7px; background: linear-gradient(#168b95, #0a626a); color: #fff; display: grid; place-items: center; }
-.mark svg { width: 17px; height: 17px; stroke-width: 2.3; }
+.mark { width: 26px; height: 26px; border-radius: 7px; background: var(--mark); display: grid; place-items: center; flex: none; }
+.mark svg { width: 100%; height: 100%; fill: var(--ink-mark); stroke: none; }
 
 .lead { padding-top: 76px; padding-bottom: 52px; display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr); gap: 28px 64px; align-items: end; }
 h1 { font-size: clamp(40px, 5.4vw, 66px); line-height: 1.03; letter-spacing: -0.036em; text-wrap: balance; }
@@ -140,9 +142,10 @@ td { text-align: right; color: var(--mute); }
 
 footer { border-top: 1px solid var(--line); color: var(--mute); font-size: 14px; }
 footer .w { display: flex; flex-wrap: wrap; align-items: center; gap: 0 24px; padding-top: 12px; padding-bottom: 28px; }
-footer span { margin-right: auto; }
+footer .w > :first-child { margin-right: auto; }
 footer :is(a, span) { display: flex; align-items: center; min-height: 44px; }
 footer a { text-decoration: none; }
+footer span a { margin-left: 0.3em; }
 footer a:hover { color: var(--ink); }
 
 /* /datenschutz */

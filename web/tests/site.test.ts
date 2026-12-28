@@ -33,6 +33,8 @@ const TYPES: Record<string, string> = {
   ".js": "text/javascript",
   ".svg": "image/svg+xml",
   ".png": "image/png",
+  ".ico": "image/x-icon",
+  ".xml": "application/xml",
 };
 /** The app, as far as the website knows it: its name in the transition, and a way back. */
 const APP = `<!doctype html><title>Demo</title><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -62,11 +64,11 @@ before(async () => {
     const own = "default-src 'self'; frame-ancestors 'self'";
     if (path === "/demo/") return send("text/html", APP, own);
     if (path === "/demo/app.css") return send("text/css", APP_STYLE, own);
-    const name = ADDRESSES[path] ?? /^\/site\/([\w-]+\.\w+)$/.exec(path)?.[1];
+    const name = ADDRESSES[path] ?? /^\/(?:site\/)?([\w-]+\.\w+)$/.exec(path)?.[1];
     // As on the server: a page has only its own address, and what has no type is not there.
     const type = TYPES[extname(name ?? "")];
-    const isHidden = path.startsWith("/site/") && name?.endsWith(".html");
-    if (!name || !type || isHidden || !existsSync(SITE + name)) return response.writeHead(404).end();
+    const isHidden = path.endsWith(".html") || path.startsWith("/site/") === /\.(ico|xml)$/.test(path);
+    if (!name || !type || (!ADDRESSES[path] && isHidden) || !existsSync(SITE + name)) return response.writeHead(404).end();
     send(type, readFileSync(SITE + name), POLICY);
   });
   await new Promise<void>((done) => server.listen(0, "127.0.0.1", done));
@@ -153,15 +155,41 @@ test("every page leads to the imprint and to the privacy page", async (t) => {
     const footer = (await open(t, path)).getByRole("contentinfo");
     await footer.locator('a[href="https://lucakammerer.de/impressum"]').waitFor();
     await footer.locator('a[href="/datenschutz"]').waitFor();
+    const author = footer.getByText(path === "/en" ? /^By Luca Kammerer$/ : /^Von Luca Kammerer$/);
+    assert.equal(await author.getByRole("link").getAttribute("href"), "https://lucakammerer.de");
   }
 });
 
-test("the social picture has the size that the pages say", () => {
-  const picture = readFileSync(`${SITE}social.png`);
-  for (const [, page] of pages()) {
+test("the social pictures have the size that the pages say", () => {
+  for (const [name, page] of pages()) {
+    const file = name === "en.html" ? "social-en.png" : "social-de.png";
+    assert.ok(page.includes(`"og:image" content="${HOME}/site/${file}"`));
+    const picture = readFileSync(SITE + file);
     assert.ok(page.includes(`"og:image:width" content="${picture.readUInt32BE(16)}"`));
     assert.ok(page.includes(`"og:image:height" content="${picture.readUInt32BE(20)}"`));
   }
+});
+
+test("a search engine finds each page with its language, and what it is about", async (t) => {
+  const seen = new Set<string>();
+  for (const path of Object.keys(ADDRESSES)) {
+    const page = await open(t, path);
+    const about = await page.locator('meta[name="description"]').getAttribute("content");
+    seen.add(`${await page.title()}: ${about}`);
+    assert.equal(await page.locator('meta[name="robots"]').count(), 0);
+    if (path === "/datenschutz") continue;
+    const others = await page.locator("link[hreflang]").evaluateAll((all) =>
+      all.map((link) => [link.getAttribute("hreflang"), link.getAttribute("href")]),
+    );
+    assert.deepEqual(others, [["de", `${HOME}/`], ["en", `${HOME}/en`], ["x-default", `${HOME}/`]]);
+    const { offers, ...what } = JSON.parse((await page.locator('script[type="application/ld+json"]').textContent()) ?? "");
+    assert.deepEqual([what["@type"], what.url, offers.price], ["SoftwareApplication", HOME + path, "0"]);
+    // Nobody has rated it.
+    assert.ok(!("aggregateRating" in what) && !("review" in what));
+  }
+  assert.equal(seen.size, Object.keys(ADDRESSES).length);
+  const places = [...readFileSync(`${SITE}sitemap.xml`, "utf8").matchAll(/<loc>(.*?)<\/loc>/g)].map(([, place]) => place);
+  assert.deepEqual(places, Object.keys(ADDRESSES).map((path) => HOME + path));
 });
 
 test("the command to install is the one in the README, and can be copied", async (t) => {

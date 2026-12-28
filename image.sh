@@ -212,7 +212,7 @@ docker run -d --name lagune-site --read-only --tmpfs /tmp --cap-drop ALL --secur
 healthy lagune-site
 echo "ok: healthy with a read-only file system and no capabilities"
 url=http://localhost:8001
-for path in / /en /datenschutz /robots.txt /demo/; do is "$path" "$(curl -s -o /dev/null -w '%{http_code}' $url$path)" 200; done
+for path in / /en /datenschutz /robots.txt /sitemap.xml /favicon.ico /demo/; do is "$path" "$(curl -s -o /dev/null -w '%{http_code}' $url$path)" 200; done
 curl -s $url/robots.txt | grep -q '/demo' || fail "robots.txt does not name the demo"
 curl -s -D - -o /dev/null $url/demo/ | grep -qi '^x-robots-tag:.*noindex' || fail "the demo can be indexed"
 state() { ask -c "$jar" "$url/demo/" | grep -oP 'id="start">\K[^<]*'; }

@@ -142,6 +142,9 @@ fn app_policy(is_demo: bool) -> String {
     format!("{APP_POLICY} {frames}")
 }
 
+const ROBOTS: &str = "User-agent: *\nDisallow: /demo/\n\n\
+    Sitemap: https://lagune.lucakammerer.de/sitemap.xml\n";
+
 /// The website.
 pub fn site() -> Router<Arc<Accounts>> {
     let mut router = Router::new();
@@ -152,9 +155,8 @@ pub fn site() -> Router<Arc<Accounts>> {
         };
         router = router.route(address, our_file(kind, SITE_POLICY, content));
     }
-    let robots = || async { "User-agent: *\nDisallow: /demo/\n" };
     router
-        .route("/robots.txt", get(robots))
+        .route("/robots.txt", get(|| async { ROBOTS }))
         .layer(from_fn(protect))
 }
 

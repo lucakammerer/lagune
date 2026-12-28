@@ -388,6 +388,19 @@ fn the_demo_is_only_for_people_and_only_the_demo() {
     }
     let robots = String::from_utf8(get("/robots.txt").body).unwrap();
     assert!(robots.contains("Disallow: /demo/"), "{robots}");
+    // It names the list of the pages, and each of them can be found.
+    let home = "https://lagune.lucakammerer.de";
+    let line = format!("\nSitemap: {home}/sitemap.xml\n");
+    assert!(robots.contains(&line), "{robots}");
+    let list = String::from_utf8(get("/sitemap.xml").body).unwrap();
+    let places = list.split("<loc>").skip(1);
+    let places: Vec<_> = places.map(|it| it.split_once("</loc>").unwrap().0).collect();
+    assert_eq!(places, ["/", "/en", "/datenschutz"].map(|it| format!("{home}{it}")));
+    for place in places {
+        let answer = get(place.strip_prefix(home).unwrap());
+        assert_eq!(answer.status, 200, "{place}");
+        assert!(!answer.headers.contains_key("x-robots-tag"), "{place}");
+    }
 
     // Nobody can sign in here, and there are no devices.
     let visitor = Visitor::new(&address, "203.0.113.7");

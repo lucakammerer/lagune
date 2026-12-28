@@ -2,6 +2,7 @@
 
 use std::{
     env,
+    ffi::OsStr,
     fmt::Write,
     fs,
     path::{Path, PathBuf},
@@ -9,6 +10,8 @@ use std::{
 
 /// The folders in `web` whose files are in `app/`, beside the page of the app.
 const APP: [&str; 3] = ["", "dist", "icons"];
+
+const ICON: &str = "image/x-icon";
 
 fn main() {
     let manifest = env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -23,7 +26,9 @@ fn main() {
             if path != web.join("index.html")
                 && let Some(kind) = kind(&path)
             {
-                add(&mut app, &format!("app/{}", name(&path)), kind, &path);
+                // Browsers also ask for this one without having read it in a page.
+                let folder = if kind == ICON { "" } else { "app/" };
+                add(&mut app, &format!("{folder}{}", name(&path)), kind, &path);
             }
         }
     }
@@ -34,6 +39,10 @@ fn main() {
             // The others are made from it.
             Some("page") => continue,
             Some(page) => format!("/{page}"),
+            // Browsers and search engines look for these there.
+            None if ["ico", "xml"].map(OsStr::new).map(Some).contains(&path.extension()) => {
+                format!("/{}", name(&path))
+            }
             None => format!("/site/{}", name(&path)),
         };
         if let Some(kind) = kind(&path) {
@@ -85,7 +94,8 @@ fn kind(path: &Path) -> Option<&'static str> {
         "webp" => "image/webp",
         "jpg" | "jpeg" => "image/jpeg",
         "png" => "image/png",
-        "ico" => "image/x-icon",
+        "ico" => ICON,
+        "xml" => "application/xml",
         "svg" => "image/svg+xml",
         "webmanifest" => "application/manifest+json",
         _ => return None,

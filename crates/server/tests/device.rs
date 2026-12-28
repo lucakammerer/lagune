@@ -836,6 +836,26 @@ fn a_running_device_notices_what_git_tracks_from_now_on() {
     });
 }
 
+/// macOS says nothing about that before the program closes the file.
+#[test]
+fn a_running_device_notices_what_is_written_to_an_open_file() {
+    let (process, folder) = start("open-file");
+    let observer = Observer::new(&process);
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("log", "old");
+    let log = File::options().append(true).open(first.path("log"));
+    let mut log = log.unwrap();
+    let pace = Pace {
+        scan: Duration::from_millis(100),
+        verification: HOUR,
+    };
+    first.while_running(pace, |_, _| {
+        observer.wait_for("old");
+        log.write_all(b" and new").unwrap();
+        observer.wait_for("old and new");
+    });
+}
+
 /// Looking for what causes no event takes long if there is much to look at, here in the index of a
 /// large repository. Then the device does that less often, but what others changed arrives as soon as
 /// before, also if the server was away.
@@ -1049,6 +1069,84 @@ fn names_that_only_linux_can_have_are_synced() {
     first.sync();
     assert_eq!(first.files(), second.files());
     assert_eq!(first.files()["a"].as_deref(), Some("A"));
+}
+
+/// The disk of a Mac takes both of each pair for the same. Which one it has must not matter to anybody else.
+#[cfg(target_os = "macos")]
+#[test]
+fn names_that_are_one_here_are_left_out_and_not_deleted() {
+    let (process, folder) = start("similar-names");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("mine", "mine");
+    first.sync();
+    let observer = Observer::new(&process);
+    let mut pairs = vec![["\u{e4}", "a\u{308}"]];
+    if first.path("MINE").exists() {
+        pairs.push(["b", "B"]);
+    }
+    let mut seconds = Vec::new();
+    for (id, [name, similar]) in (1..).step_by(6).zip(pairs.iter().copied()) {
+        for (id, name) in [(id, name), (id + 3, similar)] {
+            observer.create(id, 0, name, Some(name));
+            observer.create(id + 1, 0, &format!("in {name}"), None);
+            observer.create(id + 2, id + 1, name, Some(name));
+        }
+        seconds.extend([(id + 3, "file"), (id + 4, "folder")]);
+    }
+    let sent = observer.journal().len();
+    assert_eq!(sent, 1 + 6 * pairs.len());
+    let check = |computer: &Computer, len: usize| {
+        let files = computer.files();
+        assert_eq!(files.len(), len, "{files:?}");
+        for (path, bytes) in files {
+            // Each has its own bytes, and its own spelling.
+            assert!(bytes.is_none_or(|bytes| path.ends_with(&bytes)), "{path}");
+        }
+    };
+    for _ in 0..3 {
+        first.start();
+        sync_all_but("both names", &mut first);
+        check(&first, 1 + 3 * pairs.len());
+        assert_eq!(observer.journal().len(), sent, "{:?}", observer.journal());
+    }
+    // As soon as there is a place for them, they arrive.
+    let moves = seconds.into_iter().map(|(id, name)| Op::Move {
+        id: FileId(id),
+        parent: FileId::ROOT,
+        name: format!("{name} {id}"),
+    });
+    observer.send(moves.collect());
+    first.sync();
+    assert_eq!(first.files().len(), 1 + 6 * pairs.len());
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn a_name_can_get_another_spelling() {
+    let (process, folder) = start("spelling");
+    let mut computers = ["first", "second"].map(|name| Computer::new(&process, &folder, name));
+    fs::create_dir(computers[0].path("d")).unwrap();
+    for path in ["a", "d/x", "\u{e4}"] {
+        computers[0].write(path, "x");
+    }
+    computers.iter_mut().for_each(Computer::sync);
+    let small = ["a", "d", "d/x", "\u{e4}"];
+    let large = ["A", "D", "D/x", "\u{c4}"];
+    for (from, to) in [(small, large), (large, small)] {
+        for number in [0, 1, 3] {
+            let [from, to] = [from, to].map(|names| computers[0].path(names[number]));
+            fs::rename(from, to).unwrap();
+        }
+        computers.iter_mut().for_each(Computer::sync);
+        for computer in &computers {
+            assert!(computer.files().keys().eq(to), "{:?}", computer.files());
+        }
+        computers.reverse();
+    }
+    let journal = Observer::new(&process).journal();
+    let is_move = |op: &Op| matches!(op, Op::Move { .. });
+    assert_eq!(journal.iter().filter(|op| is_move(op)).count(), 6);
+    assert_eq!(journal.len(), 4 + 6);
 }
 
 /// macOS counts the characters of a name and Linux its bytes. What cannot exist here must not hold up

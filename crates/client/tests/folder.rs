@@ -2301,6 +2301,23 @@ fn a_new_rule_applies_to_a_file_that_looks_unchanged() {
     assert!(device.folder.ignored().contains(&device.id("x.log")));
 }
 
+/// Git on Linux does not find it either. So what it would ignore is synced on all other devices.
+#[test]
+fn a_file_that_is_only_called_like_the_one_with_the_rules_has_none() {
+    let mut device = Device::new("similar-rules");
+    device.write(".Gitignore", "a");
+    device.write("a", "a");
+    device.scan();
+    assert!(!device.ignores("a"));
+    fs::rename(
+        device.path.join(".Gitignore"),
+        device.path.join(".gitignore"),
+    )
+    .unwrap();
+    device.scan();
+    assert!(device.ignores("a"));
+}
+
 /// The number of folders that a user can watch is limited, and other programs need some too.
 #[test]
 #[cfg_attr(target_os = "macos", ignore = "macOS has no strace")]

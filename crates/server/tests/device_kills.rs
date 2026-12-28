@@ -217,9 +217,22 @@ fn copy_of_template(folder: &Path) -> Process {
     Process::start(folder)
 }
 
-/// Two devices have the same files, and then both users change some. The first one syncs with these
-/// arguments for strace. Returns whether that succeeded, and what both have in the end.
-fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
+/// Starts this program again as `device`. If `fault` is not empty, it says what happens there: for strace, or on
+/// macOS for the device itself.
+fn command(trace: &Path, fault: &str, device: &str) -> Command {
+    if cfg!(target_os = "macos") {
+        let mut command = Command::new(env::current_exe().unwrap());
+        command.env(DEVICE, device).env("LAGUNE_STEP", fault);
+        return command;
+    }
+    let calls = format!("{},?sendto", strace::WRITES);
+    let args = if fault.is_empty() { vec![] } else { vec!["-e", fault] };
+    strace::command(trace, &calls, &args, DEVICE, device.as_ref())
+}
+
+/// Two devices have the same files, and then both users change some. The first one syncs with this `fault`.
+/// Returns whether that succeeded, and what both have in the end.
+fn history(folder: &Path, logins: &[Login; 2], fault: &str) -> (bool, Files) {
     let process = copy_of_template(folder);
     let url = process.url();
     let folders: [PathBuf; 2] = ["first", "second"].map(|name| folder.join(name));
@@ -281,8 +294,7 @@ fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
     let token = Hash::from_bytes(logins[0].1);
     let device = format!("{} {url} {} {token}", first.display(), logins[0].0);
     let trace = folder.with_extension("trace");
-    let calls = format!("{},?sendto", strace::WRITES);
-    let mut command = strace::command(&trace, &calls, args, DEVICE, device.as_ref());
+    let mut command = command(&trace, fault, &device);
     // What it says when it is killed is no news.
     let mut process = command
         .stdout(Stdio::null())
@@ -355,11 +367,64 @@ fn check_power(folder: &Path, login: &Login, fault: &str) {
     assert!(requests > 1, "{requests} requests");
 }
 
+/// What only strace can see or do.
+fn check_single_calls(folder: &Path, logins: &[Login; 2]) {
+    let safe = folder.join("safe");
+    let process = copy_of_template(&safe);
+    check_files_are_safe_before_they_count(&safe.join("first"), &process.url(), &logins[0]);
+    drop(process);
+    check_a_planned_name_follows_the_rules(&folder.join("planned"), logins);
+    check_what_cannot_be_read_holds_up_nothing(&folder.join("unreadable"), logins);
+
+    // The first ones are those in which the state is created.
+    let faults = (1..=16)
+        .flat_map(|step| ["signal=KILL", "error=EIO"].map(|fault| (fault, step)))
+        .map(|(fault, step)| format!("inject=fsync:{fault}:when={step}"));
+    let faults: Vec<_> = faults.collect();
+    thread::scope(|scope| {
+        for thread in 0..4 {
+            let folder = folder.join(format!("power-{thread}"));
+            let (faults, login) = (faults.iter().skip(thread).step_by(4), &logins[0]);
+            scope.spawn(move || {
+                for fault in faults {
+                    let result = panic::catch_unwind(|| check_power(&folder, login, fault));
+                    assert!(result.is_ok(), "failed with a power failure after {fault}");
+                }
+            });
+        }
+    });
+}
+
+/// macOS has no strace, so the device itself fails or ends before one of the calls with which it changes the
+/// disk, see `steps.rs`. What SQLite does within a commit is not among them.
+fn check_steps(folder: &Path, logins: &[Login; 2], expected: &Files) {
+    let last = AtomicUsize::new(usize::MAX);
+    thread::scope(|scope| {
+        for thread in 0..4 {
+            let (folder, last) = (folder.join(format!("{}", thread + 1)), &last);
+            scope.spawn(move || {
+                for step in (1 + thread..).step_by(4) {
+                    if step > last.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    for fault in ["full", "kill"].map(|fault| format!("{fault} {step}")) {
+                        let run = || history(&folder, logins, &fault);
+                        let result = panic::catch_unwind(run);
+                        let (is_done, found) = result.expect(&fault);
+                        assert_eq!(found, *expected, "{fault}");
+                        if is_done && fault.starts_with("kill") {
+                            last.fetch_min(step, Ordering::Relaxed);
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let last = last.into_inner();
+    assert!(last > 50, "there are only {last} steps");
+}
+
 fn main() {
-    if !cfg!(target_os = "linux") {
-        println!("skipped, because there is no strace");
-        return;
-    }
     if let Ok(device) = env::var(DEVICE) {
         return run(&device);
     }
@@ -382,32 +447,11 @@ fn main() {
     }
     drop(process);
 
-    let safe = folder.join("safe");
-    let process = copy_of_template(&safe);
-    check_files_are_safe_before_they_count(&safe.join("first"), &process.url(), &logins[0]);
-    drop(process);
-    check_a_planned_name_follows_the_rules(&folder.join("planned"), &logins);
-    check_what_cannot_be_read_holds_up_nothing(&folder.join("unreadable"), &logins);
+    if cfg!(target_os = "linux") {
+        check_single_calls(&folder, &logins);
+    }
 
-    // The first ones are those in which the state is created.
-    let faults = (1..=16)
-        .flat_map(|step| ["signal=KILL", "error=EIO"].map(|fault| (fault, step)))
-        .map(|(fault, step)| format!("inject=fsync:{fault}:when={step}"));
-    let faults: Vec<_> = faults.collect();
-    thread::scope(|scope| {
-        for thread in 0..4 {
-            let folder = folder.join(format!("power-{thread}"));
-            let (faults, login) = (faults.iter().skip(thread).step_by(4), &logins[0]);
-            scope.spawn(move || {
-                for fault in faults {
-                    let result = panic::catch_unwind(|| check_power(&folder, login, fault));
-                    assert!(result.is_ok(), "failed with a power failure after {fault}");
-                }
-            });
-        }
-    });
-
-    let (is_done, found) = history(&folder.join("0"), &logins, &[]);
+    let (is_done, found) = history(&folder.join("0"), &logins, "");
     assert!(is_done);
     let expected = [
         (".cloud-unfinished", None),
@@ -436,6 +480,9 @@ fn main() {
     let expected = Files::from(expected);
     assert_eq!(found, expected);
 
+    if cfg!(target_os = "macos") {
+        return check_steps(&folder, &logins, &expected);
+    }
     let counts = strace::count(&folder.join("0.trace"));
     for call in ["pwrite64", "fsync", "syncfs", "renameat2", "sendto"] {
         assert!(counts.contains_key(call), "no {call} in {counts:?}");
@@ -443,7 +490,7 @@ fn main() {
     let [kills, survived] = [const { AtomicUsize::new(0) }; 2];
     strace::try_all(&counts, |thread, fault| {
         let folder = folder.join(format!("{}", thread + 1));
-        let (is_done, found) = history(&folder, &logins, &["-e", fault]);
+        let (is_done, found) = history(&folder, &logins, fault);
         assert_eq!(found, expected);
         if fault.contains("KILL") {
             kills.fetch_add(1, Ordering::Relaxed);

@@ -1666,7 +1666,7 @@ fn a_deleted_folder_comes_back_whole() {
     let file = tree.at(FileId(id), "a").unwrap();
     let versions = browser.json(&format!("versions/{:032x}", file.0));
     let versions = versions["versions"].as_array().unwrap().len();
-    assert_eq!(versions, 3);
+    assert_eq!(versions, 2);
     assert_eq!(browser.bytes(&format!("file/{:032x}", file.0)), b"new");
 
     // A second time does nothing, wherever it is by now.
@@ -1695,15 +1695,217 @@ fn a_deleted_folder_comes_back_whole() {
         browser.post("undelete", &json!({ "deletion": last })),
         done()
     );
-    // One file, into a folder with another name.
-    laptop.change(&vec![place_op(1, 0, "Semester")]);
+    // One file, into its folder, which came back twice since and has another name.
     let (status, back) = browser.ask("undelete", &json!({ "deletion": alone }));
-    // Its folder is gone from there, so there is one with that name again.
     assert_eq!(
         (status, &back["path"], &back["made"]),
-        (200, &json!("Semester/Studium/before"), &json!(1))
+        (200, &json!("moved/before"), &json!(0))
     );
     laptop.tree();
+}
+
+/// Each file in the list has a deletion of its own, also one that went with its folder.
+#[test]
+fn a_deleted_file_comes_back_alone() {
+    let folder = empty_folder("undelete-file");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"bytes");
+    laptop.put(b"new");
+    laptop.change(&vec![
+        new_folder(1, 0, "trip"),
+        new_folder(2, 1, "deep"),
+        file(3, 1, "a", b"bytes"),
+        file(4, 1, "b", b"bytes"),
+        file(5, 2, "c", b"bytes"),
+        file(6, 2, "d", b"bytes"),
+    ]);
+    let gone = || -> BTreeMap<String, Value> {
+        let deleted = browser.json("deleted");
+        let files = deleted["files"].as_array().unwrap().iter();
+        files
+            .map(|it| {
+                let undelete = json!({ "deletion": it["deletion"] });
+                (it["path"].as_str().unwrap().into(), undelete)
+            })
+            .collect()
+    };
+    // Where it is and in which folder, and how many were made for it.
+    let come_back = |undelete: &Value| {
+        let (status, back) = browser.ask("undelete", undelete);
+        assert_eq!((status, &back["files"]), (200, &json!(1)), "{back}");
+        let [path, parent] = ["path", "parent"].map(|it| back[it].as_str().unwrap().to_owned());
+        (path, parent, back["made"].as_u64().unwrap())
+    };
+
+    // Its folder has another name and another place.
+    let trip = format!("{:032x}", 1);
+    delete(&browser, 3);
+    laptop.change(&vec![new_folder(7, 0, "2026"), place_op(1, 7, "journey")]);
+    let a = gone()["trip/a"].clone();
+    assert_eq!(come_back(&a), ("2026/journey/a".into(), trip.clone(), 0));
+    assert!(gone().is_empty());
+    // What has its name now stays.
+    delete(&browser, 4);
+    laptop.change(&vec![file(8, 1, "b", b"new")]);
+    let taken = json!({ "error": "taken", "path": "2026/journey/b" });
+    let named = |undelete: &Value, name: &str| {
+        let mut undelete = undelete.clone();
+        undelete["name"] = name.into();
+        undelete
+    };
+    let deletion = json!({ "deletion": delete(&browser, 8) });
+    laptop.change(&vec![file(9, 1, "b", b"bytes")]);
+    assert_eq!(browser.ask("undelete", &deletion), (409, taken));
+    assert_eq!(browser.bytes(&format!("file/{:032x}", 9)), b"bytes");
+    let (path, ..) = come_back(&named(&deletion, "b (2)"));
+    assert_eq!(path, "2026/journey/b (2)");
+
+    // Its folder is gone. What came back first makes it anew, and the others find it, whatever it is
+    // called by then.
+    delete(&browser, 1);
+    let files = gone();
+    let names = ["a", "b", "b (2)", "deep/c", "deep/d"].map(|name| format!("2026/journey/{name}"));
+    assert!(files.keys().eq(&names), "{files:?}");
+    let (path, made, count) = come_back(&files[&names[0]]);
+    assert_eq!((&*path, count), ("2026/journey/a", 1));
+    let id = u128::from_str_radix(&made, 16).unwrap();
+    laptop.change(&vec![place_op(id, 0, "back")]);
+    let b = ("back/b".into(), made.clone(), 0);
+    assert_eq!(come_back(&files[&names[1]]), b);
+    let (path, deep, count) = come_back(&files[&names[3]]);
+    assert_eq!((&*path, count), ("back/deep/c", 1));
+    let id = u128::from_str_radix(&deep, 16).unwrap();
+    laptop.change(&vec![place_op(id, 0, "deeper")]);
+    let d = ("deeper/d".into(), deep, 0);
+    assert_eq!(come_back(&files[&names[4]]), d);
+    // Twice is once.
+    let len = laptop.journal().len();
+    assert_eq!(come_back(&files[&names[1]]), b);
+    assert_eq!(laptop.journal().len(), len);
+    assert!(gone().keys().eq([&names[2]]));
+
+    // Nothing of the folder is missing after it came back whole, also not what had come back alone.
+    let whole = json!({ "deletion": browser.json("deleted")["folders"][0]["deletion"] });
+    let (status, back) = browser.ask("undelete", &whole);
+    assert_eq!(status, 200, "{back}");
+    assert!(gone().is_empty());
+}
+
+/// Without what is another one afterwards.
+fn without_ids(mut value: Value) -> Value {
+    match &mut value {
+        Value::Array(values) => values
+            .iter_mut()
+            .for_each(|it| *it = without_ids(it.take())),
+        Value::Object(values) => {
+            values.retain(|name, _| !["id", "parent", "seen", "version"].contains(&&**name));
+            values
+                .values_mut()
+                .for_each(|it| *it = without_ids(it.take()));
+        }
+        _ => {}
+    }
+    value
+}
+
+/// For users it is as if it had never happened: the same dates, devices and versions, and nothing of it is
+/// among the last changes.
+#[test]
+fn a_deletion_that_was_undone_leaves_no_trace() {
+    let folder = empty_folder("undelete-dates");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.put(b"bytes");
+    laptop.put(b"new");
+    laptop.change(&vec![
+        new_folder(1, 0, "folder"),
+        file(2, 0, "older", b"bytes"),
+        file(3, 1, "a", b"bytes"),
+        new_folder(4, 1, "deep"),
+        file(5, 4, "b", b"bytes"),
+        file(6, 0, "newer", b"bytes"),
+    ]);
+    laptop.change(&vec![edit(3, b"new"), place_op(4, 1, "deeper")]);
+    drop(process);
+    let database = account(&folder).join("journal.sqlite");
+    let database = rusqlite::Connection::open(database).unwrap();
+    let dated = "UPDATE journal SET time = 1000000 + 1000 * entry";
+    database.execute(dated, ()).unwrap();
+    drop(database);
+
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    laptop.remote = Remote::new(&process.url(), &laptop.token);
+    // The id of what is at this path.
+    let id = |path: &str| {
+        path.split('/').fold(format!("{:032x}", 0), |parent, name| {
+            let folder = browser.json(&format!("folder/{parent}"));
+            let mut entries = folder["entries"].as_array().unwrap().iter();
+            let entry = entries.find(|it| it["name"] == name);
+            entry.unwrap()["id"].as_str().unwrap().into()
+        })
+    };
+    let number = |path: &str| u128::from_str_radix(&id(path), 16).unwrap();
+    let everything = |top: &str| {
+        let folders = [top.into(), format!("{top}/deeper")];
+        let files = [format!("{top}/a"), format!("{top}/deeper/b")];
+        let folders = folders.map(|path| format!("folder/{}", id(&path)));
+        let files = files.map(|path| format!("versions/{}", id(&path)));
+        let lists = [format!("folder/{ROOT}"), "recent".into()];
+        let all = lists.into_iter().chain(folders).chain(files);
+        all.map(|what| without_ids(browser.json(&what)))
+            .collect::<Vec<_>>()
+    };
+    let before = everything("folder");
+    let versions = before[4]["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0]["device"], "laptop");
+    assert_eq!(versions[0]["changed"], 1_007_000);
+
+    // Whole, also a second time, and a single file, whose folder is made anew.
+    for _ in 0..2 {
+        let undelete = json!({ "deletion": delete(&browser, number("folder")) });
+        assert_eq!(browser.post("undelete", &undelete), done());
+        assert_eq!(everything("folder"), before);
+    }
+    delete(&browser, number("folder"));
+    let deleted = browser.json("deleted");
+    let files = deleted["files"].as_array().unwrap();
+    for name in ["folder/deeper/b", "folder/a"] {
+        let file = files.iter().find(|it| it["path"] == name).unwrap();
+        let undelete = json!({ "deletion": file["deletion"] });
+        assert_eq!(browser.post("undelete", &undelete), done());
+    }
+    assert_eq!(everything("folder"), before);
+
+    // The versions stay with a file whose folder got another name meanwhile, and can come back.
+    let deletion = delete(&browser, number("folder/a"));
+    laptop.change(&vec![place_op(number("folder"), 0, "other")]);
+    let undelete = json!({ "deletion": deletion });
+    assert_eq!(browser.post("undelete", &undelete), done());
+    let a = format!("versions/{}", id("other/a"));
+    let versions = browser.json(&a);
+    let mut expected = before[4].clone();
+    expected["path"] = "other/a".into();
+    assert_eq!(without_ids(versions.clone()), expected);
+    let old = &versions["versions"][1]["version"];
+    let restore = json!({ "path": "other/a", "version": old, "seen": versions["seen"] });
+    assert_eq!(browser.post("restore", &restore), done());
+    assert_eq!(browser.bytes(&format!("file/{}", id("other/a"))), b"bytes");
+
+    // A change after that is one. An old version that came back has no device.
+    let versions = browser.json(&a);
+    let versions = versions["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 3);
+    assert_eq!(
+        (&versions[0]["device"], &versions[0]["current"]),
+        (&Value::Null, &json!(true))
+    );
+    assert_eq!(browser.json("recent")["files"][0]["path"], "other/a");
 }
 
 /// Nothing is replaced, and nothing comes back without its place.

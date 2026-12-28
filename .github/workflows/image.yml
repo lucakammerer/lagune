@@ -1,5 +1,6 @@
 # Builds the image for both kinds of processors, tries it, and puts it into ghcr.io: `latest` is main, every image has
-# the first seven characters of its commit, and a released one its version.
+# the first seven characters of its commit, and a released one its version. A release that has everything of main is
+# `latest` too, so that it can come before the push to main.
 name: image
 
 on:
@@ -55,27 +56,35 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
+      contents: read
       packages: write
     steps:
       - name: One name for both
         env:
           TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           echo "$TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
           commit=${GITHUB_SHA::7}
+          names=("$commit")
           case $GITHUB_REF in
-            refs/tags/v*) name=${GITHUB_REF_NAME#v} ;;
-            *) name=latest ;;
+            refs/tags/v*)
+              names+=("${GITHUB_REF_NAME#v}")
+              behind=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" -q .behind_by)
+              [ "$behind" != 0 ] || names+=(latest)
+              ;;
+            *) names+=(latest) ;;
           esac
-          docker buildx imagetools create --tag "$IMAGE:$commit" --tag "$IMAGE:$name" "$IMAGE:$commit-amd64" "$IMAGE:$commit-arm64"
-          docker buildx imagetools inspect "$IMAGE:$name"
+          docker buildx imagetools create "${names[@]/#/--tag=$IMAGE:}" "$IMAGE:$commit-amd64" "$IMAGE:$commit-arm64"
+          docker buildx imagetools inspect "$IMAGE:$commit"
           docker logout ghcr.io
-          echo "\`$IMAGE:$commit\` and \`$IMAGE:$name\`" >> "$GITHUB_STEP_SUMMARY"
+          printf '    %s\n' "${names[@]/#/$IMAGE:}" >> "$GITHUB_STEP_SUMMARY"
 
-  # As somebody who has only read the README, without signing in anywhere.
+  # As somebody who has only read the README, without signing in anywhere. If it cannot pull, the package is private:
+  # only its owner can change that, on the page of the package. Then run this job again.
   try:
     needs: publish
-    if: github.event.repository.private == false && github.ref == 'refs/heads/main'
+    if: github.event.repository.private == false && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     strategy:
       matrix:
         runner: [ubuntu-24.04, ubuntu-24.04-arm]

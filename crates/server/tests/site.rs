@@ -577,6 +577,7 @@ fn a_visitor_can_always_bring_back_what_they_deleted() {
     let limits = Limits {
         changes: 6,
         all_changes: 9,
+        percent_of_one: 100,
         ..Limits::default()
     };
     let (address, _) = start("site-undelete", limits, Space::default());
@@ -647,10 +648,12 @@ fn all_visitors_together_have_only_so_much() {
     // The same for what they upload.
     let limits = Limits {
         all_bytes: 4_300_000,
+        percent_of_one: 100,
         ..Limits::default()
     };
     let (address, _) = start("site-all-bytes", limits, Space::default());
-    let [first, second, third] = [(); 3].map(|()| Visitor::new(&address, one));
+    let from = |last: u8| Visitor::new(&address, &format!("203.0.113.{last}"));
+    let [first, second, third] = [7, 8, 9].map(from);
     let busy = refused(503, "demo_busy");
     assert_eq!(first.upload(1, "a", &[1; 800_000]), done());
     assert_eq!(second.upload(1, "b", &[2; 800_000]), busy);
@@ -660,16 +663,41 @@ fn all_visitors_together_have_only_so_much() {
     // And for how much they change, because all of that is in memory.
     let limits = Limits {
         all_changes: 5,
+        percent_of_one: 100,
         ..Limits::default()
     };
     let (address, _) = start("site-all-changes", limits, Space::default());
-    let [first, second] = [(); 2].map(|()| Visitor::new(&address, one));
+    let from = |last: u8| Visitor::new(&address, &format!("203.0.113.{last}"));
+    let [first, second] = [7, 8].map(from);
     for id in 1..=3 {
         assert_eq!(first.folder(id), done());
     }
     assert_eq!([second.folder(1), second.folder(2)], [done(), done()]);
     assert_eq!(second.folder(3), busy);
     assert_eq!(first.folder(4), busy);
+}
+
+/// Whoever has used up the part of their address hears that it is about them.
+#[test]
+fn an_address_has_only_a_part_of_everything() {
+    let limits = Limits {
+        all_bytes: 30_000_000,
+        all_changes: 40,
+        ..Limits::default()
+    };
+    let (address, folder) = start("site-part", limits, Space::default());
+    let [one, other] = [7, 8].map(|it| Visitor::new(&address, &format!("203.0.113.{it}")));
+    let often = refused(429, "");
+    assert_eq!(one.upload(1, "a", &[1; 800_000]), done());
+    assert_eq!(one.upload(2, "b", &[2; 800_000]), often);
+    for id in 3..=5 {
+        assert_eq!(one.folder(id), done());
+    }
+    assert_eq!(one.folder(6), often);
+    assert_eq!(other.upload(1, "a", &[1; 800_000]), done());
+    assert_eq!(other.folder(3), done());
+    // Each copy has hundreds of folders, and the disk of the tests is a small one.
+    fs::remove_dir_all(folder).unwrap();
 }
 
 /// One line has thousands of networks in version 6, and each of them looks like an address.
@@ -835,6 +863,7 @@ fn whoever_changes_something_at_the_end_leaves_nothing() {
     let limits = Limits {
         life: 3,
         requests_of_one: u32::MAX,
+        percent_of_one: 100,
         ..Limits::default()
     };
     let (address, folder) = start("site-end", limits, Space::default());
@@ -1175,9 +1204,18 @@ fn two_hundred_copies_fit_into_the_memory() {
     assert_eq!(last.folder(1), refused(503, "demo_busy"));
 
     // Some of them want to have all of it. The container has 512 MB.
-    let (hostile, others) = visitors.split_at(24);
-    let (listing, loading) = hostile.split_at(12);
+    let (hostile, others) = visitors.split_at(36);
+    let (listing, hostile) = hostile.split_at(12);
+    let (loading, undoing) = hostile.split_at(12);
     let open: Vec<_> = thread::scope(|scope| {
+        let undoing = undoing.iter().map(|visitor| {
+            scope.spawn(move || {
+                // Together with what the others do, almost all changes that there are.
+                let back = bring_back_every_part(visitor, 85, &"a".repeat(200));
+                assert_eq!(back, 85 * 86 / 2);
+                Vec::new()
+            })
+        });
         let listing = listing.iter().map(|visitor| {
             scope.spawn(move || {
                 // JSON makes six bytes of each, so this is almost as long as an answer can be.
@@ -1210,7 +1248,7 @@ fn two_hundred_copies_fit_into_the_memory() {
                 open
             })
         });
-        let threads: Vec<_> = listing.chain(loading).collect();
+        let threads: Vec<_> = undoing.chain(listing).chain(loading).collect();
         let open = threads.into_iter().flat_map(|it| it.join().unwrap());
         open.collect::<Vec<TcpStream>>()
     });
@@ -1234,6 +1272,34 @@ fn two_hundred_copies_fit_into_the_memory() {
     // The disk of the tests is a small one.
     drop(process);
     fs::remove_dir_all(folder).unwrap();
+}
+
+/// Makes so many folders in each other, deletes them, and undoes that for each of them alone. How many came
+/// back.
+fn bring_back_every_part(visitor: &Visitor, folders: u128, name: &str) -> u128 {
+    for id in 1..=folders {
+        let mut place = at(1000 + id, name);
+        if id > 1 {
+            place["parent"] = format!("{:032x}", 999 + id).into();
+        }
+        assert_eq!(visitor.post("create", &place), done());
+    }
+    let seen = visitor.json(&format!("folder/{ROOT}"))["seen"].clone();
+    let mut back = 0;
+    for id in 1..=folders {
+        let headers = [("content-type", "application/json")];
+        let body = json!({ "id": format!("{:032x}", 1000 + id), "seen": seen }).to_string();
+        let answer = visitor.ask("POST /demo/web/delete", &headers, body.as_bytes());
+        if answer.status != 200 {
+            continue;
+        }
+        let deletion = answer.json()["deletion"].clone();
+        let undo = json!({ "deletion": deletion, "parent": ROOT, "name": format!("back {id}") });
+        if visitor.post("undelete", &undo).0 == 200 {
+            back += folders + 1 - id;
+        }
+    }
+    back
 }
 
 /// Others for each `seed`.
@@ -1462,32 +1528,14 @@ fn bringing_back_the_parts_of_a_deletion_ends() {
     let limits = Limits {
         changes: 200,
         all_changes: 1000,
+        percent_of_one: 100,
         ..Limits::default()
     };
     let (address, _) = start("site-undelete-parts", limits, Space::default());
     let visitor = Visitor::new(&address, "203.0.113.7");
     let other = Visitor::new(&address, "203.0.113.8");
     assert_eq!(other.folder(1), done());
-    for id in 1..=FOLDERS {
-        let mut place = at(id, "folder");
-        place["parent"] = format!("{:032x}", id - 1).into();
-        assert_eq!(visitor.post("create", &place), done());
-    }
-    let seen = visitor.json(&format!("folder/{ROOT}"))["seen"].clone();
-    let mut entries = 0;
-    for id in 1..=FOLDERS {
-        let headers = [("content-type", "application/json")];
-        let body = json!({ "id": format!("{id:032x}"), "seen": seen }).to_string();
-        let answer = visitor.ask("POST /demo/web/delete", &headers, body.as_bytes());
-        if answer.status != 200 {
-            continue;
-        }
-        let deletion = answer.json()["deletion"].clone();
-        let back = json!({ "deletion": deletion, "parent": ROOT, "name": format!("back {id}") });
-        if visitor.post("undelete", &back).0 == 200 {
-            entries += FOLDERS + 1 - id;
-        }
-    }
+    let entries = bring_back_every_part(&visitor, FOLDERS, "folder");
     println!("{entries} entries came back of {FOLDERS} folders");
     assert_eq!(
         other.folder(2),
@@ -1526,7 +1574,7 @@ fn uploads_that_send_nothing_leave_space_for_others() {
 fn of_two_uploads_that_do_not_fit_together_one_arrives() {
     const FREE: u64 = 12_000_000;
     let space = Space::measured(1, || Ok(FREE));
-    let (address, _) = start("site-two", Limits::default(), space);
+    let (address, folder) = start("site-two-uploads", Limits::default(), space);
     let visitors = [7, 8].map(|it| Visitor::new(&address, &format!("203.0.113.{it}")));
     for visitor in &visitors {
         assert_eq!(visitor.folder(1), done());
@@ -1538,6 +1586,7 @@ fn of_two_uploads_that_do_not_fit_together_one_arrives() {
     assert_eq!(second.upload(3, "large", &bytes), refused(507, "full"));
     slow.write_all(&bytes).unwrap();
     assert_eq!(status(&mut slow), "HTTP/1.1 200");
+    fs::remove_dir_all(folder).unwrap();
 }
 
 /// The changes of all visitors are in the memory of one process, so there is a limit for all. As for copies,
@@ -1549,7 +1598,7 @@ fn one_line_cannot_use_up_the_changes_of_everybody() {
         all_changes: 600,
         ..Limits::default()
     };
-    let (address, _) = start("site-one-line", limits, Space::default());
+    let (address, folder) = start("site-one-line", limits, Space::default());
     let other = Visitor::new(&address, "203.0.113.8");
     assert_eq!(other.folder(1), done());
     // One line gets 40 of the 200 copies for all, and needs only some of them.
@@ -1565,4 +1614,68 @@ fn one_line_cannot_use_up_the_changes_of_everybody() {
         done(),
         "one line has made {changes} changes"
     );
+    assert_eq!(changes, 120);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// Whoever has used up the part of their address gets it back when the copies there end.
+#[test]
+fn the_part_of_an_address_comes_back_with_its_copies() {
+    let limits = Limits {
+        life: 5,
+        all_changes: 100,
+        ..Limits::default()
+    };
+    let (address, folder) = start("site-part-again", limits, Space::default());
+    let one = "2001:db8:1:1::1";
+    for _ in 0..3 {
+        let visitors = [(); 3].map(|()| Visitor::new(&address, one));
+        let changes = visitors.iter().map(|visitor| {
+            (1..)
+                .take_while(|id| visitor.folder(*id) == done())
+                .count()
+        });
+        assert_eq!(changes.sum::<usize>(), 10);
+        wait_until("a copy stays", || copies(&folder).is_empty());
+    }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// Each of them looks at what is left before it writes, and the others must not have the same.
+#[test]
+fn undos_at_the_same_time_stay_in_the_part_of_their_address() {
+    const VISITORS: usize = 10;
+    const FOLDERS: u128 = 285;
+    let limits = Limits {
+        requests_of_one: u32::MAX,
+        ..Limits::default()
+    };
+    let part = limits.all_changes * limits.percent_of_one / 100;
+    let (address, folder) = start("site-undos-at-once", limits, Space::default());
+    let barrier = std::sync::Barrier::new(VISITORS);
+    let back = thread::scope(|scope| {
+        let undo = || {
+            let visitor = Visitor::new(&address, "203.0.113.7");
+            assert_eq!(visitor.folder(1), done());
+            for id in 2..=FOLDERS {
+                let mut place = at(id, &id.to_string());
+                place["parent"] = format!("{:032x}", 1).into();
+                assert_eq!(visitor.post("create", &place), done());
+            }
+            let seen = visitor.json(&format!("folder/{ROOT}"))["seen"].clone();
+            let body = json!({ "id": format!("{:032x}", 1), "seen": seen }).to_string();
+            let headers = [("content-type", "application/json")];
+            let answer = visitor.ask("POST /demo/web/delete", &headers, body.as_bytes());
+            let undo = json!({ "deletion": answer.json()["deletion"] });
+            barrier.wait();
+            visitor.post("undelete", &undo).0 == 200
+        };
+        let threads = [(); VISITORS].map(|()| scope.spawn(undo));
+        let back = threads.into_iter().filter_map(|it| it.join().ok());
+        back.filter(|back| *back).count()
+    });
+    let folders = u64::try_from(FOLDERS).unwrap();
+    let used = folders * u64::try_from(2 * VISITORS + back).unwrap();
+    fs::remove_dir_all(folder).unwrap();
+    assert!(used <= part, "{used} changes of {part}");
 }

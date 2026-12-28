@@ -56,6 +56,22 @@ jobs:
           name=lagune-linux-$(uname -m).tar.gz
           tar czf "$name" --owner 0 --group 0 -C out lagune LICENSE THIRD_PARTY.txt
           sha256sum "$name" | tee "$name.sha256"
+      - name: Install it as README.md says, with this file in the place of the one on GitHub
+        run: |
+          name=lagune-linux-$(uname -m).tar.gz
+          export here=$PWD wanted="-fsSL https://github.com/$GITHUB_REPOSITORY/releases/latest/download/$name" name
+          curl() {
+            [ "$*" = "$wanted" ] || { echo "::error::README.md asks for $*" >&2; return 1; }
+            cat "$here/$name"
+          }
+          export -f curl
+          cd "$(mktemp -d)"
+          bash -ec "$(python3 "$here/.github/block.py" "$here/README.md" 'curl -fsSL')"
+          command -v lagune
+          for system in alpine:3.24 debian:13-slim ubuntu:20.04; do
+            docker run --rm -v /usr/local/bin/lagune:/lagune:ro "$system" /lagune 2>&1 | grep -q 'usage: lagune'
+            echo "runs on $system"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: program-${{ matrix.runner }}

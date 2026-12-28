@@ -1566,6 +1566,93 @@ fn what_just_made_room_stays_ignored_when_it_is_saved_as_a_new_file() {
     }
 }
 
+/// `x` is synced against a rule. Another user moves it, and the device does that too. Its user moves it back
+/// and then saves a new `x` with a backup. The device moved the old one, so the new one follows the rule. But if
+/// it was killed before it recorded that, and `x` is back before it starts again, it looks as if it had been
+/// there all the time. Then the new one is a new version of it, and is sent.
+#[test]
+fn what_is_back_in_its_place_after_a_kill_has_never_left_it() {
+    for (is_killed, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &["x=0", "web/"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".gitignore=x"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].relocate("x", "web/y");
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        let World {
+            rng,
+            server,
+            devices,
+            disks,
+            kept,
+            ..
+        } = &mut world;
+        let (device, disk) = (&mut devices[1], &mut disks[1]);
+        let fault = is_killed.then_some(Fault::Killed);
+        device.sync_one(disk, server, kept, rng, fault).unwrap();
+        assert!(disk.get("web/y").is_some());
+        disk.relocate("web/y", "x");
+        if is_killed {
+            device.restart(disk).unwrap();
+        }
+        disk.relocate("x", "web/backup");
+        add(&mut world, 1, &["x=new"]);
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        let is_sent = on_server(&world).contains("x=new");
+        assert_eq!(is_sent, is_killed, "seed {seed}");
+    }
+}
+
+/// The same if its user gives the old one its name back before the device looks again, or before it starts again
+/// after a kill. Then nothing shows that the new one is in its place, but what was sent cannot be taken back.
+/// If it is killed before `.env` makes room, that looks the same to the device. So the new one stays ignored
+/// then too, until its user moves it.
+#[test]
+fn what_just_made_room_and_went_back_stays_ignored_when_it_is_saved_as_a_new_file() {
+    let cases = [(true, false), (true, true), (false, true)];
+    for ((has_made_room, is_killed), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=old"]);
+        world.catch_up(1).unwrap();
+        add(&mut world, 0, &[".env=shared", ".git/index"]);
+        let (id, bytes) = (FileId(1), Some(index(&[".env"])));
+        world.disks[0].put(".git/index".into(), Entry { id, bytes });
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.devices[1].prepare(&mut world.disks[1]).unwrap();
+        // It stores what it wants to do before it does anything.
+        let mut stored = world.devices[1].stored(1);
+        if has_made_room {
+            world.sync_one(1).unwrap();
+            world.disks[1].relocate(".env (conflict)", ".env");
+        }
+        add(&mut world, 1, &[".env (conflict)=secret"]);
+        if is_killed {
+            stored.restart(&mut world.disks[1]).unwrap();
+            world.devices[1] = stored;
+        }
+        world.catch_up(1).unwrap();
+        sync(&mut world);
+        let case = format!("made room {has_made_room}, killed {is_killed}, seed {seed}");
+        assert!(world.disks[1].has(b"old") && world.disks[1].has(b"secret"));
+        for secret in [&b"old"[..], b"secret"] {
+            assert!(!world.kept.contains(secret), "{case}");
+        }
+        world.users.contradicted = true;
+        assert_eq!(world.settle(), Ok(()), "{case}");
+        world.disks[1].relocate(".env (conflict)", "moved");
+        sync(&mut world);
+        assert!(on_server(&world).contains("moved=secret"), "{case}");
+    }
+}
+
 /// The same if its user puts the folder where nobody looks, saves the file there and brings the folder back.
 /// In the root, the name `.git` also gives the folder a new id, because the others still have it.
 #[test]
@@ -1624,6 +1711,42 @@ fn what_takes_the_place_of_a_folder_with_something_ignored_is_synced() {
         }
         sync(&mut world);
         assert!(on_server(&world).contains("web/.env=1"), "seed {seed}");
+    }
+}
+
+/// `a/.env` and `b/.env` stay ignored without a rule. Their user takes the second one away, moves the first one
+/// somewhere and saves it anew. That may be a program that keeps a backup, so the new one stays ignored, also if
+/// the old one is in the place of the second one now, and if the device looks before the new one is there. But
+/// if it syncs before that, the new one is just a new file, and the simulator must not accept less.
+#[test]
+fn what_is_saved_anew_stays_ignored_when_the_old_one_takes_the_place_of_another() {
+    let cases: [_; 6] = std::array::from_fn(|case| (["backup", "b/.env"][case % 2], case / 2));
+    for ((backup, looks), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env", "a/x=0", "b/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["a/.env=1", "b/.env=2"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        world.disks[1].remove("b/.env");
+        world.disks[1].relocate("a/.env", backup);
+        match looks {
+            0 => {}
+            1 => world.devices[1].scan(&world.disks[1]).unwrap(),
+            _ => drop(world.catch_up(1).unwrap()),
+        }
+        add(&mut world, 1, &["a/.env=3"]);
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        let folder = world.disks[1].get("a").unwrap().id;
+        let may_stay = world.devices[1].stays(&(folder, ".env".into()));
+        sync(&mut world);
+        let is_sent = on_server(&world).contains("a/.env=3");
+        assert_eq!(is_sent, looks == 2, "{backup}, looks {looks}, seed {seed}");
+        assert_eq!(may_stay, !is_sent, "{backup}, looks {looks}, seed {seed}");
+        world.users.contradicted = true;
+        let result = world.settle();
+        assert_eq!(result, Ok(()), "{backup}, looks {looks}, seed {seed}");
     }
 }
 

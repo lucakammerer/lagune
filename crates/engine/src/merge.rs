@@ -657,15 +657,17 @@ impl Synced {
                     (aside != exception && is_in(node, aside)) || may_come
                 })
             };
-            let is_left = node(id).is_none_or(|node| !is_in(node, exception) && !is_waiting(node));
-            if is_left
+            let is_away = node(id).is_none_or(|node| !is_in(node, exception));
+            if is_away
                 && exception.is_ignored
                 && let Some(parent) = local.folder_now(exception.parent, last_place, is_synced)
                 && let Some(new) = local.tree.at(parent, &exception.name)
             {
                 let mut exception = exception.clone();
                 exception.parent = parent;
-                replaced.push((id, new, exception));
+                // It may also have been there already, and its user gave it the old place back.
+                let is_left = node(id).is_none_or(|node| !is_waiting(node));
+                replaced.push((is_left.then_some(id), new, exception));
             }
         }
         let mut done = core::mem::take(&mut self.asides);
@@ -683,7 +685,7 @@ impl Synced {
             None => exception.is_ignored && (!is_place(id) || is_hidden(exception)),
         });
         // All of them first, because one can have taken the place of another, as with old logs.
-        for (old, ..) in &replaced {
+        for old in replaced.iter().filter_map(|(old, ..)| old.as_ref()) {
             self.exceptions.remove(old);
         }
         for (_, new, exception) in replaced {

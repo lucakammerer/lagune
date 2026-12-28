@@ -1560,5 +1560,9 @@ fn one_line_cannot_use_up_the_changes_of_everybody() {
             .take_while(|id| visitor.folder(*id) == done())
             .count();
     }
-    assert_eq!(other.folder(2), done(), "one line has made {changes} changes");
+    assert_eq!(
+        other.folder(2),
+        done(),
+        "one line has made {changes} changes"
+    );
 }

@@ -13,8 +13,8 @@ You need Docker.
 ```sh
 docker run -d --name lagune -p 127.0.0.1:8000:8000 \
   -v lagune:/data \
-  -e LAGUNE_ACCOUNT=ada \
-  -e LAGUNE_PASSWORD=change-this-password \
+  -e LAGUNE_ACCOUNT=du \
+  -e LAGUNE_PASSWORD=dein-passwort \
   ghcr.io/lucakammerer/lagune
 ```
 
@@ -32,7 +32,7 @@ sudo mv lagune /usr/local/bin/
 Sign this computer in. It reads the password from its input. `laptop` is a name by which you recognise the computer.
 
 ```sh
-lagune login http://localhost:8000 ada laptop
+lagune login http://localhost:8000 du laptop
 ```
 
 Then keep a folder the same as the server, until you stop it:

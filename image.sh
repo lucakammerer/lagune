@@ -168,7 +168,7 @@ as_user lagune versions big.bin > /dev/null || fail "the computer that syncs is 
 password="a new password, long enough"
 
 { docker logs lagune; docker top lagune; docker history --no-trunc $image; } > "$work/seen" 2>&1
-! grep -qE "change-this-password|$password" "$work/seen" || fail "a password can be read"
+! grep -qE "dein-passwort|$password" "$work/seen" || fail "a password can be read"
 echo "ok: no password is in a log, the process list or a layer"
 
 echo "--- site"
@@ -229,7 +229,7 @@ echo "--- compose, behind each proxy"
 clean
 for bad in "" "eleven sign"; do
   code=0
-  answer=$(docker run --rm -e LAGUNE_ACCOUNT=ada -e LAGUNE_PASSWORD="$bad" $image 2>&1) || code=$?
+  answer=$(docker run --rm -e LAGUNE_ACCOUNT=du -e LAGUNE_PASSWORD="$bad" $image 2>&1) || code=$?
   is "refuses the password '$bad'" "$code $(grep -c 'LAGUNE_PASSWORD.*12' <<< "$answer")" "1 1"
 done
 mkdir "$work/compose"

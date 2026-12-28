@@ -7,8 +7,8 @@ Lagune is one container with one volume. It listens on port 8000 without TLS. On
 ```sh
 docker run -d --name lagune -p 127.0.0.1:8000:8000 \
   -v lagune:/data \
-  -e LAGUNE_ACCOUNT=ada \
-  -e LAGUNE_PASSWORD=change-this-password \
+  -e LAGUNE_ACCOUNT=du \
+  -e LAGUNE_PASSWORD=dein-passwort \
   ghcr.io/lucakammerer/lagune
 ```
 
@@ -19,8 +19,8 @@ Then open http://localhost:8000. The first start makes the account. Later starts
 Put [compose.yaml](../compose.yaml) in a folder, and beside it a file `.env`:
 
 ```
-LAGUNE_ACCOUNT=ada
-LAGUNE_PASSWORD=change-this-password
+LAGUNE_ACCOUNT=du
+LAGUNE_PASSWORD=dein-passwort
 ```
 
 ```sh
@@ -141,7 +141,7 @@ docker rm -f lagune
 In the app, or here if you do not know the old one. The command reads the new one from its input, at least 12 characters, and signs out all browsers. Computers that sync stay signed in.
 
 ```sh
-docker exec -i lagune /lagune-server password /data ada
+docker exec -i lagune /lagune-server password /data du
 ```
 
 ## Variables

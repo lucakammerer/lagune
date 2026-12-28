@@ -68,11 +68,14 @@ async function typePassword(page: Page): Promise<void> {
 test("a computer that syncs is signed out, or all of them", async (t) => {
   const { page, server } = await openIn(t);
   const seen = Math.floor(Date.now() / 1000);
-  server.devices = ["MacBook Pro", "ThinkPad", "Standrechner"].map((name) => ({ name, seen, current: true }));
+  const devices = ["MacBook Pro", "ThinkPad", "Standrechner"].map((name) => ({ name, seen, current: true }));
+  server.devices = devices.slice(0, 1);
   const answer = page.waitForResponse("**/web/devices");
   await page.reload();
   await answer;
   await page.waitForTimeout(100);
+  // They have signed in since then.
+  server.devices = devices;
   await openSettings(page);
   await dialogs(page).getByRole("button", { name: /^.?ThinkPad.? abmelden$/ }).click();
   await typePassword(page);

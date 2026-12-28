@@ -136,8 +136,9 @@ export function settings(options: {
       heading(words.devices),
       devices,
     );
+    // Until the answer is there, which may have one that has just signed in.
     showDevices(devices, options.devices, reload);
-    void showBrowsers(browsers, closing.signal);
+    lookAgain();
   }
   const keys: [string, string][] = [
     [words.search, keyName("K")],

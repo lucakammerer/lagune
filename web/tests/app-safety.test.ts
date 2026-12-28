@@ -197,6 +197,8 @@ test("names of any length fit, in English too", async (t) => {
 test("nothing empties the sign-in while somebody types", async (t) => {
   const { page, server } = await openIn(t);
   await row(page, "Studium").getByRole("link").click();
+  // Otherwise the sign-in may come instead of this folder.
+  await heading(page, "Studium").waitFor();
   // Two answers say that nobody is signed in any more, and one of them takes its time.
   let release = () => {};
   const until = new Promise<void>((resolve) => (release = resolve));

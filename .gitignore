@@ -1,5 +1,6 @@
 /target
 node_modules
 /web/shots
+/THIRD_PARTY.txt
 .env
 .DS_Store

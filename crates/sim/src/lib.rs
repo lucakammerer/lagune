@@ -826,26 +826,17 @@ impl World {
             .keys()
             .filter(|id| !is_deleted(id) || disputed.contains(id));
         let needed: Ids = stays.flat_map(above).collect();
-        let mut back = now.iter().filter(|&(id, _)| {
-            let is_reason_known =
-                disputed.contains(id) || needed.contains(id) || self.users.is_overruled(*id);
-            is_deleted(id) && !is_reason_known && !above(id).any(|id| is_moved(&id))
-        });
-        if let Some((id, item)) = back.next() {
-            return Err(format!("{id:?} came back, nobody disputes it: {item:?}"));
-        }
         // The id of a copy follows from that of the file and its content. If something has that id already, it is
         // the next free one. So a copy can only be of a file if everything in between is or was taken.
         let is_taken = |id: FileId| {
             let is_known = known.contains(&id) || disputed.contains(&id);
             is_known || now.contains_key(&id) || self.server.had(id)
         };
-        for (copy, item) in now.iter().filter(|(id, _)| !known.contains(id)) {
-            let Some(bytes) = &item.bytes else {
-                continue;
-            };
+        // The files that this can be a copy of, and before them the last known one with an id this close.
+        let sources = |copy: &FileId, item: &Item| {
+            let bytes = item.bytes.as_ref()?;
             let [half, _] = *server::hash(bytes).0.as_chunks::<16>().0 else {
-                continue;
+                return None;
             };
             let first = copy.0.wrapping_sub(u128::from_le_bytes(half));
             let range = FileId(first.saturating_sub(1 << 32))..=FileId(first);
@@ -853,10 +844,30 @@ impl World {
                 let mut before = 1..=first - id.0;
                 before.all(|before| is_taken(FileId(copy.0.wrapping_sub(before))))
             };
-            let mut files = known.range(range);
-            let mut sources = files.clone().filter(|id| is_source(id));
-            if sources.all(|id| !disputed.contains(id))
-                && let Some(id) = files.next_back()
+            let files = known.range(range);
+            let last = *files.clone().next_back()?;
+            Some((last, files.copied().filter(is_source).collect::<Ids>()))
+        };
+        // If a copy was gone at the last pause, and the same version is in conflict again, the new copy has the
+        // id of the old one.
+        let is_made_again = |id: &FileId, item: &Item| {
+            let is_disputed = |(_, files): (_, Ids)| !files.is_disjoint(disputed);
+            !self.users.settled.contains_key(id) && sources(id, item).is_some_and(is_disputed)
+        };
+        let mut back = now.iter().filter(|&(id, item)| {
+            let is_reason_known =
+                disputed.contains(id) || needed.contains(id) || self.users.is_overruled(*id);
+            is_deleted(id)
+                && !is_reason_known
+                && !above(id).any(|id| is_moved(&id))
+                && !is_made_again(id, item)
+        });
+        if let Some((id, item)) = back.next() {
+            return Err(format!("{id:?} came back, nobody disputes it: {item:?}"));
+        }
+        for (copy, item) in now.iter().filter(|(id, _)| !known.contains(id)) {
+            if let Some((id, files)) = sources(copy, item)
+                && files.is_disjoint(disputed)
             {
                 return Err(format!(
                     "nobody disputes {id:?}, but {item:?} is a copy of it"
@@ -1150,6 +1161,51 @@ mod tests {
             let result = world.settle();
             let is_noticed = result.is_err_and(|violation| violation.contains("is a copy of it"));
             assert_eq!(is_noticed, copied.is_some(), "{edited}, {copied:?}");
+        }
+    }
+
+    /// A copy was deleted, and then the same version is in conflict again. So there is a copy with the same id
+    /// again. But without a conflict about that file it must not come back.
+    #[test]
+    fn a_deleted_copy_may_only_be_made_again_if_there_is_a_conflict_again() {
+        for (edited, is_wrong) in [("a", false), ("b", true)] {
+            let mut world = World::new(Engine::default(), 2, Rand64::new(0));
+            world.users.may_contradict = true;
+            change(&mut world, |disk, rng| {
+                for path in ["a", "b"] {
+                    disk.create(path.into(), Some(path.into()), rng);
+                }
+            });
+            world.settle().unwrap();
+            let edit = |world: &mut World, path: &str, first: &str| {
+                for (device, bytes) in [(0, first), (1, "same")] {
+                    change_on(world, device, |disk, _| {
+                        let id = disk.get(path).unwrap().id;
+                        let bytes = Some(bytes.into());
+                        disk.put(path.into(), Entry { id, bytes });
+                    });
+                }
+            };
+            edit(&mut world, "a", "first");
+            world.catch_up(0).unwrap();
+            world.settle().unwrap();
+            let copy = world.disks[0].get("a (conflict)").cloned().unwrap();
+            change(&mut world, |disk, _| drop(disk.remove("a (conflict)")));
+            world.settle().unwrap();
+            edit(&mut world, edited, "second");
+            world.catch_up(0).unwrap();
+            if is_wrong {
+                // As a wrong engine could do it.
+                world.disks[0].put("a (conflict)".into(), copy.clone());
+            }
+            let result = world.settle();
+            if is_wrong {
+                let violation = result.unwrap_err();
+                assert!(violation.contains("came back"), "{violation}");
+            } else {
+                assert_eq!(result, Ok(()));
+                assert_eq!(world.disks[0].get("a (conflict)"), Some(&copy));
+            }
         }
     }
 

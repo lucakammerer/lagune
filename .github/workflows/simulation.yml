@@ -3,6 +3,8 @@
 name: simulation
 
 on:
+  push:
+    branches: [work/gates]
   schedule:
     - cron: "17 1 * * 6"
   workflow_dispatch:

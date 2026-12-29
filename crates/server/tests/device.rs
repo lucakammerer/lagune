@@ -387,6 +387,12 @@ fn run(program: &str, args: &[&str]) {
     assert!(status.unwrap().success(), "{program} {args:?}");
 }
 
+/// On macOS it was also created then if it is newer.
+fn set_date(path: &Path, year: u32) {
+    let date = format!("{year}01010000");
+    run("touch", &["-t", &date, path.to_str().unwrap()]);
+}
+
 /// Its disk is not mounted, so there is an empty folder in its place, or an old copy of it. All files
 /// look deleted or new, but nobody deleted them.
 #[test]
@@ -3798,14 +3804,19 @@ fn a_file_that_is_too_large_leaves_space_for_small_ones() {
     );
 }
 
-/// Writes a rule while a large file is sent. Whether that was sent nevertheless.
+/// Whether `d/large` is sent although `change` happens to the synced folder meanwhile.
 #[cfg(target_os = "macos")]
-fn is_sent_against_a_rule(process: &Process, folder: &Path, first: &mut Computer) -> bool {
+fn is_sent_despite(
+    change: fn(&Path),
+    process: &Process,
+    folder: &Path,
+    first: &mut Computer,
+) -> bool {
     let mut rng = Rand64::new(1);
     let numbers = iter::repeat_with(|| rng.rand_u64().to_le_bytes());
     let bytes: Vec<u8> = numbers.take(4 << 20).flatten().collect();
-    fs::write(first.path("large"), bytes).unwrap();
-    let rules = first.path(".laguneignore");
+    fs::write(first.path("d/large"), bytes).unwrap();
+    let synced = first.path("");
     let entries = |path: &Path| fs::read_dir(path).unwrap().map(|it| it.unwrap().path());
     let account = entries(&folder.join("server")).find(|path| path.is_dir());
     let account = account.unwrap();
@@ -3821,7 +3832,7 @@ fn is_sent_against_a_rule(process: &Process, folder: &Path, first: &mut Computer
             while count() == before {
                 thread::yield_now();
             }
-            fs::write(&rules, "large\n").unwrap();
+            change(&synced);
         });
         first.sync();
     });
@@ -3830,19 +3841,54 @@ fn is_sent_against_a_rule(process: &Process, folder: &Path, first: &mut Computer
     journal.iter().any(is_large)
 }
 
-/// A flush of the events has failed before.
+#[cfg(target_os = "macos")]
+fn write_rule(synced: &Path) {
+    fs::write(synced.join("d/.laguneignore"), "large\n").unwrap();
+}
+
+/// All ways in which it can arrive, also after a flush of the events has failed.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_rule_during_an_upload_counts_without_events() {
-    let (process, folder) = start("deaf-rule");
-    let mut first = Computer::new(&process, &folder, "first");
-    first.write("old", "old");
-    first.sync();
-    let unfinished = first.path(".cloud-unfinished");
-    set_mode(&unfinished, 0o500);
-    let is_sent = is_sent_against_a_rule(&process, &folder, &mut first);
-    set_mode(&unfinished, 0o700);
-    assert!(!is_sent, "it was sent although the rule was there before");
+fn a_rule_during_an_upload_counts_however_it_arrives() {
+    let cases: [(&str, bool, fn(&Path)); 6] = [
+        ("nothing", true, |_| {}),
+        ("written", false, write_rule),
+        ("in a folder with an older date", false, |synced| {
+            write_rule(synced);
+            set_date(&synced.join("d"), 2000);
+        }),
+        ("in a folder that moves", false, |synced| {
+            write_rule(synced);
+            fs::rename(synced.join("d"), synced.join("e")).unwrap();
+        }),
+        ("in the folder above", false, |synced| {
+            fs::write(synced.join("prepared"), "d/large\n").unwrap();
+            fs::rename(synced.join("prepared"), synced.join(".gitignore")).unwrap();
+        }),
+        ("as long and as old as before", false, |synced| {
+            let [rules, date] = ["d/.cloudignore", "date"].map(|name| synced.join(name));
+            let [rules, date] = [&rules, &date].map(|path| path.to_str().unwrap());
+            run("touch", &["-r", rules, date]);
+            fs::write(rules, "large\n").unwrap();
+            run("touch", &["-r", date, rules]);
+        }),
+    ];
+    for has_events in [true, false] {
+        for (case, expected, change) in cases {
+            let (process, folder) = start("rule-during-upload");
+            let mut first = Computer::new(&process, &folder, "first");
+            fs::create_dir(first.path("d")).unwrap();
+            first.write("d/.cloudignore", "other\n");
+            first.sync();
+            let unfinished = first.path(".cloud-unfinished");
+            if !has_events {
+                set_mode(&unfinished, 0o500);
+            }
+            let is_sent = is_sent_despite(change, &process, &folder, &mut first);
+            set_mode(&unfinished, 0o700);
+            assert_eq!(is_sent, expected, "{case}, with events: {has_events}");
+        }
+    }
 }
 
 /// The event about the rule comes later than the flush.
@@ -3862,9 +3908,9 @@ fn a_rule_during_an_upload_counts_with_a_late_event() {
     }
     let (process, folder) = start("late-rule");
     let mut first = Computer::new(&process, &folder, "first");
-    first.write("old", "old");
+    fs::create_dir(first.path("d")).unwrap();
     first.sync();
-    let is_sent = is_sent_against_a_rule(&process, &folder, &mut first);
+    let is_sent = is_sent_despite(write_rule, &process, &folder, &mut first);
     assert!(!is_sent, "it was sent although the rule was there before");
 }
 
@@ -3923,11 +3969,9 @@ fn an_older_date_deletes_nothing_on_the_others() {
     second.sync();
     let observer = Observer::new(&process);
     let journal = observer.journal();
-    let touch = |computer: &Computer, year: u32| {
+    let touch = |computer: &Computer, year| {
         for name in ["d/x", "d", "a", "b"] {
-            let path = computer.path(name);
-            let date = format!("{year}01010000");
-            run("touch", &["-t", &date, path.to_str().unwrap()]);
+            set_date(&computer.path(name), year);
         }
     };
     touch(&first, 2010);

@@ -922,9 +922,12 @@ impl Folder {
         let (mut is_same, mut is_new) = (true, false);
         for id in folders {
             let Ok(Some(folder)) = self.folder(self.local(), id) else {
+                // It has moved or got an older date, and that may have no event either.
                 is_same = false;
+                is_new |= self.new_rules.insert((id, ""), None).is_none();
                 continue;
             };
+            self.new_rules.remove(&(id, ""));
             for name in RULE_FILES {
                 let Ok(now) = look(&folder, name.as_ref()) else {
                     is_same = false;

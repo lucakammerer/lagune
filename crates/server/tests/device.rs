@@ -3987,7 +3987,7 @@ fn a_disk_that_went_back_sends_nothing_that_is_ignored() {
     unmount(&synced);
     let observer = Observer::new(&process);
     let sent = (0..30).filter(|number| observer.has(&format!("secret {number}")));
-    assert_eq!(sent.collect::<Vec<_>>(), []);
+    assert_eq!(sent.count(), 0);
 }
 
 /// It was there before the rule, so it stays synced. That does not end if an old copy of its date moves with it.

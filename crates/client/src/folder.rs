@@ -68,8 +68,8 @@ const READERS: usize = 4;
 const SMALL: i64 = 1 << 20;
 
 /// Why a file is in [`Found::unclear`].
-const UNCLEAR: &str = "the system does not say where it is or how it looks, so it counts as unchanged. \
-                       Allow your user to read it, or delete it";
+const UNCLEAR: &str = "the system does not say where it is or how it looks, so it counts as \
+                       unchanged. Allow your user to read it, or delete it";
 
 /// How the key of everything starts that is mounted in the synced folder.
 const MOUNTED: &[u8] = b"other disk";

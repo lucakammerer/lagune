@@ -90,6 +90,7 @@ struct Exception {
 struct RuleFile {
     id: FileId,
     parent: FileId,
+    /// Empty in [`Exception::changed`] unless it was deleted.
     name: String,
 }
 
@@ -821,6 +822,10 @@ impl Synced {
                 if let Some(id) = here.or(there)
                     && here.into_iter().chain(there).any(is_on_its_way)
                 {
+                    // If its user edits it later, that wins against a deletion, but others may have written
+                    // the rest of it.
+                    let is_deleted = remote.get(id).is_none();
+                    let name = if is_deleted { name } else { "" };
                     changed.push(RuleFile {
                         id,
                         parent: folder,
@@ -837,7 +842,7 @@ impl Synced {
                 changed.push(RuleFile {
                     id: folder,
                     parent: node.parent,
-                    name: node.name.clone(),
+                    name: String::new(),
                 });
             }
             folder = node.parent;

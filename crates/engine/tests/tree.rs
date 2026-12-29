@@ -1422,7 +1422,8 @@ fn what_is_ignored_stays_so_until_its_user_changes_the_rules_for_it() {
 }
 
 /// Others changed the rules so that they allow `.env`, and then they delete them. The user here edits them
-/// before that arrives, which wins, but says nothing about `.env`.
+/// before that arrives, which wins, but says nothing about `.env`. It does not matter whether the device had
+/// recorded the first change before it was killed.
 #[test]
 fn edited_rules_that_others_had_changed_allow_nothing() {
     let [rules, env] = [1, 2].map(FileId);
@@ -1437,25 +1438,32 @@ fn edited_rules_that_others_had_changed_allow_nothing() {
         content: Content([byte; 32]),
     };
     let old = changed(&Tree::default(), &[file(rules, ".gitignore")]);
-    let mut local = changed(&old, &[file(env, ".env")]);
-    let mut synced = synced_with(&old);
     let no_rule = Rules::new(IgnoreFiles::default());
+    let said = no_rule.said(".env", false);
     let sync = |synced: &mut Synced, remote: &Tree, local: &Tree, said| {
         let (ignored, held) = (BTreeSet::from([env]), Held::default());
         merge(synced, remote, local, &ignored, &held).unwrap();
         synced.keep_ignored(remote, local, &BTreeMap::from([(env, said)]), &held);
     };
-    let mut remote = changed(&old, &[edit(1)]);
-    sync(&mut synced, &remote, &local, None);
-    local = changed(&local, &[edit(1)]);
-    synced.apply(&edit(1));
-    let said = no_rule.said(".env", false);
-    sync(&mut synced, &remote, &local, said);
+    for is_recorded in [true, false] {
+        let mut local = changed(&old, &[file(env, ".env")]);
+        let mut synced = synced_with(&old);
+        let mut remote = changed(&old, &[edit(1)]);
+        sync(&mut synced, &remote, &local, None);
+        local = changed(&local, &[edit(1)]);
+        if is_recorded {
+            synced.apply(&edit(1));
+            sync(&mut synced, &remote, &local, said);
+        }
 
-    remote = changed(&remote, &[Op::Delete { id: rules }]);
-    sync(&mut synced, &remote, &local, said);
-    local = changed(&local, &[edit(2)]);
-    sync(&mut synced, &remote, &local, said);
-    let scan = Scan::new(&synced, &remote);
-    assert!(scan.is_ignored(&no_rule, env, FileId::ROOT, ".env", false));
+        remote = changed(&remote, &[Op::Delete { id: rules }]);
+        if is_recorded {
+            sync(&mut synced, &remote, &local, said);
+        }
+        local = changed(&local, &[edit(2)]);
+        sync(&mut synced, &remote, &local, said);
+        let scan = Scan::new(&synced, &remote);
+        let is_ignored = scan.is_ignored(&no_rule, env, FileId::ROOT, ".env", false);
+        assert!(is_ignored, "recorded: {is_recorded}");
+    }
 }

@@ -655,6 +655,7 @@ fn answer(stream: &mut TcpStream) -> Option<(u16, Vec<u8>)> {
         assert_eq!(error.kind(), ErrorKind::ConnectionReset);
     }
     let status = std::str::from_utf8(answer.get(9..12)?).unwrap();
+    let status = status.parse().unwrap();
     let end = answer.windows(4).position(|bytes| bytes == b"\r\n\r\n")? + 4;
     let body = answer.split_off(end);
     let head = answer.to_ascii_lowercase();
@@ -663,7 +664,7 @@ fn answer(stream: &mut TcpStream) -> Option<(u16, Vec<u8>)> {
         true => joined(&body)?,
         false => body,
     };
-    Some((status.parse().unwrap(), body))
+    Some((status, body))
 }
 
 /// What is in a body that came in parts. `None` if the end is missing.

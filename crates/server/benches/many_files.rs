@@ -156,33 +156,11 @@ fn measure(synced: &Path, lagune: &str, files: usize) -> bool {
         println!("first sync: {:.2?}, {megabytes} MB", start.elapsed());
     }
 
-    if let Ok(profile) = env::var("PROFILE") {
-        for other in env::var("PROGRAMS").unwrap().split(' ') {
-            for round in 0..3 {
-                let mut watcher = Command::new("sh");
-                watcher
-                    .args(["-c", &profile])
-                    .env("OTHER", format!("{}-{round}", other.replace('/', "_")));
-                let mut watcher = watcher.spawn().unwrap();
-                thread::sleep(Duration::from_secs(1));
-                let start = Instant::now();
-                let mut program = Command::new(other);
-                program.env("XDG_STATE_HOME", &folder);
-                let device = Running::start(program, synced);
-                println!(
-                    "start of {other}: {:.2?}, {} MB",
-                    start.elapsed(),
-                    device.memory() / 1_000_000
-                );
-                drop(device);
-                watcher.wait().unwrap();
-            }
-        }
-    }
     let start = Instant::now();
     let mut device = Running::start(lagune(), synced);
-    println!("start, which reads every file: {:.2?}", start.elapsed());
-    let mut is_fine = check_memory(&device);
+    let took = start.elapsed();
+    let mut is_fine = check_time("start, which reads every file", took, LONGEST_SCAN);
+    is_fine &= check_memory(&device);
     let took = next_sync(&mut device, &status, SystemTime::now());
     is_fine &= check_time("scan with no changes", took, LONGEST_SCAN);
     // It rests now. If it took events meanwhile, the system would not drop any.

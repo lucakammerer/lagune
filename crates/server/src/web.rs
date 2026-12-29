@@ -114,7 +114,20 @@ pub fn routes(base: &str, accounts: &Arc<Accounts>) -> Router<Arc<Accounts>> {
                 &at("web/devices/out"),
                 post(sign_out_devices).layer(small()),
             )
-            .route(&at("web/password"), post(password).layer(small()));
+            .route(&at("web/password"), post(password).layer(small()))
+            .route(&at("web/second-factor"), post(factor).layer(small()))
+            .route(
+                &at("web/second-factor/on"),
+                post(turn_on_second_factor).layer(small()),
+            )
+            .route(
+                &at("web/second-factor/codes"),
+                post(renew_codes).layer(small()),
+            )
+            .route(
+                &at("web/second-factor/off"),
+                post(turn_off_second_factor).layer(small()),
+            );
     }
     router = router
         .layer(from_fn(only_for_the_app))
@@ -565,6 +578,8 @@ fn visitor(demo: &Demo, headers: &HeaderMap) -> Option<Token> {
 struct Login {
     name: String,
     password: String,
+    /// The app asks its user for one only after [`Error::CodeNeeded`].
+    code: Option<String>,
     /// What its user sees in the list of devices.
     device: String,
 }
@@ -595,7 +610,8 @@ async fn login(State(accounts): Shared, request: Request) -> Result<Response, Fa
     let turn = turn_to_hash().await?;
     let token = aside(move || {
         let _turn = turn;
-        let token = accounts.login_browser(&login.name, &login.password, &login.device);
+        let code = login.code.as_deref();
+        let token = accounts.add(&login.name, &login.password, code, &login.device, true);
         sign_ins::note(&accounts, &login.name, &login.device, &extensions, &token);
         token
     })
@@ -712,9 +728,18 @@ fn done_or_wrong_password(is_done: bool) -> Response {
     }
 }
 
+fn json_or_wrong_password(answer: Option<impl Serialize>) -> Response {
+    match answer {
+        Some(answer) => Json(answer).into_response(),
+        None => done_or_wrong_password(false),
+    }
+}
+
 #[derive(Deserialize)]
 struct Password {
     old: String,
+    /// As in [`Login`].
+    code: Option<String>,
     new: String,
     /// Whether to sign out all devices that sync too.
     #[serde(default)]
@@ -730,10 +755,76 @@ async fn password(
     }
     let turn = turn_to_hash().await?;
     let is_changed = aside(move || {
-        let Password { old, new, devices } = ask;
-        accounts.change_password(&who.token, &old, &new, devices, turn)
+        let code = ask.code.as_deref();
+        accounts.change_password(&who.token, &ask.old, code, &ask.new, ask.devices, turn)
     });
     Ok(done_or_wrong_password(is_changed.await?))
+}
+
+/// What everything about the second factor needs.
+#[derive(Deserialize)]
+struct Factor {
+    password: String,
+    /// As in [`Login`].
+    code: Option<String>,
+}
+
+/// Not a `GET` with only the cookie: whoever has taken that must not learn whether there is one.
+async fn factor(
+    State(accounts): Shared,
+    Ask(who, ask): Ask<Factor>,
+) -> Result<Response, Failure> {
+    let turn = turn_to_hash().await?;
+    let work = move || accounts.second_factor(&who.token, &ask.password, turn);
+    Ok(json_or_wrong_password(aside(work).await?))
+}
+
+#[derive(Deserialize)]
+struct NewFactor {
+    password: String,
+    key: String,
+    code: String,
+}
+
+/// Those for an emergency.
+#[derive(Serialize)]
+struct Codes {
+    codes: Vec<String>,
+}
+
+async fn turn_on_second_factor(
+    State(accounts): Shared,
+    Ask(who, ask): Ask<NewFactor>,
+) -> Result<Response, Failure> {
+    let turn = turn_to_hash().await?;
+    let codes = aside(move || {
+        accounts.turn_on_second_factor(&who.token, &ask.password, &ask.key, &ask.code, turn)
+    });
+    let codes = codes.await?.map(|codes| Codes { codes });
+    Ok(json_or_wrong_password(codes))
+}
+
+async fn renew_codes(
+    State(accounts): Shared,
+    Ask(who, ask): Ask<Factor>,
+) -> Result<Response, Failure> {
+    let turn = turn_to_hash().await?;
+    let codes = aside(move || {
+        accounts.renew_codes(&who.token, &ask.password, ask.code.as_deref(), turn)
+    });
+    let codes = codes.await?.map(|codes| Codes { codes });
+    Ok(json_or_wrong_password(codes))
+}
+
+async fn turn_off_second_factor(
+    State(accounts): Shared,
+    Ask(who, ask): Ask<Factor>,
+) -> Result<Response, Failure> {
+    let turn = turn_to_hash().await?;
+    let is_off = aside(move || {
+        accounts.turn_off_second_factor(&who.token, &ask.password, ask.code.as_deref(), turn)
+    });
+    Ok(done_or_wrong_password(is_off.await?.is_some()))
 }
 
 #[derive(Serialize)]
@@ -1707,6 +1798,11 @@ impl IntoResponse for Failure {
         use engine::Error::{NotEmpty, ParentNotAFolder, ParentNotFound};
         match self.0 {
             Error::Refused(Refusal::Denied) => StatusCode::UNAUTHORIZED.into_response(),
+            Error::Refused(Refusal::WrongCode) => why(StatusCode::FORBIDDEN, "code"),
+            // A page from before there were codes takes this status for a sign that it is too old, and says
+            // that it has to be loaded again.
+            Error::CodeNeeded => why(StatusCode::UNPROCESSABLE_ENTITY, "code_needed"),
+            Error::NotUnderstood => StatusCode::BAD_REQUEST.into_response(),
             Error::Changed => why(StatusCode::CONFLICT, "changed"),
             Error::Taken(path) => {
                 let why = serde_json::json!({ "error": "taken", "path": path });

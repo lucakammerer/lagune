@@ -122,3 +122,10 @@ fn signing_out_never_changes() {
     // The password, and the device or `None` for all others.
     assert_eq!(encode(&("ä", Some(2_i64))), [2, 0xc3, 0xa4, 1, 4]);
 }
+
+#[test]
+fn signing_in_with_a_code_never_changes() {
+    let login = ("a", "b", "c", Some("d"));
+    assert_eq!(encode(&login), [1, b'a', 1, b'b', 1, b'c', 1, 1, b'd']);
+    assert_eq!(encode(&Refusal::WrongCode), [6]);
+}

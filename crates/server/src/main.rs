@@ -4,7 +4,7 @@ use std::{
     env,
     io::{self, Read, Write},
     net::TcpStream,
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
 };
@@ -31,6 +31,10 @@ usage: lagune-server start <folder> <address> [<days>]
            Reads a new password for it from the standard input, and signs out all its browsers. With
            all, it also signs out all computers that sync. Otherwise they stay signed in. The server
            may be running.
+       lagune-server second-factor-off <folder> <account>
+           Turns off its second factor without a code, for somebody who has lost the phone and the
+           codes for an emergency. Then the password is enough again, and stays as it is. The server
+           may be running.
        lagune-server serve <folder> <address> [<days>]
            Like start, but it makes no account and does not count how often somebody tries to sign in.
            The accounts are right in this folder, where create puts them.
@@ -51,6 +55,7 @@ fn main() -> ExitCode {
         ["create", folder, name] => create(folder.as_ref(), name),
         ["password", folder, name] => password(folder.as_ref(), name, false),
         ["password", folder, name, "all"] => password(folder.as_ref(), name, true),
+        ["second-factor-off", folder, name] => second_factor_off(folder.as_ref(), name),
         ["serve", folder, address] => serve(folder, address, None),
         ["serve", folder, address, days] if let Ok(days) = days.parse() => {
             serve(folder, address, Some(days))
@@ -127,13 +132,28 @@ fn create(folder: &Path, name: &str) -> Result<(), Error> {
 }
 
 fn password(folder: &Path, name: &str, with_devices: bool) -> Result<(), Error> {
-    let wrong = |message: String| Error::from(io::Error::other(message));
-    let accounts = start::find(folder)?
-        .ok_or_else(|| wrong(format!("there are no accounts in {}", folder.display())))?;
+    let accounts = find(folder)?;
     let password = read_new_password()?;
-    match Accounts::open(&accounts)?.set_password(name, &password, with_devices)? {
+    let is_there = Accounts::open(&accounts)?.set_password(name, &password, with_devices)?;
+    if_there(is_there, name)
+}
+
+fn second_factor_off(folder: &Path, name: &str) -> Result<(), Error> {
+    let is_there = Accounts::open(&find(folder)?)?.reset_second_factor(name)?;
+    if_there(is_there, name)
+}
+
+fn find(folder: &Path) -> io::Result<PathBuf> {
+    start::find(folder)?.ok_or_else(|| {
+        let folder = folder.display();
+        io::Error::other(format!("there are no accounts in {folder}"))
+    })
+}
+
+fn if_there(is_there: bool, name: &str) -> Result<(), Error> {
+    match is_there {
         true => Ok(()),
-        false => Err(wrong(format!("there is no account {name:?}"))),
+        false => Err(io::Error::other(format!("there is no account {name:?}")).into()),
     }
 }
 

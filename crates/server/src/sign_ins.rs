@@ -44,9 +44,14 @@ pub async fn limit(mut request: Request, next: Next) -> Response {
     // Who changes a password or signs out others has to know it, so they could guess it there too.
     let is_let_through = match request.uri().path() {
         "/login" | "/sign-out" => !network::is_from_a_page(request.headers()),
-        "/web/login" | "/web/password" | "/web/browsers/out" | "/web/devices/out" => {
-            web::is_from_the_app(request.headers())
-        }
+        "/web/login"
+        | "/web/password"
+        | "/web/browsers/out"
+        | "/web/devices/out"
+        | "/web/second-factor"
+        | "/web/second-factor/on"
+        | "/web/second-factor/codes"
+        | "/web/second-factor/off" => web::is_from_the_app(request.headers()),
         _ => false,
     };
     if !is_let_through || request.method() != Method::POST {
@@ -146,14 +151,21 @@ pub fn note(
     };
     // Whoever asks chooses it, so it could be long, and look like other lines without the quotes.
     let device: String = device.chars().take(50).collect();
-    let line = match result {
-        Ok(_) => format!("signed in: {name:?}{from} with {device:?}"),
-        Err(Error::Refused(Refusal::Denied)) => {
+    let wrong = match result {
+        Ok(_) => None,
+        Err(Error::Refused(Refusal::Denied)) => Some("wrong password"),
+        Err(Error::Refused(Refusal::WrongCode)) => Some("right password, wrong code"),
+        Err(Error::CodeNeeded) => Some("right password, still without a code"),
+        Err(_) => return,
+    };
+    let line = match wrong {
+        None => format!("signed in: {name:?}{from} with {device:?}"),
+        Some(wrong) => {
             let is_known = accounts.has(name).unwrap_or(false);
             let account = is_known.then(|| name.to_string());
             let before = count(&mut lock(&WRONG), account, Instant::now());
             let what = match is_known {
-                true => format!("wrong password: {name:?}"),
+                true => format!("{wrong}: {name:?}"),
                 false => "no such account".into(),
             };
             match before {
@@ -162,7 +174,6 @@ pub fn note(
                 _ => return,
             }
         }
-        Err(_) => return,
     };
     // Nobody is kept out because the log is gone.
     let _ = writeln!(io::stderr(), "{line}");

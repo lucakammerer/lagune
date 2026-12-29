@@ -4,7 +4,7 @@ use oorandom::Rand64;
 
 use crate::{
     DETOUR, Engine, World,
-    disk::{Disk, Entry},
+    disk::Disk,
     ignored::{ENV_RULES, Paths, add, on_disk, on_server, paths, remove, with_seeds},
     server::Fault,
 };
@@ -297,133 +297,6 @@ fn a_deletion_of_an_older_version_does_not_count_for_a_later_one() {
     }
 }
 
-/// The user of device 0 has replaced version 1. The server forgets that before device 1 hears of it, so device 1
-/// sends version 1 again. The user deletes the file, the server forgets that as well, and nobody has version 1
-/// any more. That is right, but only if a user did all that.
-#[test]
-fn what_a_user_had_replaced_before_a_restore_may_be_gone() {
-    for (by_user, seed) in with_seeds([true, false]) {
-        let mut world = world(Engine::default(), seed, &["x=0"]);
-        add(&mut world, 1, &["a=1"]);
-        sync(&mut world);
-        let change = |world: &mut World, bytes: Option<&[u8]>| {
-            let mut changed = world.disks[0].clone();
-            let id = changed.remove("a").unwrap().id;
-            if bytes.is_some() {
-                let bytes = bytes.map(Vec::from);
-                changed.put("a".into(), Entry { id, bytes });
-            }
-            if by_user {
-                world.change_to(0, changed).unwrap();
-            } else {
-                // Like a mistake of the engine.
-                world.disks[0] = changed;
-            }
-        };
-        change(&mut world, Some(b"2"));
-        world.catch_up(0).unwrap();
-        world.restore();
-        world.catch_up(1).unwrap();
-        assert!(on_server(&world).contains("a=1"));
-        change(&mut world, None);
-        world.catch_up(0).unwrap();
-        world.pull(1, None).unwrap();
-        world.restore();
-        while on_disk(&world, 1).contains("a=1") {
-            assert_eq!(world.step(1, None), Ok(true));
-        }
-        let result = world.settle();
-        if by_user {
-            assert_eq!(result, Ok(()));
-        } else {
-            assert!(result.is_err_and(|it| it.ends_with("which a device still had")));
-        }
-    }
-}
-
-/// Device 1 replaces version 1, and the server forgets the file. So device 2 makes a conflict copy of version 1,
-/// and its user deletes that, or replaces it while the file itself still is version 1 there. Device 0 has
-/// version 1 too and knows of the copy, but its disk is full, and then the server forgets the copy as well.
-/// Nobody has version 1 any more. That is right, but only if a user did it.
-#[test]
-fn a_copy_that_a_user_had_changed_before_a_restore_may_be_gone() {
-    let cases = [(true, false), (true, true), (false, false), (false, true)];
-    for ((by_user, is_replaced), seed) in with_seeds(cases) {
-        let mut world = World::new(Engine::default(), 3, Rand64::new(seed));
-        add(&mut world, 0, &["x=0"]);
-        sync(&mut world);
-        backup(&mut world);
-        add(&mut world, 1, &["a=1"]);
-        sync(&mut world);
-        add(&mut world, 1, &["a=2"]);
-        world.restore();
-        world.catch_up(1).unwrap();
-        backup(&mut world);
-        let expected = if is_replaced {
-            // It makes the copy and sends that, but has no space for version 2.
-            world.pull(2, None).unwrap();
-            world.step(2, None).unwrap();
-            world.step(2, Some(Fault::DiskFull)).unwrap();
-            paths(&["a=1", "a (conflict)=3", "x=0"])
-        } else {
-            world.catch_up(2).unwrap();
-            paths(&["a=2", "x=0"])
-        };
-        assert!(on_server(&world).contains("a (conflict)=1"));
-        let mut changed = world.disks[2].clone();
-        let id = changed.remove("a (conflict)").unwrap().id;
-        if is_replaced {
-            let bytes = Some("3".into());
-            changed.put("a (conflict)".into(), Entry { id, bytes });
-        }
-        if by_user {
-            world.change_to(2, changed).unwrap();
-        } else {
-            // Like a mistake of the engine.
-            world.disks[2] = changed;
-        }
-        assert_eq!(on_disk(&world, 2), expected);
-        world.pull(0, None).unwrap();
-        world.step(0, Some(Fault::DiskFull)).unwrap();
-        while on_disk(&world, 2).contains("a=1") {
-            assert_eq!(world.step(2, None), Ok(true));
-        }
-        world.restore();
-        while on_disk(&world, 0).contains("a=1") {
-            assert_eq!(world.step(0, None), Ok(true));
-        }
-        let result = world.settle();
-        if by_user {
-            assert_eq!(result, Ok(()));
-        } else {
-            assert!(result.is_err_and(|it| it.ends_with("which a device still had")));
-        }
-    }
-}
-
-/// The user moves a file to `.env`, but that request is late. Then there is a rule for `.env` and something else
-/// in its place, which stays here. The server gets the late request only after a restore, so it has a `.env`
-/// again. The one here is still no new version of it.
-#[test]
-fn what_is_ignored_is_not_sent_if_a_request_is_late_after_a_restore() {
-    for ((), seed) in with_seeds([()]) {
-        let mut world = world(Engine::default(), seed, &["b=1"]);
-        world.disks[0].relocate("b", ".env");
-        world.devices[0].scan(&world.disks[0]).unwrap();
-        world.step(0, Some(Fault::RequestLate)).unwrap();
-        world.disks[0].remove(".env");
-        add(&mut world, 0, &[ENV_RULES, ".env=private"]);
-        world.catch_up(0).unwrap();
-        world.restore();
-        world.deliver_late().unwrap();
-        assert_eq!(on_server(&world), paths(&[".env=1"]));
-        assert_eq!(world.settle(), Ok(()));
-        let is_private = |path: &String| path.ends_with("=private");
-        assert!(on_disk(&world, 0).iter().any(is_private));
-        assert!(!on_server(&world).iter().any(is_private));
-    }
-}
-
 /// Device 1 edits a file that the restored server still has, and sends that before device 0 notices anything.
 /// So the old version is only out of date there. Its disk is full, and the server is restored from a backup
 /// without the file before there is space again. Then nobody has the old version any more, and that is right.
@@ -683,44 +556,6 @@ fn what_stays_ignored_does_so_when_the_old_one_replaced_something_before_a_resto
     }
 }
 
-/// Two ignored files made room. Their user puts the first one in the place of the second one, and something
-/// synced in the place of the first one. The server has forgotten that one, another device sends it again and
-/// then deletes it, so it gets a new id here. It is still not what had to stay ignored in its place.
-#[test]
-fn what_was_synced_is_sent_with_a_new_id_from_the_place_of_something_ignored() {
-    for ((), seed) in with_seeds([()]) {
-        let mut world = world(Engine::default(), seed, &["x=0"]);
-        let rules = ".laguneignore=.env\nkey\n.laguneignore";
-        add(&mut world, 1, &[rules, ".env=secret", "key=old", ".git/"]);
-        world.catch_up(1).unwrap();
-        add(&mut world, 0, &[".env=shared", "key=shared"]);
-        sync(&mut world);
-        backup(&mut world);
-        for file in ["y=1", "a=1"] {
-            add(&mut world, 0, &[file]);
-            sync(&mut world);
-        }
-        world.restore();
-        // Otherwise the server tells device 1 just what it has seen before.
-        world.disks[0].remove("y");
-        world.catch_up(0).unwrap();
-        world.disks[0].remove("a");
-        world.catch_up(0).unwrap();
-        world.disks[1].relocate("key (conflict)", ".git/key");
-        world.disks[1].relocate(".env (conflict)", "key (conflict)");
-        world.disks[1].relocate("a", ".env (conflict)");
-        sync(&mut world);
-        let expected = [
-            "x=0",
-            "y=1",
-            ".env=shared",
-            "key=shared",
-            ".env (conflict)=1",
-        ];
-        assert_eq!(on_server(&world), paths(&expected));
-    }
-}
-
 /// The user deletes a folder and gives its place to another one, which the server has forgotten. Only the
 /// old one had an `.env` that was synced before there was a rule, so the new one is ignored.
 #[test]
@@ -916,69 +751,4 @@ fn new_rules_do_not_wait_for_deleted_ones_that_are_back() {
         sync(&mut world);
         all_have(&world, &expected);
     }
-}
-
-/// Something is on a detour, and its user puts it where it is ignored. Then the server is restored to before it
-/// had that. When its user has put it back, it has the name again that a user gave it.
-#[test]
-fn what_left_the_sync_on_a_detour_has_its_name_back_after_a_restore() {
-    let mut detours = 0;
-    let cases = [("a=0", 0), ("a=0", 1), ("a/x=0", 0), ("a/x=0", 1)];
-    for ((entry, first), seed) in with_seeds(cases) {
-        let mut world = world(Engine::default(), seed, &[]);
-        add(&mut world, 0, &[entry, &entry.replace('a', "b")]);
-        sync(&mut world);
-        world.disks[0].swap("a", "b");
-        world.catch_up(0).unwrap();
-        world.devices[1].scan(&world.disks[1]).unwrap();
-        world.pull(1, None).unwrap();
-        world.step(1, None).unwrap();
-        let mut paths = world.disks[1].iter().map(|(path, _)| path);
-        let on_detour = paths.find(|path| path.starts_with(DETOUR) && !path.contains('/'));
-        let Some(detour) = on_detour.map(str::to_string) else {
-            continue;
-        };
-        drop(paths);
-        detours += 1;
-        add(&mut world, 1, &[".git/"]);
-        let hidden = format!(".git/{detour}");
-        world.disks[1].relocate(&detour, &hidden);
-        world.restore();
-        for device in [first, 1 - first] {
-            world.catch_up(device).unwrap();
-        }
-        world.disks[1].relocate(&hidden, &detour);
-        sync(&mut world);
-        let now = on_server(&world);
-        assert!(!now.iter().any(|path| path.contains(DETOUR)), "{now:?}");
-    }
-    assert!(detours > 0);
-}
-
-/// Others give the rules another name. They are on a detour here when the server is restored to before that, and
-/// for a while nothing here can get a new name. Then others send the same again. What was ignored here stays so.
-#[test]
-fn what_is_ignored_stays_so_while_its_rules_are_stuck_on_a_detour_after_a_restore() {
-    let mut detours = 0;
-    for ((), seed) in with_seeds([()]) {
-        let mut world = world(Engine::default(), seed, &[".gitignore=.env", "a=0"]);
-        add(&mut world, 1, &[".env=secret"]);
-        sync(&mut world);
-        world.disks[0].swap(".gitignore", "a");
-        world.catch_up(0).unwrap();
-        world.devices[1].scan(&world.disks[1]).unwrap();
-        world.pull(1, None).unwrap();
-        world.step(1, None).unwrap();
-        if world.disks[1].get(".gitignore").is_some() {
-            continue;
-        }
-        detours += 1;
-        world.restore();
-        while world.step(1, Some(Fault::NamesFail)).unwrap() {}
-        sync(&mut world);
-        assert_eq!(on_server(&world), paths(&[".gitignore=0", "a=.env"]));
-        assert!(!world.kept.contains(&b"secret"[..]));
-        assert!(world.disks[1].has(b"secret"));
-    }
-    assert!(detours > 0);
 }

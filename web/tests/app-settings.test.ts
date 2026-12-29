@@ -80,7 +80,7 @@ test("a computer that syncs is signed out, or all of them", async (t) => {
   await dialogs(page).getByRole("button", { name: /^.?ThinkPad.? abmelden$/ }).click();
   await typePassword(page);
   await said(page, "ThinkPad ist abgemeldet.");
-  await dialogs(page).getByText("ThinkPad").waitFor({ state: "detached" });
+  await dialogs(page).locator(".sr-row").filter({ hasText: "ThinkPad" }).waitFor({ state: "detached" });
   assert.deepEqual(server.devices.map(({ name }) => name), ["MacBook Pro", "Standrechner"]);
   await press(page, "Alle Geräte abmelden");
   await typePassword(page);

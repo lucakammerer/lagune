@@ -3301,9 +3301,8 @@ fn others_are_signed_out_only_with_the_password() {
     }
     assert_eq!(laptop.remote.signed_in().unwrap().len(), 5);
 
-    let mut syncs = || {
-        [&mut laptop, &mut phone, &mut desktop].map(|it| !is_denied(it.sync(&Batch::new())))
-    };
+    let mut syncs =
+        || [&mut laptop, &mut phone, &mut desktop].map(|it| !is_denied(it.sync(&Batch::new())));
     assert_eq!(syncs(), [true; 3]);
     let sign_out = json!({ "password": PASSWORD, "id": ids[0] });
     assert_eq!(own.post("devices/out", &sign_out), done());

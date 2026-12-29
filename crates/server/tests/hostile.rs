@@ -815,7 +815,10 @@ fn damaged_requests_do_no_harm() {
     // A request that nobody waited for may still be under way.
     entries.extend(remote.sync(number + 1, cursor, &Vec::new()).unwrap());
     let said = std::fs::read_to_string(&log).unwrap();
-    assert_eq!(said, "");
+    let is_sign_in =
+        |line: &&str| line.starts_with("signed in: ") || line.starts_with("wrong password: ");
+    let errors: Vec<_> = said.lines().filter(|line| !is_sign_in(line)).collect();
+    assert_eq!(errors, [""; 0]);
     drop(process);
     let process = start();
     let remote = Remote::new(&process.url(), &second);

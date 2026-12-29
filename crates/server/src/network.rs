@@ -359,7 +359,8 @@ async fn signed_in(State(accounts): Shared, Question(token, body): Question) -> 
 async fn sign_out(State(accounts): Shared, Question(token, body): Question) -> Answer {
     let turn = turn_to_hash().await?;
     answer(body, move |(password, device): (String, Option<i64>)| {
-        match accounts.sign_out(&token, &password, None, device, turn)? {
+        let is_right = accounts.sign_out(&token, &password, None, device, turn)?;
+        match is_right {
             true => Ok(()),
             false => Err(Refusal::Denied.into()),
         }

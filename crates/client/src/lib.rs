@@ -237,6 +237,13 @@ impl Remote {
         Self { pause, ..self }
     }
 
+    /// Whether the server says anything at all.
+    pub fn is_there(&self) -> bool {
+        let request = self.agent.get(format!("{}/health", self.url));
+        let request = request.config().timeout_global(Some(PATIENCE)).build();
+        request.call().is_ok()
+    }
+
     /// Fails if it is paused, also if nobody can say whether it is.
     pub(crate) fn check_pause(&self) -> Result<(), Error> {
         match self.pause.as_ref().map(|pause| pause.try_exists()) {

@@ -20,7 +20,7 @@ use ureq::{
     },
 };
 
-use crate::pulse::beat;
+use crate::pulse::{beat, wait};
 
 /// How long the other computer may be silent. This is about the system there, not about the server,
 /// which may take as long as it needs for an answer.
@@ -111,13 +111,12 @@ impl Transport for Socket {
         }
         self.stream
             .set_read_timeout(timeout.not_zero().map(|time| *time))?;
-        let len = self.stream.read(self.buffers.input_append_buf());
+        let len = wait(|| self.stream.read(self.buffers.input_append_buf()));
         let len = len.map_err(|error| match error.kind() {
             ErrorKind::WouldBlock => Error::Timeout(timeout.reason),
             _ => error.into(),
         })?;
         self.buffers.input_appended(len);
-        beat();
         Ok(len > 0)
     }
 

@@ -95,6 +95,9 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM: ${{ secrets.APPLE_TEAM }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      - run: cargo build --release --locked -p server --target aarch64-apple-darwin
+      - run: mac/test.sh target/aarch64-apple-darwin/release/lagune-server
+        timeout-minutes: 15
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: app

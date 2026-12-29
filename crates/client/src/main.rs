@@ -199,13 +199,14 @@ fn sync(folder: &Path) -> Result<(), Error> {
         // There is nothing before the first one, or it is from an earlier version.
         let _ = status::begin(&state, login.number);
     }
+    let asked = server.clone();
     let device = Device::open(&login.state(&state), folder, server, login.number);
     let mut device = device.map_err(|error| {
         let message = format!("cannot sync {folder:?}: {error}");
         Error::Disk(io::Error::new(error.kind(), message))
     })?;
     let mut status = Status::new(&state, login.number, folder);
-    thread::spawn(move || client::watch(|| status::go_on(&state)));
+    thread::spawn(move || client::watch(|| asked.is_there(), || status::go_on(&state)));
     let mut said = String::new();
     let error = device.keep_synced(&PACE, &mut |device, result| {
         status.update(device, result);

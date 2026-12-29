@@ -92,7 +92,7 @@ pub struct All {
     /// How many seconds ago the sync began that this is about. What changed after that is not in it.
     age: Option<u64>,
     /// How many seconds ago `lagune sync` last showed that it goes on, if it runs. It does that every ten
-    /// seconds, unless it is stopped or has been waiting for something for two minutes.
+    /// seconds, unless it stands still or the server does.
     silent: Option<u64>,
     /// None if nobody knows yet, because the folder is still being read.
     changes_left: Option<usize>,

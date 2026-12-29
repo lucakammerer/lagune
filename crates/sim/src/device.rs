@@ -118,6 +118,8 @@ pub struct Stay {
     /// What this device last left on the disk of [`rules_for`] it. `None` if it made room, because then
     /// that does not matter.
     rules: Option<RulesFor>,
+    /// It made room, or was about to. Then it stays ignored also after a rule matched it again.
+    has_made_room: bool,
     /// It must not be sent. Not any more if its user changed the rules for it or moved it, but it is no
     /// mistake if it still stays.
     must_stay: bool,
@@ -307,12 +309,11 @@ impl Device {
             for parent in parents.into_iter().flatten() {
                 let place = (parent, stay.place.1.clone());
                 if let Some(&other) = ids.get(&place).filter(|other| **other != id) {
-                    let rules = stay.rules.clone();
                     let stay = Stay {
                         place,
-                        rules,
                         // After a kill, nobody knows whether it is the same folder.
                         must_stay: stay.must_stay && parent == old_parent,
+                        ..stay.clone()
                     };
                     new.push((other, stay));
                 }
@@ -324,12 +325,17 @@ impl Device {
                 let stay = Stay {
                     place: place.clone(),
                     rules: None,
+                    has_made_room: true,
                     must_stay: false,
                 };
                 new.push((other, stay));
             }
         }
         for (id, stay) in new {
+            let old = self.stays.get_mut(&id);
+            if let Some(old) = old.filter(|old| old.place == stay.place) {
+                old.has_made_room |= stay.has_made_room;
+            }
             let is_in = |old: &Stay| items.get(&id).is_some_and(|item| item.place == old.place);
             // It can have left the place of another one.
             if !self.shared.contains_key(&id) && !self.stays.get(&id).is_some_and(is_in) {
@@ -458,7 +464,7 @@ impl Device {
 
     /// Notes what may stay ignored because others have changed rules in a folder above, or have moved
     /// one, and this device does not have that yet. If its user changes the rules before that, nobody can
-    /// tell who did it.
+    /// tell who did it. Once it has everything and a rule matches, only its user can change that.
     fn note_stays(&mut self, disk: &Disk) {
         let is_on_its_way = |id: FileId| {
             let new = self.remote.get(id);
@@ -478,14 +484,19 @@ impl Device {
             };
             let above = |id: &FileId| Some(self.local.get(*id)?.parent);
             let mut folders = iter::successors(Some(node.parent), above);
-            let old = self.stays.get(&id);
-            if folders.any(|id| changed.contains(&id))
-                && old.is_none_or(|old| old.place != place(node) || !old.must_stay)
-                && let Some(rules) = rules_for(id, disk)
-            {
+            let old = self.stays.get(&id).filter(|old| old.place == place(node));
+            let has_made_room = old.is_some_and(|old| old.has_made_room);
+            if !folders.any(|id| changed.contains(&id)) {
+                let is_matched = self.by_rules.get(&id) == Some(&None);
+                if old.is_some() && is_matched && !has_made_room {
+                    self.stays.remove(&id);
+                }
+            } else if old.is_none_or(|old| !old.must_stay) {
                 let stay = Stay {
                     place: place(node),
-                    rules: Some(rules),
+                    // Its user may have deleted it since the scan. What takes its place may stay too.
+                    rules: Some(rules_for(id, disk).unwrap_or_default()),
+                    has_made_room,
                     must_stay: false,
                 };
                 self.stays.insert(id, stay);
@@ -503,11 +514,15 @@ impl Device {
             let above = |id: &FileId| Some(self.local.get(*id)?.parent);
             if iter::successors(above(&id), above).any(|id| id == aside.id)
                 && let Some(node) = self.local.get(id)
-                && (is_done || !self.stays.contains_key(&id))
             {
+                if !is_done && let Some(old) = self.stays.get_mut(&id) {
+                    old.has_made_room = true;
+                    continue;
+                }
                 let stay = Stay {
                     place: place(node),
                     rules: None,
+                    has_made_room: true,
                     must_stay: is_done,
                 };
                 self.stays.insert(id, stay);
@@ -1180,6 +1195,7 @@ impl Device {
                 let stay = Stay {
                     place,
                     rules: None,
+                    has_made_room: true,
                     must_stay: true,
                 };
                 self.stays.insert(id, stay);

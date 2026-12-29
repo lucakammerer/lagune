@@ -584,6 +584,30 @@ fn ignored_folders_keep_their_names_when_others_sync_something_in_them() {
     }
 }
 
+/// Its user deletes an ignored file after the scan that saw it, while others take the rules away. A new one
+/// in its place stays ignored, and the simulator must not call that a mistake.
+#[test]
+fn what_takes_the_place_of_a_file_deleted_after_the_scan_may_stay_ignored() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=1"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.disks[1].remove(".env");
+        while world.sync_one(1).unwrap() {}
+        add(&mut world, 1, &[".env=2"]);
+        sync(&mut world);
+        assert!(!world.kept.contains(&b"2"[..]), "seed {seed}");
+        world.users.contradicted = true;
+        assert_eq!(world.settle(), Ok(()), "seed {seed}");
+    }
+}
+
 /// The first user takes the rules away, and nothing is sent. Then the second one adds it to a repository,
 /// although a rule for something else did not change anything.
 #[test]

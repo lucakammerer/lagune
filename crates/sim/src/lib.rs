@@ -313,6 +313,12 @@ fn replaces(journal: &[(i64, Op)], index: usize, id: FileId, bytes: &[u8]) -> bo
         && op.content() != content
 }
 
+/// The id that the engine gives the first conflict copy of `id` with these bytes.
+fn first_copy(id: FileId, bytes: &[u8]) -> FileId {
+    let halves = server::hash(bytes).0.as_chunks::<16>().0.first().copied();
+    FileId(id.0.wrapping_add(halves.map_or(0, u128::from_le_bytes)))
+}
+
 impl World {
     fn new(engine: Engine, devices: usize, rng: Rand64) -> Self {
         let users = Users::new(devices);
@@ -498,7 +504,8 @@ impl World {
             let gone = old.iter().filter(|(id, item)| !is_same(id, item));
             let above = |id: &FileId| Some(old.get(id)?.place.0);
             let folders = gone.flat_map(|(id, _)| iter::successors(above(id), above));
-            let returned = folders.filter(|&id| server.has_returned(id));
+            let is_back = |id: &FileId| server.has_returned(*id) || self.users.is_overruled(*id);
+            let returned: Ids = folders.filter(is_back).collect();
             self.users.returned.extend(returned);
             // All had it after the last pause, but this device does not know that. So its computer went back,
             // and it has made this conflict copy again. For the engine that is another version.
@@ -568,6 +575,14 @@ impl World {
                 fault,
             )?;
         for (id, bytes) in std::mem::take(&mut self.devices[device].had) {
+            // Another user may have deleted the conflict copy of just that. The server can have forgotten the
+            // copy since, and then nobody sends that deletion.
+            let copy = first_copy(id, &bytes);
+            let others = self.disks.iter().enumerate();
+            let mut others = others.filter(|(other, disk)| *other != device && !disk.has(&bytes));
+            if others.any(|(other, _)| self.replaced.contains(&(other, copy, bytes.clone()))) {
+                continue;
+            }
             // Another user may have replaced or deleted it already. The other device can still send that,
             // also after this one has sent it again.
             let others = self.devices.iter().zip(&self.disks).enumerate();

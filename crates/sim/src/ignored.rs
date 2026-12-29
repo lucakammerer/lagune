@@ -2780,3 +2780,38 @@ fn what_made_room_for_a_folder_that_came_back_keeps_its_new_name() {
         assert_eq!(on_server(&world), paths(&[".gitignore=x", "a (conflict)/"]));
     }
 }
+
+/// The first user deletes `a`. Deep in it, something has just stopped being ignored on the other device, so it
+/// comes back. Then the first user deletes only what is in `a`, which stays.
+#[test]
+fn a_folder_that_came_back_stays_without_the_reason() {
+    for seed in 0..8 {
+        let mut world = world(seed);
+        world.users.have_rules = true;
+        act(&mut world, 0, |disk, rng| {
+            disk.create(".gitignore".into(), Some(b"x".into()), rng);
+            for path in ["a", "a/b"] {
+                disk.create(path.into(), None, rng);
+            }
+        });
+        world.settle().unwrap();
+        act(&mut world, 1, |disk, rng| {
+            disk.create("a/b/x".into(), None, rng);
+        });
+        // Nothing is sent, so otherwise the first user would not hear of it.
+        world.catch_up(1).unwrap();
+        world.settle().unwrap();
+        act(&mut world, 0, |disk, _| {
+            let id = disk.get(".gitignore").unwrap().id;
+            let bytes = Some(b"y".into());
+            disk.put(".gitignore".into(), Entry { id, bytes });
+        });
+        world.catch_up(0).unwrap();
+        world.catch_up(1).unwrap();
+        act(&mut world, 0, |disk, _| remove(disk, "a"));
+        world.catch_up(0).unwrap();
+        act(&mut world, 0, |disk, _| remove(disk, "a/b"));
+        assert_eq!(world.settle(), Ok(()), "seed {seed}");
+        assert_eq!(on_server(&world), paths(&[".gitignore=y", "a/"]));
+    }
+}

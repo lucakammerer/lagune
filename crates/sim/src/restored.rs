@@ -341,6 +341,70 @@ fn what_a_user_had_replaced_before_a_restore_may_be_gone() {
     }
 }
 
+/// Device 1 replaces version 1, and the server forgets the file. So device 2 makes a conflict copy of version 1,
+/// and its user deletes that. Device 0 still has version 1 and knows of the copy, but its disk is full, and
+/// then the server forgets the copy too. Nobody has version 1 any more. That is right, but only if a user did it.
+#[test]
+fn a_copy_that_a_user_had_deleted_before_a_restore_may_be_gone() {
+    for (by_user, seed) in with_seeds([true, false]) {
+        let mut world = World::new(Engine::default(), 3, Rand64::new(seed));
+        add(&mut world, 0, &["x=0"]);
+        sync(&mut world);
+        backup(&mut world);
+        add(&mut world, 1, &["a=1"]);
+        sync(&mut world);
+        add(&mut world, 1, &["a=2"]);
+        world.restore();
+        world.catch_up(1).unwrap();
+        backup(&mut world);
+        world.catch_up(2).unwrap();
+        let mut changed = world.disks[2].clone();
+        changed.remove("a (conflict)").unwrap();
+        if by_user {
+            world.change_to(2, changed).unwrap();
+        } else {
+            // Like a mistake of the engine.
+            world.disks[2] = changed;
+        }
+        assert_eq!(on_disk(&world, 2), paths(&["a=2", "x=0"]));
+        world.pull(0, None).unwrap();
+        world.step(0, Some(Fault::DiskFull)).unwrap();
+        world.restore();
+        while on_disk(&world, 0).contains("a=1") {
+            assert_eq!(world.step(0, None), Ok(true));
+        }
+        let result = world.settle();
+        if by_user {
+            assert_eq!(result, Ok(()));
+        } else {
+            assert!(result.is_err_and(|it| it.ends_with("which a device still had")));
+        }
+    }
+}
+
+/// The user moves a file to `.env`, but that request is late. Then there is a rule for `.env` and something else
+/// in its place, which stays here. The server gets the late request only after a restore, so it has a `.env`
+/// again. The one here is still no new version of it.
+#[test]
+fn what_is_ignored_is_not_sent_if_a_request_is_late_after_a_restore() {
+    for ((), seed) in with_seeds([()]) {
+        let mut world = world(Engine::default(), seed, &["b=1"]);
+        world.disks[0].relocate("b", ".env");
+        world.devices[0].scan(&world.disks[0]).unwrap();
+        world.step(0, Some(Fault::RequestLate)).unwrap();
+        world.disks[0].remove(".env");
+        add(&mut world, 0, &[ENV_RULES, ".env=private"]);
+        world.catch_up(0).unwrap();
+        world.restore();
+        world.deliver_late().unwrap();
+        assert_eq!(on_server(&world), paths(&[".env=1"]));
+        assert_eq!(world.settle(), Ok(()));
+        let is_private = |path: &String| path.ends_with("=private");
+        assert!(on_disk(&world, 0).iter().any(is_private));
+        assert!(!on_server(&world).iter().any(is_private));
+    }
+}
+
 /// Device 1 edits a file that the restored server still has, and sends that before device 0 notices anything.
 /// So the old version is only out of date there. Its disk is full, and the server is restored from a backup
 /// without the file before there is space again. Then nobody has the old version any more, and that is right.

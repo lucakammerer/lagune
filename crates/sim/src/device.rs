@@ -937,7 +937,9 @@ impl Device {
         (self.engine.rewind)(synced, &self.remote, local, ignored, &common, &ops);
         self.remote = common;
         self.cursors.truncate(len);
-        self.receive(&later)?;
+        // The device does not wait any more for what it sent before that. If the server still gets some of
+        // it, that is like a change by another device.
+        self.receive_from(&later, false)?;
         self.scan(disk).map(|()| true)
     }
 
@@ -973,6 +975,10 @@ impl Device {
     }
 
     pub fn receive(&mut self, answer: &Answer) -> Result<(), String> {
+        self.receive_from(answer, true)
+    }
+
+    fn receive_from(&mut self, answer: &Answer, has_own: bool) -> Result<(), String> {
         if answer.seen != self.cursor() {
             // A later answer was faster.
             return Ok(());
@@ -992,7 +998,7 @@ impl Device {
                 .apply(op)
                 .map_err(|error| format!("engine refused {op:?} from the server: {error:?}"))?;
             self.cursors.push(self.cursor().after(entry));
-            let is_own = *device == self.id as i64;
+            let is_own = has_own && *device == self.id as i64;
             if !is_own && matches!(op, Op::Create { .. }) {
                 created.push(op.id());
             }

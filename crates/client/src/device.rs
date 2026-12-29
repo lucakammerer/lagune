@@ -502,9 +502,6 @@ impl Device {
             // What it planned is about the old ids.
             self.synced = before;
             self.synced.note_local(&self.remote, local, ignored);
-            forgotten.into_iter().for_each(|id| self.give_new_id(id));
-            self.scan()?;
-            return self.make_plans();
         }
         let (local, by_rules) = (self.folder.local(), self.folder.by_rules());
         self.held.repositories = if self.downloads.is_empty() && self.asides.is_empty() {
@@ -515,6 +512,11 @@ impl Device {
         if !self.asides.iter().any(Aside::gives_new_id) {
             self.synced
                 .keep_ignored(&self.remote, local, by_rules, &self.held);
+        }
+        if !forgotten.is_empty() {
+            forgotten.into_iter().for_each(|id| self.give_new_id(id));
+            self.scan()?;
+            return self.make_plans();
         }
         // Whatever has the id of something new is in an ignored folder.
         let ops = self.asides.iter().map(|aside| &aside.op);

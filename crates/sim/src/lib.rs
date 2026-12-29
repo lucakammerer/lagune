@@ -430,15 +430,16 @@ impl World {
         let old = self.devices[device].id;
         self.server.retire(old);
         let (stored, disk, known) = &self.snapshots[device];
-        let items = disk.items().into_iter();
-        let unsent = items.filter(|(id, item)| !stored.is_sent(*id, item));
-        let unsent = unsent.map(|(id, _)| id);
+        let items = disk.items();
+        let unsent = items.iter();
+        let unsent = unsent.filter(|(id, item)| !stored.is_sent(**id, item));
+        let unsent = unsent.map(|(id, _)| *id);
         // What nobody else ever had is gone with this disk. That can be something that got a new id when the
         // computer had gone back before. No user did that, so the log does not know it.
         let only_here = self.disks[device].items().into_keys();
         let only_here = only_here.filter(|&id| !self.server.had(id));
         let unsent = unsent.chain(only_here).collect();
-        self.users.go_back(device, known.clone(), unsent);
+        self.users.go_back(device, known.clone(), unsent, &items);
         self.has_gone_back = true;
         self.devices[device] = stored.stored(old + self.devices.len());
         self.disks[device] = disk.clone();
@@ -1064,6 +1065,27 @@ mod tests {
         world.change_to(1, changed).unwrap();
         assert_eq!(world.settle(), Ok(()));
         assert!(world.disks[1].get("e/a").is_none());
+    }
+
+    /// A computer goes back and sends a new name once more that its user had undone. Then the other one goes
+    /// back to before that, and its user gives the file a third name. Only one of them can stay.
+    #[test]
+    fn what_a_computer_that_went_back_sends_again_can_contradict_another_user() {
+        let mut world = World::new(Engine::default(), 2, Rand64::new(0));
+        world.users.may_contradict = true;
+        change(&mut world, |disk, rng| disk.write("a".into(), rng));
+        world.settle().unwrap();
+        change_on(&mut world, 1, |disk, _| disk.relocate("a", "b"));
+        world.take_snapshot(1);
+        change_on(&mut world, 1, |disk, _| disk.relocate("b", "a"));
+        world.settle().unwrap();
+        world.take_snapshot(0);
+        world.go_back(1).unwrap();
+        world.settle().unwrap();
+        world.go_back(0).unwrap();
+        change(&mut world, |disk, _| disk.relocate("a", "c"));
+        assert_eq!(world.settle(), Ok(()));
+        assert!(world.disks[0].get("b").is_some());
     }
 
     /// The answer to an upload got lost, so the device does not know that the folder is synced, and its user

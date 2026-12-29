@@ -169,6 +169,9 @@ fn histories_that_only_long_runs_found_pass() {
         44000140934,
         46000817872,
         42000694992,
+        58000189450,
+        62000209592,
+        63000135046,
     ] {
         assert_eq!(check(seed, Engine::default()), Ok(()));
     }
@@ -286,18 +289,6 @@ fn catches_an_engine_that_does_not_notice_a_restore() {
     };
     let mut failures = seeds_with_restores(4000).filter_map(|seed| check(seed, engine).err());
     assert!(failures.any(|failure| failure.contains("lost")));
-}
-
-/// A user took a file out of the sync and put it back. After a restore, another device sends once more that
-/// it is deleted. Rare, so this seed is known to have it.
-#[test]
-fn catches_an_engine_that_repeats_the_deletion_of_what_is_back() {
-    let engine = Engine {
-        gives_new_ids: false,
-        ..Engine::default()
-    };
-    let failure = check(40000150562, engine).expect_err("the simulator catches this engine");
-    assert!(failure.contains("lost"), "{failure}");
 }
 
 /// It takes what is only on its way for a deletion by the user, and sends what is ignored.

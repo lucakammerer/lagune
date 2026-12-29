@@ -132,8 +132,10 @@ impl Users {
     }
 
     /// The computer went back. What its user did since, or had not sent yet at that time, may be gone or
-    /// not. `unsent` is what the snapshot has of that, and what was only on this disk until now.
-    pub fn go_back(&mut self, device: usize, known: Known, unsent: Ids) {
+    /// not. `unsent` is what the snapshot has of that, and what was only on this disk until now. If nobody
+    /// wants it as it is in the `snapshot`, the device sends that as a change, and the others do not know it
+    /// yet.
+    pub fn go_back(&mut self, device: usize, known: Known, unsent: Ids, snapshot: &Items) {
         let forgotten = known.sent..self.log.len();
         let touches = self.log[forgotten.clone()].iter();
         let own = touches.filter(|touch| touch.device == device);
@@ -143,6 +145,14 @@ impl Users {
         self.forgotten[device] = forgotten;
         self.sent[device] = known.sent;
         self.arrived[device] = known.arrived;
+
+        for id in unsent {
+            if let Some(item) = snapshot.get(&id)
+                && self.wanted.get(&id) != Some(item)
+            {
+                self.log_as_new(device, id, item);
+            }
+        }
     }
 
     /// `device` has sent everything and has everything the server knows.
@@ -159,9 +169,12 @@ impl Users {
         let is_logged = since_last.iter().any(|touch| {
             touch.device == device && touch.is_write && touch.part == Part::Existence(id)
         });
-        if is_logged {
-            return;
+        if !is_logged {
+            self.log_as_new(device, id, item);
         }
+    }
+
+    fn log_as_new(&mut self, device: usize, id: FileId, item: &Item) {
         let change = self.changes.len();
         self.changes.push(Ids::from([id]));
         let touches = all_parts(id, item).map(|part| Touch {

@@ -8,6 +8,7 @@ import * as api from "./api.ts";
 import { Bar, type Step } from "./bar.ts";
 import { letDrag, letDrop, letDropFiles } from "./drag.ts";
 import { type Address, Current, failure, parseAddress, placeOf, writeAddress } from "./folder.ts";
+import { share } from "./links.ts";
 import { hideLogin, isSigningIn, showLogin } from "./login.ts";
 import { downloadLink, type Item, Look } from "./look.ts";
 import { enter, leave, rise } from "./motion.ts";
@@ -720,6 +721,7 @@ function actOn(row: Row, at: Place): unknown {
   const open: Action = { text: words.open, icon: entry.folder ? "folder" : "file", act: () => openRow(row) };
   const load: Action = { text: words.download, icon: "down", act: () => downloadLink(entry.id, entry.name).click() };
   const groups: Action[][] = [[open, ...(entry.folder ? [] : [load])]];
+  if (!isDemo) groups[0]?.push({ text: words.makeLink, icon: "link", act: () => share(entry) });
   const found = address.view === "recent" ? recent?.find(({ id }) => id === row.id) : undefined;
   if (found) {
     groups[0]?.push({ text: words.openFolder, icon: "folder", act: () => go({ view: "folder", id: found.parent }) });
@@ -857,16 +859,18 @@ function showFile(isMoving: boolean): void {
       close: closeFile,
       beside,
       go: ({ id }) => go({ ...address, file: id }, "instead"),
-      remove: ({ id }) => {
-        closeFile();
-        remove(id);
-      },
-      putBack: ({ id }) => {
-        closeFile();
-        void putBack(id);
-      },
-      bringBack: (item, versions, version, time) => actions.bringBack(place, item.id, versions, version, { name: item.name, time }),
       thumb: (id) => view?.list?.thumb(id),
+      owner: {
+        remove: ({ id }) => {
+          closeFile();
+          remove(id);
+        },
+        putBack: ({ id }) => {
+          closeFile();
+          void putBack(id);
+        },
+        bringBack: (item, versions, version, time) => actions.bringBack(place, item.id, versions, version, { name: item.name, time }),
+      },
     },
     isMoving,
   );

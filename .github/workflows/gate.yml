@@ -42,6 +42,12 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
+      # Before the list of packages is cut down below.
+      - name: Install what the browsers need
+        if: matrix.part == 'real'
+        run: |
+          npm --prefix web ci --ignore-scripts
+          cd web && npx playwright-core install-deps firefox webkit
       # Saved only when there is none for this key yet. With other dependencies, the last one still has
       # most of them.
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

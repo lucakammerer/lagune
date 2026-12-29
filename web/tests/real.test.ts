@@ -7,14 +7,17 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { chromium, firefox, webkit } from "playwright-core";
 import { ascii, parseFolder } from "../src/api.ts";
 import { startProxy } from "./proxy.ts";
 import { PDF, PNG } from "./samples.ts";
 import {
   dialogs, field, file, heading, look, openSettings, PHONE, row, said, SHOTS, signIn, signOut, still, visit,
 } from "./chrome.ts";
-import { browse, newId, ROOT } from "./server.ts";
+import { browse, codeOf, newId, PASSWORD, ROOT } from "./server.ts";
+import { useLink } from "./links.ts";
 import { doAll, keyboard, mouse } from "./tasks.ts";
+import { turnOnIn } from "./visit.ts";
 
 const url = process.env["LAGUNE_SERVER"];
 
@@ -75,6 +78,25 @@ test("the app works with the real server", { skip: !url }, async (t) => {
   await dialogs(page).getByText("dieser Browser").waitFor();
   await still(page);
   await page.screenshot({ path: `${SHOTS}real-settings.png` });
+
+  // The policy and the key of the real one, and its picture for a camera.
+  const manage = async () => {
+    await dialogs(page).getByRole("button", { name: "Zweiten Faktor verwalten" }).click();
+    await dialogs(page).last().getByLabel("Passwort").fill(PASSWORD);
+    await page.keyboard.press("Enter");
+  };
+  await manage();
+  const { key } = await turnOnIn(page, async () => {
+    await still(page);
+    await page.screenshot({ path: `${SHOTS}real-second-factor.png` });
+  });
+  await dialogs(page).last().getByRole("button", { name: "Fertig" }).click();
+  await manage();
+  await dialogs(page).last().getByRole("button", { name: "Ausschalten" }).click();
+  await dialogs(page).last().getByLabel("Code aus der App").fill(codeOf(key, 1));
+  await page.keyboard.press("Enter");
+  await said(page, "Der zweite Faktor ist ausgeschaltet.");
+  await page.waitForFunction(() => document.querySelectorAll("dialog[open]").length === 1);
   await page.keyboard.press("Escape");
   await dialogs(page).waitFor({ state: "detached" });
   await signOut(page);
@@ -114,6 +136,20 @@ test("a file that no proxy lets through at once arrives in parts", { skip: !url 
   const there = await ask(`web/file/${id}`);
   assert.ok(Buffer.from(await there.arrayBuffer()).equals(film));
 });
+
+const browsers = {
+  Chrome: () => chromium.launch({ channel: "chrome" }),
+  Firefox: () => firefox.launch(),
+  WebKit: () => webkit.launch(),
+};
+
+for (const [name, launch] of Object.entries(browsers)) {
+  test(`${name}: a link of the real server, from the first look to its end`, { skip: !url }, async (t) => {
+    const browser = await launch();
+    t.after(() => browser.close());
+    await useLink(t, browser, url ?? "");
+  });
+}
 
 for (const [device, options] of [["desk", {}], ["phone", PHONE]] as const) {
   for (const [way, hand] of [["mouse", mouse], ["keyboard", keyboard]] as const) {

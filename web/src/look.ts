@@ -40,11 +40,16 @@ export interface Handlers {
   /** The one before or after it, or nothing at the end. */
   beside(item: Item, by: 1 | -1): Item | undefined;
   go(item: Item): void;
+  /** Where the window comes from and goes back to. */
+  thumb(id: string): Element | undefined;
+  /** Nothing for a visitor, who sees only what is there now. */
+  owner?: Owner;
+}
+
+export interface Owner {
   remove(item: Item): void;
   putBack(item: Item): void;
   bringBack(item: Item, versions: api.Versions, version: number, time: string): Promise<api.Why | undefined>;
-  /** Where the window comes from and goes back to. */
-  thumb(id: string): Element | undefined;
 }
 
 export function downloadLink(id: string, name: string, version?: number): HTMLAnchorElement {
@@ -176,11 +181,12 @@ export class Look {
     this.#title.textContent = shown(name);
     this.#arrows();
     this.#showFacts();
+    const { owner } = this.#handlers;
     const parts: HTMLElement[] = [this.#facts, this.#download()];
-    if (deleted) {
-      parts.push(button("btn q", words.putBack, () => this.#handlers.putBack(this.#item), "undo"));
-    } else {
-      const remove = button("btn q r", words.remove, () => this.#handlers.remove(this.#item), "trash");
+    if (owner && deleted) {
+      parts.push(button("btn q", words.putBack, () => owner.putBack(this.#item), "undo"));
+    } else if (owner) {
+      const remove = button("btn q r", words.remove, () => owner.remove(this.#item), "trash");
       parts.push(remove, create("h3", { textContent: words.versions }), this.#list);
       this.#showVersions();
     }
@@ -207,9 +213,9 @@ export class Look {
     const facts: [string, string][] = [
       [deleted ? words.deleted : words.changed, changed === null ? words.unknown : date(changed, language)],
       [words.size, bytes === null ? words.unknown : size(bytes, language)],
-      // The server does not say who has brought a version back. The line keeps its place, so that nothing jumps.
-      [words.device, from || ""],
     ];
+    // The server does not say who has brought a version back. The line keeps its place, so that nothing jumps.
+    if (this.#handlers.owner) facts.push([words.device, from || ""]);
     this.#facts.replaceChildren(
       ...facts.flatMap(([term, text]) => {
         const className = text ? "" : "unseen";
@@ -219,7 +225,7 @@ export class Look {
   }
 
   async #loadVersions(): Promise<void> {
-    if (this.#item.deleted) return;
+    if (this.#item.deleted || !this.#handlers.owner) return;
     const { signal } = this.#loading;
     let found: api.Versions | undefined;
     const why = await failure(async () => (found = await api.versions(this.#item.id, signal))).catch(() => {});
@@ -277,12 +283,13 @@ export class Look {
       return;
     }
     if (old) return;
+    const { owner } = this.#handlers;
     const back = button("btn back", words.bringBack, async () => {
       const [versions, version] = [this.#versions, this.#version];
-      if (!versions || version === undefined) return;
+      if (!owner || !versions || version === undefined) return;
       const changed = versions.versions.find((one) => one.version === version)?.changed ?? null;
       const time = changed === null ? words.unknownDate : date(changed, language, true);
-      const why = await this.#handlers.bringBack(this.#item, versions, version, time);
+      const why = await owner.bringBack(this.#item, versions, version, time);
       if (!this.isOpen) return;
       // Whether it worked or not, what is there now is something else than what is shown.
       this.#loading.abort();

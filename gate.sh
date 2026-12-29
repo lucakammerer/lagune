@@ -32,13 +32,16 @@ crates() { cargo test --workspace --exclude server --exclude sim --locked; }
 mac() { PATH=/usr/bin:$PATH cargo test --locked -p engine -p protocol -p storage; }
 # The app and the website, in the installed Google Chrome. What browsers do with files, in the others too.
 web() {
+  browsers
+  npm --prefix web test
+}
+browsers() {
   [ -e web/node_modules ] || npm --prefix web ci --ignore-scripts
   (cd web && npx playwright-core install firefox webkit)
-  npm --prefix web test
 }
 # The app with the server itself. `web` has one that is only for the tests.
 real() {
-  [ -e web/node_modules ] || npm --prefix web ci --ignore-scripts
+  browsers
   cargo build --release --locked -p server
   folder=$(mktemp -d)
   password=$(sed -n 's/^export const PASSWORD = "\(.*\)";$/\1/p' web/tests/server.ts)

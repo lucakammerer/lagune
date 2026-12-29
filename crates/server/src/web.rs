@@ -14,7 +14,9 @@ use axum::{
     Json, Router,
     body::{Body, BodyDataStream, Bytes},
     extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header, request::Parts},
+    http::{
+        Extensions, HeaderMap, HeaderValue, Method, StatusCode, Version, header, request::Parts,
+    },
     middleware::{Next, from_fn, from_fn_with_state, map_response},
     response::{IntoResponse, Redirect, Response},
     routing::{MethodRouter, get, post},
@@ -39,7 +41,7 @@ use crate::{
         with_files,
     },
     places::{Place as Reserved, within},
-    refuse_foreign, sign_ins, space, trash,
+    refuse_foreign, shares, sign_ins, space, trash,
     uploads::Partial,
 };
 
@@ -49,7 +51,7 @@ use crate::{
 const SESSION: &[&str; 2] = &["lagune-token", "__Host-token"];
 
 /// The browser sends it with everything, but not if a page of somebody else has begun the request.
-const SESSION_SITE: &str = "SameSite=Strict";
+pub const SESSION_SITE: &str = "SameSite=Strict";
 
 /// The same for a visitor of the demo. Whoever follows a link to it from elsewhere finds their files
 /// again. Only the page itself can be reached like this, see [`only_for_the_app`].
@@ -116,7 +118,20 @@ pub fn routes(base: &str, accounts: &Arc<Accounts>) -> Router<Arc<Accounts>> {
                 &at("web/devices/out"),
                 post(sign_out_devices).layer(small()),
             )
-            .route(&at("web/password"), post(password).layer(small()));
+            .route(&at("web/password"), post(password).layer(small()))
+            .route(&at("web/second-factor"), post(factor).layer(small()))
+            .route(
+                &at("web/second-factor/on"),
+                post(turn_on_second_factor).layer(small()),
+            )
+            .route(
+                &at("web/second-factor/codes"),
+                post(renew_codes).layer(small()),
+            )
+            .route(
+                &at("web/second-factor/off"),
+                post(turn_off_second_factor).layer(small()),
+            );
     }
     router = router
         .layer(from_fn(only_for_the_app))
@@ -126,6 +141,9 @@ pub fn routes(base: &str, accounts: &Arc<Accounts>) -> Router<Arc<Accounts>> {
     }
     // Without this, whoever mistypes an address of any page would get what a foreign page gets.
     router = router.fallback(|| async { StatusCode::NOT_FOUND });
+    if !is_demo {
+        router = router.merge(shares::routes());
+    }
     let policy = app_policy(is_demo);
     for &(address, kind, content) in APP {
         let content = Bytes::from_static(content);
@@ -147,7 +165,7 @@ pub fn routes(base: &str, accounts: &Arc<Accounts>) -> Router<Arc<Accounts>> {
     router.layer(from_fn(protect))
 }
 
-fn app_policy(is_demo: bool) -> String {
+pub fn app_policy(is_demo: bool) -> String {
     // Otherwise a page could put ours into a frame, to make its visitor click on what they do not see.
     let frames = if is_demo { "'self'" } else { "'none'" };
     format!("{APP_POLICY} {frames}")
@@ -179,9 +197,9 @@ include!(concat!(env!("OUT_DIR"), "/files.rs"));
 const PAGE: &str = include_str!("../../../web/index.html");
 
 /// In place of `{{name}}` in our pages.
-const NAME: &str = "Lagune";
+pub const NAME: &str = "Lagune";
 
-fn with_name(page: &str) -> String {
+pub fn with_name(page: &str) -> String {
     page.replace("{{name}}", NAME)
 }
 
@@ -313,7 +331,7 @@ fn write_page(start: &Start, is_demo: bool) -> Result<Vec<u8>, Error> {
     answer.finish(written)
 }
 
-fn write_json(value: &impl Serialize, is_demo: bool) -> Result<Vec<u8>, Error> {
+pub fn write_json(value: &impl Serialize, is_demo: bool) -> Result<Vec<u8>, Error> {
     let mut answer = Answer::new(is_demo);
     let written = serde_json::to_writer(&mut answer, value);
     answer.finish(written.map_err(io::Error::from))
@@ -424,7 +442,7 @@ async fn limit_visitors(State(accounts): Shared, request: Request, next: Next) -
     }
 }
 
-async fn hide_from_search(mut response: Response) -> Response {
+pub async fn hide_from_search(mut response: Response) -> Response {
     let noindex = HeaderValue::from_static("noindex");
     response.headers_mut().insert("x-robots-tag", noindex);
     response
@@ -467,7 +485,7 @@ async fn protect(request: Request, next: Next) -> Response {
 
 /// The browser adds the cookie, whichever page asks. It also says which one that is, and no page can
 /// change what it says.
-async fn only_for_the_app(request: Request, next: Next) -> Response {
+pub async fn only_for_the_app(request: Request, next: Next) -> Response {
     if is_from_the_app(request.headers()) || is_link_here(&request) {
         next.run(request).await
     } else {
@@ -487,7 +505,7 @@ pub fn is_from_the_app(headers: &HeaderMap) -> bool {
 
 /// Whether a browser asks on the computer of the server itself and without TLS. A page of somebody else
 /// that leads there has another name.
-fn is_here(headers: &HeaderMap) -> bool {
+pub fn is_here(headers: &HeaderMap) -> bool {
     let host = headers.get(header::HOST).and_then(|it| it.to_str().ok());
     let host = host.unwrap_or_default();
     let name = match host.rsplit_once(':') {
@@ -501,7 +519,7 @@ fn is_here(headers: &HeaderMap) -> bool {
 }
 
 /// Whether the browser says that a page of this very address asks, without TLS.
-fn is_own_origin(headers: &HeaderMap) -> bool {
+pub fn is_own_origin(headers: &HeaderMap) -> bool {
     let [origin, host] = [header::ORIGIN, header::HOST].map(|it| headers.get(it));
     let origin = origin.and_then(|it| it.as_bytes().strip_prefix(b"http://"));
     origin.is_some() && origin == host.map(|it| it.as_bytes())
@@ -523,7 +541,7 @@ fn is_link_here(request: &Request) -> bool {
 /// have two that begin with `__Host-`. Of the others, another program on this computer could have set one,
 /// and whoever took the first or the one that is valid would let that program choose whose files somebody
 /// sees and adds to.
-fn read_cookies<'a>(
+pub fn read_cookies<'a>(
     headers: &'a HeaderMap,
     names: &'static [&'static str; 2],
 ) -> impl Iterator<Item = &'a [u8]> {
@@ -547,7 +565,7 @@ fn read_cookies<'a>(
 
 /// Which of the names, and how the browser has to treat it: no script can read it, and without TLS it is
 /// sent only if `is_plain`.
-fn cookie_rules(names: &[&'static str; 2], is_plain: bool) -> [&'static str; 2] {
+pub fn cookie_rules(names: &[&'static str; 2], is_plain: bool) -> [&'static str; 2] {
     match is_plain {
         true => [names[0], "HttpOnly"],
         false => [names[1], "Secure; HttpOnly"],
@@ -567,12 +585,14 @@ fn visitor(demo: &Demo, headers: &HeaderMap) -> Option<Token> {
 struct Login {
     name: String,
     password: String,
+    /// The app asks its user for one only after [`Error::CodeNeeded`].
+    code: Option<String>,
     /// What its user sees in the list of devices.
     device: String,
 }
 
 /// The body of a request, unless it takes too long. A form cannot send this: it has another type.
-async fn json<T: DeserializeOwned>(request: Request) -> Result<T, Response> {
+pub async fn json<T: DeserializeOwned>(request: Request) -> Result<T, Response> {
     match timeout(PATIENCE, Json::from_request(request, &())).await {
         Ok(Ok(Json(value))) => Ok(value),
         Ok(Err(wrong)) => Err(wrong.into_response()),
@@ -597,7 +617,8 @@ async fn login(State(accounts): Shared, request: Request) -> Result<Response, Fa
     let turn = turn_to_hash().await?;
     let token = aside(move || {
         let _turn = turn;
-        let token = accounts.login_browser(&login.name, &login.password, &login.device);
+        let code = login.code.as_deref();
+        let token = accounts.add(&login.name, &login.password, code, &login.device, true);
         sign_ins::note(&accounts, &login.name, &login.device, &extensions, &token);
         token
     })
@@ -714,28 +735,128 @@ fn done_or_wrong_password(is_done: bool) -> Response {
     }
 }
 
+fn json_or_wrong_password(answer: Option<impl Serialize>) -> Response {
+    match answer {
+        Some(answer) => Json(answer).into_response(),
+        None => done_or_wrong_password(false),
+    }
+}
+
 #[derive(Deserialize)]
 struct Password {
     old: String,
+    /// As in [`Login`].
+    code: Option<String>,
     new: String,
     /// Whether to sign out all devices that sync too.
     #[serde(default)]
     devices: bool,
 }
 
+/// Does `work` for whoever has this `token`, when it is their turn. A code may be needed for it, and the log
+/// has to say if it was wrong. For `done` see [`sign_ins::note_change`].
+async fn with_password<T: Send + 'static>(
+    accounts: Arc<Accounts>,
+    token: Token,
+    extensions: Extensions,
+    done: Option<&'static str>,
+    work: impl FnOnce(&Accounts) -> Result<Option<T>, Error> + Send + 'static,
+) -> Result<Option<T>, Failure> {
+    let work = move || {
+        let name = accounts.name(&token)?;
+        let result = work(&accounts);
+        sign_ins::note_change(&accounts, &name, done, &extensions, &result);
+        result
+    };
+    Ok(aside(work).await?)
+}
+
 async fn password(
     State(accounts): Shared,
+    extensions: Extensions,
     Ask(who, ask): Ask<Password>,
 ) -> Result<Response, Failure> {
     if ask.new.chars().count() < SHORTEST_PASSWORD {
         return Ok(why(StatusCode::BAD_REQUEST, "short"));
     }
     let turn = turn_to_hash().await?;
-    let is_changed = aside(move || {
-        let Password { old, new, devices } = ask;
-        accounts.change_password(&who.token, &old, &new, devices, turn)
-    });
-    Ok(done_or_wrong_password(is_changed.await?))
+    let work = move |accounts: &Accounts| {
+        let code = ask.code.as_deref();
+        let is_changed =
+            accounts.change_password(&who.token, &ask.old, code, &ask.new, ask.devices, turn)?;
+        Ok(is_changed.then_some(()))
+    };
+    let changed = with_password(accounts, who.token, extensions, None, work).await?;
+    Ok(done_or_wrong_password(changed.is_some()))
+}
+
+/// What everything about the second factor needs.
+#[derive(Deserialize)]
+struct Factor {
+    password: String,
+    /// As in [`Login`].
+    code: Option<String>,
+}
+
+/// Not a `GET` with only the cookie: whoever has taken that must not learn whether there is one.
+async fn factor(State(accounts): Shared, Ask(who, ask): Ask<Factor>) -> Result<Response, Failure> {
+    let turn = turn_to_hash().await?;
+    let work = move || accounts.second_factor(&who.token, &ask.password, turn);
+    Ok(json_or_wrong_password(aside(work).await?))
+}
+
+#[derive(Deserialize)]
+struct NewFactor {
+    password: String,
+    key: String,
+    code: String,
+}
+
+/// Those for an emergency.
+#[derive(Serialize)]
+struct Codes {
+    codes: Vec<String>,
+}
+
+async fn turn_on_second_factor(
+    State(accounts): Shared,
+    extensions: Extensions,
+    Ask(who, ask): Ask<NewFactor>,
+) -> Result<Response, Failure> {
+    let turn = turn_to_hash().await?;
+    let work = move |accounts: &Accounts| {
+        accounts.turn_on_second_factor(&who.token, &ask.password, &ask.key, &ask.code, turn)
+    };
+    let done = Some("second factor turned on");
+    let codes = with_password(accounts, who.token, extensions, done, work).await?;
+    Ok(json_or_wrong_password(codes.map(|codes| Codes { codes })))
+}
+
+async fn renew_codes(
+    State(accounts): Shared,
+    extensions: Extensions,
+    Ask(who, ask): Ask<Factor>,
+) -> Result<Response, Failure> {
+    let turn = turn_to_hash().await?;
+    let work = move |accounts: &Accounts| {
+        accounts.renew_codes(&who.token, &ask.password, ask.code.as_deref(), turn)
+    };
+    let codes = with_password(accounts, who.token, extensions, None, work).await?;
+    Ok(json_or_wrong_password(codes.map(|codes| Codes { codes })))
+}
+
+async fn turn_off_second_factor(
+    State(accounts): Shared,
+    extensions: Extensions,
+    Ask(who, ask): Ask<Factor>,
+) -> Result<Response, Failure> {
+    let turn = turn_to_hash().await?;
+    let work = move |accounts: &Accounts| {
+        accounts.turn_off_second_factor(&who.token, &ask.password, ask.code.as_deref(), turn)
+    };
+    let done = Some("second factor turned off");
+    let done = with_password(accounts, who.token, extensions, done, work).await?;
+    Ok(done_or_wrong_password(done.is_some()))
 }
 
 #[derive(Serialize)]
@@ -748,7 +869,7 @@ struct Folder {
 }
 
 #[derive(Serialize)]
-struct Entry {
+pub struct Entry {
     id: String,
     name: String,
     folder: bool,
@@ -779,7 +900,7 @@ fn count_files(tree: &Tree, folder: FileId, left: &mut usize) -> Option<usize> {
 
 /// In bytes, in a list. Folders can be in each other without an end, but no program on Linux can open a
 /// longer path.
-const LONGEST_PATH: usize = 4096;
+pub const LONGEST_PATH: usize = 4096;
 
 /// With the place where it is, for a list of files from everywhere.
 #[derive(Serialize)]
@@ -807,7 +928,7 @@ impl Found {
 }
 
 /// For [`history::path`].
-fn whole_or_cut((path, is_whole): (String, bool)) -> String {
+pub fn whole_or_cut((path, is_whole): (String, bool)) -> String {
     if is_whole {
         path
     } else {
@@ -817,7 +938,7 @@ fn whole_or_cut((path, is_whole): (String, bool)) -> String {
 
 impl Entry {
     /// As it was when the journal had `seen` entries.
-    fn new(database: &Connection, seen: i64, id: FileId, node: &Node) -> Result<Self, Error> {
+    pub fn new(database: &Connection, seen: i64, id: FileId, node: &Node) -> Result<Self, Error> {
         let Detail { size, time, .. } = history::last_change(database, id, seen)?;
         Ok(Self {
             id: write_id(id),
@@ -850,19 +971,31 @@ fn list(server: &Server, id: FileId) -> Result<Folder, Error> {
     let above = iter::successors(node(id), |(_, child)| node(child.parent));
     let mut path = above.map(entry).collect::<Result<Vec<_>, _>>()?;
     path.reverse();
-    let mut left = COUNTED;
-    let entries = tree.children(id).map(|(id, node)| {
-        let mut entry = entry((id, node))?;
-        if entry.folder {
-            entry.files = count_files(&tree, id, &mut left);
-        }
-        Ok::<_, Error>(entry)
-    });
+    drop(database);
     Ok(Folder {
         path,
-        entries: entries.collect::<Result<_, _>>()?,
+        entries: entries_of(server, end.seen, &tree, id)?,
         seen: write_seen(end),
     })
+}
+
+/// What is in a folder of `tree`, which is how everything was when the journal had `seen` entries. Others
+/// get their turn at the details in between, however much there is in it.
+pub fn entries_of(
+    server: &Server,
+    seen: i64,
+    tree: &Tree,
+    folder: FileId,
+) -> Result<Vec<Entry>, Error> {
+    let mut left = COUNTED;
+    let entries = tree.children(folder).map(|(id, node)| {
+        let mut entry = Entry::new(&lock(&server.details), seen, id, node)?;
+        if entry.folder {
+            entry.files = count_files(tree, id, &mut left);
+        }
+        Ok(entry)
+    });
+    entries.collect()
 }
 
 /// How many folders the side bar can have.
@@ -965,12 +1098,27 @@ async fn file(
             Reserved::take(places, 1, PATIENCE).await
         }
     };
-    let place = Arc::new(place.ok_or(Error::Busy)?);
+    // This also notices if somebody has locked out the browser since the last one.
+    let read = move |hash| {
+        let read = move |_, server: &Server| Ok(server.store.get(&hash)?);
+        with_files(accounts.clone(), token, None, read)
+    };
+    Ok(send_file(chunks, place.ok_or(Error::Busy)?, read))
+}
+
+/// `place` is taken until all of it is sent.
+pub fn send_file<R>(
+    chunks: Vec<Hash>,
+    place: Reserved,
+    mut read: impl FnMut(Hash) -> R + Send + 'static,
+) -> Response
+where
+    R: Future<Output = Result<Vec<u8>, Error>> + Send + 'static,
+{
+    let place = Arc::new(place);
     let chunks = stream::iter(chunks).then(move |hash| {
         let place = place.clone();
-        // This also notices if somebody has locked out the browser since the last one.
-        let read = move |_, server: &Server| Ok(server.store.get(&hash)?);
-        let chunk = with_files(accounts.clone(), token, None, read);
+        let chunk = read(hash);
         async move {
             match chunk.await {
                 Ok(chunk) => Ok(within(&place, chunk)),
@@ -983,7 +1131,7 @@ async fn file(
         (header::CONTENT_TYPE, "application/octet-stream"),
         (header::CONTENT_DISPOSITION, "attachment"),
     ];
-    Ok((headers, Body::from_stream(chunks)).into_response())
+    (headers, Body::from_stream(chunks)).into_response()
 }
 
 /// Where something new goes, or where a folder is. For an upload this is in a header, as JSON that is
@@ -1683,7 +1831,7 @@ fn check_len(name: &str) -> Result<(), Refusal> {
     }
 }
 
-fn write_id(id: FileId) -> String {
+pub fn write_id(id: FileId) -> String {
     format!("{:032x}", id.0)
 }
 
@@ -1700,18 +1848,18 @@ fn parse_seen(seen: &str) -> Result<Cursor, Error> {
     })
 }
 
-fn parse(id: &str) -> Result<FileId, Error> {
+pub fn parse(id: &str) -> Result<FileId, Error> {
     let id = u128::from_str_radix(id, 16);
     id.map(FileId).map_err(|_| not_found())
 }
 
-fn not_found() -> Error {
+pub fn not_found() -> Error {
     Refusal::Op(engine::Error::NotFound).into()
 }
 
 /// The token from the cookie. The routes of the devices do not look at cookies, and these here look
 /// at nothing else.
-struct Session(Who);
+pub struct Session(pub Who);
 
 impl FromRequestParts<Arc<Accounts>> for Session {
     type Rejection = Response;
@@ -1766,7 +1914,7 @@ impl FromRequestParts<Arc<Accounts>> for Session {
 }
 
 /// The token from the cookie, and what the app asks. The token is checked before the body is read.
-struct Ask<T>(Who, T);
+pub struct Ask<T>(pub Who, pub T);
 
 impl<T: DeserializeOwned + Send> FromRequest<Arc<Accounts>> for Ask<T> {
     type Rejection = Response;
@@ -1778,12 +1926,12 @@ impl<T: DeserializeOwned + Send> FromRequest<Arc<Accounts>> for Ask<T> {
     }
 }
 
-fn why(status: StatusCode, error: &str) -> Response {
+pub fn why(status: StatusCode, error: &str) -> Response {
     (status, Json(serde_json::json!({ "error": error }))).into_response()
 }
 
 /// Unlike to a device, a refusal is a status, because a browser would save anything else as the file.
-struct Failure(Error);
+pub struct Failure(Error);
 
 impl<E: Into<Error>> From<E> for Failure {
     fn from(error: E) -> Self {
@@ -1797,6 +1945,12 @@ impl IntoResponse for Failure {
         use engine::Error::{NotEmpty, ParentNotAFolder, ParentNotFound};
         match self.0 {
             Error::Refused(Refusal::Denied) => StatusCode::UNAUTHORIZED.into_response(),
+            Error::Refused(Refusal::WrongCode) => why(StatusCode::FORBIDDEN, "code"),
+            Error::Refused(Refusal::TwoCodes) => why(StatusCode::FORBIDDEN, "two_codes"),
+            // A page from before there were codes takes this status for a sign that it is too old, and says
+            // that it has to be loaded again.
+            Error::CodeNeeded => why(StatusCode::UNPROCESSABLE_ENTITY, "code_needed"),
+            Error::NotUnderstood => StatusCode::BAD_REQUEST.into_response(),
             Error::Changed => why(StatusCode::CONFLICT, "changed"),
             Error::Taken(path) => {
                 let why = serde_json::json!({ "error": "taken", "path": path });

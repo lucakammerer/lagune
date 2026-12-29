@@ -106,12 +106,24 @@ impl Computer {
     /// Calls `check` while the device runs, with a message for every sync. Then the device is
     /// revoked, which has to stop it.
     fn while_running(&mut self, pace: Pace, check: impl FnOnce(&Self, &Receiver<()>)) {
+        self.while_stepping(pace, || {}, check);
+    }
+
+    /// The same, with a call of `before_step` in the middle of a sync before each of its steps.
+    fn while_stepping(
+        &mut self,
+        pace: Pace,
+        mut before_step: impl FnMut() + Send + 'static,
+        check: impl FnOnce(&Self, &Receiver<()>),
+    ) {
         let mut device = self.device.take().unwrap();
         let (sender, syncs) = mpsc::channel();
         let running = thread::spawn(move || {
             device.keep_synced(&pace, &mut |_, result| {
                 if result.is_some() {
                     let _ = sender.send(());
+                } else {
+                    before_step();
                 }
             })
         });
@@ -856,21 +868,22 @@ fn a_running_device_notices_what_happens_during_a_sync() {
     let (process, folder) = start("during-sync");
     let observer = Observer::new(&process);
     let mut first = Computer::new(&process, &folder, "first");
-    for number in 0..300 {
+    for number in 0..20 {
         first.write(&number.to_string(), &number.to_string());
     }
     let pace = Pace {
         scan: HOUR,
         verification: HOUR,
     };
-    first.while_running(pace, |first, syncs| {
-        while observer.journal().is_empty() {
-            thread::sleep(Duration::from_millis(1));
+    let late = first.path("late");
+    let mut steps = 0;
+    let write_late = move || {
+        steps += 1;
+        if steps == 10 {
+            fs::write(&late, "late").unwrap();
         }
-        first.write("late", "late");
-        assert!(syncs.try_recv().is_err(), "the first sync is over already");
-        observer.wait_for("late");
-    });
+    };
+    first.while_stepping(pace, write_late, |_, _| observer.wait_for("late"));
 }
 
 /// It only changes the index, and nobody watches the folder `.git`.
@@ -2755,6 +2768,7 @@ fn a_disk_over_a_synced_folder_stops_the_sync_even_if_that_is_empty() {
     first.write("mine", "1");
     first.sync();
     assert!(first.path("moved").exists());
+    unmount(&disk);
 }
 
 /// Passes everything on to `server`, and creates `pause` when a device asks for a chunk.

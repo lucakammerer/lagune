@@ -766,15 +766,17 @@ fn a_resource_fork_is_never_kept_quiet() {
 #[test]
 fn status_never_says_that_all_is_synced_too_early() {
     let (folder, _process, address) = start("cli-progress");
+    let line = Line::new(&address);
     let laptop = Computer::new(&folder, "laptop");
-    let login = laptop.login(&format!("http://{address}"), PASSWORD);
+    let login = laptop.login(&format!("http://{}", line.address), PASSWORD);
     assert!(login.status.success());
-    for number in 0..500 {
-        laptop.write(&number.to_string(), &number.to_string());
-    }
+    // More than the line lets through.
+    laptop.write("a", &"a".repeat(1 << 20));
+    line.limit.store(line.passed() + (1 << 19), Relaxed);
     let running = laptop.sync();
     laptop.wait_for_status(&["Changes left: "]);
     drop(running);
+    line.limit.store(usize::MAX, Relaxed);
     let status = laptop.status();
     assert!(!status.contains("Everything"), "{status}");
     let _running = laptop.sync();

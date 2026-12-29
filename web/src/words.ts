@@ -164,6 +164,7 @@ const de = {
   uploads: "Uploads",
   sending: "Wird hochgeladen",
   checking: "Wird geprüft",
+  keepOpen: "Lass die App offen, bis alles hochgeladen ist.",
   uploadingNow: (number: number) =>
     number === 1 ? "1 Datei lädt hoch" : `${count(number)} Dateien laden hoch`,
   uploading: (number: number, all: number) => `${count(number)} von ${count(all)} hochgeladen`,
@@ -501,6 +502,7 @@ const en: Words = {
   uploads: "Uploads",
   sending: "Uploading",
   checking: "Checking",
+  keepOpen: "Keep the app open until everything is uploaded.",
   uploadingNow: (number) => (number === 1 ? "Uploading 1 file" : `Uploading ${count(number)} files`),
   uploading: (number, all) => `${count(number)} of ${count(all)} uploaded`,
   uploaded: (number) => (number === 1 ? "1 file uploaded." : `${count(number)} files uploaded.`),

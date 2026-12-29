@@ -1,0 +1,44 @@
+name: trial
+on:
+  push:
+    branches: [work/fast-start]
+permissions:
+  contents: read
+jobs:
+  start:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          rustup component add rustfmt; cargo fmt --check || true
+          sudo apt-get update -qq
+          sudo apt-get install -qq "linux-tools-$(uname -r)"
+          sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+      - run: |
+          git worktree add ../old origin/main
+          build() {
+            sed -i 's/^ENV CARGO_PROFILE_RELEASE_STRIP=true/ENV CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS=-Cforce-frame-pointers=yes/' $1/Dockerfile
+            docker build --target program --output type=local,dest=out-$2 $1 && mkdir -p out && mv out-$2/lagune out/$2
+          }
+          build ../old old & build . new & wait
+          ls -l out
+          cargo bench --locked -p server --bench many_files --no-run
+      - shell: bash
+        env:
+          PROFILE: sudo perf record -q -e cpu-clock -a -F 299 --call-graph fp -o /tmp/perf-$OTHER.data -- sleep 27
+        run: |
+          export PROGRAMS="$PWD/out/old $PWD/out/new"
+          timeout 70m cargo bench --locked -p server --bench many_files -- "$RUNNER_TEMP" "$PWD/out/new" 700000
+      - if: always()
+        run: |
+          for name in old new; do
+            file=/tmp/perf-$name-1.data
+            report() { sudo perf report -i "$file" --comm $name --percentage relative --stdio "$@" 2> /dev/null | grep -v '^#' | grep -v '^$'; }
+            echo "=== $name flat"; report --no-children -g none --percent-limit 0.7 | cut -c1-140 | head -60
+            echo "=== $name with callees"; report --children -g none --percent-limit 1 | grep -v 'inlined' | cut -c1-140 | head -130
+            echo "=== $name memmove from"; report --no-children -S memmove -g caller,0.5,callee --max-stack 4 | cut -c1-140 | head -50
+          done

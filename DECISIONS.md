@@ -548,4 +548,4 @@ The simulated device and server do this already. The real ones have to do the sa
 - **`a_browser_that_is_signed_out_does_nothing_more`** expects 422 without a password, and 400 if it says neither which one nor all others.
 - **`a_password_may_be_tried_ten_times`** asks all routes that take a password, and `a_forgotten_password_is_replaced` also signs out all devices.
 - **The tests of the settings in the web app** type the password before a browser is signed out. A new password signs out the devices there, unless somebody takes the tick away.
-- **`damaged_requests_do_no_harm`** leaves out who signed in and who had a wrong password when it looks for errors, because the server says that now.
+- **`damaged_requests_do_no_harm`** leaves out who signed in and who had a wrong password when it looks for errors, because the server says that now. The same for names without an account, which the damage makes only sometimes, so nobody had noticed.

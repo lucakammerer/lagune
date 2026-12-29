@@ -1,0 +1,46 @@
+# The tests that kill the programs, for longer than every commit can wait: a device at every single write while it sends
+# and gets large files, and an hour of histories in which computers and server are killed in turn.
+name: kills
+
+on:
+  schedule:
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kills
+
+jobs:
+  kills:
+    if: github.event.repository.private == false
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - test: -p server --test device_kills
+          - test: -p client --test program_kills
+    name: ${{ matrix.test }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: 1
+      EVERY_KILL: 1
+      KILL_SECONDS: 3600
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # As in gate.yml.
+      - run: |
+          sudo sed -i 's/^Components:.*/Components: main/' /etc/apt/sources.list.d/ubuntu.sources
+          sudo apt-get update -qq
+          sudo apt-get install -qq --no-install-recommends strace
+          truncate -s 2G /dev/shm/tests
+          mkfs.ext4 -q -i 8192 -E root_owner="$(id -u):$(id -g)" /dev/shm/tests
+          mkdir -p target/tmp
+          sudo mount /dev/shm/tests target/tmp
+      # Every run has seeds of its own. A failure says how to repeat it.
+      - run: KILL_SEED=$((GITHUB_RUN_NUMBER * 1000000)) cargo test --locked ${{ matrix.test }}

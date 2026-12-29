@@ -21,7 +21,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{MethodRouter, get, post},
 };
-use blake3::{Hash, Hasher};
+use blake3::Hash;
 use engine::{Content, FileId, Kind, Node, Op, Tree};
 use futures_util::{StreamExt, stream};
 use percent_encoding::percent_decode;
@@ -34,15 +34,15 @@ use unicode_normalization::UnicodeNormalization;
 use crate::{
     Accounts, Error, Limit, SHORTEST_PASSWORD, Server, connection,
     demo::{self, Demo, Who},
-    garbage::Sending,
     history::{self, Detail},
     lock,
     network::{
-        self, HALF, LISTS, PATIENCE, SMALL, SOON, Shared, aside, read_login, tell, turn_to_hash,
-        with_files,
+        self, ANSWERS_OF_ONE, HALF, LISTS, PATIENCE, SMALL, SOON, Shared, aside, read_login, tell,
+        turn_to_hash, with_files,
     },
     places::{Place as Reserved, within},
-    refuse_foreign, sign_ins, space, trash,
+    refuse_foreign, shares, sign_ins, space, trash,
+    uploads::Partial,
 };
 
 /// The names of the cookie with the session. `__Host-` makes browsers refuse it from any other computer,
@@ -51,7 +51,10 @@ use crate::{
 const SESSION: &[&str; 2] = &["lagune-token", "__Host-token"];
 
 /// The browser sends it with everything, but not if a page of somebody else has begun the request.
-const SESSION_SITE: &str = "SameSite=Strict";
+pub const SESSION_SITE: &str = "SameSite=Strict";
+
+/// 180 days, after which the session is over in any case.
+const LIFE: &str = "; Max-Age=15552000";
 
 /// The same for a visitor of the demo. Whoever follows a link to it from elsewhere finds their files
 /// again. Only the page itself can be reached like this, see [`only_for_the_app`].
@@ -93,6 +96,8 @@ pub fn routes(base: &str, accounts: &Arc<Accounts>) -> Router<Arc<Accounts>> {
         .route(&at("web/folders"), get(folders))
         .route(&at("web/file/{id}"), get(file))
         .route(&at("web/upload"), post(upload))
+        .route(&at("web/part"), post(part))
+        .route(&at("web/part/end"), post(end_parts).layer(small()))
         .route(&at("web/create"), post(create).layer(limited()))
         .route(&at("web/move"), post(relocate).layer(limited()))
         .route(&at("web/delete"), post(delete).layer(limited()))
@@ -139,6 +144,9 @@ pub fn routes(base: &str, accounts: &Arc<Accounts>) -> Router<Arc<Accounts>> {
     }
     // Without this, whoever mistypes an address of any page would get what a foreign page gets.
     router = router.fallback(|| async { StatusCode::NOT_FOUND });
+    if !is_demo {
+        router = router.merge(shares::routes());
+    }
     let policy = app_policy(is_demo);
     for &(address, kind, content) in APP {
         let content = Bytes::from_static(content);
@@ -160,7 +168,7 @@ pub fn routes(base: &str, accounts: &Arc<Accounts>) -> Router<Arc<Accounts>> {
     router.layer(from_fn(protect))
 }
 
-fn app_policy(is_demo: bool) -> String {
+pub fn app_policy(is_demo: bool) -> String {
     // Otherwise a page could put ours into a frame, to make its visitor click on what they do not see.
     let frames = if is_demo { "'self'" } else { "'none'" };
     format!("{APP_POLICY} {frames}")
@@ -194,7 +202,7 @@ const PAGE: &str = include_str!("../../../web/index.html");
 /// In place of `{{name}}` in our pages.
 pub const NAME: &str = "Lagune";
 
-fn with_name(page: &str) -> String {
+pub fn with_name(page: &str) -> String {
     page.replace("{{name}}", NAME)
 }
 
@@ -280,11 +288,25 @@ async fn page(State(accounts): Shared, headers: HeaderMap) -> Result<Response, F
     if let Some(token) = token {
         let address = sign_ins::address(&headers);
         let write = move |_, server: &Server| {
-            start.root = Some(list(server, FileId::ROOT)?);
-            start.folders = Some(list_folders(server)?);
+            let start = Start {
+                root: Some(list(server, FileId::ROOT)?),
+                folders: Some(list_folders(server)?),
+                account: start.account.clone(),
+                ..start
+            };
             write_page(&start, is_demo)
         };
-        let written = tell(accounts.clone(), Who { token, address }, None, write).await;
+        let size = |_, server: &Server| {
+            let folders = list_folders(server)?.folders;
+            let folders: usize = folders.iter().map(|it| size_of_entry(&it.name)).sum();
+            Ok(folders + size_of_folder(server, FileId::ROOT)?)
+        };
+        let who = Who { token, address };
+        let written = async {
+            let size = with_files(accounts.clone(), token, None, size).await?;
+            tell(accounts.clone(), who, None, for_browsers, Some(size), write).await
+        };
+        let written = written.await;
         if is_demo && matches!(written, Err(Error::Busy)) {
             return Ok(sorry(StatusCode::SERVICE_UNAVAILABLE));
         }
@@ -326,7 +348,7 @@ fn write_page(start: &Start, is_demo: bool) -> Result<Vec<u8>, Error> {
     answer.finish(written)
 }
 
-fn write_json(value: &impl Serialize, is_demo: bool) -> Result<Vec<u8>, Error> {
+pub fn write_json(value: &impl Serialize, is_demo: bool) -> Result<Vec<u8>, Error> {
     let mut answer = Answer::new(is_demo);
     let written = serde_json::to_writer(&mut answer, value);
     answer.finish(written.map_err(io::Error::from))
@@ -392,17 +414,21 @@ impl Write for InPage<'_> {
     }
 }
 
+fn for_browsers(server: &Server) -> (Arc<Semaphore>, usize) {
+    (server.lists.clone(), ANSWERS_OF_ONE)
+}
+
 /// [`tell`] for the app.
 async fn tell_app<T: Serialize>(
     accounts: Arc<Accounts>,
     who: Who,
     places: Option<&'static Semaphore>,
-    work: impl FnOnce(i64, &Server) -> Result<T, Error> + Send + 'static,
+    size: Option<usize>,
+    work: impl Fn(i64, &Server) -> Result<T, Error> + Send + Sync + 'static,
 ) -> Result<Response, Failure> {
     let is_demo = accounts.demo.is_some();
-    let answer = tell(accounts, who, places, move |device, server| {
-        write_json(&work(device, server)?, is_demo)
-    });
+    let write = move |device, server: &Server| write_json(&work(device, server)?, is_demo);
+    let answer = tell(accounts, who, places, for_browsers, size, write);
     let kind = [(header::CONTENT_TYPE, "application/json")];
     Ok((kind, answer.await?).into_response())
 }
@@ -437,7 +463,7 @@ async fn limit_visitors(State(accounts): Shared, request: Request, next: Next) -
     }
 }
 
-async fn hide_from_search(mut response: Response) -> Response {
+pub async fn hide_from_search(mut response: Response) -> Response {
     let noindex = HeaderValue::from_static("noindex");
     response.headers_mut().insert("x-robots-tag", noindex);
     response
@@ -480,7 +506,7 @@ async fn protect(request: Request, next: Next) -> Response {
 
 /// The browser adds the cookie, whichever page asks. It also says which one that is, and no page can
 /// change what it says.
-async fn only_for_the_app(request: Request, next: Next) -> Response {
+pub async fn only_for_the_app(request: Request, next: Next) -> Response {
     if is_from_the_app(request.headers()) || is_link_here(&request) {
         next.run(request).await
     } else {
@@ -500,7 +526,7 @@ pub fn is_from_the_app(headers: &HeaderMap) -> bool {
 
 /// Whether a browser asks on the computer of the server itself and without TLS. A page of somebody else
 /// that leads there has another name.
-fn is_here(headers: &HeaderMap) -> bool {
+pub fn is_here(headers: &HeaderMap) -> bool {
     let host = headers.get(header::HOST).and_then(|it| it.to_str().ok());
     let host = host.unwrap_or_default();
     let name = match host.rsplit_once(':') {
@@ -514,7 +540,7 @@ fn is_here(headers: &HeaderMap) -> bool {
 }
 
 /// Whether the browser says that a page of this very address asks, without TLS.
-fn is_own_origin(headers: &HeaderMap) -> bool {
+pub fn is_own_origin(headers: &HeaderMap) -> bool {
     let [origin, host] = [header::ORIGIN, header::HOST].map(|it| headers.get(it));
     let origin = origin.and_then(|it| it.as_bytes().strip_prefix(b"http://"));
     origin.is_some() && origin == host.map(|it| it.as_bytes())
@@ -536,7 +562,7 @@ fn is_link_here(request: &Request) -> bool {
 /// have two that begin with `__Host-`. Of the others, another program on this computer could have set one,
 /// and whoever took the first or the one that is valid would let that program choose whose files somebody
 /// sees and adds to.
-fn read_cookies<'a>(
+pub fn read_cookies<'a>(
     headers: &'a HeaderMap,
     names: &'static [&'static str; 2],
 ) -> impl Iterator<Item = &'a [u8]> {
@@ -560,7 +586,7 @@ fn read_cookies<'a>(
 
 /// Which of the names, and how the browser has to treat it: no script can read it, and without TLS it is
 /// sent only if `is_plain`.
-fn cookie_rules(names: &[&'static str; 2], is_plain: bool) -> [&'static str; 2] {
+pub fn cookie_rules(names: &[&'static str; 2], is_plain: bool) -> [&'static str; 2] {
     match is_plain {
         true => [names[0], "HttpOnly"],
         false => [names[1], "Secure; HttpOnly"],
@@ -584,10 +610,13 @@ struct Login {
     code: Option<String>,
     /// What its user sees in the list of devices.
     device: String,
+    /// Whether the browser keeps the cookie when it is closed.
+    #[serde(default)]
+    stays: bool,
 }
 
 /// The body of a request, unless it takes too long. A form cannot send this: it has another type.
-async fn json<T: DeserializeOwned>(request: Request) -> Result<T, Response> {
+pub async fn json<T: DeserializeOwned>(request: Request) -> Result<T, Response> {
     match timeout(PATIENCE, Json::from_request(request, &())).await {
         Ok(Ok(Json(value))) => Ok(value),
         Ok(Err(wrong)) => Err(wrong.into_response()),
@@ -609,6 +638,7 @@ async fn login(State(accounts): Shared, request: Request) -> Result<Response, Fa
         Ok(login) => login,
         Err(wrong) => return Ok(wrong),
     };
+    let life = if login.stays { LIFE } else { "" };
     let turn = turn_to_hash().await?;
     let token = aside(move || {
         let _turn = turn;
@@ -619,7 +649,7 @@ async fn login(State(accounts): Shared, request: Request) -> Result<Response, Fa
     })
     .await?;
     let token = Hash::from_bytes(token);
-    let cookie = format!("{name}={token}; Path=/; {rules}; {SESSION_SITE}");
+    let cookie = format!("{name}={token}; Path=/; {rules}; {SESSION_SITE}{life}");
     Ok([(header::SET_COOKIE, cookie)].into_response())
 }
 
@@ -864,7 +894,7 @@ struct Folder {
 }
 
 #[derive(Serialize)]
-struct Entry {
+pub struct Entry {
     id: String,
     name: String,
     folder: bool,
@@ -895,7 +925,7 @@ fn count_files(tree: &Tree, folder: FileId, left: &mut usize) -> Option<usize> {
 
 /// In bytes, in a list. Folders can be in each other without an end, but no program on Linux can open a
 /// longer path.
-const LONGEST_PATH: usize = 4096;
+pub const LONGEST_PATH: usize = 4096;
 
 /// With the place where it is, for a list of files from everywhere.
 #[derive(Serialize)]
@@ -923,7 +953,7 @@ impl Found {
 }
 
 /// For [`history::path`].
-fn whole_or_cut((path, is_whole): (String, bool)) -> String {
+pub fn whole_or_cut((path, is_whole): (String, bool)) -> String {
     if is_whole {
         path
     } else {
@@ -933,7 +963,7 @@ fn whole_or_cut((path, is_whole): (String, bool)) -> String {
 
 impl Entry {
     /// As it was when the journal had `seen` entries.
-    fn new(database: &Connection, seen: i64, id: FileId, node: &Node) -> Result<Self, Error> {
+    pub fn new(database: &Connection, seen: i64, id: FileId, node: &Node) -> Result<Self, Error> {
         let Detail { size, time, .. } = history::last_change(database, id, seen)?;
         Ok(Self {
             id: write_id(id),
@@ -951,8 +981,39 @@ async fn folder(
     Session(who): Session,
     Path(id): Path<String>,
 ) -> Result<Response, Failure> {
+    let same = id.clone();
+    let size = move |_, server: &Server| size_of_folder(server, parse(&same)?);
+    let size = with_files(accounts.clone(), who.token, None, size).await?;
     let work = move |_, server: &Server| list(server, parse(&id)?);
-    tell_app(accounts, who, None, work).await
+    tell_app(accounts, who, None, Some(size), work).await
+}
+
+/// What it takes to have something in a list, in bytes, and never too little. The name is there twice for a
+/// moment. In JSON, and in a page, some characters are longer.
+fn size_of_entry(name: &str) -> usize {
+    let bytes = name.bytes().map(|byte| match byte {
+        b'"' | b'\\' => 3,
+        ..b' ' | b'<' => 7,
+        _ => 2,
+    });
+    500 + bytes.sum::<usize>()
+}
+
+/// The same for all that is in `folder`, with `above` for the way to it.
+pub fn size_of_list<'a>(
+    tree: &'a Tree,
+    folder: FileId,
+    above: impl Iterator<Item = &'a Node>,
+) -> usize {
+    let nodes = tree.children(folder).map(|(_, node)| node).chain(above);
+    nodes.map(|node| size_of_entry(&node.name)).sum()
+}
+
+/// What [`list`] needs.
+fn size_of_folder(server: &Server, id: FileId) -> Result<usize, Error> {
+    let (tree, _) = server.look()?;
+    let above = iter::successors(tree.get(id), |node| tree.get(node.parent));
+    Ok(size_of_list(&tree, id, above))
 }
 
 fn list(server: &Server, id: FileId) -> Result<Folder, Error> {
@@ -966,19 +1027,31 @@ fn list(server: &Server, id: FileId) -> Result<Folder, Error> {
     let above = iter::successors(node(id), |(_, child)| node(child.parent));
     let mut path = above.map(entry).collect::<Result<Vec<_>, _>>()?;
     path.reverse();
-    let mut left = COUNTED;
-    let entries = tree.children(id).map(|(id, node)| {
-        let mut entry = entry((id, node))?;
-        if entry.folder {
-            entry.files = count_files(&tree, id, &mut left);
-        }
-        Ok::<_, Error>(entry)
-    });
+    drop(database);
     Ok(Folder {
         path,
-        entries: entries.collect::<Result<_, _>>()?,
+        entries: entries_of(server, end.seen, &tree, id)?,
         seen: write_seen(end),
     })
+}
+
+/// What is in a folder of `tree`, which is how everything was when the journal had `seen` entries. Others
+/// get their turn at the details in between, however much there is in it.
+pub fn entries_of(
+    server: &Server,
+    seen: i64,
+    tree: &Tree,
+    folder: FileId,
+) -> Result<Vec<Entry>, Error> {
+    let mut left = COUNTED;
+    let entries = tree.children(folder).map(|(id, node)| {
+        let mut entry = Entry::new(&lock(&server.details), seen, id, node)?;
+        if entry.folder {
+            entry.files = count_files(tree, id, &mut left);
+        }
+        Ok(entry)
+    });
+    entries.collect()
 }
 
 /// How many folders the side bar can have.
@@ -992,7 +1065,8 @@ struct Folders {
 }
 
 async fn folders(State(accounts): Shared, Session(who): Session) -> Result<Response, Failure> {
-    tell_app(accounts, who, None, |_, server| list_folders(server)).await
+    let work = |_, server: &Server| list_folders(server);
+    tell_app(accounts, who, None, Some(0), work).await
 }
 
 /// Those that are the nearest to the root come first.
@@ -1081,12 +1155,27 @@ async fn file(
             Reserved::take(places, 1, PATIENCE).await
         }
     };
-    let place = Arc::new(place.ok_or(Error::Busy)?);
+    // This also notices if somebody has locked out the browser since the last one.
+    let read = move |hash| {
+        let read = move |_, server: &Server| Ok(server.store.get(&hash)?);
+        with_files(accounts.clone(), token, None, read)
+    };
+    Ok(send_file(chunks, place.ok_or(Error::Busy)?, read))
+}
+
+/// `place` is taken until all of it is sent.
+pub fn send_file<R>(
+    chunks: Vec<Hash>,
+    place: Reserved,
+    mut read: impl FnMut(Hash) -> R + Send + 'static,
+) -> Response
+where
+    R: Future<Output = Result<Vec<u8>, Error>> + Send + 'static,
+{
+    let place = Arc::new(place);
     let chunks = stream::iter(chunks).then(move |hash| {
         let place = place.clone();
-        // This also notices if somebody has locked out the browser since the last one.
-        let read = move |_, server: &Server| Ok(server.store.get(&hash)?);
-        let chunk = with_files(accounts.clone(), token, None, read);
+        let chunk = read(hash);
         async move {
             match chunk.await {
                 Ok(chunk) => Ok(within(&place, chunk)),
@@ -1099,7 +1188,7 @@ async fn file(
         (header::CONTENT_TYPE, "application/octet-stream"),
         (header::CONTENT_DISPOSITION, "attachment"),
     ];
-    Ok((headers, Body::from_stream(chunks)).into_response())
+    (headers, Body::from_stream(chunks)).into_response()
 }
 
 /// Where something new goes, or where a folder is. For an upload this is in a header, as JSON that is
@@ -1137,11 +1226,67 @@ pub const UPLOADS_OF_ONE: usize = 16;
 /// upload may take as long as it needs.
 const SILENCE: Duration = Duration::from_secs(30);
 
+/// One of the parts in which the app sends a large file, see [`crate::uploads`].
+#[derive(Deserialize)]
+struct Part {
+    /// New and random, the same for all of them.
+    upload: String,
+    /// How many bytes of the file come before it.
+    start: u64,
+    /// That of the whole file.
+    size: u64,
+}
+
+#[derive(Serialize)]
+struct Arrived {
+    /// Where the next part has to begin. At the end of the file, that is where it should be.
+    arrived: u64,
+}
+
+/// What the browser has stopped.
+#[derive(Deserialize)]
+struct Stopped {
+    upload: String,
+}
+
+/// A whole file in one request.
 async fn upload(
     State(accounts): Shared,
     session: Result<Session, Response>,
     headers: HeaderMap,
     body: Body,
+) -> Result<Response, Failure> {
+    receive(accounts, session, headers, body, false).await
+}
+
+/// Not the same address as for a whole file: a server that knows no parts would take the first one for all.
+/// Without a body, this only asks where the next one begins.
+async fn part(
+    State(accounts): Shared,
+    session: Result<Session, Response>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, Failure> {
+    receive(accounts, session, headers, body, true).await
+}
+
+async fn end_parts(
+    State(accounts): Shared,
+    Ask(who, Stopped { upload }): Ask<Stopped>,
+) -> Result<(), Failure> {
+    let work = move |device, server: &Server| {
+        server.forget_uploads(device, Some(parse(&upload)?.0));
+        Ok(())
+    };
+    Ok(with_files(accounts, who.token, None, work).await?)
+}
+
+async fn receive(
+    accounts: Arc<Accounts>,
+    session: Result<Session, Response>,
+    headers: HeaderMap,
+    body: Body,
+    is_part: bool,
 ) -> Result<Response, Failure> {
     let who = match session {
         Ok(Session(who)) => who,
@@ -1150,27 +1295,29 @@ async fn upload(
             return Ok(refused);
         }
     };
-    let place = headers.get("lagune-file");
-    let Some(place) =
-        place.and_then(|place| serde_json::from_slice::<Uploaded>(place.as_bytes()).ok())
-    else {
+    let part: Option<Part> = read_header(&headers, "lagune-part").filter(|_| is_part);
+    let place: Option<Uploaded> =
+        read_header(&headers, "lagune-file").filter(|_| is_part == part.is_some());
+    let Some(place) = place else {
         return Ok(StatusCode::BAD_REQUEST.into_response());
     };
     if let Uploaded::New(place) = &place {
         check_len(&place.name)?;
     }
+    let name = part.as_ref().map(|part| parse(&part.upload)).transpose()?;
     let token = who.token;
     let same = accounts.clone();
     let (device, server) = aside(move || same.enter(&token)).await?;
-    let same = server.clone();
     let len = headers.get(header::CONTENT_LENGTH);
-    let len: Option<i64> = len.and_then(|len| len.to_str().ok()?.parse().ok());
-    let bytes = len.map(i64::unsigned_abs);
+    let len: Option<u64> = len.and_then(|len| len.to_str().ok()?.parse().ok());
+    let size = part.as_ref().map_or(len, |part| Some(part.size));
     // This waits for the journal, so it needs a place as any other question.
     let work = move |_, server: &Server| {
-        foresee(server, &place, len)?;
-        // Whoever only waits for their turn must not have the space already.
-        drop(server.begin(bytes)?);
+        foresee(server, &place, size.map(u64::cast_signed))?;
+        if !is_part {
+            // Whoever only waits for their turn must not have the space already.
+            drop(server.begin(size)?);
+        }
         Ok(place)
     };
     let foreseen = with_files(accounts.clone(), token, None, work);
@@ -1182,7 +1329,7 @@ async fn upload(
         }
     };
     let reserved = match &accounts.demo {
-        Some(demo) => demo.place_for_upload(&who, bytes).await,
+        Some(demo) => demo.place_for_upload(&who, len).await,
         None => {
             // In this order for the same reason as in `wait_for_place`. They wait as long as they have to.
             let places = [server.uploads.clone(), accounts.uploads.clone()];
@@ -1193,48 +1340,78 @@ async fn upload(
         read_the_rest(body);
         return Err(Error::from(Limit::Busy).into());
     };
-    let mut sending = match aside(move || same.begin(bytes)).await {
-        Ok(sending) => sending,
-        Err(error) => {
-            read_the_rest(body);
-            return Err(error.into());
-        }
-    };
     let end = accounts.demo.as_ref().map(Demo::end_of_upload);
-    aside(move || {
+    let arrived = aside(move || {
         let _reserved = reserved;
-        let store = |sending: &mut Sending| -> Result<(), Error> {
-            let (mut hasher, mut chunks) = (Hasher::new(), Vec::new());
-            for chunk in storage::chunks(Upload::new(body, end)) {
-                let chunk = chunk?;
+        let result = server.upload(device, name.map(|name| name.0), |file| {
+            // One that comes twice, late or too early changes nothing.
+            let is_next = part.is_none_or(|part| !file.is_done && part.start == file.arrived);
+            if !is_next || len == Some(0) {
+                read_the_rest(body);
+            } else if let Err(error) = server.make_room_for(file, size) {
+                read_the_rest(body);
+                return Err(error);
+            } else {
+                let mut body = Upload::new(body, end);
                 // Otherwise a browser that was locked out could go on until the disk is full.
-                accounts.find(&token)?;
-                hasher.update(&chunk);
-                chunks.push(server.put(&chunk, sending)?);
-            }
-            // What is left of it is for the journal.
-            sending.reserved = None;
-            let content = Content(hasher.finalize().into());
-            match place {
-                Uploaded::New(place) => {
-                    let op = place.create(Kind::File(content))?;
-                    server.create(device, op, chunks)
+                let check = || accounts.find(&token).map(drop);
+                let received = server.receive(file, &mut body, size, check);
+                if received.is_err() {
+                    read_the_rest(Body::from_stream(body.body));
                 }
-                Uploaded::Version(Seen { id, seen }) => {
-                    server.replace(device, parse(&id)?, parse_seen(&seen)?, content, chunks)
+                let received = received?;
+                if !is_part {
+                    // Nobody goes on with this one.
+                    received?;
                 }
             }
-        };
-        let result = store(&mut sending);
-        if let Err(error) = &result {
-            server.give_up_after(error, &mut sending);
-        }
+            if !file.is_done && size.is_none_or(|size| size == file.arrived) {
+                put_in_place(&server, device, &place, file)?;
+            }
+            Ok(file.arrived)
+        });
         // As in `with_files`. The files of a visitor may be gone, which looks like another error.
-        accounts.find(&token)?;
+        if let Err(error) = accounts.find(&token) {
+            // It may have begun after the others of this browser were forgotten.
+            server.forget_uploads(device, None);
+            return Err(error);
+        }
         result
     })
     .await?;
-    Ok(StatusCode::OK.into_response())
+    Ok(match is_part {
+        true => Json(Arrived { arrived }).into_response(),
+        false => StatusCode::OK.into_response(),
+    })
+}
+
+/// All of the file has arrived.
+fn put_in_place(
+    server: &Server,
+    device: i64,
+    place: &Uploaded,
+    file: &mut Partial,
+) -> Result<(), Error> {
+    // What is left of it is for the journal.
+    file.sending.reserved = None;
+    let content = Content(file.hasher.finalize().into());
+    let chunks = file.chunks.clone();
+    match place {
+        Uploaded::New(place) => {
+            let op = place.create(Kind::File(content))?;
+            server.create(device, op, chunks)?;
+        }
+        Uploaded::Version(Seen { id, seen }) => {
+            server.replace(device, parse(id)?, parse_seen(seen)?, content, chunks)?;
+        }
+    }
+    file.finish();
+    Ok(())
+}
+
+/// JSON that is only ASCII.
+fn read_header<T: DeserializeOwned>(headers: &HeaderMap, name: &str) -> Option<T> {
+    serde_json::from_slice(headers.get(name)?.as_bytes()).ok()
 }
 
 /// Some browsers only look at an answer after all is sent, and lose it if the server hangs up.
@@ -1352,7 +1529,11 @@ async fn undelete(
     State(accounts): Shared,
     Ask(who, ask): Ask<Undelete>,
 ) -> Result<Json<Undeleted>, Failure> {
+    let (same, token) = (accounts.clone(), who.token);
+    let (_, server) = aside(move || same.enter(&token)).await?;
+    let turn = server.turn.clone().acquire_owned().await;
     let work = move |device, server: &Server| {
+        let _turn = turn;
         let parent = ask.parent.as_deref().map(parse).transpose()?;
         let name = ask.name.as_deref();
         name.map_or(Ok(()), check_len)?;
@@ -1373,9 +1554,8 @@ async fn undelete(
             made,
         })
     };
-    // It reads the journal, like the list of what is gone.
-    let undeleted = with_files(accounts, who.token, Some(&LISTS), work).await?;
-    Ok(Json(undeleted))
+    // It reads the journal, like the list of what is gone, and needs as much. But never twice, see `tell`.
+    Ok(Json(with_files(accounts, token, Some(&LISTS), work).await?))
 }
 
 #[derive(Serialize)]
@@ -1435,7 +1615,7 @@ async fn versions(
             versions,
         })
     };
-    tell_app(accounts, who, Some(&LISTS), work).await
+    tell_app(accounts, who, Some(&LISTS), None, work).await
 }
 
 #[derive(Serialize)]
@@ -1445,7 +1625,7 @@ struct DeletedFiles {
     files: Vec<DeletedFile>,
     /// Those that can come back whole, see [`Undelete`].
     folders: Vec<DeletedFolder>,
-    /// How many are not in the list, because their path is longer than [`LONGEST_PATH`].
+    /// How many are not in the list, because it would be too long with them, see [`trash::deletions`].
     #[serde(skip_serializing_if = "Option::is_none")]
     left_out: Option<usize>,
 }
@@ -1517,7 +1697,7 @@ async fn deleted(State(accounts): Shared, Session(who): Session) -> Result<Respo
             left_out: (left_out > 0).then_some(left_out),
         })
     };
-    tell_app(accounts, who, Some(&LISTS), work).await
+    tell_app(accounts, who, Some(&LISTS), None, work).await
 }
 
 /// How many files a list from everywhere has at most.
@@ -1539,7 +1719,7 @@ async fn recent(State(accounts): Shared, Session(who): Session) -> Result<Respon
             files: ids.into_iter().map(found).collect::<Result<_, _>>()?,
         })
     };
-    tell_app(accounts, who, Some(&LISTS), work).await
+    tell_app(accounts, who, Some(&LISTS), Some(0), work).await
 }
 
 #[derive(Deserialize)]
@@ -1567,6 +1747,11 @@ async fn search(
             if let Some(place) = name.find(&text) {
                 matches.push((place > 0, name, id));
             }
+            // Nearly all of them can match.
+            if matches.len() > 20 * LONGEST_LIST {
+                matches.sort_unstable();
+                matches.truncate(LONGEST_LIST);
+            }
         }
         matches.sort_unstable();
         matches.truncate(LONGEST_LIST);
@@ -1576,7 +1761,7 @@ async fn search(
             found: matches.into_iter().map(found).collect::<Result<_, _>>()?,
         })
     };
-    tell_app(accounts, who, Some(&LISTS), work).await
+    tell_app(accounts, who, Some(&LISTS), Some(0), work).await
 }
 
 /// The same for names that differ only in upper and lower case, or in how a letter like `ä` is written:
@@ -1623,7 +1808,7 @@ async fn devices(State(accounts): Shared, Session(who): Session) -> Result<Respo
             devices: devices.collect(),
         })
     };
-    tell_app(accounts, who, None, work).await
+    tell_app(accounts, who, None, Some(0), work).await
 }
 
 /// Without those that were revoked or have signed out.
@@ -1711,7 +1896,7 @@ fn check_len(name: &str) -> Result<(), Refusal> {
     }
 }
 
-fn write_id(id: FileId) -> String {
+pub fn write_id(id: FileId) -> String {
     format!("{:032x}", id.0)
 }
 
@@ -1728,18 +1913,18 @@ fn parse_seen(seen: &str) -> Result<Cursor, Error> {
     })
 }
 
-fn parse(id: &str) -> Result<FileId, Error> {
+pub fn parse(id: &str) -> Result<FileId, Error> {
     let id = u128::from_str_radix(id, 16);
     id.map(FileId).map_err(|_| not_found())
 }
 
-fn not_found() -> Error {
+pub fn not_found() -> Error {
     Refusal::Op(engine::Error::NotFound).into()
 }
 
 /// The token from the cookie. The routes of the devices do not look at cookies, and these here look
 /// at nothing else.
-struct Session(Who);
+pub struct Session(pub Who);
 
 impl FromRequestParts<Arc<Accounts>> for Session {
     type Rejection = Response;
@@ -1794,7 +1979,7 @@ impl FromRequestParts<Arc<Accounts>> for Session {
 }
 
 /// The token from the cookie, and what the app asks. The token is checked before the body is read.
-struct Ask<T>(Who, T);
+pub struct Ask<T>(pub Who, pub T);
 
 impl<T: DeserializeOwned + Send> FromRequest<Arc<Accounts>> for Ask<T> {
     type Rejection = Response;
@@ -1806,12 +1991,12 @@ impl<T: DeserializeOwned + Send> FromRequest<Arc<Accounts>> for Ask<T> {
     }
 }
 
-fn why(status: StatusCode, error: &str) -> Response {
+pub fn why(status: StatusCode, error: &str) -> Response {
     (status, Json(serde_json::json!({ "error": error }))).into_response()
 }
 
 /// Unlike to a device, a refusal is a status, because a browser would save anything else as the file.
-struct Failure(Error);
+pub struct Failure(Error);
 
 impl<E: Into<Error>> From<E> for Failure {
     fn from(error: E) -> Self {
@@ -1867,6 +2052,31 @@ impl IntoResponse for Failure {
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_in_a_list_needs_more_than_the_guess() {
+        for letter in ["a", "ä", "\"", "\\", "<", "\0", "\n", "\u{1f}", "\u{7f}"] {
+            let name = letter.repeat(255 / letter.len());
+            let guess = size_of_entry(&name);
+            let entry = Entry {
+                id: write_id(FileId(u128::MAX)),
+                name: name.clone(),
+                folder: false,
+                size: Some(i64::MIN),
+                changed: Some(i64::MIN),
+                files: Some(usize::MAX),
+            };
+            let mut answer = Answer::new(false);
+            serde_json::to_writer(InPage(&mut answer), &entry).unwrap();
+            let needed = size_of::<Entry>() + entry.id.len() + name.len() + answer.bytes.len();
+            assert!(needed <= guess, "{letter:?}: {needed} bytes, not {guess}");
         }
     }
 }

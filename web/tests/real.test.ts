@@ -2,13 +2,20 @@
 // with `LAGUNE_SERVER`, as contract.test.ts, and after it.
 
 import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { ascii } from "../src/api.ts";
+import { chromium, firefox, webkit } from "playwright-core";
+import { ascii, parseFolder } from "../src/api.ts";
+import { startProxy } from "./proxy.ts";
 import { PDF, PNG } from "./samples.ts";
 import {
   dialogs, field, file, heading, look, openSettings, PHONE, row, said, SHOTS, signIn, signOut, still, visit,
 } from "./chrome.ts";
 import { browse, codeOf, newId, PASSWORD, ROOT } from "./server.ts";
+import { useLink } from "./links.ts";
 import { doAll, keyboard, mouse } from "./tasks.ts";
 import { turnOnIn } from "./visit.ts";
 
@@ -95,6 +102,54 @@ test("the app works with the real server", { skip: !url }, async (t) => {
   await signOut(page);
   assert.deepEqual(errors, []);
 });
+
+test("a file that no proxy lets through at once arrives in parts", { skip: !url }, async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "lagune-"));
+  t.after(() => rm(folder, { recursive: true }));
+  const film = randomBytes(150_000_000);
+  await writeFile(join(folder, "film.bin"), film);
+  // The window comes only after a second, and without a slow line there may be nothing left to say by then.
+  const proxy = await startProxy(url ?? "", { largest: 100_000_000, speed: 20_000 });
+  t.after(() => proxy.close());
+  const { page } = await visit(t);
+  await page.goto(`${proxy.url}/`);
+  await signIn(page);
+  // The first one, and the question where to go on is too small to count.
+  proxy.cuts = 1;
+  const [chooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "Hochladen", exact: true }).click(),
+  ]);
+  await chooser.setFiles(join(folder, "film.bin"));
+  await page.getByText("0 von 1 hochgeladen").waitFor();
+  while (proxy.broken === 0) await page.waitForTimeout(20);
+  // Much of it is there by the second time, when it is a larger part.
+  const isFar = () => (document.querySelector<HTMLProgressElement>("#uploads progress")?.value ?? 0) > 30_000_000;
+  await page.waitForFunction(isFar, undefined, { timeout: 40_000 });
+  proxy.cuts = 1;
+  await said(page, "1 Datei hochgeladen.", 60_000);
+  assert.deepEqual([proxy.broken, proxy.refused], [2, 0]);
+
+  const ask = await browse(url ?? "", "ada", "MacBook Pro");
+  const { entries } = parseFolder(await (await ask(`web/folder/${ROOT}`)).json());
+  const id = entries.find(({ name }) => name === "film.bin")?.id;
+  const there = await ask(`web/file/${id}`);
+  assert.ok(Buffer.from(await there.arrayBuffer()).equals(film));
+});
+
+const browsers = {
+  Chrome: () => chromium.launch({ channel: "chrome" }),
+  Firefox: () => firefox.launch(),
+  WebKit: () => webkit.launch(),
+};
+
+for (const [name, launch] of Object.entries(browsers)) {
+  test(`${name}: a link of the real server, from the first look to its end`, { skip: !url }, async (t) => {
+    const browser = await launch();
+    t.after(() => browser.close());
+    await useLink(t, browser, url ?? "");
+  });
+}
 
 for (const [device, options] of [["desk", {}], ["phone", PHONE]] as const) {
   for (const [way, hand] of [["mouse", mouse], ["keyboard", keyboard]] as const) {

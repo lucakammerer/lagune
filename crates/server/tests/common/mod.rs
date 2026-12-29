@@ -61,7 +61,12 @@ impl Process {
     }
 
     /// `command` starts the server.
-    pub fn spawn(mut command: Command) -> Self {
+    pub fn spawn(command: Command) -> Self {
+        Self::try_spawn(command).expect("the server listens")
+    }
+
+    /// `None` if it ends before it listens.
+    pub fn try_spawn(mut command: Command) -> Option<Self> {
         // The disk of the tests is a small one.
         if command.get_envs().all(|(name, _)| name != KEEP_FREE) {
             command.env(KEEP_FREE, "0");
@@ -70,11 +75,12 @@ impl Process {
         let mut line = String::new();
         let stdout = child.stdout.take().unwrap();
         BufReader::new(stdout).read_line(&mut line).unwrap();
-        let address = line.trim_end().strip_prefix("listening on ").unwrap();
-        Self {
+        let address = line.trim_end().strip_prefix("listening on ");
+        let process = Self {
             child,
-            address: address.into(),
-        }
+            address: address.unwrap_or_default().into(),
+        };
+        address.is_some().then_some(process)
     }
 
     pub fn url(&self) -> String {

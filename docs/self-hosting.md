@@ -38,7 +38,7 @@ The proxy runs on the same computer and passes everything on to `127.0.0.1:8000`
 
 Lagune expects from the proxy:
 
-- the address of the visitor as the last entry of `X-Forwarded-For`. There are ten tries to sign in for each address within ten minutes. With IPv6 a /64 is one address, and a /48 has 40 tries and a /32 160.
+- the address of the visitor as the last entry of `X-Forwarded-For`. There are ten tries to sign in for each address within ten minutes. With IPv6 a /64 is one address, and a /48 has 40 tries and a /32 160. The passwords of links have ten tries of their own, and the downloads of visitors count by address too.
 - `X-Forwarded-Proto` and `Host` as the visitor used them.
 - no limit for the size of a request, and none for how long it takes. A file is one request in the browser, and the server may verify a large file for minutes.
 
@@ -96,20 +96,68 @@ See the [README](../README.md#sync-a-folder). The address is then that of the pr
 
 ## Back up
 
-Everything is in the volume, and the backup is not encrypted: whoever has it can read all files. With `umask 077` only you can read it on this computer. Keep it on a disk that is encrypted, and encrypt it before it goes to a computer of somebody else.
+This copies all accounts with every version that the server still has into the folder `lagune-backup`, while the server runs and devices sync. The next time it only takes what is new, so it can run every night. The folder is a whole backup at any time, also if the computer is switched off in the middle.
 
 ```sh
-docker stop lagune
-(umask 077 && docker run --rm -v lagune:/data:ro alpine:3.24 tar czf - -C /data . > lagune.new) || rm lagune.new
-docker start lagune
-names=$(tar tzf lagune.new) && echo "$names" | grep -x ./lagune/accounts.sqlite && mv -f lagune.new lagune.tar.gz
+mkdir -p -m 700 lagune-backup
+docker run --rm --user 0 -v lagune:/data -v "$PWD/lagune-backup":/backup \
+  ghcr.io/lucakammerer/lagune backup /data /backup
 ```
 
-The last line has to print `./lagune/accounts.sqlite`. If it does not, the new backup is empty or not complete, for example because the disk is full or there is a typing error in the name of the volume. Then `lagune.tar.gz` is still the one from before.
+If it fails, it says why, and what was there before is still good. For example, it refuses if the server has less than the backup, because then the backup is what you need. After you have restored an older one on purpose, choose a new folder.
+
+The backup is the server as it was then. If you let old versions go after some days, they are not in the next backup either. Whoever wants to go further back needs more than one. Run this after a backup, at most once a day. It keeps what is there now under its date and takes almost no space, because both have the same files on the disk:
+
+```sh
+sudo cp -alT lagune-backup "lagune-backup-$(date +%F)"
+```
+
+To restore such a day, put its folder into the commands below. Delete a day whenever you like. `lagune-backup` itself never gets smaller. When it is too large, begin a new folder, and delete the old one when the new one is verified.
+
+A backup on the same disk does not help if the disk breaks. It is also not encrypted: whoever has it can read all files. Only root can read this folder. Keep it on a disk that is encrypted, and encrypt it before it goes to a computer of somebody else. If another program copies it from here, not while a backup runs, and verify the copy each time: a file of which only half arrived is never copied again. Never start a server on the backup itself: it would write into it, and also into the one of the same day from the command above, because both have the same files. Copy it first, with `cp -a` and without `l`.
+
+## Verify
+
+This reads every byte and names every file and version that is not whole any more. It changes none of them. Do it now and then, because nobody notices a broken disk otherwise.
+
+```sh
+docker run --rm --user 0 -v "$PWD/lagune-backup":/backup:ro ghcr.io/lucakammerer/lagune verify /backup
+```
+
+The same for the server itself, which goes on meanwhile:
+
+```sh
+docker exec lagune /lagune-server verify /data
+```
+
+If something is damaged on the server, back up once more into the same folder first. That takes what is new and keeps what is whole there, even if it says in the end that something was not whole. If it refuses, the last backup is what you have. Verify the backup, and restore it.
+
+If something is damaged in the backup, back up and verify once more. If it still is, begin a new folder. Delete the old one only when the new one is verified.
 
 ## Restore
 
-This deletes what is in the volume now, but only if the backup can be read to its end and has an account in it.
+This deletes what is in the volume now, but only if there is a backup with accounts in the folder. Verify it before.
+
+```sh
+docker stop lagune
+docker run --rm -v lagune:/data -v "$PWD/lagune-backup":/backup:ro alpine:3.24 sh -c '
+  test -s /backup/*/accounts.sqlite && rm -rf /data/* && cp -a /backup/* /data &&
+  chown -R 65532:65532 /data' &&
+docker start lagune
+```
+
+If the container does not start again, not all of it was restored. If you can only sign in with the password from the start and there are no files, nothing was. Computers that sync notice that the server is older and send again what it lacks. What somebody only had in the browser since the backup is lost.
+
+Who may sign in is as old as the backup too. So do this right after it, if it has happened since:
+
+- **The password was changed:** the old one is good again, and the new one is not. Set it once more with `docker exec -i lagune /lagune-server password /data you`.
+- **A computer or browser was signed out:** it gets in again. `lagune devices` lists them, and `lagune sign-out <number>` signs it out once more. The app can do both too.
+- **A computer was signed in:** the server does not know it. Run `lagune sign-out` and `lagune login` there, and sync a new, empty folder. In the old one, every file would be there twice after that. What is only in the old one, copy over by hand.
+- **A link was ended:** it works again if its time is not over. End it once more in the settings of the app.
+- **The second factor was turned on:** it is off again, and nothing says so. Turn it on in the settings of the app. If it was on before the backup, make new codes for an emergency there, because those that were used since then count again.
+- **An account was made:** it is gone with its files, unless they are on a computer.
+
+A backup from before `lagune-backup`, which is a file `lagune.tar.gz`, comes back like this:
 
 ```sh
 docker stop lagune
@@ -118,10 +166,6 @@ docker run --rm -v lagune:/data -v "$PWD":/backup alpine:3.24 sh -c '
   rm -rf /data/* && tar xzpf /backup/lagune.tar.gz -C /data' &&
 docker start lagune
 ```
-
-If the container does not start again, not all of it was restored. If you can only sign in with the password from the start and there are no files, nothing was. Computers that sync notice that the server is older and send again what it lacks.
-
-The password and the second factor are those of the backup too. If it is from before you turned the second factor on, it is off now, and nothing says so. So look in the settings of the app, and make new codes for an emergency there, because those that were used since then count again.
 
 ## Update
 
@@ -139,11 +183,11 @@ docker pull ghcr.io/lucakammerer/lagune
 docker rm -f lagune
 ```
 
-`latest` is the newest state of `main`. Every image also has the first seven characters of its commit as a tag, and a released one its version, for example `0.1.0`. With compose, `LAGUNE_VERSION` in `.env` chooses one. A version may not be able to read what a newer one has written, so to go back, restore the backup from before.
+`latest` is the newest state of `main` that passed all checks. Every image also has the first seven characters of its commit as a tag, and a released one its version, for example `0.1.0`. With compose, `LAGUNE_VERSION` in `.env` chooses one. A version may not be able to read what a newer one has written, so to go back, restore the backup from before.
 
 ## New password
 
-In the app, or here if you do not know the old one. The command reads the new one from its input, at least 12 characters, and signs out all browsers. Computers that sync stay signed in, unless you add `all` at the end.
+In the app, or here if you do not know the old one. The command reads the new one from its input, at least 12 characters, and signs out all browsers. Computers that sync stay signed in, unless you add `all` at the end. Links to files and folders go on working until you end them in the settings of the app.
 
 ```sh
 docker exec -i lagune /lagune-server password /data you
@@ -166,6 +210,8 @@ A browser is signed out after 30 days without use, and 180 days after signing in
 ## Log
 
 `docker logs lagune` says who signed in, with the address and the name of the device, and who tried to sign in with a wrong password. A wrong one when somebody changes the password or signs out others is not in it. If an account has a second factor, `right password, wrong code` or `right password, one code after too many wrong ones` means that somebody knows the password, also with `in the settings` at the end. If that was not you, change it. The log also says when a second factor was turned on or off. No password is in it, and no name that is not an account, because some type their password there. Of an IPv6 address it has the /64. After 50 wrong passwords within ten minutes for one account the others for it are not listed, and the same goes for wrong codes. The same goes for all names without an account together.
+
+It also says when a link was made or ended, with the account and the number of the link. The number is in the address too, but nobody gets in with it. Neither the secret of the link nor the name of the file is in the log.
 
 ## Variables
 

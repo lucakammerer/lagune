@@ -21,7 +21,8 @@ use name_to_handle_at::{AT_EMPTY_PATH, MountId, name_to_handle_at};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{
-        Dir, Mode, OFlags, Stat, XattrFlags, fgetxattr, fremovexattr, fsetxattr, fstat,
+        Dir, FsWord, Mode, OFlags, Stat, XattrFlags, fgetxattr, fremovexattr, fsetxattr, fstat,
+        fstatfs,
         inotify::{self, CreateFlags, ReadFlags, WatchFlags},
         openat, syncfs,
     },
@@ -36,6 +37,7 @@ pub(super) const TAKES_SIMILAR_NAMES: bool = false;
 
 /// There is no Finder, so these are names like any other.
 pub(super) const FINDER_FILES: &[&str] = &[];
+pub(super) const HAS_FINDER: bool = false;
 
 /// There is an event as soon as a program writes to a file.
 pub(super) const PAUSE_PER_FILE: Option<Duration> = None;
@@ -45,6 +47,18 @@ pub(super) const EVENTS_NAME_PLACES: bool = false;
 
 /// They are there as soon as something has happened.
 pub(super) const HAS_LATE_EVENTS: bool = false;
+
+/// No program can change what a handle has.
+pub(super) const KEYS_HAVE_DATES: bool = false;
+
+/// Disks that can swap two files: ext4, XFS, Btrfs, F2FS and the memory.
+const CAN_SWAP: [FsWord; 5] = [0xef53, 0x5846_5342, 0x9123_683e, 0xf2f5_2010, 0x0102_1994];
+
+/// Whether a sync may refuse the disk of `root`, although it was possible to look at it. Only trying it would
+/// say that for sure.
+pub(crate) fn may_refuse(root: &OwnedFd) -> io::Result<bool> {
+    Ok(!CAN_SWAP.contains(&fstatfs(root)?.f_type))
+}
 
 /// The file system that the synced folder is on, and where that is mounted.
 pub(super) struct Disk {
@@ -218,8 +232,13 @@ pub(super) fn time(root: &OwnedFd) -> Option<Time> {
 pub(super) fn forget_names(_: &OwnedFd, _: &str, _: &OwnedFd) {}
 
 /// In which folder a missing file is now. Nobody has to ask, see [`Events::wait_for_news`].
-pub(super) fn folder_of(_: &OwnedFd, _: &Key, _: &Found) -> Option<FileId> {
-    None
+pub(super) fn folder_of(_: &OwnedFd, _: &Key, _: &Found) -> io::Result<Option<FileId>> {
+    Ok(None)
+}
+
+/// See [`KEYS_HAVE_DATES`].
+pub(super) fn has_new_date(_: &Key, _: &Key) -> bool {
+    false
 }
 
 /// Whether the folder that is open here does not exist any more.
@@ -264,7 +283,34 @@ pub(super) fn set_acl(file: &File, acl: &[u8]) -> Result<(), Errno> {
     }
 }
 
+/// Extended attributes are not kept here.
+#[derive(PartialEq, Eq)]
+pub(super) struct Attributes;
+
+pub(super) fn attributes(_: &File) -> io::Result<Attributes> {
+    Ok(Attributes)
+}
+
+pub(super) fn set_attributes(_: &File, _: &Attributes) -> io::Result<()> {
+    Ok(())
+}
+
+/// Only macOS has them.
+pub(super) fn has_resource_fork(_: &Stat) -> bool {
+    false
+}
+
+/// Only for disks with [`TAKES_SIMILAR_NAMES`].
+pub(super) fn composed(text: &str) -> String {
+    text.into()
+}
+
 /// Nobody else may look into a folder with the mode for that, whatever the one that it is in says.
 pub(super) fn make_private(_: &OwnedFd) -> io::Result<()> {
     Ok(())
+}
+
+/// Whoever may change a folder may delete what is in it.
+pub(super) fn unprotect(_: &OwnedFd, _: &str) -> io::Result<()> {
+    Err(Errno::ACCESS.into())
 }

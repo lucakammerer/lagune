@@ -11,7 +11,9 @@ use std::{
         net::UnixListener,
     },
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Output},
+    thread,
+    time::Duration,
 };
 
 use client::{Folder, Reason};
@@ -48,6 +50,22 @@ fn hdiutil(arguments: &[&str], path: &Path) {
     assert!(output.status.success(), "{arguments:?}: {output:?}");
 }
 
+/// Tries again as long as the system still uses the disk.
+fn detach(path: &Path) -> Output {
+    let mut tries = 0;
+    loop {
+        let mut command = Command::new("hdiutil");
+        let output = command.args(["detach", "-force"]).arg(path).output();
+        let output = output.unwrap();
+        tries += 1;
+        let is_busy = String::from_utf8_lossy(&output.stderr).contains("busy");
+        if !is_busy || tries == 20 {
+            return output;
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
 /// A disk of its own.
 struct Volume {
     image: PathBuf,
@@ -75,7 +93,8 @@ impl Volume {
     }
 
     fn detach(&self) {
-        hdiutil(&["detach", "-force"], &self.path);
+        let output = detach(&self.path);
+        assert!(output.status.success(), "{output:?}");
     }
 
     fn synced(&self) -> PathBuf {
@@ -86,14 +105,13 @@ impl Volume {
 impl Drop for Volume {
     fn drop(&mut self) {
         // It fails if the test has done that already.
-        let mut command = Command::new("hdiutil");
-        let _ = command.args(["detach", "-force"]).arg(&self.path).output();
+        detach(&self.path);
         let _ = fs::remove_dir_all(self.path.parent().unwrap());
     }
 }
 
-/// So a number is enough to recognise a file. When it was created would not help, because programs can
-/// change that.
+/// Unless the whole disk goes back to an older state. When a file was created is not enough to recognise it,
+/// because programs can set that.
 #[test]
 fn a_disk_never_uses_the_number_of_a_file_again() {
     let volume = Volume::new("lagune-numbers", "APFS");

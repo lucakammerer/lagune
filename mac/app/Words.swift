@@ -123,9 +123,10 @@ func sentence(_ item: Status.LeftOut) -> String {
         return words(
             "Die Daten von Git werden nie synchronisiert. Commits ohne Push sind nur hier.",
             "Git's own data is never synced. Commits that were not pushed are only here.")
-    case "finder":
+    case "resource_fork":
         return words(
-            "Der Finder schreibt es auf jedem Mac neu.", "The Finder writes it anew on every Mac.")
+            "Die Datei wird synchronisiert, aber nicht ihr zweiter Inhalt, den nur macOS kennt (Resource Fork).",
+            "The file is synced, but not its second content that only macOS knows (resource fork).")
     case "left_out_before":
         return words(
             "Eine Regel hat es ausgeschlossen. Die gibt es nicht mehr. Benenn es um, dann wird es synchronisiert.",

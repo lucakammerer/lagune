@@ -2,7 +2,7 @@
 
 import * as api from "./api.ts";
 import { failure } from "./folder.ts";
-import { ago } from "./names.ts";
+import { ago, date } from "./names.ts";
 import { afterwards, ask, button, copyable, create, newName, openDialog, rowOf, say, segments, shown, shut, topOf, windowOf } from "./page.ts";
 import { codeField, isAboutCode, secondFactor } from "./second-factor.ts";
 import { chosenTheme, chooseTheme, type Theme } from "./theme.ts";
@@ -96,6 +96,7 @@ export function settings(options: {
   if (!isDemo) {
     const browsers = create("div");
     const devices = create("div");
+    const links = create("div");
     const reload = async () => {
       const found = await options.reload();
       if (closing.signal.aborted) return;
@@ -134,7 +135,10 @@ export function settings(options: {
       browsers,
       heading(words.devices),
       devices,
+      heading(words.links),
+      links,
     );
+    void showLinks(links, closing.signal);
     // Until the answer is there, which may have one that has just signed in.
     showDevices(devices, options.devices, reload);
     lookAgain();
@@ -172,7 +176,8 @@ function signedIn(name: string, state: string, out?: () => void): HTMLElement {
 
 function showDevices(place: HTMLElement, devices: api.Device[], reload: () => Promise<void>): void {
   const out = (which: api.Which, title: string, done: string) => {
-    signOut(title, words.deviceOutText, (password) => api.signOutDevice(which, password), () => {
+    const text = "others" in which ? `${words.deviceOutText} ${words.linksStay}` : words.deviceOutText;
+    signOut(title, text, (password) => api.signOutDevice(which, password), () => {
       say(done);
       void reload();
     });
@@ -198,7 +203,7 @@ async function showBrowsers(place: HTMLElement, signal: AbortSignal): Promise<vo
     return;
   }
   const out = (which: api.Which, title: string, done: string) => {
-    signOut(title, undefined, (password) => api.signOutBrowser(which, password), async () => {
+    signOut(title, "others" in which ? words.linksStay : undefined, (password) => api.signOutBrowser(which, password), async () => {
       say(done);
       if (signal.aborted) return;
       await showBrowsers(place, signal);
@@ -216,6 +221,44 @@ async function showBrowsers(place: HTMLElement, signal: AbortSignal): Promise<vo
     lines.push(rowOf(button("link", words.signOutOthers, () => out({ others: true }, words.signOutOthers, words.othersOut))));
   }
   place.replaceChildren(...lines);
+}
+
+async function showLinks(place: HTMLElement, signal: AbortSignal): Promise<void> {
+  let found: api.Link[] = [];
+  const why = await failure(async () => (found = await api.links(signal))).catch(() => {});
+  if (signal.aborted) return;
+  const lines = found.map(({ id, path, hasPassword, ends }) => {
+    const label = path === null ? words.goneItem : shown(path);
+    const act = button("link", words.endLink, () => {
+      endLink(id, label, async () => {
+        await showLinks(place, signal);
+        keepFocus(place);
+      });
+    });
+    act.ariaLabel = words.endLinkTo(label);
+    const until = words.linkUntil(date(ends, language), hasPassword);
+    return rowOf(create("div", {}, label, create("span", { className: "m s", textContent: until })), act);
+  });
+  const none = why ? words.why[why] : words.noLinks;
+  if (lines.length === 0) lines.push(rowOf(create("span", { className: "m", textContent: none })));
+  place.replaceChildren(...lines);
+}
+
+function endLink(id: string, label: string, done: () => Promise<void>): void {
+  ask({
+    title: words.endLinkTitle(label),
+    text: words.endLinkText,
+    action: words.endLink,
+    isDangerous: true,
+    act: async () => {
+      const why = await failure(() => api.endLink(id));
+      if (api.isOut(why)) return undefined;
+      if (why) return words.why[why];
+      say(words.linkEnded);
+      void done();
+      return undefined;
+    },
+  });
 }
 
 function passwordField(label: string, autocomplete: AutoFill): { input: HTMLInputElement; label: HTMLElement } {
@@ -279,7 +322,7 @@ function changePassword(done: () => void): void {
   fresh.input.setAttribute("aria-describedby", rule.id);
   const { wrong } = ask({
     title: words.changePassword,
-    text: words.changePasswordText,
+    text: `${words.changePasswordText} ${words.linksStay}`,
     content: [
       user(),
       old.label,

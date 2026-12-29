@@ -18,6 +18,8 @@ const FILES: usize = 5_000;
 
 /// The allocator needs about 70 more for each file, which do not count here.
 const BYTES_PER_FILE: usize = 340;
+/// `lagune check` looks at everything for the first time, and a device needs more for that too.
+const BYTES_PER_FILE_AT_FIRST: usize = 400;
 /// What does not depend on the number of files, for example for the connection.
 const BYTES: usize = 300_000;
 
@@ -65,4 +67,11 @@ fn a_device_needs_little_memory_for_each_file() {
     let [old, new] = [path(FILES / 2), "moved".into()].map(|path| synced.join(path));
     fs::rename(old, new).unwrap();
     sync(&mut device, "one moved file");
+    drop(device);
+
+    MEMORY.reset_peak_usage();
+    client::check(&synced, true).unwrap();
+    let most = MEMORY.peak_usage() - before;
+    let limit = FILES * BYTES_PER_FILE_AT_FIRST + BYTES;
+    assert!(most < limit, "check: {most} bytes, not {limit}");
 }

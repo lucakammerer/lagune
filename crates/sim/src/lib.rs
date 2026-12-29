@@ -486,7 +486,8 @@ impl World {
             (false, _) => &NAMES,
         };
         let mut names = names.to_vec();
-        if cfg!(target_os = "macos") && self.devices[device].real.is_some() {
+        let takes_similar_names = cfg!(target_os = "macos") && self.devices[device].real.is_some();
+        if takes_similar_names {
             // Its disk takes them for the same as the names before them, unlike the simulated one.
             names.retain(|name| !["A", "e\u{301}"].contains(name));
         }
@@ -494,6 +495,10 @@ impl World {
             changed.change_widely(&mut self.rng);
         } else {
             changed.change(&names, &mut self.rng);
+        }
+        if takes_similar_names {
+            // There, a rule counts for both ways to write an `é`.
+            changed.compose_rules();
         }
         self.change_to(device, changed)
     }

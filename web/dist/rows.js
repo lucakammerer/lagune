@@ -411,7 +411,7 @@ export class List {
         const amount = create("div", { className: "sz", role: "cell" }, sent?.image ?? bytes);
         // On a phone, there is no room for it beside the name.
         const below = [row.gone ? bytes : "", row.gone && where === words.files ? "" : where].filter(Boolean);
-        const element = create("div", { className: "f", role: "row" }, names, create("div", { className: "dt", role: "cell" }, time, create("span", { className: "at", textContent: below.map((text) => ` · ${text}`).join("") })), amount, create("div", { className: "mo", role: "cell" }, this.#button(row, name)));
+        const element = create("div", { className: "f", role: "row" }, names, create("div", { className: "dt", role: "cell" }, time, create("span", { className: "at", textContent: below.map((text) => ` · ${text}`).join("") })), amount, create("div", { className: "mo", role: "cell" }, ...(row.act.kind === "none" ? [] : [this.#button(row, name)])));
         if (sent)
             element.classList.add("up");
         if (row.isInside)
@@ -467,11 +467,15 @@ export class List {
             ? iconButton("ib", words.more(name), "more", act)
             : kind === "put back"
                 ? iconButton("ib always", words.putBackThis(name), "undo", act)
-                : iconButton("ib always", words.stopThis(name), "close", act);
+                : kind === "download"
+                    ? iconButton("ib always", words.downloadThis(name), "down", act)
+                    : iconButton("ib always", words.stopThis(name), "close", act);
         if (kind === "menu")
             made.ariaHasPopup = "menu";
         if (kind === "put back")
             made.title = words.putBack;
+        if (kind === "download")
+            made.title = words.download;
         if (kind === "stop")
             made.title = words.stop;
         return made;

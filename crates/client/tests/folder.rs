@@ -263,6 +263,23 @@ fn runs_with_faults(name: &str, filter: &[&str], fault: &str) -> bool {
     true
 }
 
+/// Runs the test `name` again in a process with `value` in the environment as `variable`. False in that
+/// process.
+#[cfg(target_os = "macos")]
+fn runs_with(name: &str, variable: &str, value: &str) -> bool {
+    if env::var_os(variable).is_some() {
+        return false;
+    }
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(variable, value)
+        .output()
+        .unwrap();
+    let told = String::from_utf8_lossy(&output.stdout);
+    assert!(told.contains("1 passed; 0 failed"), "{told}");
+    true
+}
+
 /// `ext4` gives a new file the inode of the one that was deleted last, often within the same tick
 /// of the clock. If it passed for the old file, a new `.env` would be sent although a rule matches
 /// it.
@@ -1462,9 +1479,10 @@ fn a_file_with_many_names_does_not_hold_up_a_scan() {
         fs::write(path(0), "x").unwrap();
         (1..1500).for_each(|number| fs::hard_link(path(0), path(number)).unwrap());
         let [first, second] = [(); 2].map(|()| {
-            let start = Instant::now();
+            // Without what the system lets it wait for: on macOS the events can take a second.
+            let start = clock_gettime(ClockId::ThreadCPUTime);
             device.scan();
-            start.elapsed()
+            clock_gettime(ClockId::ThreadCPUTime) - start
         });
         assert!(second < first, "{test}: {first:?}, then {second:?}");
     }
@@ -1827,12 +1845,7 @@ fn a_file_that_moves_during_a_scan_never_looks_deleted() {
 #[test]
 fn a_file_that_moves_during_a_scan_without_an_event_never_looks_deleted() {
     const NAME: &str = "a_file_that_moves_during_a_scan_without_an_event_never_looks_deleted";
-    if env::var_os("LAGUNE_SILENT").is_none() {
-        let mut command = Command::new(env::current_exe().unwrap());
-        command.args(["--exact", NAME]).env("LAGUNE_SILENT", "x");
-        let output = command.output().unwrap();
-        let told = String::from_utf8(output.stdout).unwrap();
-        assert!(told.contains("1 passed; 0 failed"), "{told}");
+    if runs_with(NAME, "LAGUNE_SILENT", "x") {
         return;
     }
     let mut device = Device::with_three_folders("moves-without-event");
@@ -1843,6 +1856,74 @@ fn a_file_that_moves_during_a_scan_without_an_event_never_looks_deleted() {
     device.scan_during(&change).unwrap();
     for id in synced {
         assert!(device.folder.local().get(id).is_some(), "{id:?} is gone");
+    }
+}
+
+/// Nobody may open it, so the system does not say where it is. It may be anywhere in the folder.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unreadable_file_that_moves_without_an_event_does_not_look_deleted() {
+    const NAME: &str = "an_unreadable_file_that_moves_without_an_event_does_not_look_deleted";
+    if runs_with(NAME, "LAGUNE_SILENT", "x") {
+        return;
+    }
+    let mut device = Device::with_three_folders("unreadable-move");
+    let before = device.folder.local().clone();
+    let change = |path: &Path, [first, _, third]: [&str; 3]| {
+        let old = path.join(third).join("x");
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o0)).unwrap();
+        fs::rename(old, path.join(first).join("x moved")).unwrap();
+    };
+    let error = device.scan_during(&change).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("/x"), "{error}");
+    assert_eq!(*device.folder.local(), before);
+}
+
+/// The system has it in another folder after every look, and never tells about it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_that_moves_in_every_look_does_not_look_deleted() {
+    const NAME: &str = "a_file_that_moves_in_every_look_does_not_look_deleted";
+    if runs_with(NAME, "LAGUNE_SILENT", "x") {
+        return;
+    }
+    let mut device = Device::with_three_folders("moves-in-every-look");
+    let id = device.folder.local().at(device.id("d"), "x").unwrap();
+    device.write("d/other", "");
+    device.sync();
+    // The folder in which the file is has to be read, and the one that is read first needs something new.
+    device.write("d/other", "new");
+    device.write("new 0", "");
+    let path = device.path.clone();
+    let mut number = 0;
+    let result = device
+        .folder
+        .scan(&device.synced, &device.remote, &mut |_| {
+            let places = ["d/x", "e/x moved"].map(|place| path.join(place));
+            fs::rename(&places[number % 2], &places[1 - number % 2]).unwrap();
+            number += 1;
+            fs::write(path.join(format!("new {number}")), "").unwrap();
+            FileId(1000 + number as u128)
+        });
+    let is_there = device.folder.local().get(id).is_some();
+    assert!(result.is_err() || is_there, "after {number} looks");
+}
+
+/// What it dropped can have been about any file.
+#[cfg(target_os = "macos")]
+#[test]
+fn everything_is_scanned_if_macos_dropped_events() {
+    const NAME: &str = "everything_is_scanned_if_macos_dropped_events";
+    if runs_with(NAME, "LAGUNE_DROPPED", "x") {
+        return;
+    }
+    let mut device = Device::with_three_folders("dropped");
+    for number in 0..3 {
+        let new = format!("new {number}");
+        device.write("d/x", &new);
+        device.scan();
+        assert_eq!(device.files()["d/x"], Kind::File(content(&new)));
     }
 }
 
@@ -2486,27 +2567,14 @@ fn new_files_and_folders_belong_only_to_their_user() {
 /// Every Mac writes its own. If they were synced, they would change on all devices all the time.
 #[cfg(target_os = "macos")]
 #[test]
-fn what_the_finder_writes_is_left_out_unless_it_is_synced_already() {
+fn what_the_finder_writes_is_left_out() {
     let mut device = Device::new("finder");
-    for folder in ["old", "new"] {
-        fs::create_dir(device.path.join(folder)).unwrap();
-    }
-    let files = [".DS_Store", "Icon\r"];
-    // As an earlier version may have done.
-    device.sync();
-    for (id, name) in (1000..).zip(files) {
-        let op = create(id, device.id("old"), name, Some("synced"));
-        device.remote.apply(&op).unwrap();
-        assert!(device.folder.apply(&op, &mut &b"synced"[..]).unwrap());
-        device.synced.apply(&op);
-        device.write(&format!("new/{name}"), "new");
+    fs::create_dir(device.path.join("d")).unwrap();
+    for path in ["d/.DS_Store", "d/Icon\r", ".DS_Store"] {
+        device.write(path, "finder");
     }
     device.scan();
-    let left_out: BTreeMap<_, _> = device.folder.not_synced().collect();
-    assert_eq!(left_out.len(), files.len(), "{left_out:?}");
-    for name in files {
-        assert_eq!(left_out[&format!("new/{name}")].code, "finder");
-    }
+    assert_eq!(device.paths(), BTreeSet::from(["d".into()]));
 }
 
 /// Otherwise another device could send bytes that others here run as if they were this user.
@@ -2841,4 +2909,229 @@ fn a_file_that_moves_after_many_folders_left_does_not_look_deleted() {
     fs::rename(device.path.join("a/x"), device.path.join("b/x")).unwrap();
     device.scan();
     assert!(device.paths().contains("b/x"), "{:?}", device.paths());
+}
+
+/// Its user has protected a file, and then a new version of it arrives.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_protected_file_does_not_stop_the_others() {
+    let mut device = Device::new("protected");
+    device.write("a", "old");
+    device.sync();
+    let path = device.path.join("a");
+    let change = |args: &[&str]| {
+        let status = Command::new("chmod").args(args).arg(&path).status();
+        assert!(status.unwrap().success(), "{args:?}");
+    };
+    change(&["+a", "everyone deny delete"]);
+    device.scan();
+    let (id, content) = (device.id("a"), content("new"));
+    let op = Op::Edit { id, content };
+    let error = device.folder.apply(&op, &mut &b"new"[..]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    device.write("b", "b");
+    device.scan();
+    assert!(device.paths().contains("b"));
+    assert_eq!(device.read("a"), "old");
+    change(&["-N"]);
+    device.scan();
+    assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+    assert_eq!(device.read("a"), "new");
+}
+
+/// Only its other name is still where it was, and there is no event about the move.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_hard_link_that_moves_without_an_event_does_not_look_deleted() {
+    const NAME: &str = "a_hard_link_that_moves_without_an_event_does_not_look_deleted";
+    if runs_with(NAME, "LAGUNE_SILENT", "x") {
+        return;
+    }
+    let mut device = Device::with_three_folders("link-move");
+    for folder in FOLDERS {
+        let old = device.path.join(folder).join("x");
+        fs::hard_link(old, device.path.join("../outside").join(folder)).unwrap();
+    }
+    device.sync();
+    let synced: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
+    let result = device.scan_during(&|path, [first, _, third]| {
+        let old = path.join(third).join("x");
+        fs::rename(old, path.join(first).join("x moved")).unwrap();
+        // The system then knows the file by this name.
+        fs::read(path.join("../outside").join(third)).unwrap();
+    });
+    let local = device.folder.local();
+    let is_there = synced.iter().all(|id| local.get(*id).is_some());
+    assert!(result.is_err() || is_there);
+}
+
+/// The system still has the file, so it must not take the name that is gone for one that has only moved.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_deleted_name_of_a_hard_link_is_deleted() {
+    for other in ["../outside/x", "e/other"] {
+        for last_used in ["d/x", other] {
+            let mut device = Device::with_three_folders("link-deleted");
+            fs::hard_link(device.path.join("d/x"), device.path.join(other)).unwrap();
+            device.sync();
+            device.read(last_used);
+            fs::remove_file(device.path.join("d/x")).unwrap();
+            device.scan();
+            assert_eq!(device.paths(), device.paths_on_disk(), "{other}");
+        }
+    }
+}
+
+/// On macOS nobody has to be root for that.
+#[cfg(target_os = "macos")]
+#[test]
+fn what_is_below_a_mounted_disk_is_not_deleted() {
+    let mut device = Device::with_three_folders("mounted");
+    let image = device.path.join("../outside/image.dmg");
+    let hdiutil = |args: &[&str], path: &Path| {
+        // The system may still be busy with the disk.
+        for _ in 0..20 {
+            let status = Command::new("hdiutil").args(args).arg(path).status();
+            if status.unwrap().success() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        panic!("{args:?}");
+    };
+    hdiutil(&["create", "-size", "30m", "-fs", "APFS"], &image);
+    let ids: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
+    let are_there = |device: &Device| {
+        let local = device.folder.local();
+        ids.iter().all(|id| local.get(*id).is_some())
+    };
+    let place = device.path.join("e");
+    let mount = [
+        "attach",
+        "-nobrowse",
+        "-mountpoint",
+        place.to_str().unwrap(),
+    ];
+    hdiutil(&mount, &image);
+    // The event about the disk may come later.
+    let _ = device.try_scan();
+    let was_there = are_there(&device);
+    device.folder.verify();
+    let mounted = device.try_scan();
+    let is_there = are_there(&device);
+    hdiutil(&["detach", "-force"], &place);
+    assert!(was_there && is_there && mounted.is_err(), "{mounted:?}");
+    let _ = device.try_scan();
+    device.scan();
+    assert!(are_there(&device));
+}
+
+/// Programs of macOS write names in one way, and users write rules in the other. Git takes both for the same.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_rule_with_an_umlaut_counts_for_both_spellings() {
+    let mut device = Device::new("umlaut");
+    let [short, long] = ["\u{e4}", "a\u{308}"];
+    for (folder, rule, name) in [("d", short, long), ("e", long, short), (long, "x", "x")] {
+        fs::create_dir(device.path.join(folder)).unwrap();
+        device.write(&format!("{folder}/.gitignore"), format!("{rule}.env\n"));
+        device.write(&format!("{folder}/{name}.env"), "secret");
+        device.write(&format!("{folder}/{name}.txt"), "text");
+    }
+    device.write(".gitignore", format!("/{short}/*.txt\n"));
+    device.scan();
+    let ignored = device.folder.ignored().iter();
+    let ignored: BTreeSet<_> = ignored
+        .map(|id| device.path_of(device.folder.local().get(*id).unwrap()))
+        .collect();
+    let expected = [
+        format!("d/{long}.env"),
+        format!("e/{short}.env"),
+        format!("{long}/x.env"),
+        format!("{long}/x.txt"),
+    ];
+    assert_eq!(ignored, BTreeSet::from(expected));
+}
+
+/// As `touch -t`, `rsync -t` and an unpacked archive do. The file was created earlier then, too.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_with_an_older_date_is_the_same_file() {
+    let mut device = Device::with_three_folders("older-date");
+    fs::hard_link(device.path.join("e/x"), device.path.join("e/y")).unwrap();
+    device.sync();
+    let before = device.folder.local().clone();
+    for path in ["d/x", "d", "e/x", "f"] {
+        let mut command = Command::new("touch");
+        command.args(["-t", "200001010000"]);
+        let status = command.arg(device.path.join(path)).status();
+        assert!(status.unwrap().success());
+        device.scan();
+        assert_eq!(*device.folder.local(), before, "{path}");
+    }
+}
+
+/// Such as the tags in the Finder. The resource fork can even be all that a file has.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_new_version_keeps_the_extended_attributes() {
+    const TAGS: &str = "com.apple.metadata:_kMDItemUserTags";
+    const FORK: &str = "com.apple.ResourceFork";
+    let mut device = Device::new("attributes");
+    device.write("a", "old");
+    device.write("b", "old");
+    let path = device.path.join("a");
+    let set = |name: &str, value: &[u8]| {
+        setxattr(&path, name, value, XattrFlags::empty()).unwrap();
+    };
+    let get = |name: &str| {
+        let mut value = [0; 100];
+        let len = getxattr(&path, name, &mut value[..]).unwrap();
+        value[..len].to_vec()
+    };
+    set(TAGS, b"red");
+    set(FORK, b"fork");
+    device.sync();
+    let (id, content) = (device.id("a"), content("new"));
+    let op = Op::Edit { id, content };
+    assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+    assert_eq!(device.read("a"), "new");
+    assert_eq!([get(TAGS), get(FORK)], [b"red".to_vec(), b"fork".to_vec()]);
+    device.scan();
+    let not_synced: Vec<_> = device.folder.not_synced().collect();
+    assert_eq!(not_synced.len(), 1, "{not_synced:?}");
+    let (name, why) = &not_synced[0];
+    assert_eq!((&**name, &*why.code), ("a", "resource_fork"));
+}
+
+/// To read it would download it. Only the system can set the flag for that, so here another one has its
+/// meaning, `UF_NODUMP`.
+#[cfg(target_os = "macos")]
+#[test]
+fn what_is_only_in_the_cloud_of_another_program_is_left_out() {
+    const NAME: &str = "what_is_only_in_the_cloud_of_another_program_is_left_out";
+    if runs_with(NAME, "LAGUNE_DATALESS", "1") {
+        return;
+    }
+    let mut device = Device::new("cloud");
+    device.write("synced", "1");
+    device.sync();
+    let send_away = |path: &str| {
+        let mut command = Command::new("chflags");
+        let status = command.arg("nodump").arg(device.path.join(path)).status();
+        assert!(status.unwrap().success());
+    };
+    fs::create_dir(device.path.join("d")).unwrap();
+    device.write("d/x", "x");
+    device.write("a", "a");
+    ["a", "d"].into_iter().for_each(send_away);
+    send_away("synced");
+    let error = device.try_scan().unwrap_err();
+    assert!(error.to_string().contains("synced"), "{error}");
+    assert!(device.paths().contains("synced"));
+    fs::remove_file(device.path.join("synced")).unwrap();
+    device.scan();
+    let left_out = ["a", "d"].map(|name| (name, Reason::Placeholder));
+    assert_eq!(device.left_out(), left_out);
+    assert!(!device.paths().contains("d/x"));
 }

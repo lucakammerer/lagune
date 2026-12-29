@@ -72,8 +72,8 @@ const de = {
   emptyTrashText: "Gelöschte Dateien liegen erst einmal hier.",
   leftOut: (number: number) =>
     number === 1
-      ? "1 weitere Datei fehlt in der Liste, weil ihr Pfad zu lang ist."
-      : `${count(number)} weitere Dateien fehlen in der Liste, weil ihr Pfad zu lang ist.`,
+      ? "1 weitere Datei fehlt, weil die Liste sonst zu lang wäre."
+      : `${count(number)} weitere Dateien fehlen, weil die Liste sonst zu lang wäre.`,
   toFiles: "Zu den Dateien",
   notShown: "Das lässt sich nicht anzeigen",
   loading: "Wird geladen",
@@ -163,6 +163,8 @@ const de = {
   // Uploading
   uploads: "Uploads",
   sending: "Wird hochgeladen",
+  checking: "Wird geprüft",
+  keepOpen: "Lass die App offen, bis alles hochgeladen ist.",
   uploadingNow: (number: number) =>
     number === 1 ? "1 Datei lädt hoch" : `${count(number)} Dateien laden hoch`,
   uploading: (number: number, all: number) => `${count(number)} von ${count(all)} hochgeladen`,
@@ -276,6 +278,37 @@ const de = {
   previousAndNext: "Vorherige und nächste Datei",
   takeBack: "Letzte Änderung zurücknehmen",
 
+  // Links for people without an account
+  links: "Links",
+  link: "Link",
+  makeLink: "Link erstellen",
+  makeLinkTitle: (text: string) => `Link zu ${name(text)}`,
+  linkText: "Wer den Link hat, kann die Datei ohne Konto ansehen und herunterladen, immer in der neuesten Version.",
+  folderLinkText:
+    "Wer den Link hat, kann ohne Konto alles in diesem Ordner ansehen und herunterladen, auch was später dazukommt.",
+  linkLasts: "Gültig",
+  days: (number: number) => (number === 365 ? "1 Jahr" : `${count(number)} Tage`),
+  linkPassword: "Passwort, wenn du eines möchtest",
+  linkIsMade: "Der Link ist fertig",
+  linkIsMadeText: "Kopier ihn jetzt. Später lässt er sich nicht mehr anzeigen, nur beenden, in den Einstellungen.",
+  copyLink: "Link kopieren",
+  noLinks: "Gerade gilt kein Link. Du erstellst einen im Menü einer Datei oder eines Ordners.",
+  goneItem: "Gelöscht",
+  linkUntil: (time: string, hasPassword: boolean) => `gilt bis ${time}${hasPassword ? ", mit Passwort" : ""}`,
+  endLink: "Beenden",
+  endLinkTo: (text: string) => `Link zu ${name(text)} beenden`,
+  endLinkTitle: (text: string) => `Link zu ${name(text)} beenden?`,
+  endLinkText: "Wer ihn hat, sieht dann nichts mehr. Er lässt sich nicht wieder einschalten.",
+  linkEnded: "Der Link ist beendet.",
+  linksStay: "Links gelten weiter, bis sie ablaufen oder du sie hier beendest.",
+  forYou: "Für dich freigegeben",
+  downloadThis: (text: string) => `${name(text)} herunterladen`,
+  emptyShared: "Hier sind keine Dateien",
+  enterPassword: "Passwort eingeben",
+  enterPasswordText: "Du bekommst es von der Person, die dir den Link gegeben hat.",
+  linkOver: "Dieser Link gilt nicht",
+  linkOverText: "Vielleicht ist er abgelaufen, wurde beendet oder nicht vollständig kopiert. Frag die Person, von der du ihn hast.",
+
   // The demo
   demo: "Demo",
   demoEnds: (minutes: number) =>
@@ -290,6 +323,7 @@ const de = {
     taken: "Hier gibt es schon etwas mit diesem Namen.",
     changed: "Ein anderes Gerät war schneller. Es wurde nichts verändert, du siehst jetzt den neuen Stand.",
     "inside itself": "Ein Ordner passt nicht in sich selbst.",
+    "too many links": "Du hast schon 100 Links. Beende erst einen davon in den Einstellungen.",
     gone: "Das gibt es nicht mehr.",
     "signed out": "Du wurdest abgemeldet.",
     over: "Diese Demo ist abgelaufen.",
@@ -310,6 +344,7 @@ const de = {
     server: "Der Server hat ein Problem.",
   } satisfies Record<Why, string>,
   unreadable: "Das ist ein Ordner oder eine Datei, die sich nicht lesen lässt.",
+  edited: "Die Datei hat sich beim Hochladen geändert oder ist nicht mehr da.",
   problem: {
     empty: "Gib einen Namen ein.",
     sign: "Ein Name darf keinen Schrägstrich enthalten.",
@@ -382,8 +417,8 @@ const en: Words = {
   emptyTrashText: "Deleted files stay here for a while.",
   leftOut: (number) =>
     number === 1
-      ? "1 more file is missing in the list, because its path is too long."
-      : `${count(number)} more files are missing in the list, because their paths are too long.`,
+      ? "1 more file is missing, because the list would be too long."
+      : `${count(number)} more files are missing, because the list would be too long.`,
   toFiles: "Go to files",
   notShown: "This cannot be shown",
   loading: "Loading",
@@ -466,6 +501,8 @@ const en: Words = {
 
   uploads: "Uploads",
   sending: "Uploading",
+  checking: "Checking",
+  keepOpen: "Keep the app open until everything is uploaded.",
   uploadingNow: (number) => (number === 1 ? "Uploading 1 file" : `Uploading ${count(number)} files`),
   uploading: (number, all) => `${count(number)} of ${count(all)} uploaded`,
   uploaded: (number) => (number === 1 ? "1 file uploaded." : `${count(number)} files uploaded.`),
@@ -576,6 +613,36 @@ const en: Words = {
   previousAndNext: "Previous and next file",
   takeBack: "Undo the last change",
 
+  links: "Links",
+  link: "Link",
+  makeLink: "Create a link",
+  makeLinkTitle: (text) => `Link to ${name(text)}`,
+  linkText: "Whoever has the link can view and download the file without an account, always its latest version.",
+  folderLinkText:
+    "Whoever has the link can view and download everything in this folder without an account, also what is added later.",
+  linkLasts: "Works for",
+  days: (number) => (number === 365 ? "1 year" : `${count(number)} days`),
+  linkPassword: "Password, if you want one",
+  linkIsMade: "The link is ready",
+  linkIsMadeText: "Copy it now. It cannot be shown again later, only ended, in the settings.",
+  copyLink: "Copy the link",
+  noLinks: "No link works right now. You create one in the menu of a file or a folder.",
+  goneItem: "Deleted",
+  linkUntil: (time, hasPassword) => `works until ${time}${hasPassword ? ", with a password" : ""}`,
+  endLink: "End",
+  endLinkTo: (text) => `End the link to ${name(text)}`,
+  endLinkTitle: (text) => `End the link to ${name(text)}?`,
+  endLinkText: "Whoever has it then sees nothing any more. It cannot be turned on again.",
+  linkEnded: "The link has ended.",
+  linksStay: "Links go on working until they run out or you end them here.",
+  forYou: "Shared with you",
+  downloadThis: (text) => `Download ${name(text)}`,
+  emptyShared: "There are no files here",
+  enterPassword: "Enter the password",
+  enterPasswordText: "You get it from the person who gave you the link.",
+  linkOver: "This link does not work",
+  linkOverText: "It may have run out, have been ended, or not be copied completely. Ask the person you have it from.",
+
   demo: "Demo",
   demoEnds: (minutes) => `This demo ends in ${minutes === 1 ? "one minute" : `${count(minutes)} minutes`}. Then everything in it is deleted.`,
   demoOver: "This demo has ended",
@@ -587,6 +654,7 @@ const en: Words = {
     taken: "There is something with this name here already.",
     changed: "Another device was faster. Nothing was changed, and you now see the latest state.",
     "inside itself": "A folder cannot go into itself.",
+    "too many links": "You have 100 links already. End one of them in the settings first.",
     gone: "This no longer exists.",
     "signed out": "You were signed out.",
     over: "This demo has ended.",
@@ -607,6 +675,7 @@ const en: Words = {
     server: "The server has a problem.",
   },
   unreadable: "This is a folder, or a file that cannot be read.",
+  edited: "The file has changed during the upload or is not there any more.",
   problem: {
     empty: "Enter a name.",
     sign: "A name cannot have a slash in it.",

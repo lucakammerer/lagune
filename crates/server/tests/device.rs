@@ -27,6 +27,8 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
+#[cfg(target_os = "linux")]
+use std::{mem::MaybeUninit, os::fd::OwnedFd};
 
 use blake3::Hash;
 use client::{Device, Error, Pace, Remote};
@@ -37,6 +39,13 @@ use lock::wait_for_lock;
 use oorandom::Rand64;
 use protocol::{Batch, Cursor, Refusal, encode};
 use rusqlite::Connection;
+#[cfg(target_os = "linux")]
+use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+#[cfg(target_os = "macos")]
+use rustix::{
+    fs::{Mode, OFlags, open},
+    time::{ClockId, clock_gettime},
+};
 use server::{Accounts, Server, Space};
 
 /// Nothing takes this long, unless it never happens.
@@ -471,15 +480,15 @@ fn a_device_with_a_damaged_state_deletes_nothing() {
 /// which nobody else sees. If not, runs it in such a process.
 fn may_mount(name: &str) -> bool {
     const INNER: &str = "DEVICE_TEST_INNER";
-    if env::var_os(INNER).is_some() {
+    // On macOS everybody may do that, and everybody sees it.
+    if cfg!(target_os = "macos") || env::var_os(INNER).is_some() {
         return true;
     }
     // Only root needs no user namespace for that, and not every system allows one.
     let is_possible = |flags: &&str| {
         let mut command = Command::new("unshare");
         command.args([*flags, "true"]).stderr(Stdio::null());
-        // macOS has no such program.
-        command.status().is_ok_and(|status| status.success())
+        command.spawn().unwrap().wait().unwrap().success()
     };
     let Some(flags) = ["-m", "-Urm"].into_iter().find(is_possible) else {
         println!("{name} is skipped, because this user may not mount anything");
@@ -494,6 +503,50 @@ fn may_mount(name: &str) -> bool {
     false
 }
 
+/// Something in `folder` that can be mounted: on Linux another folder, on macOS the image of a disk.
+fn mountable(folder: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        let image = folder.join("elsewhere.dmg");
+        hdiutil(&["create", "-size", "30m", "-fs", "APFS"], &image);
+        return image;
+    }
+    let elsewhere = folder.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    elsewhere
+}
+
+fn mount(what: &Path, place: &Path) {
+    let path = place.to_str().unwrap();
+    if cfg!(target_os = "macos") {
+        hdiutil(&["attach", "-nobrowse", "-mountpoint", path], what);
+    } else {
+        run("mount", &["--bind", what.to_str().unwrap(), path]);
+    }
+}
+
+fn unmount(place: &Path) {
+    if cfg!(target_os = "macos") {
+        hdiutil(&["detach", "-force"], place);
+    } else {
+        run("umount", &[place.to_str().unwrap()]);
+    }
+}
+
+/// Tries again as long as the system still uses the disk.
+fn hdiutil(args: &[&str], path: &Path) {
+    for _ in 0..20 {
+        let mut command = Command::new("hdiutil");
+        let output = command.args(args).arg(path).output().unwrap();
+        if output.status.success() {
+            return;
+        }
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert!(told.contains("busy"), "{args:?}: {told}");
+        thread::sleep(Duration::from_millis(500));
+    }
+    panic!("{args:?}: the disk stays busy");
+}
+
 /// Links are not synced, so its user mounted a folder here that is elsewhere on the same disk. After a
 /// restart of the computer the device can be faster than that, and then there is only the empty folder
 /// below. Nobody deleted anything.
@@ -504,16 +557,14 @@ fn a_mounted_folder_that_is_missing_after_a_restart_is_not_deleted() {
     }
     let (process, folder) = start("mounted-folder");
     let mut first = Computer::new(&process, &folder, "first");
-    let [photos, elsewhere] = [first.path("photos"), folder.join("elsewhere")];
+    let photos = first.path("photos");
     fs::create_dir(&photos).unwrap();
-    fs::create_dir(&elsewhere).unwrap();
-    fs::write(elsewhere.join("x"), "x").unwrap();
-    let [photos, elsewhere] = [&photos, &elsewhere].map(|path| path.to_str().unwrap());
-    run("mount", &["--bind", elsewhere, photos]);
+    mount(&mountable(&folder), &photos);
+    first.write("photos/x", "x");
     first.sync();
 
     first.device = None;
-    run("umount", &[photos]);
+    unmount(&photos);
     // It may also refuse to go on. What counts is what the others have.
     first.device = first.open().ok();
     if let Some(device) = &mut first.device {
@@ -533,24 +584,22 @@ fn what_is_below_a_mounted_folder_is_not_deleted() {
     }
     let (process, folder) = start("mounted-over");
     let mut first = Computer::new(&process, &folder, "first");
-    let [photos, elsewhere] = [first.path("photos"), folder.join("elsewhere")];
+    let photos = first.path("photos");
     fs::create_dir(&photos).unwrap();
-    fs::create_dir(&elsewhere).unwrap();
     first.write("photos/x", "x");
-    fs::write(elsewhere.join("y"), "y").unwrap();
     first.sync();
     let observer = Observer::new(&process);
     let journal = observer.journal();
 
     first.device = None;
-    let [photos, elsewhere] = [&photos, &elsewhere].map(|path| path.to_str().unwrap());
-    run("mount", &["--bind", elsewhere, photos]);
+    mount(&mountable(&folder), &photos);
+    first.write("photos/y", "y");
     for _ in 0..2 {
         first.start();
         sync_all_but("photos", &mut first);
     }
     assert_eq!(observer.journal(), journal);
-    run("umount", &[photos]);
+    unmount(&photos);
     first.sync();
     assert_eq!(observer.journal(), journal);
 }
@@ -558,6 +607,10 @@ fn what_is_below_a_mounted_folder_is_not_deleted() {
 /// The same folder is mounted in two places, for example for two containers, and only one of these was
 /// synced before. The scan sees the other one first.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS mounts nothing in two places at once"
+)]
 fn a_folder_that_is_mounted_twice_hides_nothing_silently() {
     if !may_mount("a_folder_that_is_mounted_twice_hides_nothing_silently") {
         return;
@@ -962,6 +1015,7 @@ fn a_device_that_starts_again_recognises_its_files() {
     let mut first = Computer::new(&process, &folder, "first");
     let mut second = Computer::new(&process, &folder, "second");
     first.write("own", "1");
+    first.write("in its place", "3");
     second.write("from the other one", "2");
     first.sync();
     second.sync();
@@ -969,21 +1023,140 @@ fn a_device_that_starts_again_recognises_its_files() {
     second.sync();
     first.sync();
     let observer = Observer::new(&process);
-    assert_eq!(observer.journal().len(), 3);
+    assert_eq!(observer.journal().len(), 4);
 
     first.device = None;
+    first.write("in its place", "4");
     fs::rename(first.path("own"), first.path("moved")).unwrap();
     fs::rename(first.path("from the other one"), first.path("moved too")).unwrap();
     first.write("moved", "edited again");
     first.write("moved too", "edited");
     first.start();
     first.sync();
-    let later = &observer.journal()[3..];
+    let later = &observer.journal()[4..];
     let is_move = |op: &&Op| matches!(op, Op::Move { .. });
     let is_edit = |op: &&Op| matches!(op, Op::Edit { .. });
     assert_eq!(later.iter().filter(is_move).count(), 2, "{later:?}");
-    assert_eq!(later.iter().filter(is_edit).count(), 2, "{later:?}");
-    assert_eq!(later.len(), 4, "{later:?}");
+    assert_eq!(later.iter().filter(is_edit).count(), 3, "{later:?}");
+    assert_eq!(later.len(), 5, "{later:?}");
+}
+
+/// Tells when somebody opens the file.
+#[cfg(target_os = "linux")]
+struct Opened(OwnedFd);
+
+#[cfg(target_os = "linux")]
+impl Opened {
+    fn new(path: &Path) -> Self {
+        let events = inotify::init(CreateFlags::NONBLOCK).unwrap();
+        inotify::add_watch(&events, path, WatchFlags::OPEN).unwrap();
+        Self(events)
+    }
+
+    fn has_come(&self) -> bool {
+        let mut buffer = [MaybeUninit::uninit(); 4096];
+        inotify::Reader::new(&self.0, &mut buffer).next().is_ok()
+    }
+}
+
+/// The same on macOS, but only for a pipe: whoever writes to it can open it as soon as somebody reads it.
+#[cfg(target_os = "macos")]
+struct Opened(PathBuf, Receiver<()>);
+
+#[cfg(target_os = "macos")]
+impl Opened {
+    fn new(path: &Path) -> Self {
+        let (sender, opened) = mpsc::channel();
+        let pipe = path.to_owned();
+        thread::spawn(move || {
+            File::options().write(true).open(pipe).unwrap();
+            sender.send(()).unwrap();
+        });
+        // Nobody can see when it waits.
+        thread::sleep(Duration::from_millis(500));
+        Self(path.into(), opened)
+    }
+
+    fn has_come(&self) -> bool {
+        let has_come = self.1.try_recv().is_ok();
+        if !has_come {
+            // This would have shown it.
+            let flags = OFlags::RDONLY | OFlags::NONBLOCK;
+            drop(open(&self.0, flags, Mode::empty()).unwrap());
+            self.1.recv_timeout(LONG).unwrap();
+        }
+        has_come
+    }
+}
+
+/// Nothing is synced until the user does something about a file that nobody can read, and the device tries
+/// it again every few seconds until then.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_first_scan_that_fails_again_does_not_read_everything_again() {
+    let (process, folder) = start("unreadable-at-start");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("closed", "1");
+    first.write("open", "2");
+    first.sync();
+    let closed = first.path("closed");
+    let set_mode = |mode| fs::set_permissions(&closed, Permissions::from_mode(mode)).unwrap();
+    let open = first.path("open");
+    set_mode(0o000);
+    first.start();
+    let device = first.device.as_mut().unwrap();
+    device.sync().unwrap_err();
+    let opened = Opened::new(&open);
+    device.sync().unwrap_err();
+    assert!(!opened.has_come());
+    set_mode(0o600);
+    first.sync();
+}
+
+/// The same on macOS, where nobody says who opens a file. But to read these takes longer than all else.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_first_scan_that_fails_again_does_not_read_everything_again() {
+    let (process, folder) = start("unreadable-at-start");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("closed", "1");
+    first.write("open", &"2".repeat(1 << 20));
+    for number in 0..200 {
+        let folder = first.path(&number.to_string());
+        fs::create_dir(&folder).unwrap();
+        // This needs no space.
+        fs::copy(first.path("open"), folder.join("open")).unwrap();
+    }
+    first.sync();
+    fs::set_permissions(first.path("closed"), Permissions::from_mode(0)).unwrap();
+    first.start();
+    let device = first.device.as_mut().unwrap();
+    // Several threads read them, and this one is among those.
+    let now = || Duration::try_from(clock_gettime(ClockId::ThreadCPUTime)).unwrap();
+    let times = [(); 2].map(|()| {
+        let start = now();
+        device.sync().unwrap_err();
+        now() - start
+    });
+    assert!(times[1] * 4 < times[0], "{times:?}");
+}
+
+/// Whoever writes to a pipe waits until somebody opens it, and what they write is lost if that is the
+/// device.
+#[test]
+fn a_pipe_in_the_place_of_a_file_is_not_opened_after_a_restart() {
+    let (process, folder) = start("pipe-at-start");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("pipe", "1");
+    first.sync();
+    first.device = None;
+    let pipe = first.path("pipe");
+    fs::remove_file(&pipe).unwrap();
+    run("mkfifo", &[pipe.to_str().unwrap()]);
+    let opened = Opened::new(&pipe);
+    first.start();
+    first.sync();
+    assert!(!opened.has_come());
 }
 
 /// The device takes at most 64 MiB of it at once.
@@ -1020,6 +1193,9 @@ fn a_journal_can_be_larger_than_what_a_device_takes_at_once() {
         let files = computer.files();
         assert!(files.keys().eq(["after them", "mine"]), "{files:?}");
     }
+    // The disk for the files of the tests is small in the gate.
+    drop((first, second, process));
+    fs::remove_dir_all(folder).unwrap();
 }
 
 /// No other platform can have all of these beside each other. On Linux they are names like any other.
@@ -2493,12 +2669,11 @@ fn a_mounted_folder_holds_up_only_its_own_place() {
     let (process, folder) = start("mounted-in-the-way");
     let mut first = Computer::new(&process, &folder, "first");
     let mut second = Computer::new(&process, &folder, "second");
-    let [photos, elsewhere] = [first.path("photos"), folder.join("elsewhere")];
-    for path in [&photos, &elsewhere, &second.path("photos")] {
+    let photos = first.path("photos");
+    for path in [&photos, &second.path("photos")] {
         fs::create_dir(path).unwrap();
     }
-    let photos = photos.to_str().unwrap();
-    run("mount", &["--bind", elsewhere.to_str().unwrap(), photos]);
+    mount(&mountable(&folder), &photos);
     first.sync();
     second.write("photos/x", "x");
     second.write("other", "2");
@@ -2510,8 +2685,11 @@ fn a_mounted_folder_holds_up_only_its_own_place() {
     second.sync();
     assert!(first.path("other").exists());
     assert!(second.path("mine").exists());
-    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
-    run("umount", &[photos]);
+    // macOS keeps its events on the disk, in `.fseventsd`.
+    let names = fs::read_dir(&photos).unwrap();
+    let mut names = names.map(|entry| entry.unwrap().file_name());
+    assert_eq!(names.find(|name| name != ".fseventsd"), None);
+    unmount(&photos);
     first.start();
     first.sync();
     assert_eq!(first.files()["photos/x"].as_deref(), Some("x"));
@@ -2529,12 +2707,15 @@ fn a_disk_over_a_synced_folder_stops_the_sync_even_if_that_is_empty() {
     let mut first = Computer::new(&process, &folder, "first");
     let disk = first.path("disk");
     fs::create_dir(&disk).unwrap();
-    let path = disk.to_str().unwrap();
-    let mount = || run("mount", &["-t", "tmpfs", "none", path]);
+    let image = mountable(&folder);
+    let mount = || match cfg!(target_os = "macos") {
+        true => mount(&image, &disk),
+        false => run("mount", &["-t", "tmpfs", "none", disk.to_str().unwrap()]),
+    };
     mount();
     first.write("moved", "1");
     first.sync();
-    run("umount", &[path]);
+    unmount(&disk);
     first.sync();
     let observer = Observer::new(&process);
     let journal = observer.journal();
@@ -2546,7 +2727,7 @@ fn a_disk_over_a_synced_folder_stops_the_sync_even_if_that_is_empty() {
         first.start();
     }
     assert_eq!(observer.journal(), journal);
-    run("umount", &[path]);
+    unmount(&disk);
     first.sync();
     let is_deletion = |op: &Op| matches!(op, Op::Delete { .. });
     assert!(!observer.journal().iter().any(is_deletion));
@@ -3615,4 +3796,238 @@ fn a_file_that_is_too_large_leaves_space_for_small_ones() {
         observer.has(&small),
         "{taken} bytes are taken by a file that is not there: {problems:?}"
     );
+}
+
+/// Writes a rule while a large file is sent. Whether that was sent nevertheless.
+#[cfg(target_os = "macos")]
+fn is_sent_against_a_rule(process: &Process, folder: &Path, first: &mut Computer) -> bool {
+    let mut rng = Rand64::new(1);
+    let numbers = iter::repeat_with(|| rng.rand_u64().to_le_bytes());
+    let bytes: Vec<u8> = numbers.take(4 << 20).flatten().collect();
+    fs::write(first.path("large"), bytes).unwrap();
+    let rules = first.path(".laguneignore");
+    let entries = |path: &Path| fs::read_dir(path).unwrap().map(|it| it.unwrap().path());
+    let account = entries(&folder.join("server")).find(|path| path.is_dir());
+    let account = account.unwrap();
+    let count = || {
+        let folders = entries(&account).filter(|path| path.file_name().unwrap().len() == 2);
+        folders
+            .map(|folder| entries(&folder).count())
+            .sum::<usize>()
+    };
+    let before = count();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while count() == before {
+                thread::yield_now();
+            }
+            fs::write(&rules, "large\n").unwrap();
+        });
+        first.sync();
+    });
+    let journal = Observer::new(process).journal();
+    let is_large = |op: &Op| matches!(op, Op::Create { name, .. } if name == "large");
+    journal.iter().any(is_large)
+}
+
+/// A flush of the events has failed before.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_rule_during_an_upload_counts_without_events() {
+    let (process, folder) = start("deaf-rule");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("old", "old");
+    first.sync();
+    let unfinished = first.path(".cloud-unfinished");
+    set_mode(&unfinished, 0o500);
+    let is_sent = is_sent_against_a_rule(&process, &folder, &mut first);
+    set_mode(&unfinished, 0o700);
+    assert!(!is_sent, "it was sent although the rule was there before");
+}
+
+/// The event about the rule comes later than the flush.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_rule_during_an_upload_counts_with_a_late_event() {
+    const NAME: &str = "a_rule_during_an_upload_counts_with_a_late_event";
+    if env::var_os("LAGUNE_SILENT").is_none() {
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .args(["--exact", NAME])
+            .env("LAGUNE_SILENT", ".laguneignore");
+        let output = command.output().unwrap();
+        let told = String::from_utf8_lossy(&output.stdout);
+        assert!(told.contains("1 passed; 0 failed"), "{told}");
+        return;
+    }
+    let (process, folder) = start("late-rule");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("old", "old");
+    first.sync();
+    let is_sent = is_sent_against_a_rule(&process, &folder, &mut first);
+    assert!(!is_sent, "it was sent although the rule was there before");
+}
+
+/// The disk goes back to an older state, for example from the image of a backup, but what the device knows is
+/// on another disk. Its files get numbers that others had since.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_disk_that_went_back_sends_nothing_that_is_ignored() {
+    let (process, folder) = start("old-disk");
+    let synced = folder.join("first/synced");
+    fs::create_dir_all(&synced).unwrap();
+    let image = mountable(&folder);
+    let backup = folder.join("backup.dmg");
+    mount(&image, &synced);
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write(".gitignore", ".env\n");
+    first.sync();
+    first.device = None;
+    unmount(&synced);
+    fs::copy(&image, &backup).unwrap();
+    mount(&image, &synced);
+    first.start();
+    for number in 0..100 {
+        first.write(&format!("notes {number}"), "notes");
+    }
+    first.sync();
+    first.device = None;
+    unmount(&synced);
+    fs::copy(&backup, &image).unwrap();
+    mount(&image, &synced);
+    first.start();
+    for number in 0..20 {
+        fs::create_dir_all(first.path(&number.to_string())).unwrap();
+        first.write(&format!("{number}/.env"), &format!("secret {number}"));
+    }
+    first.sync();
+    first.device = None;
+    unmount(&synced);
+    let observer = Observer::new(&process);
+    let sent = (0..20).filter(|number| observer.has(&format!("secret {number}")));
+    assert_eq!(sent.count(), 0);
+}
+
+/// Programs do that when they unpack or copy something, and then the file was created earlier too.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_older_date_deletes_nothing_on_the_others() {
+    let (process, folder) = start("older-date");
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(&process, &folder, name));
+    fs::create_dir(first.path("d")).unwrap();
+    for name in ["d/x", "a", "b"] {
+        first.write(name, name);
+    }
+    first.sync();
+    second.sync();
+    let observer = Observer::new(&process);
+    let journal = observer.journal();
+    let touch = |computer: &Computer, year: u32| {
+        for name in ["d/x", "d", "a", "b"] {
+            let path = computer.path(name);
+            let date = format!("{year}01010000");
+            run("touch", &["-t", &date, path.to_str().unwrap()]);
+        }
+    };
+    touch(&first, 2010);
+    first.sync();
+    first.device = None;
+    touch(&first, 2009);
+    first.start();
+    first.sync();
+    assert_eq!(observer.journal(), journal);
+
+    // Older versions stay with a file only as long as it is the same one.
+    first.write("a", "new");
+    touch(&first, 2008);
+    first.sync();
+    let ops = observer.journal().split_off(journal.len());
+    assert!(matches!(&ops[..], [Op::Edit { .. }]), "{ops:?}");
+
+    // If it moves at the same time, it may be another one, but it is there.
+    touch(&first, 2007);
+    fs::rename(first.path("d"), first.path("e")).unwrap();
+    fs::rename(first.path("b"), first.path("e/c")).unwrap();
+    first.sync();
+    second.sync();
+    let files = [("a", "new"), ("e/c", "b"), ("e/x", "d/x")];
+    let files = files.map(|(path, bytes)| (path.to_string(), Some(bytes.to_string())));
+    let mut files = BTreeMap::from(files);
+    files.insert("e".into(), None);
+    assert_eq!([first.files(), second.files()], [files.clone(), files]);
+}
+
+/// The Finder writes one into every folder that its user opens.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_deleted_folder_goes_away_although_the_finder_was_there() {
+    let (process, folder) = start("finder-folder");
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(&process, &folder, name));
+    for name in ["d", "e"] {
+        fs::create_dir(first.path(name)).unwrap();
+        first.write(&format!("{name}/x"), "x");
+    }
+    first.sync();
+    second.sync();
+    second.write("d/.DS_Store", "finder");
+    second.write("e/.DS_Store", "finder");
+    second.write("e/.gitignore", "mine\n");
+    second.write("e/mine", "mine");
+    second.sync();
+    for name in ["d", "e"] {
+        fs::remove_dir_all(first.path(name)).unwrap();
+    }
+    first.sync();
+    second.sync();
+    assert!(!second.path("d").exists());
+    assert!(second.path("e/mine").exists());
+}
+
+/// Such as Linux, where these are files like any other.
+#[cfg(target_os = "macos")]
+#[test]
+fn what_the_finder_wrote_on_the_server_stays_there() {
+    let (process, folder) = start("finder-server");
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(&process, &folder, name));
+    fs::create_dir(first.path("d")).unwrap();
+    first.write("d/x", "x");
+    first.sync();
+    second.sync();
+    let observer = Observer::new(&process);
+    let journal = observer.journal();
+    let is_folder = |op: &&Op| matches!(op, Op::Create { name, .. } if name == "d");
+    let d = journal.iter().find(is_folder).unwrap().id();
+    observer.create(1, d.0, ".DS_Store", Some("linux"));
+    observer.create(2, 0, "new", None);
+    observer.create(3, 2, ".DS_Store", Some("linux"));
+    first.write("d/.DS_Store", "first");
+    second.write("d/.DS_Store", "second");
+    let journal = observer.journal();
+    for _ in 0..2 {
+        first.sync();
+        second.sync();
+        first.start();
+    }
+    first.sync();
+    assert_eq!(observer.journal(), journal);
+    let files = first.files();
+    assert!(files.keys().eq(["d", "d/.DS_Store", "d/x", "new"]));
+    assert_eq!(files["d/.DS_Store"].as_deref(), Some("first"));
+
+    // It is nobody else's reason to keep the folder.
+    fs::remove_dir_all(first.path("d")).unwrap();
+    first.sync();
+    second.sync();
+    assert!(!second.path("d").exists());
+
+    observer.send(vec![Op::Move {
+        id: FileId(3),
+        parent: FileId(2),
+        name: "text".into(),
+    }]);
+    first.sync();
+    assert_eq!(fs::read(first.path("new/text")).unwrap(), b"linux");
 }

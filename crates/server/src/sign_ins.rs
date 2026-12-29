@@ -24,7 +24,7 @@ use crate::{Accounts, Error, lock, network, web};
 /// password at a time.
 const TRIES: u32 = 10;
 
-const WHILE: Duration = Duration::from_secs(10 * 60);
+pub const WHILE: Duration = Duration::from_secs(10 * 60);
 
 /// So many are remembered at once, which are 20 MB at most. After that, the oldest one is forgotten.
 const MOST: usize = 100_000;
@@ -32,7 +32,9 @@ const MOST: usize = 100_000;
 static TRIED: Mutex<Tried> = Mutex::new(Tried::new());
 
 /// The tries of the last [`WHILE`], the oldest one first.
-struct Tried {
+pub struct Tried {
+    /// How many one address may have.
+    most: u32,
     times: VecDeque<(Option<IpAddr>, Instant)>,
     /// How many of them are from each network, so that nobody has to look at all of them for the next one.
     counts: BTreeMap<Network, u32>,
@@ -59,8 +61,7 @@ pub async fn limit(mut request: Request, next: Next) -> Response {
     }
     let (address, now) = (address(request.headers()), Instant::now());
     if !lock(&TRIED).may_try(address, now) {
-        let later = [(RETRY_AFTER, WHILE.as_secs().to_string())];
-        return (StatusCode::TOO_MANY_REQUESTS, later).into_response();
+        return too_often();
     }
     request.extensions_mut().insert(Caller(address));
     let response = next.run(request).await;
@@ -72,16 +73,26 @@ pub async fn limit(mut request: Request, next: Next) -> Response {
     response
 }
 
+pub fn too_often() -> Response {
+    let later = [(RETRY_AFTER, WHILE.as_secs().to_string())];
+    (StatusCode::TOO_MANY_REQUESTS, later).into_response()
+}
+
 impl Tried {
     const fn new() -> Self {
+        Self::with(TRIES)
+    }
+
+    pub const fn with(most: u32) -> Self {
         Self {
+            most,
             times: VecDeque::new(),
             counts: BTreeMap::new(),
         }
     }
 
     /// Notes the try if there may be one.
-    fn may_try(&mut self, address: Option<IpAddr>, now: Instant) -> bool {
+    pub fn may_try(&mut self, address: Option<IpAddr>, now: Instant) -> bool {
         while let Some(&(oldest, time)) = self.times.front()
             && (now.duration_since(time) >= WHILE || self.times.len() >= MOST)
         {
@@ -91,7 +102,7 @@ impl Tried {
         let networks = networks(address);
         let may = networks.iter().all(|(network, times)| {
             let count = self.counts.get(network).copied().unwrap_or(0);
-            count < TRIES * times
+            count < self.most * times
         });
         if may {
             self.times.push_back((address, now));
@@ -103,7 +114,7 @@ impl Tried {
     }
 
     /// The try of then was none, unless it is forgotten already.
-    fn give_back(&mut self, address: Option<IpAddr>, then: Instant) {
+    pub fn give_back(&mut self, address: Option<IpAddr>, then: Instant) {
         if let Some(index) = self.times.iter().rposition(|it| *it == (address, then)) {
             self.times.remove(index);
             self.forget(address);

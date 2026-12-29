@@ -1,6 +1,7 @@
 //! The server: what every device has to know, in the order in which it happened.
 
 mod accounts;
+mod backup;
 mod changes;
 mod connection;
 mod demo;
@@ -9,15 +10,19 @@ mod history;
 mod network;
 mod places;
 mod second_factor;
+mod shares;
 mod sign_ins;
 mod space;
 mod trash;
+mod uploads;
+mod verify;
 mod web;
 
 use std::{
     collections::HashMap,
     io::{self, ErrorKind},
     iter, mem,
+    ops::Range,
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -25,7 +30,7 @@ use std::{
 
 use blake3::{Hash, Hasher};
 use engine::{Content, FileId, Kind, Op, Tree, is_never_synced};
-use protocol::{Batch, Cursor, Deleted, RESTORED, Refusal, Version};
+use protocol::{Batch, Cursor, Deleted, RESTORED, Refusal, Version, encode};
 use rusqlite::{Connection, OptionalExtension, Row, types::Type};
 use storage::Store;
 use tokio::sync::Semaphore;
@@ -35,12 +40,15 @@ use demo::Quota;
 use garbage::{Sending, Uses};
 use history::{History, seconds};
 use space::Reserved;
+use uploads::Uploads;
 
 pub use accounts::{Accounts, SHORTEST_PASSWORD};
+pub use backup::{BackedUp, back_up};
 pub use demo::{Limit, Limits};
 pub use network::{serve, serve_site, serve_the_internet};
 pub use sign_ins::believe;
 pub use space::Space;
+pub use verify::{Verified, verify};
 
 /// Asks what happened since the device had seen the journal up to `cursor`.
 pub struct Request {
@@ -109,9 +117,17 @@ pub struct Server {
     /// See [`web`].
     uploads: Arc<Semaphore>,
     downloads: Arc<Semaphore>,
+    /// Memory for lists for devices, for those for browsers and for what a sync needs, so that none of them
+    /// waits for the others. See [`network::ANSWERS_OF_ONE`].
     answers: Arc<Semaphore>,
+    lists: Arc<Semaphore>,
+    transfers: Arc<Semaphore>,
+    /// One, for making a list of which nobody knows before how long it is. It ends before the list is sent.
+    turn: Arc<Semaphore>,
     /// What each device is sending.
     sent: Mutex<HashMap<i64, Arc<Mutex<Sending>>>>,
+    /// What browsers are sending in parts.
+    unfinished: Uploads,
     space: Arc<Space>,
     /// Only for a visitor of the demo.
     quota: Option<Arc<Quota>>,
@@ -216,7 +232,11 @@ impl Server {
             uploads: Arc::new(Semaphore::new(web::UPLOADS_OF_ONE)),
             downloads: Arc::new(Semaphore::new(web::DOWNLOADS_OF_ONE)),
             answers: places::memory(network::ANSWERS_OF_ONE),
+            lists: places::memory(network::ANSWERS_OF_ONE),
+            transfers: places::memory(network::TRANSFERS_OF_ONE),
+            turn: Arc::new(Semaphore::new(1)),
             sent: Mutex::default(),
+            unfinished: Uploads::default(),
             space,
             quota,
         })
@@ -235,15 +255,15 @@ impl Server {
         Ok(journal.database.query_row(shorter, (), |_| Ok(()))?)
     }
 
-    /// For a file of `len` bytes that comes with one request, if somebody knows that. Nobody else gets its
-    /// space meanwhile.
+    /// For a file of `len` bytes from a browser, if somebody knows that. Nobody else gets its space
+    /// meanwhile.
     fn begin(&self, len: Option<u64>) -> Result<Sending, Error> {
         if let (Some(quota), Some(len)) = (&self.quota, len) {
             quota.check(len)?;
         }
         Ok(Sending {
             held: Some(self.hold(&Batch::new())),
-            reserved: len.map(|len| self.space.reserve_file(len)).transpose()?,
+            reserved: len.map(|len| self.reserve_file(len)).transpose()?,
             new: Vec::new(),
         })
     }
@@ -251,6 +271,11 @@ impl Server {
     /// Keeps a chunk like [`Store::put`], but not if too little space would be left for others. One that is
     /// there already needs none.
     fn put(&self, bytes: &[u8], sending: &mut Sending) -> Result<Hash, Error> {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        self.with_room(len, || self.try_to_put(bytes, sending))
+    }
+
+    fn try_to_put(&self, bytes: &[u8], sending: &mut Sending) -> Result<Hash, Error> {
         let hash = blake3::hash(bytes);
         if let Some(held) = &sending.held {
             self.hold_too(held, iter::once(&hash));
@@ -304,7 +329,7 @@ impl Server {
             let mut sent = lock(&sent);
             // What it has asked for before.
             sent.reserved = None;
-            self.space.reserve_file(len).map(|reserved| {
+            self.reserve_file(len).map(|reserved| {
                 reserved.end_after(ROOM);
                 sent.reserved = Some(reserved);
             })
@@ -348,7 +373,9 @@ impl Server {
             .map(|(_, chunks)| 1024 + chunks.len() * blake3::OUT_LEN)
             .sum();
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        (bytes > 0).then(|| self.space.reserve(bytes)).transpose()
+        (bytes > 0)
+            .then(|| self.with_room(bytes, || self.space.reserve(bytes)))
+            .transpose()
     }
 
     /// Everything that happened after the cursor of the request, and which device did it.
@@ -357,9 +384,15 @@ impl Server {
     /// undo what it does not know. Nor if a later request was faster, even one that was refused: the
     /// device gave up on this one, and its user may have taken the change back.
     pub fn handle(&self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
+        self.accept(request)?;
+        lock(&self.journal).after(request.cursor)
+    }
+
+    /// The first half of that.
+    fn accept(&self, request: &Request) -> Result<(), Error> {
         // Until the journal names them, only this keeps the chunks from being collected.
         let held = self.hold(&request.batch);
-        let result = self.verify_and_answer(request);
+        let result = self.verify_and_apply(request);
         drop(held);
         if result.is_ok() && !request.batch.is_empty() {
             // It has sent all of it. The next one is another file.
@@ -368,18 +401,18 @@ impl Server {
         self.unless_full(request.device, result)
     }
 
-    fn verify_and_answer(&self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
+    fn verify_and_apply(&self, request: &Request) -> Result<(), Error> {
         // This can take minutes, so others must not wait for it.
         let verified = self.verify(&request.batch, request.device, request.number);
         if verified.is_ok() && !request.batch.is_empty() {
             // All of it is there, and what is left of its space is for the journal.
             lock(&self.sent(request.device)).reserved = None;
         }
+        // Before anybody has to wait for the journal, because much may have to go for it.
+        let verified = verified.and_then(|sizes| Ok((sizes, self.reserve(&request.batch)?)));
         let mut journal = lock(&self.journal);
-        let result = verified.and_then(|sizes| {
-            let _reserved = self.reserve(&request.batch)?;
-            journal.answer(request, &sizes)
-        });
+        let result =
+            verified.and_then(|(sizes, _reserved)| journal.apply(request, &sizes, Note::Nothing));
         if result.is_err() {
             // What failed took the number back with it.
             is_latest(&journal.database, request.device, request.number)?;
@@ -389,6 +422,29 @@ impl Server {
             garbage::forget(&journal.database)?;
         }
         result
+    }
+
+    /// Which entries of the journal come after the cursor of a request, from the last one before them to the
+    /// last one now.
+    fn entries_after(&self, cursor: Cursor) -> Result<Range<i64>, Error> {
+        Ok(cursor.seen..lock(&self.journal).now()?.end().seen)
+    }
+
+    /// The first of these entries as a device gets them, until they are `len` bytes or a little more, and
+    /// which are left. So the whole journal, which is what a new device gets, is never in memory.
+    fn part(&self, mut left: Range<i64>, len: usize) -> Result<(Vec<u8>, Range<i64>), Error> {
+        let database = lock(&self.details);
+        let mut entries = database.prepare_cached(AFTER)?;
+        let mut entries = entries.query_map([left.start], read)?;
+        let mut part = Vec::new();
+        while part.len() < len && !left.is_empty() {
+            let entry = entries.next();
+            let entry = entry.ok_or(rusqlite::Error::QueryReturnedNoRows)??;
+            part.extend(encode(&entry));
+            // Their numbers have no gaps, see `check_number`.
+            left.start += 1;
+        }
+        Ok((part, left))
     }
 
     /// The journal stays as it is for `read`, but not for anybody else.
@@ -482,7 +538,9 @@ impl Server {
     /// From now on this device changes nothing, not even with a request that is under way.
     fn retire(&self, device: i64) -> rusqlite::Result<bool> {
         lock(&self.sent).remove(&device);
-        is_latest(&lock(&self.journal).database, device, i64::MAX)
+        let result = is_latest(&lock(&self.journal).database, device, i64::MAX);
+        self.forget_uploads(device, None);
+        result
     }
 
     /// The chunks of a content, in order. `None` if no file ever had it, or if it is gone.
@@ -572,17 +630,19 @@ impl Journal {
         request: &Request,
         sizes: &[Option<u64>],
     ) -> Result<Vec<(i64, Op)>, Error> {
-        self.apply(request, sizes, Note::Nothing)
+        self.apply(request, sizes, Note::Nothing)?;
+        self.after(request.cursor)
+    }
+
+    fn after(&self, cursor: Cursor) -> Result<Vec<(i64, Op)>, Error> {
+        let mut entries = self.database.prepare_cached(AFTER)?;
+        let entries = entries.query_map([cursor.seen], read)?;
+        Ok(entries.collect::<Result<_, _>>()?)
     }
 
     /// `sizes` is from [`Server::verify`]. A visitor of the demo may undo a deletion when they may do nothing
     /// else.
-    fn apply(
-        &mut self,
-        request: &Request,
-        sizes: &[Option<u64>],
-        note: Note,
-    ) -> Result<Vec<(i64, Op)>, Error> {
+    fn apply(&mut self, request: &Request, sizes: &[Option<u64>], note: Note) -> Result<(), Error> {
         let Some(quota) = self.quota.clone() else {
             return self.write(request, sizes, note);
         };
@@ -590,18 +650,13 @@ impl Journal {
             let is_undo = matches!(note, Note::Undo(_));
             quota.take_entries(request.cursor.seen, request.batch.len(), is_undo)?;
         }
-        let entries = self.write(request, sizes, note);
+        let result = self.write(request, sizes, note);
         // Also if it failed, or what was taken for it would be gone.
         quota.measure(self.now()?.end().seen);
-        entries
+        result
     }
 
-    fn write(
-        &mut self,
-        request: &Request,
-        sizes: &[Option<u64>],
-        note: Note,
-    ) -> Result<Vec<(i64, Op)>, Error> {
+    fn write(&mut self, request: &Request, sizes: &[Option<u64>], note: Note) -> Result<(), Error> {
         let Request {
             device,
             number,
@@ -665,15 +720,13 @@ impl Journal {
         }
         transaction.commit()?;
         self.current = Some((tree, cursors));
-
-        let mut entries = self.database.prepare_cached(
-            "SELECT device, op, id, parent, name, content FROM journal
-             WHERE entry > ?1 ORDER BY entry",
-        )?;
-        let entries = entries.query_map([cursor.seen], read)?;
-        Ok(entries.collect::<Result<_, _>>()?)
+        Ok(())
     }
 }
+
+/// For [`read`].
+const AFTER: &str = "SELECT device, op, id, parent, name, content FROM journal
+    WHERE entry > ?1 ORDER BY entry";
 
 /// What the journal needs to know beside its entries.
 #[derive(Clone, Copy)]
@@ -719,6 +772,7 @@ fn open_database(folder: &Path, name: &str, tables: &str) -> Result<Connection, 
     database.pragma_update(None, "journal_mode", "WAL")?;
     // What a device was told must survive a power failure.
     database.pragma_update(None, "synchronous", "FULL")?;
+    database.execute_batch(backup::REMOVE_CHECKSUM)?;
     database.execute_batch(tables)?;
     // The last commit may be from a process that was killed before it was safe.
     let checkpoint = "PRAGMA wal_checkpoint";

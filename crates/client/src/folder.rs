@@ -7,6 +7,7 @@ mod macos;
 
 use std::{
     borrow::Cow,
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fmt::{self, Display, Formatter},
@@ -18,6 +19,8 @@ use std::{
         unix::ffi::OsStrExt,
     },
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -43,6 +46,7 @@ use crate::{
 use linux as system;
 #[cfg(target_os = "macos")]
 use macos as system;
+pub(crate) use system::may_refuse;
 use system::{Disk, Events, key_of, mark_of};
 
 /// What this program is still making, in [`UNFINISHED`]. Its user has never seen it.
@@ -56,8 +60,13 @@ const RECOVERED: &str = "recovered";
 const LOOKS: Duration = Duration::from_secs(10);
 
 /// So often in a row a scan reads the folders where the system has what is missing. Then it moves all the
-/// time, or it cannot be found there.
+/// time.
 const SEARCHES: usize = 10;
+
+/// How many threads read files at once after a restart, see [`Folder::read_ahead`].
+const READERS: usize = 4;
+/// How large such a file may be. For larger ones it is best to read one after the other.
+const SMALL: i64 = 1 << 20;
 
 /// How the key of everything starts that is mounted in the synced folder.
 const MOUNTED: &[u8] = b"other disk";
@@ -157,7 +166,7 @@ impl Stamp {
     }
 }
 
-/// Who may read and write a file.
+/// Who may read and write a file, and what else a new version of it keeps.
 #[derive(PartialEq, Eq)]
 struct Rights {
     group: Gid,
@@ -165,6 +174,7 @@ struct Rights {
     mode: Mode,
     /// Empty if there is none.
     acl: system::Acl,
+    attributes: system::Attributes,
 }
 
 impl Rights {
@@ -176,10 +186,13 @@ impl Rights {
             group: Gid::from_raw(stat.st_gid),
             mode: Mode::from_raw_mode(stat.st_mode),
             acl: system::acl(&file).ok()?,
+            attributes: system::attributes(&file).ok()?,
         })
     }
 
     fn give(&self, file: &File) -> io::Result<()> {
+        // The access control list may forbid that.
+        system::set_attributes(file, &self.attributes)?;
         // Nobody runs these bytes with the rights of somebody else. The system takes that away too when
         // a file is written to.
         let mode = self.mode - (Mode::SUID | Mode::SGID);
@@ -225,6 +238,8 @@ pub struct Folder {
     has_news: bool,
     /// And that this was about a file with rules.
     has_new_rules: bool,
+    /// How the files with rules looked that were not as at the last scan, see [`Folder::compare_rules`].
+    new_rules: BTreeMap<(FileId, &'static str), Option<Stamp>>,
     /// When everything was looked at, see [`Folder::look_for_open_files`].
     looked: Instant,
 }
@@ -254,6 +269,8 @@ struct Found {
     left_out: BTreeMap<FileId, Reason>,
     /// What is ignored although no rule matches it any more.
     without_rule: BTreeSet<FileId>,
+    /// The files that have a resource fork.
+    with_fork: BTreeSet<FileId>,
     /// The files that need not be read again as long as they look like this.
     stamps: Map<FileId, Stamp>,
     /// The folders that have to be read again. All others need not be as long as there is no event.
@@ -312,6 +329,7 @@ impl Folder {
             events: Events::new(),
             has_news: false,
             has_new_rules: false,
+            new_rules: BTreeMap::new(),
             looked: Instant::now(),
         })
     }
@@ -458,6 +476,9 @@ impl Folder {
     /// [`Folder::local`] and [`Folder::ignored`], but without what is closed where the server has
     /// something else. Merging would move that away, or make it one with a folder of the server. It
     /// stays, and only what the server has there has to wait, see [`Folder::in_the_way`].
+    ///
+    /// What the server has from the Finder, for example because a device with Linux sent it, is in there. It stays
+    /// out of the folder, but nobody has deleted it.
     pub(crate) fn without_closed(
         &self,
         remote: &Tree,
@@ -474,7 +495,33 @@ impl Folder {
                 ignored.to_mut().remove(&id);
             }
         }
+        for id in self.not_here(remote) {
+            if let Some(node) = remote.get(id)
+                && is_file_of_finder(node)
+                && self.found.is_open(node.parent)
+            {
+                let Node { parent, name, kind } = node.clone();
+                let op = Op::Create {
+                    id,
+                    parent,
+                    name,
+                    kind,
+                };
+                // Not if a folder is called like that here.
+                let _ = local.to_mut().apply(&op);
+            }
+        }
         (local, ignored)
+    }
+
+    /// What only the server has, if files of the Finder can be among that.
+    pub(crate) fn not_here(&self, remote: &Tree) -> Vec<FileId> {
+        if !system::HAS_FINDER {
+            return Vec::new();
+        }
+        let mut ids = remote.differences(self.local());
+        ids.retain(|&id| self.local().get(id).is_none());
+        ids
     }
 
     /// What has the place that `op` needs, and stays there. It is something closed, or something whose name
@@ -532,9 +579,21 @@ impl Folder {
         key.is_some_and(|key| key.starts_with(MOUNTED))
     }
 
-    /// The path of everything that is not synced, and why.
+    /// Whether the file `id` has a resource fork, which is not synced.
+    pub(crate) fn has_fork(&self, id: FileId) -> bool {
+        self.found.with_fork.contains(&id)
+    }
+
+    /// The path of everything that is not synced, and why. Also of files of which a part is not.
     pub fn not_synced(&self) -> impl Iterator<Item = (String, Why)> {
-        self.ignored().iter().map(|&id| {
+        let with_fork = self.found.with_fork.iter().map(|&id| {
+            let why = Why::new(
+                "resource_fork",
+                "its resource fork, a second content that only macOS has, is not synced",
+            );
+            (self.local().names(id).join("/"), why)
+        });
+        let ignored = self.ignored().iter().map(|&id| {
             let names = self.local().names(id);
             let why = match self.left_out().get(&id) {
                 Some(reason) => Why::new(reason.code(), reason.to_string()),
@@ -542,12 +601,6 @@ impl Folder {
                     "git",
                     "Git's own data is never synced, so commits that were not pushed are only here",
                 ),
-                None if names.last().is_some_and(|name| system::FINDER_FILES.contains(name)) => {
-                    Why::new(
-                        "finder",
-                        "the Finder of macOS writes it anew on every computer",
-                    )
-                }
                 None if self.found.without_rule.contains(&id) => Why::new(
                     "left_out_before",
                     "it was left out before and still is, although no rule says so any more. To sync \
@@ -556,7 +609,8 @@ impl Folder {
                 None => Why::new("rule", "a rule leaves it out"),
             };
             (names.join("/"), why)
-        })
+        });
+        ignored.chain(with_fork)
     }
 
     /// Records that something has the id `new` now, see [`engine::merge`]. A new scan is needed if
@@ -618,11 +672,16 @@ impl Folder {
             }
             self.found.is_guess = true;
             self.found.distrust_all();
+            // Otherwise what is in there would be read once more.
+            if self.kept.is_empty() && self.read_before.is_empty() {
+                self.read_ahead(synced);
+            }
         }
         let (now, is_complete) = match self.walk(synced, remote, new_id) {
             Ok(walked) => walked,
             Err(error) => {
-                self.found = before;
+                let failed = mem::replace(&mut self.found, before);
+                self.keep(&failed);
                 return Err(error);
             }
         };
@@ -665,6 +724,78 @@ impl Folder {
         }
     }
 
+    /// Reads the files that are the same as before the restart, several at once. The scan then only looks
+    /// at them, and reads all others itself.
+    fn read_ahead(&mut self, synced: &Synced) {
+        // Whatever changes a file from now on also changes its stamp then.
+        let Some(start) = system::time(&self.root) else {
+            return;
+        };
+        let folders: Vec<_> = self.found.unsettled.iter().copied().collect();
+        let next = AtomicUsize::new(0);
+        let read = || {
+            let mut stamps = Vec::new();
+            while let Some(&id) = folders.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let Ok(Some(folder)) = self.folder(self.local(), id) else {
+                    continue;
+                };
+                for (id, node) in self.local().children(id) {
+                    if synced.get(id) == Some(node)
+                        && let Some(stamp) = self.stamp_if_same(&folder, id, node)
+                        && stamp.changed < start
+                    {
+                        stamps.push((id, stamp));
+                    }
+                }
+            }
+            stamps
+        };
+        let most = thread::available_parallelism().map_or(1, usize::from);
+        let mut stamps = thread::scope(|scope| {
+            // If there cannot be another one, the others do its work.
+            let reader = |_| thread::Builder::new().spawn_scoped(scope, read).ok();
+            let readers: Vec<_> = (1..most.min(READERS)).filter_map(reader).collect();
+            let mut stamps = read();
+            for reader in readers {
+                stamps.extend(reader.join().expect("it does not panic"));
+            }
+            stamps
+        });
+        // Sorted, so that no entry of the map has to make room for another one. The memory for both at once
+        // would be too much.
+        stamps.sort_unstable_by_key(|(id, _)| Reverse(*id));
+        while let Some((id, stamp)) = stamps.pop() {
+            self.found.stamps.insert(id, stamp);
+            if stamps.len().is_multiple_of(1 << 16) {
+                stamps.shrink_to_fit();
+            }
+        }
+    }
+
+    /// How the file `id` looks if it still is `node`, which is in `folder`. `None` also if it is large.
+    fn stamp_if_same(&self, folder: &OwnedFd, id: FileId, node: &Node) -> Option<Stamp> {
+        let Kind::File(content) = node.kind else {
+            return None;
+        };
+        // To open a pipe would already wake up whoever writes to it.
+        let there = look(folder, node.name.as_ref()).ok()??;
+        if FileType::from_raw_mode(there.st_mode) != FileType::RegularFile {
+            return None;
+        }
+        let file = open_file(folder, node.name.as_ref()).ok()??;
+        let stat = fstat(&file).ok()?;
+        let key = self.disk.key(folder, node.name.as_ref(), &stat).ok()??;
+        // The scan only notes a resource fork if it reads the file itself.
+        let is_same = stat.st_size <= SMALL
+            && self.keys.get(id) == Some(&key)
+            && !system::has_resource_fork(&stat)
+            && hash(&file).ok()? == content;
+        if is_same && !self.only_looks {
+            system::sync_read(&file).ok()?;
+        }
+        is_same.then(|| Stamp::of(&stat))
+    }
+
     /// Remembers what a scan that `failed` has read.
     fn keep(&mut self, failed: &Found) {
         // It began with everything that the last one knew.
@@ -692,6 +823,12 @@ impl Folder {
         if before.iter().next().is_none() {
             known.extend(self.keys.iter());
         }
+        let path = |id| {
+            let mut trees = [before, remote].into_iter();
+            let tree = trees.find(|tree| tree.get(id).is_some());
+            let name = || synced.get(id).map(|node| node.name.clone());
+            tree.map(|tree| tree.names(id).join("/")).or_else(name)
+        };
         // What the look before did not find either.
         let mut missed = None;
         let mut searches = 0;
@@ -713,9 +850,19 @@ impl Folder {
                 let is_sure = !is_dropped && (missing.is_empty() || is_told);
                 let is_missed = |missed: &BTreeSet<_>| missing.is_subset(missed);
                 if !has_come && (is_sure || missed.as_ref().is_some_and(is_missed)) {
-                    searches += 1;
-                    if searches > SEARCHES || !self.search(&missing) {
+                    let found = self.search(&missing, &path);
+                    if found.is_err() {
+                        // If a folder hides it that nobody can read, this names the folder.
+                        self.check_missing(synced, remote, before)?;
+                    }
+                    let Some(id) = found? else {
                         return Ok(());
+                    };
+                    searches += 1;
+                    if searches > SEARCHES {
+                        let path = path(id).unwrap_or_default();
+                        let message = format!("{path:?} moves all the time");
+                        return Err(io::Error::new(ErrorKind::ResourceBusy, message));
                     }
                 }
             }
@@ -725,28 +872,51 @@ impl Folder {
         }
     }
 
-    /// Whether the system has something of `missing` in a folder that is synced. The next look reads that one.
-    fn search(&mut self, missing: &BTreeSet<FileId>) -> bool {
-        let keys = missing.iter().filter_map(|id| self.keys.get(*id));
-        let folders = keys.filter_map(|key| {
-            let folder = system::folder_of(&self.root, key, &self.found)?;
+    /// One of `missing` that the system has in a folder that is synced, if there is any. The next look reads
+    /// that folder. `path` is only for errors.
+    fn search(
+        &mut self,
+        missing: &BTreeSet<FileId>,
+        path: &dyn Fn(FileId) -> Option<String>,
+    ) -> io::Result<Option<FileId>> {
+        let mut first = None;
+        for &id in missing {
+            let Some(key) = self.keys.get(id) else {
+                continue;
+            };
+            let folder = system::folder_of(&self.root, key, &self.found).map_err(|error| {
+                let path = path(id).unwrap_or_default();
+                let message = format!("cannot say where {path:?} is now: {error}");
+                io::Error::new(error.kind(), message)
+            })?;
+            let Some(folder) = folder else {
+                continue;
+            };
             // Another name of a hard link was found there.
             let is_there = |id| {
                 self.local()
                     .get(id)
                     .is_some_and(|node| node.parent == folder)
             };
-            (!self.keys.ids(key).any(is_there)).then_some(folder)
-        });
-        let folders: Vec<_> = folders.collect();
-        self.found.unsettled.extend(&folders);
-        !folders.is_empty()
+            if !self.keys.ids(key).any(is_there) {
+                self.found.unsettled.insert(folder);
+                first.get_or_insert(id);
+            }
+        }
+        Ok(first)
     }
 
     /// Whether the rules for `ids` may be other ones than at the last scan. Without events nobody knows.
     pub(crate) fn has_new_rules(&mut self, ids: &[FileId]) -> io::Result<bool> {
-        if system::HAS_LATE_EVENTS && self.has_same_rules(ids) {
-            return Ok(false);
+        if system::HAS_LATE_EVENTS {
+            let (is_same, is_new) = self.compare_rules(ids);
+            if is_new {
+                // There may be no event that makes the scan read what they are about.
+                self.found.distrust_all();
+            }
+            if is_same || is_new {
+                return Ok(is_new);
+            }
         }
         // One about rules can be among the lost ones. Those lost in the last look of a scan do not count:
         // if a program writes all the time, that can happen in every scan, and nothing would be sent.
@@ -754,8 +924,10 @@ impl Folder {
         Ok(self.has_new_rules || is_dropped)
     }
 
-    /// Whether all files with rules above `ids` look as at the last scan. False if nobody can say.
-    fn has_same_rules(&self, ids: &[FileId]) -> bool {
+    /// Whether all files with rules above `ids` look as at the last scan, which is false if nobody can say.
+    /// Then, whether one of them looks new. It may be nothing that a scan can read, such as a folder, so that
+    /// counts only once.
+    fn compare_rules(&mut self, ids: &[FileId]) -> (bool, bool) {
         let mut folders = BTreeSet::new();
         for id in ids {
             let mut id = *id;
@@ -765,21 +937,29 @@ impl Folder {
                 id = node.parent;
             }
         }
-        folders.into_iter().all(|id| {
+        let (mut is_same, mut is_new) = (true, false);
+        for id in folders {
             let Ok(Some(folder)) = self.folder(self.local(), id) else {
-                return false;
+                is_same = false;
+                continue;
             };
-            RULE_FILES.iter().all(|name| {
+            for name in RULE_FILES {
+                let Ok(now) = look(&folder, name.as_ref()) else {
+                    is_same = false;
+                    continue;
+                };
+                let now = now.map(|stat| Stamp::of(&stat));
                 let before = self.local().at(id, name);
-                match (before, look(&folder, name.as_ref())) {
-                    (None, Ok(None)) => true,
-                    (Some(id), Ok(Some(stat))) => {
-                        self.found.stamps.get(&id) == Some(&Stamp::of(&stat))
-                    }
-                    _ => false,
+                let stamp = before.and_then(|id| self.found.stamps.get(&id));
+                if before.is_some() == now.is_some() && stamp == now.as_ref() {
+                    self.new_rules.remove(&(id, name));
+                } else {
+                    is_same = false;
+                    is_new |= self.new_rules.insert((id, name), now) != Some(now);
                 }
-            })
-        })
+            }
+        }
+        (is_same, is_new)
     }
 
     /// Fails if something synced only looks deleted: it is still there, or where it was, in `synced`, in
@@ -988,9 +1168,11 @@ impl Folder {
             laguneignore: b"*",
             ..IgnoreFiles::default()
         });
-        let is_ignored = |rules: &Rules, id, parent, name: &str, is_folder: bool| {
-            let is_from_finder = !is_folder && system::FINDER_FILES.contains(&name);
-            let rules = if is_from_finder { &everything } else { rules };
+        let is_ignored = |rules: &FolderRules, id, parent, name: &str, is_folder: bool| {
+            let rules = match rules.composed_ignore(name, is_folder) {
+                true => &everything,
+                false => &rules.written,
+            };
             scan.is_ignored(rules, id, parent, name, is_folder)
         };
         let start = system::time(&self.root);
@@ -1013,7 +1195,7 @@ impl Folder {
         now.is_guess = false;
         let mut lost = Vec::new();
         // With the rules of the folder above.
-        let mut folders: Vec<(FileId, Option<Rules>)> = vec![(FileId::ROOT, None)];
+        let mut folders: Vec<(FileId, Option<FolderRules>)> = vec![(FileId::ROOT, None)];
         while let Some((parent, above)) = folders.pop() {
             let was_settled = !now.unsettled.contains(&parent);
             let read = || {
@@ -1099,6 +1281,10 @@ impl Folder {
                     self.events.wait_for_news(&folder);
                     continue;
                 };
+                let file_type = FileType::from_raw_mode(stat.st_mode);
+                if file_type != FileType::Directory && is_from_finder(&name) {
+                    continue;
+                }
                 let before = gone.get(&*name).copied();
                 // Most files are like this, so nothing else may take long for them.
                 if let Some(id) = before
@@ -1181,6 +1367,9 @@ impl Folder {
                     _ => Kind::File(Content([0; 32])),
                 };
                 now.put(id, parent, &mut shown, kind, new_stamp, &mut look_alikes);
+                if matches!(content, Ok(Some(_))) && system::has_resource_fork(&stat) {
+                    now.with_fork.insert(id);
+                }
                 if is_ignored {
                     now.ignore(&rules, id, &shown, is_folder);
                     continue;
@@ -1265,6 +1454,16 @@ impl Folder {
         synced: &Synced,
         new_id: &mut dyn FnMut(&str) -> FileId,
     ) -> Option<FileId> {
+        // In the same place, it is still the same file.
+        if system::KEYS_HAVE_DATES
+            && let Some(id) = self.local().at(place.0, &place.1.to_string_lossy())
+            && let Some(old) = self.keys.get(id)
+            && system::has_new_date(old, &key)
+            && !now.is_used(id, place)
+        {
+            self.keys.know(id, key);
+            return Some(id);
+        }
         // There can be thousands of names, and what follows looks at all of them for each one.
         if may_be_twice
             && let Some(id) = self.local().at(place.0, &place.1.to_string_lossy())
@@ -1375,6 +1574,11 @@ impl Folder {
             return Ok(Some(folder));
         }
         for name in tree.names(id) {
+            // To open it would mount a disk that is only mounted when somebody needs it.
+            let there = look(&folder, name.as_ref())?;
+            if there.is_none_or(|stat| stat.st_dev != self.disk.device) {
+                return Ok(None);
+            }
             folder = match open_folder(&folder, name) {
                 Ok(folder) => folder,
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
@@ -1568,7 +1772,11 @@ impl Folder {
         };
         // What is about to be there may be the only version of its user, unlike what is `PARTIAL`.
         let complete = make_folder(&unfinished, COMPLETE)?;
-        relocate(&unfinished, PARTIAL, &complete, &name)?;
+        if let Err(error) = relocate(&unfinished, PARTIAL, &complete, &name) {
+            // Its rights are those of the old version, and that one may be protected.
+            clear(&unfinished)?;
+            return Err(error.into());
+        }
         let exchange = || renameat_with(&complete, &name, &folder, &name, RenameFlags::EXCHANGE);
         if let Err(error) = exchange() {
             unlinkat(&complete, &name, AtFlags::empty())?;
@@ -1622,7 +1830,18 @@ impl Folder {
         };
         if self.local().get(id).map(|node| node.kind) == Some(Kind::Folder) {
             // Nothing happens if there is something in it.
-            if let Err(error) = unlinkat(&folder, &name, AtFlags::REMOVEDIR) {
+            let mut result = unlinkat(&folder, &name, AtFlags::REMOVEDIR);
+            if result == Err(Errno::NOTEMPTY)
+                && let Some(within) = self.folder(self.local(), id)?
+                && let names = entries(&within)?
+                && names.iter().all(|name| is_from_finder(name))
+            {
+                for name in &names {
+                    unlinkat(&within, name, AtFlags::empty())?;
+                }
+                result = unlinkat(&folder, &name, AtFlags::REMOVEDIR);
+            }
+            if let Err(error) = result {
                 return was_faster(error);
             }
         } else {
@@ -1785,6 +2004,7 @@ impl Found {
             ignored: BTreeSet::new(),
             left_out: BTreeMap::new(),
             without_rule: BTreeSet::new(),
+            with_fork: BTreeSet::new(),
             stamps: Map::default(),
             unsettled: BTreeSet::from([FileId::ROOT]),
             unread: BTreeSet::new(),
@@ -1841,11 +2061,12 @@ impl Found {
         }
     }
 
-    /// Forgets whether and why `id` is not synced.
+    /// Forgets whether and why `id` is not synced, or not all of it.
     fn decide_again(&mut self, id: FileId) {
         self.ignored.remove(&id);
         self.left_out.remove(&id);
         self.without_rule.remove(&id);
+        self.with_fork.remove(&id);
     }
 
     /// Whether a scan knows already that the folder `id` is in its place.
@@ -1895,10 +2116,10 @@ impl Found {
     }
 
     /// `rules` are those of the folder in which `id` is.
-    fn ignore(&mut self, rules: &Rules, id: FileId, name: &str, is_folder: bool) {
+    fn ignore(&mut self, rules: &FolderRules, id: FileId, name: &str, is_folder: bool) {
         self.close(id);
         self.stamps.remove(&id);
-        self.left_out.remove(&id);
+        self.decide_again(id);
         self.ignored.insert(id);
         match rules.is_ignored(name, is_folder) {
             true => self.without_rule.remove(&id),
@@ -1965,9 +2186,9 @@ fn unreadable(error: io::Error) -> Reason {
 /// The rules for what is in `folder`, which is `node`. `above` are those of the folder it is in.
 fn read_rules(
     folder: &OwnedFd,
-    above: Option<Rules>,
+    above: Option<FolderRules>,
     node: Option<&Node>,
-) -> Result<Rules, Reason> {
+) -> Result<FolderRules, Reason> {
     let read_with = |path: &Path, flags| -> io::Result<Option<Vec<u8>>> {
         let Some(mut file) = open_file_with(folder, path.as_ref(), flags)? else {
             return Ok(None);
@@ -2012,14 +2233,55 @@ fn read_rules(
 }
 
 /// The same with the bytes of the files that decide.
-fn rules_below(above: Option<Rules>, node: Option<&Node>, files: IgnoreFiles) -> Rules {
-    match (above, node) {
-        (Some(above), Some(node)) => above.enter(&node.name, files),
+fn rules_below(above: Option<FolderRules>, node: Option<&Node>, files: IgnoreFiles) -> FolderRules {
+    let texts = [files.gitignore, files.cloudignore, files.laguneignore];
+    let has_composed = above.as_ref().is_some_and(|above| above.composed.is_some())
+        || system::TAKES_SIMILAR_NAMES && texts.iter().any(|text| !text.is_ascii());
+    let composed = has_composed.then(|| {
+        let texts = texts.map(|text| system::composed(&String::from_utf8_lossy(text)));
+        let files = IgnoreFiles {
+            gitignore: texts[0].as_bytes(),
+            cloudignore: texts[1].as_bytes(),
+            laguneignore: texts[2].as_bytes(),
+            repository: files.repository.clone(),
+        };
+        match (&above, node) {
+            (Some(above), Some(node)) => {
+                let above = above.composed.as_ref().unwrap_or(&above.written);
+                above.enter(&system::composed(&node.name), files)
+            }
+            _ => Rules::new(files),
+        }
+    });
+    let written = match (above, node) {
+        (Some(above), Some(node)) => above.written.enter(&node.name, files),
         _ => Rules::new(files),
+    };
+    FolderRules { written, composed }
+}
+
+/// The rules for what is in a folder.
+#[derive(Clone)]
+struct FolderRules {
+    /// As they are in the files.
+    written: Rules,
+    /// The same with one sign for every `ä`, if they have any. In a name on the disk it can also be an `a` with
+    /// dots, and nobody sees the difference.
+    composed: Option<Rules>,
+}
+
+impl FolderRules {
+    fn is_ignored(&self, name: &str, is_folder: bool) -> bool {
+        self.written.is_ignored(name, is_folder) || self.composed_ignore(name, is_folder)
+    }
+
+    fn composed_ignore(&self, name: &str, is_folder: bool) -> bool {
+        let rules = self.composed.as_ref();
+        rules.is_some_and(|rules| rules.is_ignored(&system::composed(name), is_folder))
     }
 }
 
-fn open_folder(folder: impl AsFd, path: impl Arg) -> Result<OwnedFd, Errno> {
+pub(crate) fn open_folder(folder: impl AsFd, path: impl Arg) -> Result<OwnedFd, Errno> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     openat(folder, path, flags, Mode::empty())
 }
@@ -2054,6 +2316,25 @@ fn try_swap(root: &OwnedFd) -> io::Result<()> {
         let _ = unlinkat(&unfinished, name, AtFlags::empty());
     }
     Ok(result?)
+}
+
+/// Whether the Finder writes files with this name. Every Mac has its own, so they are not synced there.
+fn is_from_finder(name: &OsStr) -> bool {
+    system::FINDER_FILES.iter().any(|file| name == *file)
+}
+
+/// The same for something in a tree.
+pub(crate) fn is_file_of_finder(node: &Node) -> bool {
+    node.kind != Kind::Folder && is_from_finder(node.name.as_ref())
+}
+
+/// Whether `op` would put one here.
+pub(crate) fn makes_file_of_finder(op: &Op) -> bool {
+    match op {
+        Op::Create { name, kind, .. } => *kind != Kind::Folder && is_from_finder(name.as_ref()),
+        Op::Move { name, .. } => is_from_finder(name.as_ref()),
+        _ => false,
+    }
 }
 
 /// How `name` in `folder` looks, without following a link. `None` if there is nothing.
@@ -2150,7 +2431,7 @@ fn may_change(folder: &OwnedFd) -> Result<(), Errno> {
     accessat(folder, ".", access, AtFlags::empty())
 }
 
-fn entries(folder: &OwnedFd) -> io::Result<Vec<OsString>> {
+pub(crate) fn entries(folder: &OwnedFd) -> io::Result<Vec<OsString>> {
     let names = Dir::read_from(folder)?.map(|entry| {
         let entry = entry?;
         Ok(OsStr::from_bytes(entry.file_name().to_bytes()).to_owned())
@@ -2188,16 +2469,24 @@ fn download(
 }
 
 /// Deletes [`PARTIAL`] in `unfinished`, whatever it is.
-fn clear(unfinished: &OwnedFd) -> Result<(), Errno> {
+fn clear(unfinished: &OwnedFd) -> io::Result<()> {
     let clear = |flags| match unlinkat(unfinished, PARTIAL, flags) {
         Err(Errno::NOENT) => Ok(()),
         result => result,
     };
-    match clear(AtFlags::empty()) {
+    let result = match clear(AtFlags::empty()) {
         // The second one is what macOS says about a folder.
         Err(error @ (Errno::ISDIR | Errno::PERM)) => clear(AtFlags::REMOVEDIR).map_err(|_| error),
+        // It has the list of a file that nobody may delete.
+        Err(Errno::ACCESS) if system::unprotect(unfinished, PARTIAL).is_ok() => {
+            clear(AtFlags::empty())
+        }
         result => result,
-    }
+    };
+    result.map_err(|error| {
+        let message = format!("cannot delete \"{UNFINISHED}/{PARTIAL}\": {error}");
+        io::Error::new(error.kind(), message)
+    })
 }
 
 /// Never replaces anything.

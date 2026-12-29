@@ -253,6 +253,15 @@ impl Disk {
         }
     }
 
+    /// Every `é` in a rule becomes a single sign.
+    pub fn compose_rules(&mut self) {
+        for bytes in self.entries.values_mut().filter_map(|it| it.bytes.as_mut()) {
+            if let Ok(text) = str::from_utf8(bytes) {
+                *bytes = text.replace("e\u{301}", "\u{e9}").into_bytes();
+            }
+        }
+    }
+
     /// Like `rename(2)`: a file replaces another file, which is how many programs save.
     fn rename(&mut self, from: &str, to: &str) {
         let is_file = |path| self.entries.get(path).map(|entry| entry.bytes.is_some());

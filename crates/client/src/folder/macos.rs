@@ -2,8 +2,7 @@
 //! may read a file.
 
 use std::{
-    cell::Cell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{self, File},
     io::{self, ErrorKind},
@@ -13,23 +12,31 @@ use std::{
         unix::ffi::OsStrExt,
     },
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
+#[cfg(debug_assertions)]
+use std::{env, sync::LazyLock};
 
 use engine::{FileId, UNFINISHED};
 use exacl::AclEntry;
 use fsevents::Stream;
 use rustix::{
     fs::{
-        AtFlags, Dir, Mode, OFlags, Stat, fcntl_fullfsync, fstat, fstatfs, fsync, getpath,
-        getxattr, linkat, openat, stat, statat, unlinkat,
+        AtFlags, Dir, Mode, OFlags, Stat, XattrFlags, fcntl_fullfsync, fgetxattr, fgetxattr_query,
+        flistxattr, flistxattr_query, fsetxattr, fstat, fstatfs, fsync, getpath, getxattr,
+        getxattr_query, linkat, openat, stat, statat, unlinkat,
     },
     io::Errno,
     time::{ClockId, clock_gettime},
 };
+use unicode_normalization::UnicodeNormalization;
 
-use super::{Event, Found, PARTIAL, Reason, Time, entries, mounted_key, open_folder};
+use super::{Event, Found, MOUNTED, PARTIAL, Reason, Time, entries, mounted_key, open_folder};
 use crate::keys::Key;
 
 /// The disk takes `a` and `A` for the same name, or at least the two ways to write an `ä`.
@@ -37,10 +44,17 @@ pub(super) const TAKES_SIMILAR_NAMES: bool = true;
 
 /// What the Finder writes into folders: how it shows them, and their picture.
 pub(super) const FINDER_FILES: &[&str] = &[".DS_Store", "Icon\r"];
+pub(super) const HAS_FINDER: bool = true;
 
 /// Set for a file or folder whose content is elsewhere (`SF_DATALESS`). Whoever reads it waits until the
 /// program that has it has brought it back.
 const DATALESS: u32 = 0x4000_0000;
+
+/// Where a file has its resource fork, which some old programs use for content.
+const RESOURCE_FORK: &str = "com.apple.ResourceFork";
+
+/// What only the system may write, whenever it likes: which program made a file, and which may open it.
+const SYSTEM_ATTRIBUTES: [&[u8]; 2] = [b"com.apple.provenance", b"com.apple.macl"];
 
 /// The files that a flush of the events creates in [`UNFINISHED`], with a number behind this.
 const MARKER: &str = "flush-";
@@ -63,8 +77,17 @@ pub(super) const EVENTS_NAME_PLACES: bool = true;
 /// To hear of the last ones takes about 20 milliseconds. That is too long to do it for every file.
 pub(super) const HAS_LATE_EVENTS: bool = true;
 
+/// See [`has_new_date`].
+pub(super) const KEYS_HAVE_DATES: bool = true;
+
 /// How long the clock for the times of files may stand still.
 const TICK: Time = 20_000_000;
+
+/// Whether a sync may refuse the disk of `root`, although it was possible to look at it. [`Disk::of`] takes only
+/// APFS, which can do everything.
+pub(crate) fn may_refuse(_: &OwnedFd) -> io::Result<bool> {
+    Ok(false)
+}
 
 /// The file system that the synced folder is on.
 pub(super) struct Disk {
@@ -110,9 +133,27 @@ impl Disk {
     }
 }
 
-/// APFS never uses a number again.
+/// APFS counts the numbers up and never uses one again, unless the whole disk goes back to an older state. Then
+/// a new file has another time of creation.
 fn key(stat: &Stat) -> Key {
-    stat.st_ino.to_le_bytes().into()
+    let key = [
+        stat.st_ino.to_le_bytes(),
+        stat.st_birthtime.to_le_bytes(),
+        stat.st_birthtime_nsec.to_le_bytes(),
+    ];
+    key.concat().into()
+}
+
+/// The number in a key. `None` for what is on another disk.
+fn number_in(key: &Key) -> Option<u64> {
+    let number = key.first_chunk().filter(|_| !key.starts_with(MOUNTED))?;
+    Some(u64::from_le_bytes(*number))
+}
+
+/// Whether two keys differ only in the time of creation. That goes back too if a program gives a file an
+/// older date.
+pub(super) fn has_new_date(old: &Key, new: &Key) -> bool {
+    old != new && number_in(old).is_some_and(|number| number_in(new) == Some(number))
 }
 
 /// Fails if somebody would have to bring back first what is in `folder`.
@@ -125,13 +166,7 @@ pub(super) fn key_of(folder: &OwnedFd) -> io::Result<Key> {
 /// The same for the folder by which the synced one is recognised. The first folders on two disks can have
 /// the same number, but not together with the time when they were created.
 pub(super) fn mark_of(folder: &OwnedFd) -> io::Result<Key> {
-    let stat = fstat(folder)?;
-    let mark = [
-        stat.st_ino.to_le_bytes(),
-        stat.st_birthtime.to_le_bytes(),
-        stat.st_birthtime_nsec.to_le_bytes(),
-    ];
-    Ok(mark.concat().into())
+    Ok(key(&fstat(folder)?))
 }
 
 /// The other program that syncs what is in `folder`, by what it leaves there.
@@ -173,8 +208,19 @@ pub(super) fn explain(error: Errno) -> io::Error {
 
 /// Whether the content is elsewhere, and reading it would bring it back.
 pub(super) fn is_placeholder(stat: &Stat) -> bool {
+    #[cfg(debug_assertions)]
+    if stat.st_flags & *TEST_FLAG != 0 {
+        return true;
+    }
     stat.st_flags & DATALESS != 0
 }
+
+/// In a test, `LAGUNE_DATALESS` is one more flag for that, because nobody else can set the real one.
+#[cfg(debug_assertions)]
+static TEST_FLAG: LazyLock<u32> = LazyLock::new(|| {
+    let flag = env::var("LAGUNE_DATALESS").ok();
+    flag.and_then(|flag| flag.parse().ok()).unwrap_or(0)
+});
 
 /// Fails for `name` in `folder` if [`is_placeholder`].
 pub(super) fn check_before_opening(folder: &OwnedFd, name: &OsStr) -> io::Result<()> {
@@ -193,12 +239,12 @@ fn check_is_here(stat: &Stat) -> io::Result<()> {
 
 /// Where the system says what happens in the folders.
 pub(super) struct Events {
-    /// `None` if it does not.
-    stream: Option<Stream>,
+    /// `None` if it does not. Several threads look at the folder at once, but only one of them ever uses this.
+    stream: Option<Mutex<Stream>>,
     /// What it said, but nobody has read yet.
     waiting: Vec<Event>,
     /// Something may have happened that the stream does not have yet.
-    is_behind: Cell<bool>,
+    is_behind: AtomicBool,
     /// How often the stream was flushed since there was nothing to read.
     flushes: usize,
     /// When a flush failed for the last time.
@@ -210,7 +256,7 @@ impl Events {
         Self {
             stream: None,
             waiting: Vec::new(),
-            is_behind: Cell::new(true),
+            is_behind: AtomicBool::new(true),
             flushes: 0,
             failed: None,
         }
@@ -222,11 +268,11 @@ impl Events {
         let start = Instant::now();
         while self.waiting.is_empty() {
             let left = timeout.saturating_sub(start.elapsed());
-            let Some(stream) = &self.stream else {
+            let Some(stream) = &mut self.stream else {
                 thread::sleep(left);
                 return false;
             };
-            let heard = stream.wait(left);
+            let heard = stream.get_mut().expect("nobody locks it").wait(left);
             self.note(&heard, found);
             if left.is_zero() {
                 break;
@@ -241,7 +287,7 @@ impl Events {
         // A flush creates a file.
         let is_possible = !only_looks && self.failed.is_none_or(|time| time.elapsed() >= DEAF);
         if id == FileId::ROOT && self.stream.is_none() && is_possible {
-            self.stream = start(folder).ok();
+            self.stream = start(folder).ok().map(Mutex::new);
         }
         self.stream.is_some()
     }
@@ -250,9 +296,10 @@ impl Events {
 
     /// What happened until now, or nothing.
     pub fn read(&mut self, found: &Found) -> io::Result<Vec<Event>> {
-        if let Some(stream) = &self.stream {
+        if let Some(stream) = &mut self.stream {
+            let stream = stream.get_mut().expect("nobody locks it");
             let mut is_lost = false;
-            if self.is_behind.replace(false) {
+            if mem::take(self.is_behind.get_mut()) {
                 is_lost = self.flushes == FLUSHES;
                 self.flushes += 1;
                 if !is_lost && stream.flush().is_err() {
@@ -261,7 +308,7 @@ impl Events {
             }
             let heard = stream.wait(Duration::ZERO);
             #[cfg(debug_assertions)]
-            let heard = without_silent(heard);
+            let heard = as_in_a_test(heard);
             self.note(&heard, found);
             if is_lost {
                 self.lose();
@@ -269,14 +316,14 @@ impl Events {
         }
         let read = mem::take(&mut self.waiting);
         if read.is_empty() {
-            (self.is_behind, self.flushes) = (Cell::new(true), 0);
+            (*self.is_behind.get_mut(), self.flushes) = (true, 0);
         }
         Ok(read)
     }
 
     /// Something in the folder is gone, but maybe the system does not say so yet.
     pub fn wait_for_news(&self, _: &OwnedFd) {
-        self.is_behind.set(true);
+        self.is_behind.store(true, Ordering::Relaxed);
     }
 
     /// Everything has to be read, and usually the stream starts again with that.
@@ -321,14 +368,20 @@ impl Events {
     }
 }
 
-/// In a test, there is no event about the names that start with `LAGUNE_SILENT`.
+/// In a test, there is no event about the names that start with `LAGUNE_SILENT`. Of those that start with
+/// `LAGUNE_DROPPED`, the system says only that it has dropped some.
 #[cfg(debug_assertions)]
-fn without_silent(mut heard: Vec<fsevents::Event>) -> Vec<fsevents::Event> {
-    if let Some(start) = std::env::var_os("LAGUNE_SILENT") {
-        heard.retain(|event| {
-            let name = event.path.file_name().unwrap_or_default();
-            !name.as_bytes().starts_with(start.as_bytes())
-        });
+fn as_in_a_test(mut heard: Vec<fsevents::Event>) -> Vec<fsevents::Event> {
+    let is_about = |event: &fsevents::Event, variable| {
+        let name = event.path.file_name().unwrap_or_default();
+        let start = env::var_os(variable);
+        start.is_some_and(|start| name.as_bytes().starts_with(start.as_bytes()))
+    };
+    heard.retain(|event| !is_about(event, "LAGUNE_SILENT"));
+    for event in &mut heard {
+        if is_about(event, "LAGUNE_DROPPED") {
+            event.kind = fsevents::Kind::Rescan;
+        }
     }
     heard
 }
@@ -385,18 +438,34 @@ pub(super) fn forget_names(folder: &OwnedFd, name: &str, unfinished: &OwnedFd) {
     }
 }
 
-/// In which folder the system has the file with this key now. `None` if it was deleted, is nowhere where it
-/// would be synced, or must not be opened. The event about a move can come any time after the move itself.
-pub(super) fn folder_of(root: &OwnedFd, key: &Key, found: &Found) -> Option<FileId> {
-    let number = u64::from_le_bytes(<[u8; 8]>::try_from(&**key).ok()?);
-    let file = PathBuf::from(format!("/.vol/{}/{number}", fstat(root).ok()?.st_dev));
-    check_before_opening(root, file.as_os_str()).ok()?;
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = openat(root, file.as_path(), flags, Mode::empty()).ok()?;
-    let (root, file) = (getpath(root).ok()?, getpath(&file).ok()?);
-    let [root, file] = [&root, &file].map(|path| Path::new(OsStr::from_bytes(path.as_bytes())));
-    let (folder, _) = place_of(file.strip_prefix(root).ok()?, found)?;
-    Some(folder)
+/// In which folder the system has the file with this key now. `None` if it was deleted, or is nowhere where it
+/// would be synced. The event about a move can come any time after the move itself.
+pub(super) fn folder_of(root: &OwnedFd, key: &Key, found: &Found) -> io::Result<Option<FileId>> {
+    let Some(number) = number_in(key) else {
+        return Ok(None);
+    };
+    let place = PathBuf::from(format!("/.vol/{}/{number}", fstat(root)?.st_dev));
+    let path = || {
+        let stat = statat(root, &place, AtFlags::SYMLINK_NOFOLLOW)?;
+        // Another program has taken it out of here if its content is elsewhere.
+        if self::key(&stat) != *key || is_placeholder(&stat) {
+            return Ok(None);
+        }
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        getpath(openat(root, &place, flags, Mode::empty())?).map(Some)
+    };
+    let path = match path() {
+        Ok(Some(path)) => path,
+        // The last one is for the trash, and for folders into which macOS does not let this program.
+        Ok(None) | Err(Errno::NOENT | Errno::PERM) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let root = getpath(root)?;
+    let [root, path] = [&root, &path].map(|path| Path::new(OsStr::from_bytes(path.as_bytes())));
+    let place = path.strip_prefix(root).ok();
+    let place = place.and_then(|path| place_of(path, found));
+    let is_synced = |name: &OsStr| FINDER_FILES.iter().all(|file| name != *file);
+    Ok(place.and_then(|(folder, name)| name.is_none_or(is_synced).then_some(folder)))
 }
 
 /// Whether the folder that is open here does not exist any more. Its own number of links does not say that.
@@ -429,6 +498,45 @@ pub(super) fn set_acl(file: impl AsFd, acl: &[AclEntry]) -> io::Result<()> {
     exacl::setfacl(&[place(file)?], acl, None)
 }
 
+/// The extended attributes of a file, such as its tags in the Finder and its resource fork.
+pub(super) type Attributes = BTreeMap<Vec<u8>, Vec<u8>>;
+
+pub(super) fn attributes(file: &File) -> Result<Attributes, Errno> {
+    let mut names = vec![0; flistxattr_query(file)?];
+    let len = flistxattr(file, &mut names[..])?;
+    let names = names[..len].split(|&byte| byte == 0);
+    let names = names.filter(|name| !name.is_empty() && !SYSTEM_ATTRIBUTES.contains(name));
+    let attributes = names.map(|name| {
+        let mut value = vec![0; fgetxattr_query(file, name)?];
+        let len = fgetxattr(file, name, &mut value[..])?;
+        value.truncate(len);
+        Ok((name.to_vec(), value))
+    });
+    attributes.collect()
+}
+
+pub(super) fn set_attributes(file: &File, attributes: &Attributes) -> Result<(), Errno> {
+    for (name, value) in attributes {
+        match fsetxattr(file, &**name, value, XattrFlags::empty()) {
+            // There are more that only the system may write.
+            Err(Errno::PERM) => {}
+            result => result?,
+        }
+    }
+    Ok(())
+}
+
+/// Whether a file, which looks like `stat`, has content beside its bytes.
+pub(super) fn has_resource_fork(stat: &Stat) -> bool {
+    let place = format!("/.vol/{}/{}", stat.st_dev, stat.st_ino);
+    getxattr_query(place, RESOURCE_FORK).is_ok_and(|len| len > 0)
+}
+
+/// `text` with one sign for every `ä`, and not an `a` with dots.
+pub(super) fn composed(text: &str) -> String {
+    text.nfc().collect()
+}
+
 /// Where the system has this file by its number. By its name, it could be another one by now.
 fn place(file: impl AsFd) -> Result<PathBuf, Errno> {
     let stat = fstat(file)?;
@@ -438,4 +546,11 @@ fn place(file: impl AsFd) -> Result<PathBuf, Errno> {
 /// A new folder gets the access control list of the one that it is in, whatever its mode says.
 pub(super) fn make_private(folder: &OwnedFd) -> io::Result<()> {
     set_acl(folder, &[])
+}
+
+/// Makes it possible to delete `name` in `folder`, whatever its access control list says.
+pub(super) fn unprotect(folder: &OwnedFd, name: &str) -> io::Result<()> {
+    let stat = statat(folder, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let place = format!("/.vol/{}/{}", stat.st_dev, stat.st_ino);
+    exacl::setfacl(&[place], &[], None)
 }

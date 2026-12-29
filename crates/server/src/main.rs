@@ -35,6 +35,13 @@ usage: lagune-server start <folder> <address> [<days>]
            Turns off its second factor without a code, for somebody who has lost the phone and the
            codes for an emergency, or if somebody else has turned it on. Then the password is enough
            again, and stays as it is. The server may be running.
+       lagune-server backup <folder> <backup>
+           Copies all accounts into the folder <backup>, which has to be there, with every version that
+           the server still has. It may be running. If there is a backup in it already, only what is new
+           is copied, and it is of now after that. It is whole at any time, also if this is stopped.
+       lagune-server verify <folder>
+           Reads everything in the folder of a server or in a backup, and names every version of a file
+           that is not whole any more. Changes nothing in them. The server may be running.
        lagune-server serve <folder> <address> [<days>]
            Like start, but it makes no account and does not count how often somebody tries to sign in.
            The accounts are right in this folder, where create puts them.
@@ -56,6 +63,8 @@ fn main() -> ExitCode {
         ["password", folder, name] => password(folder.as_ref(), name, false),
         ["password", folder, name, "all"] => password(folder.as_ref(), name, true),
         ["second-factor-off", folder, name] => second_factor_off(folder.as_ref(), name),
+        ["backup", folder, copy] => backup(folder.as_ref(), copy.as_ref()),
+        ["verify", folder] => verify(folder.as_ref()),
         ["serve", folder, address] => serve(folder, address, None),
         ["serve", folder, address, days] if let Ok(days) = days.parse() => {
             serve(folder, address, Some(days))
@@ -165,6 +174,53 @@ fn if_there(is_there: bool, name: &str) -> Result<(), Error> {
         true => Ok(()),
         false => Err(io::Error::other(format!("there is no account {name:?}")).into()),
     }
+}
+
+fn wrong(message: String) -> Error {
+    io::Error::other(message).into()
+}
+
+fn backup(folder: &Path, copy: &Path) -> Result<(), Error> {
+    let accounts = find(folder)?;
+    let whole_path = |path: &Path| {
+        let result = path.canonicalize();
+        result.map_err(|error| wrong(format!("{}: {error}", path.display())))
+    };
+    let (from, to) = (whole_path(folder)?, whole_path(copy)?);
+    if from.starts_with(&to) || to.starts_with(&from) {
+        let (from, to) = (from.display(), to.display());
+        let message = format!("{from} and {to} are not apart from each other");
+        return Err(wrong(message));
+    }
+    // In the same place there, so that the backup is a folder for a server too.
+    let place = accounts.strip_prefix(folder).unwrap_or(Path::new(""));
+    let done = server::back_up(&accounts, &copy.join(place))?;
+    let new = megabytes(done.bytes);
+    println!("accounts in the backup: {}, new: {new}", done.accounts);
+    if done.lost == 0 {
+        return Ok(());
+    }
+    let message = format!(
+        "{} files or versions are not whole in {} itself, and were not in the backup before. \
+         `lagune-server verify` names them. Everything else is in the backup",
+        done.lost,
+        folder.display()
+    );
+    Err(wrong(message))
+}
+
+fn verify(folder: &Path) -> Result<(), Error> {
+    let read = server::verify(&find(folder)?, |problem| println!("{problem}"))?;
+    let bytes = megabytes(read.bytes);
+    println!("accounts: {}, read: {bytes}", read.accounts);
+    match read.problems {
+        0 => Ok(()),
+        problems => Err(wrong(format!("problems found: {problems}"))),
+    }
+}
+
+fn megabytes(bytes: u64) -> String {
+    format!("{} MB", bytes.div_ceil(1_000_000))
 }
 
 fn read_new_password() -> io::Result<String> {

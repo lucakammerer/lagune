@@ -4151,3 +4151,87 @@ fn what_the_finder_wrote_on_the_server_stays_there() {
     first.sync();
     assert_eq!(fs::read(first.path("new/text")).unwrap(), b"linux");
 }
+
+/// Whatever happens to the folder in which they are, and also if the server was restored from a backup.
+#[cfg(target_os = "macos")]
+#[test]
+fn files_of_the_finder_on_the_server_are_never_deleted() {
+    let (process, folder) = start("finder-restored");
+    let mut server = Restorable::new(process, &folder);
+    let mut computers =
+        ["first", "second"].map(|name| Computer::new(server.process(), &folder, name));
+    let sync = |computers: &mut [Computer; 2]| {
+        for computer in computers {
+            computer.sync_after_restart().unwrap();
+            computer.start();
+            computer.sync_after_restart().unwrap();
+        }
+    };
+    let observer = Observer::new(server.process());
+    observer.create(1, 0, "d", None);
+    observer.create(2, 1, "x", Some("x"));
+    observer.create(3, 1, ".DS_Store", Some("linux"));
+    observer.create(4, 0, "Icon\r", Some("linux"));
+    sync(&mut computers);
+    server.back_up();
+    let observer = Observer::new(server.process());
+    observer.create(5, 0, ".DS_Store", Some("linux"));
+    sync(&mut computers);
+    fs::rename(computers[0].path("d"), computers[0].path("g")).unwrap();
+    sync(&mut computers);
+    let is_deletion = |op: &Op| matches!(op, Op::Delete { .. });
+    assert!(!observer.journal().iter().any(is_deletion));
+    server.restore();
+    for _ in 0..2 {
+        sync(&mut computers);
+    }
+    let journal = Observer::new(server.process()).journal();
+    assert!(!journal.iter().any(is_deletion));
+    for computer in &computers {
+        let files = computer.files();
+        assert!(files.keys().eq(["g", "g/x"]), "{files:?}");
+    }
+}
+
+/// On Linux that is possible, and something else can get the old name there.
+#[cfg(target_os = "macos")]
+#[test]
+fn what_others_name_like_a_file_of_the_finder_makes_room() {
+    let (process, folder) = start("finder-name");
+    let mut first = Computer::new(&process, &folder, "first");
+    let observer = Observer::new(&process);
+    observer.create(1, 0, "text", Some("old"));
+    observer.create(2, 0, "edited", Some("old"));
+    observer.create(3, 0, "d", None);
+    observer.create(4, 3, "x", Some("x"));
+    first.sync();
+    first.write("edited", "mine");
+    observer.create(5, 0, "e", None);
+    let moves = [
+        (1, 0, ".DS_Store"),
+        (2, 5, ".DS_Store"),
+        (3, 0, "Icon\r"),
+    ];
+    let moves = moves.map(|(id, parent, name)| Op::Move {
+        id: FileId(id),
+        parent: FileId(parent),
+        name: name.into(),
+    });
+    observer.send(moves.into());
+    observer.create(6, 0, "text", Some("new"));
+    observer.create(7, 0, "edited", Some("new"));
+    for _ in 0..2 {
+        first.sync();
+        first.start();
+    }
+    let mut files = first.files();
+    assert_eq!(files.remove("text").flatten().as_deref(), Some("new"));
+    let is_edited = |path: &String, _: &mut Option<String>| path.starts_with("edited");
+    let edited = files.extract_if(.., is_edited);
+    let edited: BTreeSet<_> = edited.filter_map(|(_, bytes)| bytes).collect();
+    assert!(edited.iter().eq(["mine", "new"]), "{edited:?}");
+    assert!(files.keys().eq(["Icon\r", "Icon\r/x", "e"]), "{files:?}");
+    // The server still has what others gave these names, as they left it.
+    let is_change = |op: &Op| matches!(op, Op::Delete { .. } | Op::Edit { .. });
+    assert!(!observer.journal().iter().any(is_change));
+}

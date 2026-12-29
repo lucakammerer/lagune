@@ -18,7 +18,7 @@ use rustix::time::{ClockId, clock_gettime};
 
 use crate::{
     Error, Folder, Plan, Remote,
-    folder::{is_file_of_finder, makes_file_of_finder},
+    folder::is_file_of_finder,
     state::{Loaded, State},
 };
 
@@ -470,12 +470,16 @@ impl Device {
     }
 
     fn make_plans(&mut self) -> Result<(), Error> {
-        if self.is_outdated || !self.ignored_on_server().is_empty() {
+        if self.is_outdated || !self.others_on_server().is_empty() {
             // It was sent before there was a rule, but the answer came after the scan. Or others
             // brought back what its user had moved to where it is ignored.
             self.scan()?;
-            for id in self.ignored_on_server() {
+            for id in self.others_on_server() {
                 self.give_new_id(id);
+                if self.remote.get(id).is_some_and(is_file_of_finder) {
+                    // It stays out of the folder, but its user has not deleted it.
+                    self.synced.apply(&Op::Delete { id });
+                }
             }
             self.scan()?;
         }
@@ -492,10 +496,14 @@ impl Device {
         let (local, ignored) = (&*local, &*ignored);
         match engine::merge(&mut self.synced, &self.remote, local, ignored, &self.held) {
             Ok(merged) => {
-                let on_disk = engine::with_ignored(&self.synced, &merged, local, ignored);
+                let mut on_disk = engine::with_ignored(&self.synced, &merged, local, ignored);
+                // What others gave such a name leaves this folder, because every Mac has its own.
+                for id in on_disk.differences(local) {
+                    if on_disk.get(id).is_some_and(is_file_of_finder) {
+                        on_disk.take(id);
+                    }
+                }
                 self.downloads = engine::plan(local, &on_disk).into();
-                // Only for a new folder. As soon as that is there, it counts as if it were in it.
-                self.downloads.retain(|op| !makes_file_of_finder(op));
                 self.uploads = engine::plan(&self.remote, &merged).into();
             }
             Err(asides) => self.asides = asides.into(),
@@ -511,11 +519,15 @@ impl Device {
         Ok(())
     }
 
-    fn ignored_on_server(&self) -> Vec<FileId> {
+    /// What cannot be the same any more as what the server has with its id: it is ignored, or its user has
+    /// changed it and others gave it the name of a file of the Finder.
+    fn others_on_server(&self) -> BTreeSet<FileId> {
         let ignored = self.folder.ignored().iter().copied();
-        ignored
-            .filter(|&id| self.remote.get(id).is_some())
-            .collect()
+        let ignored = ignored.filter(|&id| self.remote.get(id).is_some());
+        let local = self.folder.local();
+        let of_finder = self.folder.of_finder_elsewhere(&self.remote).into_iter();
+        let of_finder = of_finder.filter(|&id| local.get(id) != self.synced.get(id));
+        ignored.chain(of_finder).collect()
     }
 
     /// Others still have `id`, or have it back. What is here is something else from now on.

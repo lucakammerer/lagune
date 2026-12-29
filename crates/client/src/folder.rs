@@ -506,6 +506,18 @@ impl Folder {
         (local, ignored)
     }
 
+    /// What is here and has the name of a file of the Finder on the server.
+    pub(crate) fn of_finder_elsewhere(&self, remote: &Tree) -> Vec<FileId> {
+        if !system::HAS_FINDER {
+            return Vec::new();
+        }
+        let mut ids = remote.differences(self.local());
+        ids.retain(|&id| {
+            self.local().get(id).is_some() && remote.get(id).is_some_and(is_file_of_finder)
+        });
+        ids
+    }
+
     /// What only the server has, if files of the Finder can be among that.
     pub(crate) fn not_here(&self, remote: &Tree) -> Vec<FileId> {
         if !system::HAS_FINDER {
@@ -2423,15 +2435,6 @@ fn is_from_finder(name: &OsStr) -> bool {
 /// The same for something in a tree.
 pub(crate) fn is_file_of_finder(node: &Node) -> bool {
     node.kind != Kind::Folder && is_from_finder(node.name.as_ref())
-}
-
-/// Whether `op` would put one here.
-pub(crate) fn makes_file_of_finder(op: &Op) -> bool {
-    match op {
-        Op::Create { name, kind, .. } => *kind != Kind::Folder && is_from_finder(name.as_ref()),
-        Op::Move { name, .. } => is_from_finder(name.as_ref()),
-        _ => false,
-    }
 }
 
 /// How `name` in `folder` looks, without following a link. `None` if there is nothing.

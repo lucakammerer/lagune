@@ -41,12 +41,12 @@ export function onSignedOut(callback) {
     signedOut = callback;
 }
 /** The cookie with the token comes with the answer. No script can read it, this one included. */
-export async function login(name, password) {
+export async function login(name, password, code) {
     // Every login is a device of its own. With the time, its user knows which one to lock out.
     const now = new Date();
     const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString();
     const device = ["Web browser", browserName(navigator.userAgent), local.slice(0, 16).replace("T", " ")];
-    await send("web/login", { name, password, device: device.filter((part) => part).join(", ") });
+    await send("web/login", { name, password, code, device: device.filter((part) => part).join(", ") });
     workAs(name);
 }
 /** `Chrome, macOS`, or less if it is not one of the known ones. Only so that its user knows it again. */
@@ -94,11 +94,11 @@ export async function search(text, signal) {
 }
 export async function devices(signal) {
     return list(Object(await read("web/devices", signal)).devices).map((value) => {
-        const { name, seen, current = null } = Object(value);
-        if (typeof name !== "string" || (current !== null && typeof current !== "boolean")) {
+        const { id, name, seen, current = null } = Object(value);
+        if (typeof id !== "string" || typeof name !== "string" || (current !== null && typeof current !== "boolean")) {
             throw unknown();
         }
-        return { name, seen: count(seen), current };
+        return { id, name, seen: count(seen), current };
     });
 }
 export async function folders(signal) {
@@ -112,13 +112,38 @@ export async function browsers(signal) {
         return { id, name, seen: count(seen), current };
     });
 }
-/** Their sessions are worth nothing at once. */
-export async function signOutBrowser(which) {
-    await send("web/browsers/out", which);
+/** They get nothing any more from then on. The server wants the password, so that no thief can do it. */
+export async function signOutBrowser(which, password) {
+    await send("web/browsers/out", { ...which, password });
 }
-/** All other browsers are signed out by that, and devices that sync are not. */
-export async function changePassword(old, fresh) {
-    await send("web/password", { old, new: fresh });
+export async function signOutDevice(which, password) {
+    await send("web/devices/out", { ...which, password });
+}
+/** All other browsers are signed out by that, and with `devices` also all devices that sync. */
+export async function changePassword(old, fresh, devices, code) {
+    await send("web/password", { old, new: fresh, devices, code });
+}
+export async function secondFactor(password) {
+    const { codes, wrong, key, size, path } = Object(await jsonOf(await send("web/second-factor", { password })));
+    if (typeof codes === "number")
+        return { codes, wrong: Number(wrong) || 0 };
+    if (typeof key !== "string" || typeof size !== "number" || typeof path !== "string")
+        throw unknown();
+    return { key, size, path };
+}
+/** The answer has the codes for an emergency, which the server never says again. */
+export async function turnOnSecondFactor(password, key, code) {
+    return codesOf(await send("web/second-factor/on", { password, key, code }));
+}
+/** Those from before are worth nothing then. */
+export async function renewCodes(password, code) {
+    return codesOf(await send("web/second-factor/codes", { password, code }));
+}
+export async function turnOffSecondFactor(password, code) {
+    await send("web/second-factor/off", { password, code });
+}
+async function codesOf(answer) {
+    return list(Object(await jsonOf(answer)).codes).map(String);
 }
 export async function createFolder(place) {
     await send("web/create", place);
@@ -422,13 +447,17 @@ export function whyOf(status, body, isDemo = false) {
         case 401:
             return /"demo_over"/.test(body) ? "over" : "signed out";
         case 403:
+            if (/"two_codes"/.test(body))
+                return "two codes";
+            if (/"code"/.test(body))
+                return "code";
             return /"password"/.test(body) ? "password" : "server";
         case 404:
             return "gone";
         case 409:
             return /"changed"/.test(body) ? "changed" : "taken";
         case 422:
-            return "outdated";
+            return /"code_needed"/.test(body) ? "code needed" : "outdated";
         case 429:
             return isDemo ? "too many here" : "too often";
         case 503:

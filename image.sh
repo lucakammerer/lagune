@@ -152,8 +152,19 @@ wait %1 2> /dev/null || true
 
 echo "--- back up, restore, new password"
 cd "$work"
-is "a backup" "$(bash -ec "$(block docs/self-hosting.md $'docker stop lagune\ndocker run --rm -v lagune:/data:ro')" | tail -1)" \
-  ./lagune/accounts.sqlite
+# One from before, which others can read.
+(umask 022 && touch lagune.tar.gz)
+backup=$(block docs/self-hosting.md $'docker stop lagune\n(umask')
+is "a backup" "$(bash -ec "$backup" | tail -1)" ./lagune/accounts.sqlite
+is "only its owner can read it" "$(stat -c '%a %u' lagune.tar.gz)" "600 $(id -u)"
+whole=$(sha256sum lagune.tar.gz)
+breaks_off() {
+  docker() { if [ "$1" = run ]; then command docker "$@" | head -c 100000; else command docker "$@"; fi; }
+  export -f docker
+  bash -ec "$backup"
+}
+if (breaks_off) > /dev/null 2>&1; then fail "it is content with half a backup"; fi
+is "half a backup does not replace a whole one" "$(sha256sum lagune.tar.gz)" "$whole"
 restore=$(block docs/self-hosting.md $'docker stop lagune\ndocker run --rm -v lagune:/data -v')
 sudo mv lagune.tar.gz good
 head -c 100000 good > lagune.tar.gz
@@ -174,6 +185,11 @@ is "the old password" "$(sign_in "$password")" 401
 is "the new one" "$(sign_in "a new password, long enough")" 200
 as_user lagune versions big.bin > /dev/null || fail "the computer that syncs is signed out"
 password="a new password, long enough"
+bash -ec "$(block docs/self-hosting.md 'docker exec -i lagune') all" <<< "$password"
+if as_user lagune versions big.bin > /dev/null 2>&1; then fail "the computer that syncs is not signed out"; fi
+echo "ok: with all, the computer that syncs is signed out"
+is "signs in again" "$(sign_in "$password")" 200
+grep -q "^signed in: \"$account\" .*\"Test\"" <<< "$(docker logs lagune 2>&1)" || fail "the log does not say who signs in"
 
 { docker logs lagune; docker top lagune; docker history --no-trunc $image; } > "$work/seen" 2>&1
 ! grep -qE "your-password|$password" "$work/seen" || fail "a password can be read"
@@ -238,8 +254,9 @@ cat "$work/file" "$work/small" "$work/small" > "$work/more"
 head -c 2000000 /dev/zero >> "$work/more"
 upload /demo/ "$work/more" more.bin
 is "more than 20 MB" "$code" 507
-for path in login sync put get chunks versions deleted restore devices revoke web/login web/upload web/folder/$root app \
-  demo/web/login demo/web/logout demo/web/browsers demo/web/devices demo/web/password; do
+for path in login sync put get chunks versions deleted restore devices revoke signed-in sign-out web/login web/upload \
+  web/folder/$root app demo/web/login demo/web/logout demo/web/browsers demo/web/devices demo/web/devices/out \
+  demo/web/password; do
   for method in GET POST; do
     code=$(status -X $method -H 'content-type: application/json' --data-binary '{}' "$url/$path")
     [ "$code" = 404 ] || fail "$method /$path is $code"
@@ -266,10 +283,15 @@ block docs/self-hosting.md LAGUNE_ACCOUNT > "$work/compose/.env"
 cd "$work/compose"
 addresses=$(docker compose config --format json | jq -r '.services[].ports[]?.host_ip')
 is "reached only from this computer" "$addresses" 127.0.0.1
-bash -ec "$(block docs/self-hosting.md 'docker compose up')" > /dev/null 2>&1 || fail "docker compose up"
-cd "$here"
+bash -ec "$(block docs/self-hosting.md 'chmod 600 .env')" > /dev/null 2>&1 || fail "docker compose up"
 healthy lagune
 account=$(variable LAGUNE_ACCOUNT) password=$(variable LAGUNE_PASSWORD)
+is "only its owner can read .env" "$(stat -c %a .env)" 600
+sed -i '/^LAGUNE_PASSWORD=/d' .env
+docker compose up -d > /dev/null 2>&1 || fail "docker compose up without a password"
+cd "$here"
+healthy lagune
+is "the account needs no password in the container" "$(variable LAGUNE_PASSWORD)" ""
 
 name=files.example.com
 openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj "/CN=$name" -keyout "$work/$name.key" -out "$work/$name.pem" 2> /dev/null

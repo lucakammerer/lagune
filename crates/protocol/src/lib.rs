@@ -13,6 +13,11 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 /// this limit: they grow with the number of files, and a list that is refused is refused for ever.
 pub const LIMIT: usize = 5 * 1024 * 1024;
 
+/// How many changes a question to `sync` may always have, and of how many bytes each has to be if there are
+/// more.
+const CHANGES: usize = 100_000;
+const CHANGE: usize = 20;
+
 /// What a device shows instead of the password: `Authorization: Bearer`, then this in hexadecimal.
 pub type Token = [u8; 32];
 
@@ -72,6 +77,15 @@ pub struct Deleted {
     pub age: Option<u64>,
 }
 
+/// A device or a browser that is signed in.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignedIn {
+    pub device: i64,
+    pub name: String,
+    /// How long ago it last asked for something, in seconds. `None` if it never did since this is noted.
+    pub age: Option<u64>,
+}
+
 /// Why the server did not do what a device asked for, or does not say what came of it.
 #[derive(Debug, Serialize, Deserialize)]
 pub enum Refusal {
@@ -88,6 +102,11 @@ pub enum Refusal {
     Denied,
     /// The disk of the server has too little space left for new files. Everything else still works.
     Full,
+    /// The password is right, but not the code of the second factor. Only for a program that has sent one,
+    /// because those from before do not know this.
+    WrongCode,
+    /// There were so many wrong codes that only two in a row count now, or one for an emergency.
+    TwoCodes,
 }
 
 pub fn encode(value: &impl Serialize) -> Vec<u8> {
@@ -129,5 +148,17 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     match postcard::take_from_bytes(bytes) {
         Ok((value, [])) => Ok(value),
         _ => Err(io::Error::new(ErrorKind::InvalidData, "not understood")),
+    }
+}
+
+/// Whether a question to `sync` can be from a device. Each change needs 128 bytes in memory, but only 3
+/// here if its id is a low number. The ids of a device are random, so even its shortest changes have 20.7
+/// on average. There is no limit to how many it sends: if somebody renames a whole row of files to the name
+/// of the next one, all of them have to be in one batch.
+pub fn is_plausible(question: &[u8]) -> bool {
+    // The batch begins with its length, which is encoded like any other number.
+    match postcard::take_from_bytes::<(i64, Cursor, usize)>(question) {
+        Ok(((_, _, changes), batch)) => changes <= CHANGES.max(batch.len() / CHANGE),
+        Err(_) => false,
     }
 }

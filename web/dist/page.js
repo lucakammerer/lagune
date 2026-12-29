@@ -533,6 +533,31 @@ export function ask(question) {
     openDialog(dialog);
     return { dialog, submit, wrong };
 }
+/** Something to do as soon as `dialog` is gone, because the next window has the focus only then. */
+export function afterwards(dialog, act) {
+    if (dialog.open)
+        dialog.addEventListener("close", act, { once: true });
+    else
+        act();
+}
+/** One line in a window. */
+export function rowOf(label, ...rest) {
+    return create("div", { className: "sr-row" }, create("div", {}, label), ...rest);
+}
+/** A text to take elsewhere, below a line with a button for that. `label` is what a screen reader says of it. */
+export function copyable(title, text, label) {
+    const copy = button("link", words.copy, async () => {
+        // Without TLS the browser does not have it.
+        const isCopied = await (async () => navigator.clipboard.writeText(text))().then(() => true, () => false);
+        if (isCopied)
+            say(words.copied);
+        else
+            warn(words.notCopied);
+    });
+    copy.ariaLabel = label;
+    const row = create("div", { className: "sr-row" }, create("b", { textContent: title }), copy);
+    return [row, create("pre", { tabIndex: 0, textContent: text })];
+}
 /** Below `place`, or above it if there is no room. A line separates groups. */
 export function openMenu(place, label, ...groups) {
     const list = create("div", { role: "menu", ariaLabel: label });

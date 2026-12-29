@@ -269,9 +269,8 @@ menu
 # With the keys, which the question has to get too.
 type Sign
 key 36
-wait_for "it does not ask" ui "get button \"Sign out\" of window 1"
-sleep 1
-screencapture -x "$shots/sign-out-en.png"
+wait_for "it does not ask" ui "get button \"Sign out\" of sheet 1 of window \"Lagune\""
+picture sign-out-en
 key 36
 wait_for "it does not sign out" is_state signed_out
 wait_for "it does not offer to sign in again" shows "With your account on your own server."

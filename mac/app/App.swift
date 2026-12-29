@@ -99,7 +99,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
             add(words("Bei der Anmeldung am Mac starten", "Start when you log in to this Mac"), canStartAtLogin ? #selector(toggleLogin) : nil)
             menu.items.last?.state = SMAppService.mainApp.status == .enabled ? .on : .off
-            add(words("Diesen Mac abmelden …", "Sign this Mac out…"), #selector(askToSignOut))
+            add(words("Diesen Mac abmelden …", "Sign this Mac out…"), #selector(signOut))
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: words("Lagune beenden", "Quit Lagune"), action: #selector(NSApplication.terminate), keyEquivalent: "q")
@@ -137,35 +137,34 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             // The user has switched it off there, and only they can switch it on again.
             if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
         } catch {
-            tell(words("Das hat nicht geklappt", "That did not work"), error.localizedDescription)
+            Task { await ask(words("Das hat nicht geklappt", "That did not work"), error.localizedDescription) }
         }
     }
 
-    /// Only when the menu is gone. Before that, the question would not get the keys.
-    @objc private func askToSignOut() { perform(#selector(signOut), with: nil, afterDelay: 0) }
-
     @objc private func signOut() {
-        let alert = NSAlert()
-        alert.messageText = words("Diesen Mac abmelden?", "Sign this Mac out?")
-        alert.informativeText = words(
-            "Deine Dateien bleiben hier und auf dem Server, werden aber nicht mehr synchronisiert. Meldest du dich später mit demselben Ordner wieder an, liegt danach jede Datei doppelt darin.",
-            "Your files stay here and on the server, but are not synced any more. If you sign in again later with the same folder, every file is there twice after that.")
-        alert.addButton(withTitle: words("Abmelden", "Sign out"))
-        alert.addButton(withTitle: words("Abbrechen", "Cancel"))
-        NSApp.activate(ignoringOtherApps: true)
-        guard alert.runModal() == .alertFirstButtonReturn else { return }
         Task {
+            guard await ask(
+                words("Diesen Mac abmelden?", "Sign this Mac out?"),
+                words(
+                    "Deine Dateien bleiben hier und auf dem Server, werden aber nicht mehr synchronisiert. Meldest du dich später mit demselben Ordner wieder an, liegt danach jede Datei doppelt darin.",
+                    "Your files stay here and on the server, but are not synced any more. If you sign in again later with the same folder, every file is there twice after that."),
+                words("Abmelden", "Sign out"), words("Abbrechen", "Cancel"))
+            else { return }
             if let why = await sync.signOut() {
-                tell(words("Dieser Mac ist noch angemeldet", "This Mac is still signed in"), sentence(why))
+                await ask(words("Dieser Mac ist noch angemeldet", "This Mac is still signed in"), sentence(why))
             }
         }
     }
 
-    private func tell(_ title: String, _ text: String) {
+    /// In the window. On its own, a question would not get the keys. True for the first button.
+    @discardableResult
+    private func ask(_ title: String, _ text: String, _ buttons: String...) async -> Bool {
+        openWindow()
+        guard let window else { return false }
         let alert = NSAlert()
         (alert.messageText, alert.informativeText) = (title, text)
-        NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+        for button in buttons { alert.addButton(withTitle: button) }
+        return await alert.beginSheetModal(for: window) == .alertFirstButtonReturn
     }
 
     /// Nobody sees it, but without it no text can be copied or pasted, and no window closed.

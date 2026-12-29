@@ -5,7 +5,7 @@
 use std::{
     collections::HashMap,
     io::{self, Read},
-    iter, mem,
+    iter, mem, ptr,
     sync::{Arc, Mutex, MutexGuard, TryLockError},
     time::{Duration, Instant},
 };
@@ -13,7 +13,10 @@ use std::{
 use blake3::{Hash, Hasher};
 use protocol::Refusal;
 
-use crate::{Error, ROOM, Server, garbage::Sending, lock, space};
+use crate::{
+    Error, ROOM, Server, garbage::Sending, lock,
+    space::{self, Reserved},
+};
 
 #[cfg(test)]
 mod tests;
@@ -86,6 +89,7 @@ impl Server {
     ) -> Result<T, Error> {
         let key = name.map(|name| (device, name));
         let file = key.map_or_else(Arc::default, |key| self.find_upload(key));
+        let is_known = || key.is_some_and(|key| self.is_known(key, &file));
         let result = {
             let mut partial = lock(&file);
             let result = work(&mut partial);
@@ -98,10 +102,12 @@ impl Server {
                 // Visitors who never come back must not have the space of the others.
                 partial.sending.reserved = None;
             }
+            // Or after a slow part, it would look for a moment as if nobody had gone on with it for long.
+            is_known();
             result
         };
-        // Only now, because whoever has forgotten it meanwhile left the rest to this one.
-        if key.is_none_or(|key| !self.is_known(key, &file)) {
+        // Once more, because whoever has forgotten it meanwhile left the rest to this one.
+        if !is_known() {
             self.give_up_upload(&file);
         }
         result
@@ -165,36 +171,61 @@ impl Server {
         self.forget_uploads_if(|_, upload| upload.is_idle(LIFE));
     }
 
-    /// Whether there were any.
-    fn forget_uploads_if(&self, is_over: impl Fn(&Key, &Upload) -> bool) -> bool {
+    fn forget_uploads_if(&self, is_over: impl Fn(&Key, &Upload) -> bool) {
         let over: Vec<_> = lock(&self.unfinished.0)
             .extract_if(|key, upload| is_over(key, upload))
             .collect();
         for (_, upload) in &over {
             self.give_up_upload(&upload.file);
         }
-        !over.is_empty()
     }
 
-    /// Does `work` once more if the disk is full and something could go: what was left behind of a file, in any
-    /// account. It must not keep out what somebody sends now.
+    /// Does `work`, which reserves `bytes`. As long as the disk is too full for that, what was left behind of
+    /// other files goes, in any account: it must not keep out what somebody sends now.
     pub(crate) fn with_room<T>(
         &self,
+        bytes: u64,
         mut work: impl FnMut() -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let result = work();
-        if !result.as_ref().is_err_and(space::is_full) {
-            return result;
+        let mut result = work();
+        while result.as_ref().is_err_and(space::is_full) && self.forget_oldest(bytes)? {
+            result = work();
         }
-        let others = self.space.servers();
-        let mut is_less = false;
-        for server in iter::once(self).chain(others.iter().map(|other| &**other)) {
-            is_less |= server.forget_uploads_if(|_, upload| upload.is_idle(ROOM));
+        result
+    }
+
+    /// Forgets the upload that nobody has gone on with for the longest time. None if there would not be enough
+    /// space for `bytes` more even without all of these, and then it says so.
+    fn forget_oldest(&self, bytes: u64) -> Result<bool, Error> {
+        let servers = self.space.servers();
+        let others = servers.iter().map(|other| &**other);
+        let others = others.filter(|other| !ptr::eq(*other, self));
+        let mut idle = Vec::new();
+        for server in iter::once(self).chain(others) {
+            for (key, upload) in &*lock(&server.unfinished.0) {
+                if upload.last.elapsed() < ROOM {
+                    continue;
+                }
+                let size = lock_now(&upload.file).map_or(0, |file| file.sending.size());
+                if size > 0 {
+                    idle.push((upload.last, size, *key, server));
+                }
+            }
         }
-        match is_less {
-            true => work(),
-            false => result,
-        }
+        let sizes = idle.iter().map(|(_, size, ..)| *size);
+        let is_enough = sizes.sum::<u64>() >= self.space.missing_for(bytes)?;
+        let oldest = idle.into_iter().min_by_key(|(last, ..)| *last);
+        let Some((_, _, key, server)) = oldest.filter(|_| is_enough) else {
+            return Ok(false);
+        };
+        // Unless somebody has gone on with it just now.
+        server.forget_uploads_if(|other, upload| *other == key && upload.is_idle(ROOM));
+        Ok(true)
+    }
+
+    /// Keeps space for a file of `len` bytes.
+    pub(crate) fn reserve_file(&self, len: u64) -> Result<Reserved, Error> {
+        self.with_room(space::of_file(len), || self.space.reserve_file(len))
     }
 
     /// Keeps space for the rest of a file of `size` bytes, if somebody knows that.
@@ -210,7 +241,7 @@ impl Server {
             let rest = size.saturating_sub(partial.arrived);
             if sending.reserved.as_ref().is_none_or(|it| !it.has(rest)) {
                 sending.reserved = None;
-                sending.reserved = Some(self.with_room(|| self.space.reserve_file(rest))?);
+                sending.reserved = Some(self.reserve_file(rest)?);
             }
         }
         if let Some(reserved) = &sending.reserved {

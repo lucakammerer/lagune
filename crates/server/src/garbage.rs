@@ -62,6 +62,15 @@ pub(crate) struct Sending {
     pub new: Vec<(Hash, u64)>,
 }
 
+impl Sending {
+    /// How much of the disk is free again without it, if nobody else needs any of it.
+    pub(crate) fn size(&self) -> u64 {
+        let left = self.held.as_ref().map(|held| lock(held).left.clone());
+        let chunks = self.new.iter().chain(left.iter().flatten());
+        chunks.map(|(_, len)| len).sum()
+    }
+}
+
 impl Server {
     /// Removes what has been garbage for [`KEPT`]. A version of a file is none, unless it was replaced or
     /// deleted at least `days` ago. `now` is in seconds since 1970. If the clock is wrong, devices may

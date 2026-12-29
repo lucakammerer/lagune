@@ -1,4 +1,9 @@
-use std::{env, fs, path::PathBuf, process};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 use super::*;
 use crate::Space;
@@ -15,6 +20,9 @@ fn empty_folder(test: &str) -> PathBuf {
     fs::create_dir(&folder).unwrap();
     folder
 }
+
+/// How long the first chunk of [`first_part`] is.
+const CHUNK: u64 = 4 * 1024 * 1024;
 
 /// Another one for every name.
 fn first_part(name: u8) -> Vec<u8> {
@@ -113,15 +121,28 @@ fn a_part_on_its_way_cannot_save_what_was_stopped() {
     fs::remove_dir_all(folder).unwrap();
 }
 
+/// A disk with so many bytes free as the result says, and those that the first chunks of `names` do not take
+/// from it, which would be in `folder`.
+fn disk(folder: &Path, names: &[u8]) -> (Arc<AtomicU64>, Arc<Space>) {
+    let least = Arc::new(AtomicU64::new(u64::MAX / 2));
+    let chunks = names.iter().map(|name| first_chunk(*name).to_string());
+    let chunks: Vec<_> = chunks
+        .map(|chunk| folder.join(&chunk[..2]).join(&chunk))
+        .collect();
+    let same = least.clone();
+    let space = Space::measured(1, move || {
+        let free = chunks.iter().filter(|chunk| !chunk.exists()).count();
+        Ok(same.load(Ordering::SeqCst) + CHUNK * u64::try_from(free).unwrap())
+    });
+    (least, space.into())
+}
+
 /// Neither another file or a device, nor another account on the same disk.
 #[test]
 fn what_was_left_behind_keeps_nobody_out() {
     let folder = empty_folder("room-for-uploads");
     let [ours, theirs] = ["ours", "theirs"].map(|name| folder.join(name));
-    let chunk = first_chunk(1).to_string();
-    let chunk = ours.join(&chunk[..2]).join(&chunk);
-    let free = move || Ok(if chunk.exists() { 0 } else { u64::MAX });
-    let space = Arc::new(Space::measured(1, free));
+    let (least, space) = disk(&ours, &[1]);
     let [ours, theirs] = [ours, theirs].map(|folder| {
         fs::create_dir(&folder).unwrap();
         let server = Server::open_with(&folder, space.clone(), None);
@@ -130,21 +151,50 @@ fn what_was_left_behind_keeps_nobody_out() {
         server
     });
     type Way = fn(&Server) -> Result<(), Error>;
-    let ways: [(&Server, Way); 5] = [
-        (&ours, |server| begin(server, 1, 2)),
-        (&theirs, |server| begin(server, 1, 2)),
-        (&theirs, |server| server.begin(Some(5)).map(drop)),
-        (&ours, |server| server.make_room(2, 5)),
-        (&theirs, |server| server.put_one(2, b"bytes").map(drop)),
+    // Each time a little less is free than it needs, as long as the other one is there.
+    let ways: [(&Server, u64, Way); 5] = [
+        (&ours, SIZE, |server| begin(server, 1, 2)),
+        (&theirs, SIZE, |server| begin(server, 1, 2)),
+        (&theirs, 0, |server| server.begin(Some(5)).map(drop)),
+        (&ours, 0, |server| server.make_room(2, 5)),
+        (&theirs, 0, |server| server.put_one(2, b"bytes").map(drop)),
     ];
-    for (server, send) in ways {
+    for (server, free, send) in ways {
+        least.store(u64::MAX / 2, Ordering::SeqCst);
         begin(&ours, 1, 1).unwrap();
+        least.store(free, Ordering::SeqCst);
         let full = send(server).unwrap_err();
         assert!(matches!(full, Error::Refused(Refusal::Full)), "{full:?}");
         assert!(is_there(&ours, 1));
         pass(&ours, ROOM);
+        space.pass(ROOM);
         send(server).unwrap();
         assert!(!is_there(&ours, 1));
+        server.forget_uploads(1, None);
     }
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// Otherwise a file that never fits would cost everybody what they have sent so far, with every try.
+#[test]
+fn only_so_much_goes_as_somebody_needs() {
+    let folder = empty_folder("just-enough-room");
+    let (least, space) = disk(&folder, &[1, 2, 3]);
+    let server = Server::open_with(&folder, space.clone(), None);
+    let server = Arc::new(server.unwrap());
+    space.share(&server);
+    for name in [1, 2, 3] {
+        begin(&server, 1, name).unwrap();
+    }
+    pass(&server, ROOM);
+    space.pass(ROOM);
+    least.store(0, Ordering::SeqCst);
+    let is_left = || [1, 2, 3].map(|name| is_there(&server, name));
+    let full = server.make_room(2, 3 * CHUNK).unwrap_err();
+    assert!(matches!(full, Error::Refused(Refusal::Full)), "{full:?}");
+    assert_eq!(is_left(), [true; 3]);
+    server.make_room(2, 3 * CHUNK / 2).unwrap();
+    assert_eq!(is_left(), [false, false, true]);
+    drop(server);
     fs::remove_dir_all(folder).unwrap();
 }

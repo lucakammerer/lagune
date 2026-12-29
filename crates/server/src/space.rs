@@ -76,13 +76,7 @@ impl Space {
     pub(crate) fn reserve(self: &Arc<Self>, bytes: u64) -> Result<Reserved, Error> {
         let bytes = bytes.saturating_add(2 * BLOCK);
         let mut reserved = lock(&self.reserved);
-        let now = Instant::now();
-        reserved
-            .known
-            .retain(|_, (_, end)| end.is_none_or(|end| now < end));
-        let others = reserved.known.values().map(|(bytes, _)| *bytes);
-        let all = others.fold(bytes, u64::saturating_add);
-        if self.keep > 0 && (self.free)()? < self.keep.saturating_add(all) {
+        if self.missing(&mut reserved, bytes)? > 0 {
             return Err(Refusal::Full.into());
         }
         let key = reserved.next;
@@ -94,6 +88,25 @@ impl Space {
         })
     }
 
+    /// How much more would have to be free for [`Self::reserve`].
+    pub(crate) fn missing_for(&self, bytes: u64) -> Result<u64, Error> {
+        let bytes = bytes.saturating_add(2 * BLOCK);
+        self.missing(&mut lock(&self.reserved), bytes)
+    }
+
+    fn missing(&self, reserved: &mut Reservations, bytes: u64) -> Result<u64, Error> {
+        let now = Instant::now();
+        reserved
+            .known
+            .retain(|_, (_, end)| end.is_none_or(|end| now < end));
+        if self.keep == 0 {
+            return Ok(0);
+        }
+        let others = reserved.known.values().map(|(bytes, _)| *bytes);
+        let all = others.fold(bytes, u64::saturating_add);
+        Ok(self.keep.saturating_add(all).saturating_sub((self.free)()?))
+    }
+
     /// As if so much time had passed.
     #[cfg(test)]
     pub(crate) fn pass(&self, time: Duration) {
@@ -102,11 +115,15 @@ impl Space {
         }
     }
 
-    /// The same for a file of so many bytes. Each of its chunks needs a little more, and so does the
-    /// journal in the end.
+    /// The same for a file of so many bytes.
     pub(crate) fn reserve_file(self: &Arc<Self>, bytes: u64) -> Result<Reserved, Error> {
-        self.reserve(bytes.saturating_add(bytes / 64 + BLOCK))
+        self.reserve(of_file(bytes))
     }
+}
+
+/// Each chunk of a file needs a little more than its bytes, and so does the journal in the end.
+pub(crate) fn of_file(bytes: u64) -> u64 {
+    bytes.saturating_add(bytes / 64 + BLOCK)
 }
 
 pub(crate) struct Reserved {

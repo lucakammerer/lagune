@@ -245,9 +245,7 @@ impl Server {
         }
         Ok(Sending {
             held: Some(self.hold(&Batch::new())),
-            reserved: len
-                .map(|len| self.with_room(|| self.space.reserve_file(len)))
-                .transpose()?,
+            reserved: len.map(|len| self.reserve_file(len)).transpose()?,
             new: Vec::new(),
         })
     }
@@ -255,7 +253,8 @@ impl Server {
     /// Keeps a chunk like [`Store::put`], but not if too little space would be left for others. One that is
     /// there already needs none.
     fn put(&self, bytes: &[u8], sending: &mut Sending) -> Result<Hash, Error> {
-        self.with_room(|| self.try_to_put(bytes, sending))
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        self.with_room(len, || self.try_to_put(bytes, sending))
     }
 
     fn try_to_put(&self, bytes: &[u8], sending: &mut Sending) -> Result<Hash, Error> {
@@ -312,8 +311,7 @@ impl Server {
             let mut sent = lock(&sent);
             // What it has asked for before.
             sent.reserved = None;
-            let reserved = self.with_room(|| self.space.reserve_file(len));
-            reserved.map(|reserved| {
+            self.reserve_file(len).map(|reserved| {
                 reserved.end_after(ROOM);
                 sent.reserved = Some(reserved);
             })
@@ -358,7 +356,7 @@ impl Server {
             .sum();
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
         (bytes > 0)
-            .then(|| self.with_room(|| self.space.reserve(bytes)))
+            .then(|| self.with_room(bytes, || self.space.reserve(bytes)))
             .transpose()
     }
 
@@ -386,11 +384,10 @@ impl Server {
             // All of it is there, and what is left of its space is for the journal.
             lock(&self.sent(request.device)).reserved = None;
         }
+        // Before anybody has to wait for the journal, because much may have to go for it.
+        let verified = verified.and_then(|sizes| Ok((sizes, self.reserve(&request.batch)?)));
         let mut journal = lock(&self.journal);
-        let result = verified.and_then(|sizes| {
-            let _reserved = self.reserve(&request.batch)?;
-            journal.answer(request, &sizes)
-        });
+        let result = verified.and_then(|(sizes, _reserved)| journal.answer(request, &sizes));
         if result.is_err() {
             // What failed took the number back with it.
             is_latest(&journal.database, request.device, request.number)?;

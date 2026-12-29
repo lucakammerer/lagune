@@ -208,6 +208,16 @@ impl Server {
         self.ops().any(|op| op.id() == id)
     }
 
+    /// Whether anybody ever got `id` under this name.
+    pub fn had_name(&self, id: FileId, name: &str) -> bool {
+        self.ops().any(|op| match op {
+            Op::Create { name: other, .. } | Op::Move { name: other, .. } => {
+                op.id() == id && other == name
+            }
+            _ => false,
+        })
+    }
+
     /// The device that was the last one to delete `id`.
     pub fn deleted_by(&self, id: FileId) -> Option<usize> {
         let mut last_first = self.data.journal.iter().rev();

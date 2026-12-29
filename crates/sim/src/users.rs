@@ -407,8 +407,15 @@ impl Users {
 
     /// Some of what is ignored on one device, or has to stay because of that, got new ids there.
     /// `on_disk` is what it has now, and `only_here` what of that the others do not have. A folder can
-    /// be in `new_ids` twice: first it gets an id of its own, and then that of a new one.
-    pub fn change_ids(&mut self, new_ids: &[(FileId, FileId)], on_disk: &Items, only_here: &Ids) {
+    /// be in `new_ids` twice: first it gets an id of its own, and then that of a new one. `had_name` says
+    /// whether the server ever had something under a name.
+    pub fn change_ids(
+        &mut self,
+        new_ids: &[(FileId, FileId)],
+        on_disk: &Items,
+        only_here: &Ids,
+        had_name: impl Fn(FileId, &str) -> bool,
+    ) {
         let old_id = |id| {
             let last_first = new_ids.iter().rev();
             last_first.fold(id, |id, (old, new)| if *new == id { *old } else { id })
@@ -420,8 +427,9 @@ impl Users {
             let old = old_id(*new);
             // Others can have `old` as well, somewhere else.
             let (parent, name) = (old_id(item.place.0), &item.place.1);
-            // It may have made room before.
-            let made_room = self.collided.contains(&old) && name.contains("(conflict");
+            // It may have made room before, but not only now.
+            let has_collided = self.collided.contains(&old) && name.contains("(conflict");
+            let made_room = has_collided && had_name(old, name);
             let is_there =
                 |wanted: &Item| wanted.place.0 == parent && (wanted.place.1 == *name || made_room);
             if self.wanted.get(&old).is_some_and(is_there) {

@@ -311,7 +311,10 @@ impl Found {
             self.alike.count
         );
         self.alike.describe(limit, &title, &mut text);
-        let title = format!("Names that Windows does not allow: {}", self.forbidden.count);
+        let title = format!(
+            "Names that Windows does not allow: {}",
+            self.forbidden.count
+        );
         self.forbidden.describe(limit, &title, &mut text);
         let title = format!(
             "Paths with more than {LONG} characters: {}. Windows allows 260, with the place of the \

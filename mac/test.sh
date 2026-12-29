@@ -35,7 +35,8 @@ events() { osascript -e "tell application \"System Events\" to $*"; }
 ui() { events "tell process \"Lagune\" to $*"; }
 key() { events "key code $1"; }
 type() { events "keystroke \"$1\""; }
-syncs() { pgrep -f "Helpers/lagune sync"; }
+# Those of the app, and not of the other computer below.
+syncs() { pgrep -f "Helpers/lagune sync $HOME"; }
 no_syncs() { ! syncs; }
 is_state() { [ "$("$lagune" status --json | plutil -extract state raw -)" = "$1" ]; }
 has_window() { ui "get name of window 1"; }
@@ -45,12 +46,14 @@ says() { ui "get description of $item" | grep -qF "$1"; }
 menu() {
   # It only returns when the menu is closed.
   ui "click $item" > /dev/null 2>&1 &
+  click=$!
   wait_for "the menu does not open" ui "get menu 1 of $item"
 }
+closed() { wait "$click" || true; }
 choose() {
   menu
   ui "click menu item \"$1\" of menu 1 of $item"
-  wait
+  closed
 }
 picture() {
   local place
@@ -63,7 +66,7 @@ picture_of_menu() {
   sleep 1
   screencapture -x "$shots/$1.png"
   key 53
-  wait
+  closed
 }
 start() { open "$app" --args -AppleLanguages "($1)"; }
 quit() {
@@ -93,7 +96,7 @@ say "A server with an account that has a second factor"
 echo "$password" | "$server" create "$work/server" ada
 sqlite3 "$work/server/accounts.sqlite" "INSERT INTO second_factors SELECT id, zeroblob(20), 0 FROM accounts"
 "$server" serve "$work/server" 127.0.0.1:4850 > "$work/server.log" 2>&1 &
-trap 'kill %1' EXIT
+trap 'kill $(jobs -p)' EXIT
 wait_for "the server does not start" "$server" health 127.0.0.1:4850
 code() {
   python3 -c '
@@ -108,7 +111,6 @@ printf '%s\n%s\n' "$password" "$(code)" | other login http://127.0.0.1:4850 ada 
 mkdir "$work/there"
 other sync "$work/there" 2> /dev/null &
 wait_for "the other computer does not sync" pgrep -f "sync $work/there"
-syncs() { pgrep -f "Helpers/lagune sync $HOME"; }
 
 say "Sign in with the keyboard, in both languages"
 rm -rf ~/Lagune
@@ -206,7 +208,6 @@ for language in de en; do
   for is_dark in false true; do
     dark $is_dark
     picture_of_menu "menu-$language-$is_dark"
-    ui "click $item" > /dev/null 2>&1 & sleep 1; key 53; wait
     open "$app"
     wait_for "no window" has_window
     picture "overview-$language-$is_dark"
@@ -225,7 +226,7 @@ wait_for "lagune outlives the app" no_syncs
 start en
 wait_for "it does not start again" says "Everything is synced"
 
-say "Log in again, and quit as at the end of a session"
+say "Quit as at the end of a session"
 osascript -e 'tell application "Lagune" to quit'
 wait_for "the app does not end" eval '! pgrep -x Lagune'
 no_syncs || fail "lagune outlives the app"

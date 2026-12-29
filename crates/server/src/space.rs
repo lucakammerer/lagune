@@ -5,14 +5,14 @@ use std::{
     collections::HashMap,
     io::{self, ErrorKind},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
 use protocol::Refusal;
 use rusqlite::ErrorCode;
 
-use crate::{Error, lock};
+use crate::{Error, Server, lock};
 
 /// What a file needs at least, and its name in a folder too.
 pub(crate) const BLOCK: u64 = 4096;
@@ -21,6 +21,10 @@ pub struct Space {
     keep: u64,
     free: Box<dyn Fn() -> io::Result<u64> + Send + Sync>,
     reserved: Mutex<Reservations>,
+    /// Everybody who uses it, see [`Server::with_room`].
+    servers: Mutex<Vec<Weak<Server>>>,
+    /// Held while something goes to make room, see there too. When that was, if it did not help.
+    pub(crate) cleared: Mutex<Option<Instant>>,
 }
 
 /// For what is being written or still on its way. `free` does not know of it yet.
@@ -55,7 +59,19 @@ impl Space {
             keep,
             free: Box::new(free),
             reserved: Mutex::default(),
+            servers: Mutex::default(),
+            cleared: Mutex::default(),
         }
+    }
+
+    /// From now on, what was left behind there makes room for others too.
+    pub(crate) fn share(&self, server: &Arc<Server>) {
+        lock(&self.servers).push(Arc::downgrade(server));
+    }
+
+    pub(crate) fn servers(&self) -> Vec<Arc<Server>> {
+        let servers = lock(&self.servers);
+        servers.iter().filter_map(Weak::upgrade).collect()
     }
 
     /// Fails if there is not enough space for `bytes` more. As long as somebody has the result, nobody else
@@ -63,13 +79,7 @@ impl Space {
     pub(crate) fn reserve(self: &Arc<Self>, bytes: u64) -> Result<Reserved, Error> {
         let bytes = bytes.saturating_add(2 * BLOCK);
         let mut reserved = lock(&self.reserved);
-        let now = Instant::now();
-        reserved
-            .known
-            .retain(|_, (_, end)| end.is_none_or(|end| now < end));
-        let others = reserved.known.values().map(|(bytes, _)| *bytes);
-        let all = others.fold(bytes, u64::saturating_add);
-        if self.keep > 0 && (self.free)()? < self.keep.saturating_add(all) {
+        if self.missing(&mut reserved, bytes)? > 0 {
             return Err(Refusal::Full.into());
         }
         let key = reserved.next;
@@ -81,6 +91,25 @@ impl Space {
         })
     }
 
+    /// How much more would have to be free for [`Self::reserve`].
+    pub(crate) fn missing_for(&self, bytes: u64) -> Result<u64, Error> {
+        let bytes = bytes.saturating_add(2 * BLOCK);
+        self.missing(&mut lock(&self.reserved), bytes)
+    }
+
+    fn missing(&self, reserved: &mut Reservations, bytes: u64) -> Result<u64, Error> {
+        let now = Instant::now();
+        reserved
+            .known
+            .retain(|_, (_, end)| end.is_none_or(|end| now < end));
+        if self.keep == 0 {
+            return Ok(0);
+        }
+        let others = reserved.known.values().map(|(bytes, _)| *bytes);
+        let all = others.fold(bytes, u64::saturating_add);
+        Ok(self.keep.saturating_add(all).saturating_sub((self.free)()?))
+    }
+
     /// As if so much time had passed.
     #[cfg(test)]
     pub(crate) fn pass(&self, time: Duration) {
@@ -89,11 +118,15 @@ impl Space {
         }
     }
 
-    /// The same for a file of so many bytes. Each of its chunks needs a little more, and so does the
-    /// journal in the end.
+    /// The same for a file of so many bytes.
     pub(crate) fn reserve_file(self: &Arc<Self>, bytes: u64) -> Result<Reserved, Error> {
-        self.reserve(bytes.saturating_add(bytes / 64 + BLOCK))
+        self.reserve(of_file(bytes))
     }
+}
+
+/// Each chunk of a file needs a little more than its bytes, and so does the journal in the end.
+pub(crate) fn of_file(bytes: u64) -> u64 {
+    bytes.saturating_add(bytes / 64 + BLOCK)
 }
 
 pub(crate) struct Reserved {

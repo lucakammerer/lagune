@@ -25,41 +25,27 @@ jobs:
           sed -i 's/^ENV CARGO_PROFILE_RELEASE_STRIP=true/ENV CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS=-Cforce-frame-pointers=yes/' Dockerfile
           docker build --target program --output type=local,dest=out .
           mv out/lagune out/musl
-          python3 - << 'END'
-          path = "crates/client/src/folder.rs"
-          text = open(path).read()
-          old = "    hasher.update_reader(file)?;\n"
-          new = '''    let mut buffer = [0; 16384];
-              loop {
-                  match (&*file).read(&mut buffer) {
-                      Ok(0) => break,
-                      Ok(len) => drop(hasher.update(&buffer[..len])),
-                      Err(error) if error.kind() == ErrorKind::Interrupted => {}
-                      Err(error) => return Err(error),
-                  }
-              }
-          '''
-          assert text.count(old) == 1
-          open(path, "w").write(text.replace(old, new))
-          END
-          git diff crates/client
-          docker build --target program --output type=local,dest=hash .
-          mv hash/lagune out/hash
-          git checkout crates/client
+          sed -i 's/^\[dependencies\]$/[dependencies]\nmimalloc = { version = "0.1", default-features = false }/' crates/client/Cargo.toml
+          sed -i 's/^mod status;$/mod status;\n\n#[global_allocator]\nstatic ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;/' crates/client/src/main.rs
+          cargo update -p client
+          git diff
+          docker build --target program --output type=local,dest=other .
+          mv other/lagune out/mimalloc
+          git checkout crates Cargo.lock
           cargo build --release --locked -p client && cp target/release/lagune out/glibc
           cargo bench --locked -p server --bench many_files --no-run
       - shell: bash
         env:
           PROFILE: sudo perf record -q -e cpu-clock -a -F 499 --call-graph fp -o /tmp/perf-$OTHER.data -- sleep 9
         run: |
-          export PROGRAMS="$PWD/out/musl $PWD/out/hash $PWD/out/glibc"
+          export PROGRAMS="$PWD/out/musl $PWD/out/mimalloc $PWD/out/glibc"
           timeout 30m cargo bench --locked -p server --bench many_files -- "$RUNNER_TEMP" "$PWD/out/musl" 200000
       - if: always()
         run: |
-          for name in musl hash glibc; do
+          for name in musl mimalloc glibc; do
             file=$(ls /tmp/perf-*_$name-1.data)
-            echo "=== $name flat"; sudo perf report -i "$file" --comm lagune --no-children -g none --percent-limit 0.7 --stdio | grep -v '^#' | head -45
-            echo "=== $name with callees"; sudo perf report -i "$file" --comm lagune --children -g none --percent-limit 1.5 --stdio | grep -v '^#' | head -90
+            echo "=== $name flat"; sudo perf report -i "$file" --comm $name --no-children -g none --percent-limit 0.7 --stdio | grep -v '^#' | head -45
+            echo "=== $name with callees"; sudo perf report -i "$file" --comm $name --children -g none --percent-limit 1.5 --stdio | grep -v '^#' | head -90
           done
 
   dead:
@@ -82,6 +68,7 @@ jobs:
           grep 'ended with signal: 9' log
 
   latest:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     env:

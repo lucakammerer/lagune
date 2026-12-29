@@ -193,6 +193,11 @@ impl Server {
         self.data.tree.get(id).is_some()
     }
 
+    pub fn place(&self, id: FileId) -> Option<(FileId, String)> {
+        let node = self.data.tree.get(id)?;
+        Some((node.parent, node.name.clone()))
+    }
+
     /// Everything that ever happened, also what a restored server does not know any more.
     fn ops(&self) -> impl Iterator<Item = &Op> {
         let entries = self.lost.iter().chain(&self.data.journal);

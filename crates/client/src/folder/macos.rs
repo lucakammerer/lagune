@@ -62,7 +62,8 @@ pub(super) const PAUSE_PER_FILE: Option<Duration> = Some(Duration::from_millis(1
 /// moves, anything may have come with it.
 pub(super) const EVENTS_NAME_PLACES: bool = true;
 
-/// To hear of the last ones takes about 20 milliseconds. That is too long to do it for every file.
+/// To hear of the last ones takes about 20 milliseconds. That is too long to do it for every file. Even then
+/// some can be missing, and come the next time.
 pub(super) const HAS_LATE_EVENTS: bool = true;
 
 /// How long the clock for the times of files may stand still.

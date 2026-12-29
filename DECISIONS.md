@@ -361,7 +361,8 @@ What is above also holds here, except for this. What differs is in `folder/linux
 - **What the flush leaves if the program is killed** is in `.cloud-unfinished` and deleted at the next start.
 - **How long a request that nobody confirms is tried again is up to macOS**, because there is no safe function for `TCP_USER_TIMEOUT`. A connection on which nothing is on its way still ends after about 30 seconds.
 - **Access control lists are read and written with `exacl`**, because `rustix` has nothing for them. A new version keeps the list of the old one. A new file has none, whatever the folder would give it.
-- **`LAGUNE_STEP` lets the client fail or end at any of its writes**, because there is no `strace`. Only builds for tests have it. What happens within a commit of SQLite is tested only on Linux.
+- **Nothing counts as deleted after a single look**, because an event can be late although the stream was flushed. That happens when other programs start or end streams: then some events were missing after 39 of 247,000 flushes, although later ones were there, and without that after none of 217,000. All of them were there after the next flush. So the scan looks and flushes once more if something is missing. Before that, a file that moved at that moment looked deleted.
+- **`LAGUNE_STEP` lets the client fail or end at any of its writes**, because there is no `strace`. `LAGUNE_LATE` holds the events about some names back until the next flush. Only builds for tests have them. What happens within a commit of SQLite is tested only on Linux.
 - **Some tests run only on Linux.** Each says why: they need `strace` or `/proc`, count events of `inotify`, or use names that APFS does not take.
 
 ## Events on macOS

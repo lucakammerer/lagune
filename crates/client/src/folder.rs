@@ -675,8 +675,9 @@ impl Folder {
         loop {
             // There may be no event about some of the folders, also about new ones that only this look
             // found, or the system dropped some. One more look for what is missing has to do for them,
-            // because that can happen in every look if a program writes all the time.
-            let is_told = self.found.unsettled.is_empty();
+            // because that can happen in every look if a program writes all the time. If an event is late, it
+            // is there after that look.
+            let is_told = !system::HAS_LATE_EVENTS && self.found.unsettled.is_empty();
             let is_missing = |id: &FileId| {
                 self.local().get(*id).is_none()
                     && self.keys.get(*id).is_some()

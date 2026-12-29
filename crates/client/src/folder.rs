@@ -44,16 +44,6 @@ use linux as system;
 use macos as system;
 use system::{Disk, Events, key_of, mark_of};
 
-thread_local! {
-    static LOG: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn log(text: String) {
-    let time = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
-    let time = time.unwrap().as_micros() % 1_000_000_000;
-    LOG.with_borrow_mut(|lines| lines.push(format!("{time} {text}")));
-}
-
 /// What this program is still making, in [`UNFINISHED`]. Its user has never seen it.
 const PARTIAL: &str = "partial";
 /// Where the old version of a file is until it is deleted, in that folder too. It has its name.
@@ -682,7 +672,6 @@ impl Folder {
         }
         // What the look before did not find either.
         let mut missed = None;
-        LOG.with_borrow_mut(Vec::clear);
         loop {
             // There may be no event about some of the folders, also about new ones that only this look
             // found, or the system dropped some. One more look for what is missing has to do for them,
@@ -701,27 +690,10 @@ impl Folder {
                 let (has_come, is_dropped) = self.receive(&missing)?;
                 let is_sure = !is_dropped && (missing.is_empty() || is_told);
                 let is_missed = |missed: &BTreeSet<_>| missing.is_subset(missed);
-                log(format!(
-                    "RECEIVED has_come {has_come} is_dropped {is_dropped} missing {missing:?} missed {missed:?} unsettled {:?}",
-                    self.found.unsettled
-                ));
-                if !missing.is_empty()
-                    && !has_come
-                    && (is_sure || missed.as_ref().is_some_and(is_missed))
-                {
-                    LOG.with_borrow(|lines| {
-                        println!("DELETED {:?}", missing);
-                        for id in &missing {
-                            println!("  {id:?} was {:?}", before.get(*id));
-                        }
-                        lines.iter().rev().take(150).rev().for_each(|line| println!("  {line}"));
-                    });
-                }
                 if !has_come && (is_sure || missed.as_ref().is_some_and(is_missed)) {
                     return Ok(());
                 }
             }
-            log(format!("LOOK after is_complete {is_complete}"));
             missed = is_complete.then_some(missing);
             (self.has_news, self.has_new_rules) = (false, false);
             (self.found, is_complete) = self.walk(synced, remote, new_id)?;
@@ -911,7 +883,6 @@ impl Folder {
                     && let Some(name) = name
                 {
                     has_come = self.may_have(id, &name, missing)?;
-                    log(format!("may_have {id:?} {name:?} {has_come}"));
                 }
             }
         }
@@ -1027,7 +998,6 @@ impl Folder {
                 Ok(Some(read)) => read,
                 Ok(None) => {
                     // Reading those above again also waits for the event.
-                    log(format!("folder {parent:?} is not there"));
                     now.distrust(parent);
                     is_complete = false;
                     continue;
@@ -1067,7 +1037,6 @@ impl Folder {
                 continue;
             };
             self.is_unsafe = true;
-            log(format!("read {parent:?}: {entries:?}"));
             // Names that only look similar must not take the place of real ones.
             entries.sort_by_key(|name| name.to_str().is_none());
             let mut look_alikes = 0;
@@ -1084,7 +1053,6 @@ impl Folder {
                     io::Error::new(error.kind(), format!("cannot look at {name:?}: {error}"))
                 };
                 let Some(stat) = look(&folder, &name).map_err(failed)? else {
-                    log(format!("{name:?} is gone"));
                     self.events.wait_for_news(&folder);
                     continue;
                 };
@@ -1128,7 +1096,6 @@ impl Folder {
                     lost.extend(now.take_at(parent, &shown));
                 }
                 let Some(id) = id else {
-                    log(format!("{name:?} is used elsewhere"));
                     is_settled = false;
                     continue;
                 };

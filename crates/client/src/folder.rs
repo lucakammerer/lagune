@@ -67,6 +67,10 @@ const READERS: usize = 4;
 /// How large such a file may be. For larger ones it is best to read one after the other.
 const SMALL: i64 = 1 << 20;
 
+/// Why a file is in [`Found::unclear`].
+const UNCLEAR: &str = "the system does not say where it is or how it looks, so it counts as unchanged. \
+                       Allow your user to read it, or delete it";
+
 /// How the key of everything starts that is mounted in the synced folder.
 const MOUNTED: &[u8] = b"other disk";
 
@@ -256,6 +260,9 @@ struct Found {
     without_rule: BTreeSet<FileId>,
     /// The files that have a resource fork.
     with_fork: BTreeSet<FileId>,
+    /// The synced files that nobody may look at, or that are gone and nobody may ask where to. They stay as
+    /// they were synced.
+    unclear: BTreeSet<FileId>,
     /// The files that need not be read again as long as they look like this.
     stamps: Map<FileId, Stamp>,
     /// The folders that have to be read again. All others need not be as long as there is no event.
@@ -510,8 +517,11 @@ impl Folder {
     }
 
     /// What has the place that `op` needs, and stays there. It is something closed, or something whose name
-    /// is the same for the disk.
+    /// is the same for the disk. Also if nobody knows where the file is that `op` is about.
     pub(crate) fn in_the_way(&self, op: &Op) -> Option<String> {
+        if self.found.unclear.contains(&op.id()) {
+            return Some(UNCLEAR.into());
+        }
         let (Op::Create { parent, name, .. } | Op::Move { parent, name, .. }) = op else {
             return None;
         };
@@ -571,10 +581,13 @@ impl Folder {
 
     /// The path of everything that is not synced, and why. Also of files of which a part is not.
     pub fn not_synced(&self) -> impl Iterator<Item = (String, String)> {
-        let with_fork = self.found.with_fork.iter().map(|&id| {
+        let path = |id| self.local().names(id).join("/");
+        let with_fork = self.found.with_fork.iter().map(move |&id| {
             let reason = "its resource fork, a second content that only macOS has, is not synced";
-            (self.local().names(id).join("/"), reason.into())
+            (path(id), reason.into())
         });
+        let unclear = self.found.unclear.iter();
+        let unclear = unclear.map(move |&id| (path(id), UNCLEAR.into()));
         let ignored = self.ignored().iter().map(|&id| {
             let names = self.local().names(id);
             let reason = match self.left_out().get(&id) {
@@ -592,7 +605,7 @@ impl Folder {
             };
             (names.join("/"), reason)
         });
-        ignored.chain(with_fork)
+        ignored.chain(with_fork).chain(unclear)
     }
 
     /// Records that something has the id `new` now, see [`engine::merge`]. A new scan is needed if
@@ -832,12 +845,18 @@ impl Folder {
                 let is_sure = !is_dropped && (missing.is_empty() || is_told);
                 let is_missed = |missed: &BTreeSet<_>| missing.is_subset(missed);
                 if !has_come && (is_sure || missed.as_ref().is_some_and(is_missed)) {
-                    let found = self.search(&missing, before, &path);
-                    if found.is_err() {
+                    let mut denied = Vec::new();
+                    let found = self.search(&missing, before, &path, &mut denied);
+                    if found.is_err() || matches!(found, Ok(None)) && !denied.is_empty() {
                         // If a folder hides it that nobody can read, this names the folder.
                         self.check_missing(synced, remote, before)?;
                     }
                     let Some(id) = found? else {
+                        for (id, error) in denied {
+                            if !self.leave_unclear(id, synced, before) {
+                                return Err(error);
+                            }
+                        }
                         return Ok(());
                     };
                     searches += 1;
@@ -855,12 +874,14 @@ impl Folder {
     }
 
     /// One of `missing` that the system has in a folder that is synced, if there is any. The next look reads
-    /// that folder. For `before` see [`Folder::follow_date`]. `path` is only for errors.
+    /// that folder. For `before` see [`Folder::follow_date`]. `path` is only for errors. Those for which the
+    /// system does not say anything get into `denied`.
     fn search(
         &mut self,
         missing: &BTreeSet<FileId>,
         before: &Tree,
         path: &dyn Fn(FileId) -> Option<String>,
+        denied: &mut Vec<(FileId, io::Error)>,
     ) -> io::Result<Option<FileId>> {
         let mut first = None;
         for &id in missing {
@@ -871,11 +892,20 @@ impl Folder {
             let folder = system::folder_of(&self.root, key, is_seen, &self.found);
             let folder = folder.map_err(|error| {
                 let path = path(id).unwrap_or_default();
-                let message = format!("cannot say where {path:?} is now: {error}");
+                let message = format!(
+                    "cannot say where {path:?} is now: {error}. Allow your user to read it, or \
+                     delete it"
+                );
                 io::Error::new(error.kind(), message)
-            })?;
-            let Some(folder) = folder else {
-                continue;
+            });
+            let folder = match folder {
+                Ok(Some(folder)) => folder,
+                Ok(None) => continue,
+                Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                    denied.push((id, error));
+                    continue;
+                }
+                Err(error) => return Err(error),
             };
             // Another name of a hard link was found there.
             let is_there = |id| {
@@ -889,6 +919,22 @@ impl Folder {
             }
         }
         Ok(first)
+    }
+
+    /// Puts the file `id` back where it was, so that it does not look deleted. False if that place is gone or
+    /// taken.
+    fn leave_unclear(&mut self, id: FileId, synced: &Synced, before: &Tree) -> bool {
+        let Some(old) = synced.get(id).filter(|old| old.kind != Kind::Folder) else {
+            return false;
+        };
+        let Node { parent, name, .. } = before.get(id).unwrap_or(old);
+        if !self.found.is_open(*parent) || self.local().at(*parent, name).is_some() {
+            return false;
+        }
+        self.found.put_unclear(id, *parent, name, old.kind);
+        // The next scan asks again.
+        self.found.unsettled.insert(*parent);
+        true
     }
 
     /// Whether the rules for `ids` may be other ones than at the last scan. Without events nobody knows.
@@ -1256,6 +1302,7 @@ impl Folder {
             entries.sort_by_key(|name| name.to_str().is_none());
             let mut look_alikes = 0;
             let mut found = Vec::new();
+            let mut denied = Vec::new();
             let children = now.local.children(parent);
             let mut gone: BTreeMap<_, _> = children
                 .map(|(id, node)| (OsStr::new(&node.name), id))
@@ -1267,9 +1314,28 @@ impl Folder {
                 let failed = |error: io::Error| {
                     io::Error::new(error.kind(), format!("cannot look at {name:?}: {error}"))
                 };
-                let Some(stat) = look(&folder, &name).map_err(failed)? else {
-                    self.events.wait_for_news(&folder);
-                    continue;
+                let stat = match look(&folder, &name) {
+                    Ok(Some(stat)) => stat,
+                    Ok(None) => {
+                        self.events.wait_for_news(&folder);
+                        continue;
+                    }
+                    Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                        let before = gone.get(&*name).copied();
+                        // What only the server has there is something else.
+                        let id = before
+                            .filter(|id| synced.get(*id).is_some() || remote.get(*id).is_none());
+                        let old = id.and_then(|id| synced.get(id));
+                        if old.is_some_and(|old| old.kind == Kind::Folder) {
+                            return Err(failed(error));
+                        }
+                        if id.is_some() {
+                            gone.remove(&*name);
+                        }
+                        denied.push((name, id));
+                        continue;
+                    }
+                    Err(error) => return Err(failed(error)),
                 };
                 let file_type = FileType::from_raw_mode(stat.st_mode);
                 if file_type != FileType::Directory && is_from_finder(&name) {
@@ -1303,6 +1369,29 @@ impl Folder {
                 lost.push(id);
             }
             now.unread.remove(&parent);
+            for (name, id) in denied {
+                is_settled = false;
+                let mut shown = name.to_string_lossy().into_owned();
+                if let Some(id) = id
+                    && let Some(old) = synced.get(id)
+                {
+                    now.put_unclear(id, parent, &shown, old.kind);
+                    continue;
+                }
+                let id = id.unwrap_or_else(|| {
+                    let mut path = now.local.names(parent);
+                    path.push(&shown);
+                    new_id(&path.join("/"))
+                });
+                // Nobody can say what it is. As a folder, it keeps its place whatever the server has there.
+                now.put(id, parent, &mut shown, Kind::Folder, None, &mut look_alikes);
+                if is_ignored(&rules, id, parent, &shown, true) {
+                    now.ignore(&rules, id, &shown, true);
+                } else {
+                    let reason = Reason::Unreadable(ErrorKind::PermissionDenied);
+                    now.leave_out(synced, remote, id, reason)?;
+                }
+            }
             for (name, key, stat) in found {
                 let mut shown = name.to_string_lossy().into_owned();
                 let file_type = FileType::from_raw_mode(stat.st_mode);
@@ -2005,6 +2094,7 @@ impl Found {
             left_out: BTreeMap::new(),
             without_rule: BTreeSet::new(),
             with_fork: BTreeSet::new(),
+            unclear: BTreeSet::new(),
             stamps: Map::default(),
             unsettled: BTreeSet::from([FileId::ROOT]),
             unread: BTreeSet::new(),
@@ -2061,12 +2151,19 @@ impl Found {
         }
     }
 
+    /// Notes that the file `id` still counts as what was synced, in this place, see [`Found::unclear`].
+    fn put_unclear(&mut self, id: FileId, parent: FileId, name: &str, kind: Kind) {
+        self.put(id, parent, &mut name.to_owned(), kind, None, &mut 0);
+        self.unclear.insert(id);
+    }
+
     /// Forgets whether and why `id` is not synced, or not all of it.
     fn decide_again(&mut self, id: FileId) {
         self.ignored.remove(&id);
         self.left_out.remove(&id);
         self.without_rule.remove(&id);
         self.with_fork.remove(&id);
+        self.unclear.remove(&id);
     }
 
     /// Whether a scan knows already that the folder `id` is in its place.

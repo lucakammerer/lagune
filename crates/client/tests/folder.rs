@@ -280,6 +280,12 @@ fn runs_with(name: &str, variable: &str, value: &str) -> bool {
     true
 }
 
+#[cfg(target_os = "macos")]
+fn protect(path: &Path, args: &[&str]) {
+    let status = Command::new("chmod").args(args).arg(path).status();
+    assert!(status.unwrap().success(), "{args:?}");
+}
+
 /// As if it had been created then.
 #[cfg(target_os = "macos")]
 fn set_older_date(path: &Path) {
@@ -1882,16 +1888,88 @@ fn an_unreadable_file_that_moves_without_an_event_does_not_look_deleted() {
         return;
     }
     let mut device = Device::with_three_folders("unreadable-move");
-    let before = device.folder.local().clone();
+    let synced: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
+    let is_all_there = |device: &Device| {
+        let local = device.folder.local();
+        synced.iter().all(|id| local.get(*id).is_some())
+    };
     let change = |path: &Path, [first, _, third]: [&str; 3]| {
         let old = path.join(third).join("x");
         fs::set_permissions(&old, fs::Permissions::from_mode(0o0)).unwrap();
         fs::rename(old, path.join(first).join("x moved")).unwrap();
     };
-    let error = device.scan_during(&change).unwrap_err();
-    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-    assert!(error.to_string().contains("/x"), "{error}");
-    assert_eq!(*device.folder.local(), before);
+    device.scan_during(&change).unwrap();
+    assert!(is_all_there(&device));
+    assert_eq!(device.folder.not_synced().count(), 1);
+    // As every synced file that is there and unreadable.
+    device.folder.verify();
+    let error = device.try_scan().unwrap_err();
+    assert!(error.to_string().contains("x moved"), "{error}");
+    assert!(is_all_there(&device));
+}
+
+/// It is not in the synced folder any more, but the system does not say so.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unreadable_file_that_left_holds_up_nothing_else() {
+    let mut device = Device::with_three_folders("unreadable-left");
+    let left = device.path.join("../outside/x");
+    device.set_mode("d/x", 0);
+    fs::rename(device.path.join("d/x"), &left).unwrap();
+    for number in 0..3 {
+        device.write("new", number.to_string());
+        device.scan();
+        let new = Kind::File(content(&number.to_string()));
+        assert_eq!(device.found("new"), new);
+        assert!(device.paths().contains("d/x"));
+        let not_synced: Vec<_> = device.folder.not_synced().collect();
+        assert!(matches!(&not_synced[..], [(path, _)] if path == "d/x"));
+    }
+    // Two files cannot have one place, and nobody can say which of them the others have.
+    device.write("d/x", "another");
+    let error = device.try_scan().unwrap_err();
+    assert!(error.to_string().contains("delete it"), "{error}");
+    fs::remove_file(device.path.join("d/x")).unwrap();
+    fs::set_permissions(&left, fs::Permissions::from_mode(0o600)).unwrap();
+    device.scan();
+    assert_eq!(device.paths(), device.paths_on_disk());
+}
+
+/// Its access control list does not even let anybody see what it is.
+#[cfg(target_os = "macos")]
+#[test]
+fn what_nobody_may_look_at_holds_up_nothing_else() {
+    for list in ["everyone deny readattr", "everyone deny readsecurity"] {
+        let mut device = Device::new("hidden");
+        device.write("synced", "old");
+        device.sync();
+        device.write("new", "new");
+        fs::create_dir(device.path.join("folder")).unwrap();
+        for name in ["synced", "new", "folder"] {
+            protect(&device.path.join(name), &["+a", list]);
+        }
+        let denied = Reason::Unreadable(io::ErrorKind::PermissionDenied);
+        for number in 0..3 {
+            device.write("other", number.to_string());
+            device.scan();
+            let other = Kind::File(content(&number.to_string()));
+            assert_eq!(device.found("other"), other);
+            assert_eq!(device.found("synced"), Kind::File(content("old")));
+            let expected = [("folder", denied.clone()), ("new", denied.clone())];
+            assert_eq!(device.left_out(), expected, "{list}");
+            assert_eq!(device.folder.not_synced().count(), 3);
+        }
+        // Another one that everybody may look at.
+        fs::remove_file(device.path.join("synced")).unwrap();
+        device.write("synced", "again");
+        device.scan();
+        assert_eq!(device.found("synced"), Kind::File(content("again")));
+        // The next one could not delete these with all the rest, and that needs no look at them.
+        fs::remove_file(device.path.join("new")).unwrap();
+        fs::remove_dir(device.path.join("folder")).unwrap();
+        device.scan();
+        assert!(device.left_out().is_empty());
+    }
 }
 
 /// The system has it in another folder after every look, and never tells about it.

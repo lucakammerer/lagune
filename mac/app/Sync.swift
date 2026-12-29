@@ -200,23 +200,32 @@ final class Sync: ObservableObject {
     func signIn(address: String, account: String, password: String, code: String, name: String) async -> Why? {
         // This one may be signed out by the server, and only its login is still here.
         if status?.state != "signed_out", let why = await signOut() { return why }
+        // One with the login from before may still run.
+        await stop()
         let input = code.isEmpty ? "\(password)\n" : "\(password)\n\(code)\n"
         let why = await failure(["login", address, account, name], input: input)
-        if why == nil { ended = nil }
+        if why == nil {
+            ended = nil
+            forgetFolder()
+        }
         await refresh()
+        restart()
         return why
     }
 
     func signOut() async -> Why? {
         await stop()
         let why = await failure(["sign-out"])
-        if why == nil {
-            UserDefaults.standard.removeObject(forKey: "folder")
-            folder = nil
-        }
+        // First, or the window would ask for a folder in between.
         await refresh()
+        if why == nil { forgetFolder() }
         restart()
         return why
+    }
+
+    private func forgetFolder() {
+        UserDefaults.standard.removeObject(forKey: "folder")
+        folder = nil
     }
 
     func choose(_ folder: String) async {

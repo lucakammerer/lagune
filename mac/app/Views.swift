@@ -13,8 +13,8 @@ struct Content: View {
         Group {
             switch sync.now {
             case nil: Color.clear
-            case .signedOut: SignIn(sync: sync, note: nil)
-            case .needsYou(let why) where why.code == "signed_out": SignIn(sync: sync, note: sentence(why))
+            // One place for both, or what is typed would be gone when one becomes the other.
+            case .some(let now) where now.needsSignIn: SignIn(sync: sync, note: now.signedOutBy.map(sentence))
             case .noFolder: ChooseFolder(sync: sync)
             case .some(let now): Overview(sync: sync, now: now)
             }
@@ -285,6 +285,14 @@ private struct Overview: View {
 }
 
 extension Sync.Now {
+    /// Why the server does not know this Mac any more.
+    var signedOutBy: Why? {
+        if case .needsYou(let why) = self, why.code == "signed_out" { return why }
+        return nil
+    }
+
+    var needsSignIn: Bool { self == .signedOut || signedOutBy != nil }
+
     /// Also in the menu, so it is short.
     var title: String {
         switch self {

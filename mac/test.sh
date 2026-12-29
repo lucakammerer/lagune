@@ -92,6 +92,28 @@ quit() {
   wait_for "the app does not end" eval '! pgrep -x Lagune'
   no_syncs || fail "lagune outlives the app"
 }
+serve() {
+  "$server" serve "$work/server" 127.0.0.1:4850 >> "$work/server.log" 2>&1 &
+  server_process=$!
+  wait_for "the server does not start" "$server" health 127.0.0.1:4850
+}
+# In the window, which has just come.
+sign_in() {
+  sleep 1
+  ui "set frontmost to true"
+  type "localhost:4850"
+  key 48
+  type ada
+  key 48
+  type "$1"
+  key 36
+}
+# Each counts once.
+new_code() {
+  sleep $((31 - $(date +%s) % 30))
+  type "$(code)"
+  key 36
+}
 dark() { events "tell appearance preferences to set dark mode to $1"; }
 
 say "The image, and the app in it"
@@ -115,9 +137,8 @@ say "A server with an account that has a second factor"
 mkdir "$work/server"
 echo "$password" | "$server" create "$work/server" ada
 sqlite3 "$work/server/accounts.sqlite" "INSERT INTO second_factors SELECT id, zeroblob(20), 0 FROM accounts"
-"$server" serve "$work/server" 127.0.0.1:4850 > "$work/server.log" 2>&1 &
 trap 'kill $(jobs -p)' EXIT
-wait_for "the server does not start" "$server" health 127.0.0.1:4850
+serve
 code() {
   python3 -c '
 import hashlib, hmac, time
@@ -262,9 +283,15 @@ osascript -e 'tell application "Lagune" to quit'
 wait_for "the app does not end" eval '! pgrep -x Lagune'
 no_syncs || fail "lagune outlives the app"
 
-say "Sign out"
+say "The server is away for a while"
 start en
 wait_for "it does not start again" says "Up to date"
+kill "$server_process"
+wait_for "nobody misses the server" says "No connection to the server"
+serve
+wait_for "it does not find the server again" says "Up to date"
+
+say "Sign out"
 menu
 # With the keys, which the question has to get too.
 type Sign
@@ -276,4 +303,32 @@ wait_for "it does not sign out" is_state signed_out
 wait_for "it does not offer to sign in again" shows "With your account on your own server."
 no_syncs || fail "it syncs without a login"
 is_same || fail "the files are not here any more"
+
+say "Signed out in the Terminal, and signed in again in the app"
+sleep $((31 - $(date +%s) % 30))
+printf '%s\n%s\n' "$password" "$(code)" | "$lagune" login http://127.0.0.1:4850 ada mac
+wait_for "no window for the folder" shows "What is in it already is uploaded"
+key 36
+wait_for "it does not sync" says "Up to date"
+"$lagune" sign-out
+wait_for "nobody sees that it is signed out" says "Not signed in"
+open "$app"
+wait_for "no window" shows "With your account on your own server."
+sign_in "$password"
+wait_for "nobody asks for the code" shows "Enter the code"
+new_code
+is_asked_or_synced() { shows "What is in it already is uploaded" || says "Up to date"; }
+wait_for "nothing happens after signing in again" is_asked_or_synced
+! shows "What is in it already is uploaded" || key 36
+wait_for "it does not sync after signing in again" says "Up to date"
+
+say "Signed out by another computer, and a wrong password after that"
+number=$(sed -n 2p ~/.local/state/lagune/login)
+echo "$password" | other sign-out "$number"
+wait_for "nobody sees that it is signed out" says "Lagune needs you"
+open "$app"
+wait_for "no window" shows "This Mac was signed out"
+sign_in "a wrong one"
+wait_for "a wrong password is not named" shows "password is wrong"
+
 say "Everything works"

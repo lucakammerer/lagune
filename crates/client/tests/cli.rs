@@ -594,16 +594,32 @@ fn other_programs_get_codes_and_the_last_changes() {
     laptop.run("pause");
     assert_eq!(laptop.json()["state"], "paused");
     laptop.run("resume");
+    assert_eq!(laptop.json()["running"], true);
     drop(on_laptop);
     assert_eq!(laptop.json()["state"], "stopped");
+    assert_eq!(laptop.json()["running"], false);
 
+    laptop.write("later", "1");
     // It ends with whoever started it, and the next one still knows what the last one did.
     let mut command = laptop.command();
     command.arg("sync").arg(laptop.path(""));
     command.arg("--until-closed").stdin(Stdio::piped());
     let mut running = Process(command.spawn().unwrap());
+    // What the last one wrote is no answer about this one.
     let json = laptop.wait_for_json("it is not synced", is("synced"));
-    assert!(last("b/a", "deleted", false)(&json), "{json}");
+    assert!(last("later", "created", true)(&json), "{json}");
+    assert_eq!(json["recent"][1]["path"], "b/a", "{json}");
+    for number in 0..30 {
+        laptop.write(&format!("many {number}"), "1");
+    }
+    let is_many = |json: &Value| {
+        json["recent"][19]["path"]
+            .as_str()?
+            .strip_prefix("many ")
+            .map(drop)
+    };
+    let json = laptop.wait_for_json("they are not sent", |json| is_many(json).is_some());
+    assert_eq!(json["recent"].as_array().unwrap().len(), 20);
     drop(process);
     let json = laptop.wait_for_json("the server is not missed", is("failed"));
     assert_eq!(json["reason"]["code"], "no_answer");

@@ -183,6 +183,10 @@ fn histories_that_only_long_runs_found_pass() {
         91000111755,
         93000000423,
         96000381191,
+        302000071025,
+        305000135848,
+        306000033261,
+        314000093623,
     ] {
         assert_eq!(check(seed, Engine::default()), Ok(()));
     }

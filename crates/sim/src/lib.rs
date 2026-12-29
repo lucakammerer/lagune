@@ -716,6 +716,7 @@ impl World {
         }
         self.users.disputed.clear();
         self.users.moves.clear();
+        self.users.edits.clear();
         self.users.forget_deletions();
         self.users.known.extend(now.keys());
         self.users.settled.clone_from(&now);
@@ -859,6 +860,7 @@ impl World {
             wanted,
             disputed,
             known,
+            edits,
             ..
         } = &self.users;
         for (id, wanted) in wanted.iter().filter(|(id, _)| !disputed.contains(id)) {
@@ -917,11 +919,15 @@ impl World {
             let last = *files.clone().next_back()?;
             Some((last, files.copied().filter(is_source).collect::<Ids>()))
         };
-        // If a copy was gone at the last pause, and the same version is in conflict again, the new copy has the
-        // id of the old one.
+        // If a copy is gone, and the same version is in conflict again, the new copy has the id of the old one.
+        // If it was still there at the last pause, somebody has to have saved that version since.
         let is_made_again = |id: &FileId, item: &Item| {
-            let is_disputed = |(_, files): (_, Ids)| !files.is_disjoint(disputed);
-            !self.users.settled.contains_key(id) && sources(id, item).is_some_and(is_disputed)
+            let was_gone = !self.users.settled.contains_key(id);
+            let is_saved = |file: &FileId| {
+                self.server.has_returned(*id) && edits.contains(&(*file, item.bytes.clone()))
+            };
+            let is_reason = |file: &FileId| disputed.contains(file) && (was_gone || is_saved(file));
+            sources(id, item).is_some_and(|(_, files)| files.iter().any(is_reason))
         };
         let mut back = now.iter().filter(|&(id, item)| {
             let is_reason_known =
@@ -1049,6 +1055,24 @@ mod tests {
         assert!(world.disks[0].get("b").is_some());
     }
 
+    /// A folder has its old name again on a computer that went back, and the device sends that. Another user has
+    /// put something in it, which is no contradiction, so that has to be there in the end.
+    #[test]
+    fn what_a_computer_that_went_back_sends_again_contradicts_nothing_else() {
+        let mut world = World::new(Engine::default(), 2, Rand64::new(0));
+        change(&mut world, |disk, rng| disk.create("a".into(), None, rng));
+        world.take_snapshot(0);
+        world.settle().unwrap();
+        change(&mut world, |disk, _| disk.relocate("a", "b"));
+        world.catch_up(0).unwrap();
+        world.go_back(0).unwrap();
+        change_on(&mut world, 1, |disk, rng| {
+            disk.create("a/x".into(), Some(b"1".into()), rng);
+        });
+        assert_eq!(world.settle(), Ok(()));
+        assert!(world.disks[0].has(b"1"));
+    }
+
     /// The answer to an upload got lost, so the device does not know that the folder is synced, and its user
     /// makes a rule for it. What they had moved in there counts as deleted, which contradicts an edit.
     #[test]
@@ -1166,6 +1190,73 @@ mod tests {
                 assert_eq!(result, Ok(()));
                 let mut paths = world.disks[0].iter().map(|(path, _)| path);
                 assert!(paths.any(|path| path.split('/').count() == 4));
+            }
+        }
+    }
+
+    /// The first user puts `a` into `t`, `q` into `x`, which is in `a`, and `t` into `p`. The second one puts `p`
+    /// into `q`, so the first device undoes one of its moves. The third one has put `x` into `p`, which is a
+    /// circle even without that, so its device undoes this too. If the first one was `a`, nobody disputes it.
+    #[test]
+    fn two_devices_may_undo_a_move_each() {
+        let mut is_rare = false;
+        for seed in 0..32 {
+            let mut world = World::new(Engine::default(), 3, Rand64::new(seed));
+            world.users.may_contradict = true;
+            change(&mut world, |disk, rng| {
+                for path in ["a", "a/x", "p", "q", "t"] {
+                    disk.create(path.into(), None, rng);
+                }
+            });
+            world.settle().unwrap();
+            for (from, to) in [("a", "t/a"), ("q", "t/a/x/q"), ("t", "p/t")] {
+                change(&mut world, |disk, _| disk.relocate(from, to));
+            }
+            change_on(&mut world, 1, |disk, _| disk.relocate("p", "q/p"));
+            change_on(&mut world, 2, |disk, _| disk.relocate("a/x", "p/x"));
+            world.catch_up(1).unwrap();
+            assert_eq!(world.settle(), Ok(()), "seed {seed}");
+            is_rare |= world.disks[0].get("a/x/q/p/t").is_some();
+        }
+        assert!(is_rare);
+    }
+
+    /// A user deletes a conflict copy, and before the next pause the same version is in conflict again. So the
+    /// device makes the same copy again. If it was another version, the old copy must not come back.
+    #[test]
+    fn a_copy_comes_back_only_with_its_version() {
+        for (version, is_wrong) in [("second", false), ("fourth", true)] {
+            let mut world = World::new(Engine::default(), 2, Rand64::new(0));
+            world.users.may_contradict = true;
+            let edit = |world: &mut World, device, bytes: &str| {
+                change_on(world, device, |disk, _| {
+                    let id = disk.get("a").unwrap().id;
+                    let bytes = Some(bytes.into());
+                    disk.put("a".into(), Entry { id, bytes });
+                });
+            };
+            change(&mut world, |disk, rng| {
+                disk.create("a".into(), Some("old".into()), rng);
+            });
+            world.settle().unwrap();
+            edit(&mut world, 0, "first");
+            edit(&mut world, 1, "second");
+            world.settle().unwrap();
+            let copy = world.disks[0].get("a (conflict)").unwrap().clone();
+            change(&mut world, |disk, _| drop(disk.remove("a (conflict)")));
+            world.catch_up(0).unwrap();
+            world.catch_up(1).unwrap();
+            edit(&mut world, 0, "third");
+            edit(&mut world, 1, version);
+            if is_wrong {
+                world.disks[1].put("a (conflict)".into(), copy.clone());
+            }
+            let result = world.settle();
+            if is_wrong {
+                assert!(result.is_err_and(|violation| violation.contains("came back")));
+            } else {
+                assert_eq!(result, Ok(()));
+                assert_eq!(world.disks[0].get("a (conflict)"), Some(&copy));
             }
         }
     }

@@ -59,6 +59,8 @@ pub struct Users {
     pub settled: Items,
     /// Every place where a user had a folder since the last pause, if that user has moved it.
     pub moves: BTreeMap<FileId, BTreeMap<usize, Vec<Place>>>,
+    /// What users have saved in which file since the last pause.
+    pub edits: BTreeSet<(FileId, Option<Vec<u8>>)>,
     /// What every change was about.
     changes: Vec<Ids>,
     /// The bytes that no user replaced or deleted after seeing them. Bytes that were written
@@ -111,6 +113,7 @@ impl Users {
             deletions: BTreeMap::new(),
             settled: Items::new(),
             moves: BTreeMap::new(),
+            edits: BTreeSet::new(),
             changes: Vec::new(),
             latest: BTreeSet::new(),
             written: BTreeSet::new(),
@@ -144,10 +147,11 @@ impl Users {
         self.arrived[device] = known.arrived;
 
         for id in unsent {
-            if let Some(item) = snapshot.get(&id)
-                && self.wanted.get(&id) != Some(item)
-            {
-                self.log_as_new(device, id, item);
+            if let Some(item) = snapshot.get(&id) {
+                let wanted = self.wanted.get(&id).map(|wanted| (id, wanted.clone()));
+                let sent = Items::from([(id, item.clone())]);
+                let (writes, _) = parts(&wanted.into_iter().collect(), &sent);
+                self.log_writes(device, id, writes);
             }
         }
     }
@@ -167,14 +171,14 @@ impl Users {
             touch.device == device && touch.is_write && touch.part == Part::Existence(id)
         });
         if !is_logged {
-            self.log_as_new(device, id, item);
+            self.log_writes(device, id, all_parts(id, item));
         }
     }
 
-    fn log_as_new(&mut self, device: usize, id: FileId, item: &Item) {
+    fn log_writes(&mut self, device: usize, id: FileId, writes: impl IntoIterator<Item = Part>) {
         let change = self.changes.len();
         self.changes.push(Ids::from([id]));
-        let touches = all_parts(id, item).map(|part| Touch {
+        let touches = writes.into_iter().map(|part| Touch {
             device,
             change,
             part,
@@ -268,6 +272,12 @@ impl Users {
                 places.extend([old.place.clone(), item.place.clone()]);
             }
         }
+        let edits = new.iter().filter(|&(id, item)| {
+            let before = old.get(id);
+            before.is_none_or(|before| before.bytes != item.bytes)
+        });
+        let edits = edits.map(|(id, item)| (*id, item.bytes.clone()));
+        self.edits.extend(edits);
         self.record(old, new);
         for id in old.keys().filter(|id| !new.contains_key(id)) {
             self.deletions.entry(*id).or_default().insert(device);
@@ -329,7 +339,8 @@ impl Users {
 
     /// All moves of the users together can put a folder into itself, although no two of them contradict each
     /// other. Then the engine has to undo one of them, no matter which. Says whether it did that with `id`,
-    /// and with nothing else in that circle.
+    /// and with nothing else in that circle. Or whether that move would still close one, because another
+    /// device, which does not know of this one, has undone another move.
     pub fn is_undone(&self, id: FileId, now: &Items) -> bool {
         let above = |id: FileId| {
             let mut above = Ids::new();
@@ -353,9 +364,13 @@ impl Users {
         let mut others = circle.iter().filter(|&&other| other != id);
         let moves = self.moves.get(&id).into_iter().flat_map(BTreeMap::values);
         let mut before = moves.flat_map(|places| places.split_last().map_or(&[][..], |it| it.1));
-        circle.contains(&id)
-            && before.any(|place| is_in(id, place))
-            && others.all(|&other| self.last_places(other).any(|place| is_in(other, place)))
+        let is_only_one = circle.contains(&id)
+            && others.all(|&other| self.last_places(other).any(|place| is_in(other, place)));
+        let is_within = |(parent, _): &Place| {
+            let mut above = iter::successors(Some(*parent), |id| Some(now.get(id)?.place.0));
+            above.any(|above| above == id)
+        };
+        before.any(|place| is_in(id, place)) && (is_only_one || self.last_places(id).any(is_within))
     }
 
     /// Everybody has the same from now on.
@@ -404,12 +419,12 @@ impl Users {
             };
             let old = old_id(*new);
             // Others can have `old` as well, somewhere else.
-            let place = (old_id(item.place.0), item.place.1.clone());
-            if self
-                .wanted
-                .get(&old)
-                .is_some_and(|wanted| wanted.place == place)
-            {
+            let (parent, name) = (old_id(item.place.0), &item.place.1);
+            // It may have made room before.
+            let made_room = self.collided.contains(&old) && name.contains("(conflict");
+            let is_there =
+                |wanted: &Item| wanted.place.0 == parent && (wanted.place.1 == *name || made_room);
+            if self.wanted.get(&old).is_some_and(is_there) {
                 self.wanted.remove(&old);
             }
             // If it was combined with a new folder of the server, that one is in there already. Or its user

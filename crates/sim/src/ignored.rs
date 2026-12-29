@@ -2683,3 +2683,47 @@ fn what_is_back_in_a_folder_that_was_made_again_may_stay_ignored() {
         assert!(!world.kept.contains(&b"1"[..]), "seed {seed}");
     }
 }
+
+/// The `c` in `x` is ignored until another user gives `x` a new name and puts another `c` there, so it makes
+/// room. Then its user puts all of that where nobody looks, and it gets a new id under its new name. If it had
+/// no reason to make room, the simulator has to notice that.
+#[test]
+fn what_made_room_may_leave_the_sync_under_its_new_name() {
+    for (is_wrong, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        world.users.have_rules = true;
+        act(&mut world, 0, |disk, rng| {
+            for path in ["c", "x", "x/y"] {
+                disk.create(path.into(), None, rng);
+            }
+        });
+        world.settle().unwrap();
+        act(&mut world, 0, |disk, rng| {
+            disk.create(".gitignore".into(), Some(b"x/".into()), rng);
+        });
+        world.settle().unwrap();
+        act(&mut world, 1, |disk, rng| {
+            disk.create("x/c".into(), None, rng);
+        });
+        world.catch_up(1).unwrap();
+        world.settle().unwrap();
+        act(&mut world, 0, |disk, _| disk.relocate("x", "d"));
+        act(&mut world, 0, |disk, _| disk.relocate("c", "d/c"));
+        world.catch_up(0).unwrap();
+        world.catch_up(1).unwrap();
+        if is_wrong {
+            world.disks[1].relocate("d/y", "d/y (conflict)");
+        }
+        act(&mut world, 1, |disk, rng| {
+            disk.create(".git".into(), None, rng);
+            disk.relocate("d", ".git/d");
+        });
+        let result = world.settle();
+        if is_wrong {
+            assert!(result.is_err_and(|violation| violation.contains("differ")));
+        } else {
+            assert_eq!(result, Ok(()), "seed {seed}");
+            assert!(world.disks[1].get(".git/d/c (conflict)").is_some());
+        }
+    }
+}

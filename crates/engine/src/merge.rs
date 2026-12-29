@@ -829,17 +829,11 @@ impl Synced {
         loop {
             for name in RULE_FILES {
                 let here = local.at(folder, name);
-                // Those that cannot get out of the way still count, and only new content comes there.
+                // While this one cannot get out of the way, those of others do not come here.
                 let is_held = here.is_some_and(|id| held.names.contains(&id));
                 let there = remote.at(folder, name).filter(|_| !is_held);
-                let has_new_content = |id| {
-                    let kind = |node: Option<&Node>| node.map(|node| node.kind);
-                    let new = kind(remote.get(id));
-                    new.is_some() && ![self.get(id), local.get(id)].map(kind).contains(&new)
-                };
-                let is_new = |id| is_on_its_way(id) && (!is_held || has_new_content(id));
                 if let Some(id) = here.or(there)
-                    && here.into_iter().chain(there).any(is_new)
+                    && here.into_iter().chain(there).any(is_on_its_way)
                 {
                     // If its user edits it later, that wins against a deletion, but others may have written
                     // the rest of it.

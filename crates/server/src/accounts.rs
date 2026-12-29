@@ -16,7 +16,7 @@ use argon2::{
     password_hash::{self, PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use protocol::{Cursor, Refusal, Token};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use tokio::sync::Semaphore;
 
 use crate::{
@@ -135,6 +135,12 @@ const TABLES: &str = "
         code BLOB NOT NULL,
         PRIMARY KEY (account, code)
     ) STRICT, WITHOUT ROWID;
+    -- When somebody had the right password and a wrong code, in seconds since 1970. In here, so that a
+    -- restart does not forget it.
+    CREATE TABLE IF NOT EXISTS wrong_codes (
+        account TEXT NOT NULL REFERENCES accounts,
+        time INTEGER NOT NULL
+    ) STRICT;
     COMMIT;
 ";
 
@@ -272,14 +278,13 @@ impl Accounts {
         // Random and not the next one: the journal still knows the number of a revoked device, and
         // that of one that a restored backup of the accounts has forgotten.
         let number = i64::from_ne_bytes(random()?);
-        let now = seconds();
         let mut database = lock(&self.database);
         let change = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if !is_still(&change, &account, &expected)? {
             return Err(Refusal::Denied.into());
         }
-        second_factor::check(&change, &account, code, now)?;
-        let began = is_browser.then_some(now);
+        let change = with_code(change, &account, code)?;
+        let began = is_browser.then(seconds);
         change.execute(
             "INSERT INTO devices VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
             (number, account, device, key(&token), is_browser, began),
@@ -326,6 +331,7 @@ impl Accounts {
             "UPDATE accounts SET password = ?2 WHERE id = ?1",
             (&account, new),
         )?;
+        second_factor::forget_wrong_codes(&change, &account)?;
         delete(&change, &account, browsers_or_all(with_devices), None, None)?;
         change.commit()?;
         Ok(true)
@@ -360,11 +366,12 @@ impl Accounts {
             if !is_still(&change, &account, &stored)? {
                 return Ok(false);
             }
-            second_factor::check(&change, &account, code, seconds())?;
+            let change = with_code(change, &account, code)?;
             change.execute(
                 "UPDATE accounts SET password = ?2 WHERE id = ?1",
                 (&account, new),
             )?;
+            second_factor::forget_wrong_codes(&change, &account)?;
             let kind = browsers_or_all(with_devices);
             delete(&change, &account, kind, None, Some(device))?;
             change.commit()?;
@@ -383,7 +390,7 @@ impl Accounts {
     ) -> Result<Option<Factor>, Error> {
         let name = self.name(token)?;
         self.with_password(token, password, turn, |database, account| {
-            second_factor::look(database, account, &name)
+            second_factor::look(&database, account, &name, seconds())
         })
     }
 
@@ -397,7 +404,9 @@ impl Accounts {
         turn: impl Send,
     ) -> Result<Option<Vec<String>>, Error> {
         self.with_password(token, password, turn, |change, account| {
-            second_factor::turn_on(change, account, key, code, seconds())
+            let codes = second_factor::turn_on(&change, account, key, code, seconds())?;
+            change.commit()?;
+            Ok(codes)
         })
     }
 
@@ -410,7 +419,10 @@ impl Accounts {
         turn: impl Send,
     ) -> Result<Option<Vec<String>>, Error> {
         self.with_password(token, password, turn, |change, account| {
-            second_factor::renew_codes(change, account, code, seconds())
+            let change = with_code(change, account, code)?;
+            let codes = second_factor::renew_codes(&change, account)?;
+            change.commit()?;
+            Ok(codes)
         })
     }
 
@@ -422,9 +434,16 @@ impl Accounts {
         turn: impl Send,
     ) -> Result<Option<()>, Error> {
         self.with_password(token, password, turn, |change, account| {
-            second_factor::check(change, account, code, seconds())?;
-            second_factor::turn_off(change, account)
+            let change = with_code(change, account, code)?;
+            second_factor::turn_off(&change, account)?;
+            Ok(change.commit()?)
         })
+    }
+
+    /// Whether the account with this name has a second factor.
+    pub fn has_second_factor(&self, name: &str) -> Result<bool, Error> {
+        let factor = "SELECT 1 FROM second_factors JOIN accounts ON id = account WHERE name = ?1";
+        Ok(lock(&self.database).prepare(factor)?.exists([name])?)
     }
 
     /// The same without a code, for whoever runs the server. A server that runs meanwhile notices it at
@@ -440,14 +459,14 @@ impl Accounts {
         Ok(true)
     }
 
-    /// Does `work` with the account of `token`, while nobody else changes anything. If that fails, nothing
-    /// of it was done.
+    /// Does `work` with the account of `token`, while nobody else changes anything. It has to commit what it
+    /// changes.
     fn with_password<T>(
         &self,
         token: &Token,
         password: &str,
         turn: impl Send,
-        work: impl FnOnce(&Connection, &str) -> Result<T, Error>,
+        work: impl FnOnce(Transaction, &str) -> Result<T, Error>,
     ) -> Result<Option<T>, Error> {
         let verified = {
             let _turn = turn;
@@ -463,9 +482,7 @@ impl Accounts {
         if !is_still(&change, &account, &stored)? {
             return Ok(None);
         }
-        let result = work(&change, &account)?;
-        change.commit()?;
-        Ok(Some(result))
+        Ok(Some(work(change, &account)?))
     }
 
     /// Every browser of the account, the one that was used last first.
@@ -737,7 +754,7 @@ impl Accounts {
     }
 
     /// The name of the account that a device belongs to.
-    fn name(&self, token: &Token) -> Result<String, Error> {
+    pub(crate) fn name(&self, token: &Token) -> Result<String, Error> {
         let sql =
             "SELECT accounts.name FROM devices JOIN accounts ON id = account WHERE token = ?1";
         lock(&self.database)
@@ -752,6 +769,22 @@ fn id_of(database: &Connection, name: &str) -> Result<Option<String>, Error> {
     let account = "SELECT id FROM accounts WHERE name = ?1";
     let id = database.query_row(account, [name], |row| row.get(0));
     Ok(id.optional()?)
+}
+
+/// `change` again if the account needs no code or `code` is right. Nothing else can be in it before that,
+/// because a wrong one counts and is written although the rest does not happen.
+fn with_code<'a>(
+    change: Transaction<'a>,
+    account: &str,
+    code: Option<&str>,
+) -> Result<Transaction<'a>, Error> {
+    match second_factor::check(&change, account, code, seconds()) {
+        Ok(()) => Ok(change),
+        Err(error) => {
+            change.commit()?;
+            Err(error)
+        }
+    }
 }
 
 /// False if somebody has changed the password since it was looked at. `stored` is from

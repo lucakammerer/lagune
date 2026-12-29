@@ -126,15 +126,16 @@ impl Tried {
 #[derive(Clone, Copy)]
 struct Caller(Option<IpAddr>);
 
-/// How many wrong ones the log gets in [`WHILE`] for each account, and for all names without one together.
-/// Strangers with many addresses could fill the disk otherwise.
+/// How many of the same wrong ones the log gets in [`WHILE`] for each account, and for all names without
+/// one together. Strangers with many addresses could fill the disk otherwise.
 const LOGGED: usize = 50;
 
 static WRONG: Mutex<Wrong> = Mutex::new(Wrong::new());
 
-/// For each account when its current [`WHILE`] began, and how many wrong ones there were after the first.
-/// `None` is for all other names, so that those hide nobody who guesses the password of an account.
-type Wrong = BTreeMap<Option<String>, (Instant, usize)>;
+/// For each account and what was wrong, as the log says it, when its current [`WHILE`] began, and how many
+/// there were after the first. So wrong passwords do not hide somebody who has the right one and guesses the
+/// code. All other names are one, so that those hide nobody who guesses the password of an account.
+type Wrong = BTreeMap<String, (Instant, usize)>;
 
 /// Tells whoever runs the server who has signed in, and who could not. A name without an account stays
 /// out, because some type their password there.
@@ -145,49 +146,75 @@ pub fn note(
     extensions: &Extensions,
     result: &Result<Token, Error>,
 ) {
-    let from = match extensions.get::<Caller>() {
-        Some(Caller(Some(address))) => format!(" from {address}"),
-        _ => String::new(),
-    };
     // Whoever asks chooses it, so it could be long, and look like other lines without the quotes.
     let device: String = device.chars().take(50).collect();
-    let wrong = match result {
-        Ok(_) => None,
-        Err(Error::Refused(Refusal::Denied)) => Some("wrong password"),
-        Err(Error::Refused(Refusal::WrongCode)) => Some("right password, wrong code"),
-        Err(Error::CodeNeeded) => Some("right password, still without a code"),
-        Err(_) => return,
+    let place = format!("{} with {device:?}", from(extensions));
+    match result {
+        Ok(_) => log(&format!("signed in: {name:?}{place}")),
+        Err(error) => note_wrong(accounts, name, &place, error),
+    }
+}
+
+/// The same for somebody who is signed in and changes something for which the account may need a code. `done`
+/// is what the log says if it was done. `None` in `result` is a wrong password, which it leaves out here.
+pub fn note_change<T>(
+    accounts: &Accounts,
+    name: &str,
+    done: Option<&str>,
+    extensions: &Extensions,
+    result: &Result<Option<T>, Error>,
+) {
+    let from = from(extensions);
+    match (result, done) {
+        (Ok(Some(_)), Some(done)) => log(&format!("{done}: {name:?}{from}")),
+        // Nobody has looked at the password, because this browser was signed out meanwhile.
+        (Ok(_) | Err(Error::Refused(Refusal::Denied)), _) => {}
+        (Err(error), _) => note_wrong(accounts, name, &format!("{from} in the settings"), error),
+    }
+}
+
+fn note_wrong(accounts: &Accounts, name: &str, place: &str, error: &Error) {
+    let wrong = match error {
+        Error::Refused(Refusal::Denied) => "wrong password",
+        Error::Refused(Refusal::WrongCode) => "right password, wrong code",
+        Error::Refused(Refusal::TwoCodes) => "right password, one code after too many wrong ones",
+        Error::CodeNeeded => "right password, still without a code",
+        _ => return,
     };
-    let line = match wrong {
-        None => format!("signed in: {name:?}{from} with {device:?}"),
-        Some(wrong) => {
-            let is_known = accounts.has(name).unwrap_or(false);
-            let account = is_known.then(|| name.to_string());
-            let before = count(&mut lock(&WRONG), account, Instant::now());
-            let what = match is_known {
-                true => format!("{wrong}: {name:?}"),
-                false => "no such account".into(),
-            };
-            match before {
-                ..LOGGED => format!("{what}{from} with {device:?}"),
-                LOGGED => format!("{what}, and more of these are not logged for some minutes"),
-                _ => return,
-            }
-        }
+    let what = match accounts.has(name).unwrap_or(false) {
+        true => format!("{wrong}: {name:?}"),
+        false => "no such account".into(),
     };
-    // Nobody is kept out because the log is gone.
+    let more = "and more of these are not logged for some minutes";
+    let before = count(&mut lock(&WRONG), &what, Instant::now());
+    match before {
+        ..LOGGED => log(&format!("{what}{place}")),
+        LOGGED => log(&format!("{what}, {more}")),
+        _ => {}
+    }
+}
+
+fn from(extensions: &Extensions) -> String {
+    match extensions.get::<Caller>() {
+        Some(Caller(Some(address))) => format!(" from {address}"),
+        _ => String::new(),
+    }
+}
+
+/// Nobody is kept out because the log is gone.
+fn log(line: &str) {
     let _ = writeln!(io::stderr(), "{line}");
 }
 
 /// How many there were before this one in the same [`WHILE`].
-fn count(wrong: &mut Wrong, account: Option<String>, now: Instant) -> usize {
-    match wrong.get_mut(&account) {
+fn count(wrong: &mut Wrong, what: &str, now: Instant) -> usize {
+    match wrong.get_mut(what) {
         Some((start, count)) if now.duration_since(*start) < WHILE => {
             *count += 1;
             *count
         }
         _ => {
-            wrong.insert(account, (now, 0));
+            wrong.insert(what.into(), (now, 0));
             0
         }
     }
@@ -304,15 +331,15 @@ mod tests {
         let start = Instant::now();
         let mut wrong = Wrong::new();
         for before in 0..100 {
-            assert_eq!(count(&mut wrong, None, start), before);
+            assert_eq!(count(&mut wrong, "no such account", start), before);
         }
         let almost = start + WHILE - Duration::from_secs(1);
-        assert_eq!(count(&mut wrong, None, almost), 100);
+        assert_eq!(count(&mut wrong, "no such account", almost), 100);
         // Made-up names hide nothing about an account, and one account nothing about another.
-        for name in ["ada", "bob"] {
-            assert_eq!(count(&mut wrong, Some(name.into()), almost), 0);
+        for what in ["wrong password: \"ada\"", "wrong password: \"bob\""] {
+            assert_eq!(count(&mut wrong, what, almost), 0);
         }
-        assert_eq!(count(&mut wrong, None, start + WHILE), 0);
+        assert_eq!(count(&mut wrong, "no such account", start + WHILE), 0);
     }
 
     #[test]

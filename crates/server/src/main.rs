@@ -30,11 +30,11 @@ usage: lagune-server start <folder> <address> [<days>]
        lagune-server password <folder> <account> [all]
            Reads a new password for it from the standard input, and signs out all its browsers. With
            all, it also signs out all computers that sync. Otherwise they stay signed in. The server
-           may be running.
+           may be running. A second factor stays on, and then it says so.
        lagune-server second-factor-off <folder> <account>
            Turns off its second factor without a code, for somebody who has lost the phone and the
-           codes for an emergency. Then the password is enough again, and stays as it is. The server
-           may be running.
+           codes for an emergency, or if somebody else has turned it on. Then the password is enough
+           again, and stays as it is. The server may be running.
        lagune-server serve <folder> <address> [<days>]
            Like start, but it makes no account and does not count how often somebody tries to sign in.
            The accounts are right in this folder, where create puts them.
@@ -134,8 +134,17 @@ fn create(folder: &Path, name: &str) -> Result<(), Error> {
 fn password(folder: &Path, name: &str, with_devices: bool) -> Result<(), Error> {
     let accounts = find(folder)?;
     let password = read_new_password()?;
-    let is_there = Accounts::open(&accounts)?.set_password(name, &password, with_devices)?;
-    if_there(is_there, name)
+    let accounts = Accounts::open(&accounts)?;
+    if_there(accounts.set_password(name, &password, with_devices)?, name)?;
+    if accounts.has_second_factor(name)? {
+        eprintln!(
+            "The new password is set. {name:?} also has a second factor, which is still on. If its phone \
+             is lost, or if somebody else has turned it on, turn it off with\n\
+             lagune-server second-factor-off {} {name}",
+            folder.display()
+        );
+    }
+    Ok(())
 }
 
 fn second_factor_off(folder: &Path, name: &str) -> Result<(), Error> {

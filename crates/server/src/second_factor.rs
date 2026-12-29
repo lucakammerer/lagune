@@ -19,8 +19,17 @@ const STEP: i64 = 30;
 /// As long as RFC 4226 recommends.
 type Key = [u8; 20];
 
+/// How many digits it has.
+const DIGITS: usize = 6;
+
 /// How many codes for an emergency there are.
 const CODES: usize = 10;
+
+/// After so many wrong codes in [`A_DAY`] only two in a row count. Each is right with three in a million,
+/// so with one after the other from many addresses somebody would need only hours.
+const GUESSES: u32 = 20;
+
+const A_DAY: i64 = 24 * 60 * 60;
 
 /// What everybody who knows the password sees before they change something.
 #[derive(Serialize)]
@@ -37,16 +46,19 @@ pub enum Factor {
     On {
         /// How many of those for an emergency are left.
         codes: u32,
+        /// How many wrong ones there were with the right password in [`A_DAY`], and [`GUESSES`] at most.
+        wrong: u32,
     },
 }
 
 /// `name` is that of the account, for whoever has several in the app.
-pub fn look(database: &Connection, account: &str, name: &str) -> Result<Factor, Error> {
+pub fn look(database: &Connection, account: &str, name: &str, now: i64) -> Result<Factor, Error> {
     if is_on(database, account)? {
         let codes = database
             .prepare_cached("SELECT count(*) FROM emergency_codes WHERE account = ?1")?
             .query_row([account], |row| row.get(0))?;
-        return Ok(Factor::On { codes });
+        let wrong = wrong_codes(database, account, now)?;
+        return Ok(Factor::On { codes, wrong });
     }
     let key = write(&random::<20>()?);
     // A longer one might not fit.
@@ -82,18 +94,12 @@ pub fn turn_on(
     make_codes(change, account)
 }
 
-/// Those from before are worth nothing then. `code` is as for [`check`].
-pub fn renew_codes(
-    change: &Connection,
-    account: &str,
-    code: Option<&str>,
-    now: i64,
-) -> Result<Vec<String>, Error> {
-    if !is_on(change, account)? {
-        return Err(Error::Changed);
+/// Those from before are worth nothing then.
+pub fn renew_codes(change: &Connection, account: &str) -> Result<Vec<String>, Error> {
+    match is_on(change, account)? {
+        true => make_codes(change, account),
+        false => Err(Error::Changed),
     }
-    check(change, account, code, now)?;
-    make_codes(change, account)
 }
 
 pub fn turn_off(change: &Connection, account: &str) -> Result<(), Error> {
@@ -101,12 +107,25 @@ pub fn turn_off(change: &Connection, account: &str) -> Result<(), Error> {
         let deletion = format!("DELETE FROM {table} WHERE account = ?1");
         change.execute(&deletion, [account])?;
     }
+    forget_wrong_codes(change, account)
+}
+
+/// For a new password, because whoever has guessed does not know that one.
+pub fn forget_wrong_codes(change: &Connection, account: &str) -> Result<(), Error> {
+    change.execute("DELETE FROM wrong_codes WHERE account = ?1", [account])?;
     Ok(())
 }
 
+fn wrong_codes(database: &Connection, account: &str, now: i64) -> Result<u32, Error> {
+    let count = "SELECT count(*) FROM wrong_codes WHERE account = ?1 AND time > ?2";
+    let mut count = database.prepare_cached(count)?;
+    Ok(count.query_row((account, now - A_DAY), |row| row.get(0))?)
+}
+
 /// Fails if the account needs a code and `code` is not one. Nobody can use it again as soon as `change`
-/// is written, so whatever it is for belongs in there too. Only for whoever knows the password, because
-/// it says whether there is a second factor.
+/// is written, so whatever it is for belongs in there too. But `change` has to be written also if this
+/// fails, because a wrong one counts. Only for whoever knows the password, because it says whether there
+/// is a second factor.
 pub fn check(
     change: &Connection,
     account: &str,
@@ -124,6 +143,11 @@ pub fn check(
     if code.is_empty() {
         return Err(Error::CodeNeeded);
     }
+    let is_guessed = wrong_codes(change, account, now)? >= GUESSES;
+    // The answer is the same for the right one, or it would tell which one that is.
+    if is_guessed && code.len() == DIGITS {
+        return Err(Refusal::TwoCodes.into());
+    }
     let used = match step_of(&key, &code, now, latest) {
         Some(step) => change.execute(
             "UPDATE second_factors SET latest = ?2 WHERE account = ?1",
@@ -134,10 +158,16 @@ pub fn check(
             (account, hash(&code)),
         )?,
     };
-    match used {
-        1 => Ok(()),
-        _ => Err(Refusal::WrongCode.into()),
+    if used == 1 {
+        return Ok(());
     }
+    // More of them change nothing, and would only fill the disk.
+    if !is_guessed {
+        let old = "DELETE FROM wrong_codes WHERE account = ?1 AND time <= ?2";
+        change.execute(old, (account, now - A_DAY))?;
+        change.execute("INSERT INTO wrong_codes VALUES (?1, ?2)", (account, now))?;
+    }
+    Err(Refusal::WrongCode.into())
 }
 
 fn is_on(database: &Connection, account: &str) -> Result<bool, Error> {
@@ -172,12 +202,16 @@ fn plain(code: &str) -> String {
 }
 
 /// The step that `code` belongs to: this one, or the one before or after it, because no two clocks are
-/// the same. Only one after `latest`, so that nobody can use a code that they saw somebody type.
+/// the same. Only one after `latest`, so that nobody can use a code that they saw somebody type. `code` can
+/// also be two in a row. Then it is the step of the second one, and both are after `latest`.
 fn step_of(key: &Key, code: &str, now: i64, latest: i64) -> Option<i64> {
+    let is_pair = code.len() > DIGITS;
     let step = now / STEP;
-    let steps = step - 1..=step + 1;
-    let mut unused = steps.filter(|step| *step > latest);
-    unused.find(|step| code_of(key, *step) == code)
+    (step - 1..=step + 1).find(|&step| {
+        let first = step - i64::from(is_pair);
+        let codes = (first..=step).map(|step| code_of(key, step));
+        first > latest && codes.collect::<String>() == code
+    })
 }
 
 /// As in RFC 4226.
@@ -262,6 +296,15 @@ mod tests {
         }
         assert_eq!(at(now, step - 1), Some(step));
         assert_eq!(at(now, step), None);
+
+        let [before, after] = [step - 1, step + 1].map(|step| code_of(&key, step));
+        let pair = |code: &str, latest| step_of(&key, code, now, latest);
+        assert_eq!(pair(&format!("{before}{code}"), step - 2), Some(step));
+        assert_eq!(pair(&format!("{before}{code}"), step - 1), None);
+        assert_eq!(pair(&format!("{code}{after}"), step - 1), Some(step + 1));
+        for wrong in [format!("{after}{code}"), format!("{before}{after}")] {
+            assert_eq!(pair(&wrong, 0), None);
+        }
     }
 
     #[test]

@@ -1236,6 +1236,12 @@ fn an_account_with_a_second_factor_asks_for_a_code() {
         assert!(lines[0].starts_with("code from"), "{said}");
         assert!(lines[1].contains(reason), "{said}");
     }
+    let add = "INSERT INTO wrong_codes SELECT id, unixepoch() FROM accounts";
+    for _ in 0..20 {
+        accounts.execute(add, ()).unwrap();
+    }
+    let (is_done, said) = login("\n123456");
+    assert!(!is_done && said.contains("two in a row"), "{said}");
     let (is_done, said) = login("\naaaa-bbbb-cccc-dddd");
     assert!(is_done, "{said}");
 }

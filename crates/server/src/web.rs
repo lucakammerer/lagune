@@ -14,7 +14,7 @@ use axum::{
     Json, Router,
     body::{Body, BodyDataStream, Bytes},
     extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header, request::Parts},
+    http::{Extensions, HeaderMap, HeaderValue, Method, StatusCode, Version, header, request::Parts},
     middleware::{Next, from_fn, from_fn_with_state, map_response},
     response::{IntoResponse, Redirect, Response},
     routing::{MethodRouter, get, post},
@@ -746,19 +746,41 @@ struct Password {
     devices: bool,
 }
 
+/// Does `work` for whoever has this `token`, when it is their turn. A code may be needed for it, and the log
+/// has to say if it was wrong. For `done` see [`sign_ins::note_change`].
+async fn with_password<T: Send + 'static>(
+    accounts: Arc<Accounts>,
+    token: Token,
+    extensions: Extensions,
+    done: Option<&'static str>,
+    work: impl FnOnce(&Accounts) -> Result<Option<T>, Error> + Send + 'static,
+) -> Result<Option<T>, Failure> {
+    let work = move || {
+        let name = accounts.name(&token)?;
+        let result = work(&accounts);
+        sign_ins::note_change(&accounts, &name, done, &extensions, &result);
+        result
+    };
+    Ok(aside(work).await?)
+}
+
 async fn password(
     State(accounts): Shared,
+    extensions: Extensions,
     Ask(who, ask): Ask<Password>,
 ) -> Result<Response, Failure> {
     if ask.new.chars().count() < SHORTEST_PASSWORD {
         return Ok(why(StatusCode::BAD_REQUEST, "short"));
     }
     let turn = turn_to_hash().await?;
-    let is_changed = aside(move || {
+    let work = move |accounts: &Accounts| {
         let code = ask.code.as_deref();
-        accounts.change_password(&who.token, &ask.old, code, &ask.new, ask.devices, turn)
-    });
-    Ok(done_or_wrong_password(is_changed.await?))
+        let is_changed =
+            accounts.change_password(&who.token, &ask.old, code, &ask.new, ask.devices, turn)?;
+        Ok(is_changed.then_some(()))
+    };
+    let changed = with_password(accounts, who.token, extensions, None, work).await?;
+    Ok(done_or_wrong_password(changed.is_some()))
 }
 
 /// What everything about the second factor needs.
@@ -791,36 +813,43 @@ struct Codes {
 
 async fn turn_on_second_factor(
     State(accounts): Shared,
+    extensions: Extensions,
     Ask(who, ask): Ask<NewFactor>,
 ) -> Result<Response, Failure> {
     let turn = turn_to_hash().await?;
-    let codes = aside(move || {
+    let work = move |accounts: &Accounts| {
         accounts.turn_on_second_factor(&who.token, &ask.password, &ask.key, &ask.code, turn)
-    });
-    let codes = codes.await?.map(|codes| Codes { codes });
-    Ok(json_or_wrong_password(codes))
+    };
+    let done = Some("second factor turned on");
+    let codes = with_password(accounts, who.token, extensions, done, work).await?;
+    Ok(json_or_wrong_password(codes.map(|codes| Codes { codes })))
 }
 
 async fn renew_codes(
     State(accounts): Shared,
+    extensions: Extensions,
     Ask(who, ask): Ask<Factor>,
 ) -> Result<Response, Failure> {
     let turn = turn_to_hash().await?;
-    let codes =
-        aside(move || accounts.renew_codes(&who.token, &ask.password, ask.code.as_deref(), turn));
-    let codes = codes.await?.map(|codes| Codes { codes });
-    Ok(json_or_wrong_password(codes))
+    let work = move |accounts: &Accounts| {
+        accounts.renew_codes(&who.token, &ask.password, ask.code.as_deref(), turn)
+    };
+    let codes = with_password(accounts, who.token, extensions, None, work).await?;
+    Ok(json_or_wrong_password(codes.map(|codes| Codes { codes })))
 }
 
 async fn turn_off_second_factor(
     State(accounts): Shared,
+    extensions: Extensions,
     Ask(who, ask): Ask<Factor>,
 ) -> Result<Response, Failure> {
     let turn = turn_to_hash().await?;
-    let is_off = aside(move || {
+    let work = move |accounts: &Accounts| {
         accounts.turn_off_second_factor(&who.token, &ask.password, ask.code.as_deref(), turn)
-    });
-    Ok(done_or_wrong_password(is_off.await?.is_some()))
+    };
+    let done = Some("second factor turned off");
+    let done = with_password(accounts, who.token, extensions, done, work).await?;
+    Ok(done_or_wrong_password(done.is_some()))
 }
 
 #[derive(Serialize)]
@@ -1795,6 +1824,7 @@ impl IntoResponse for Failure {
         match self.0 {
             Error::Refused(Refusal::Denied) => StatusCode::UNAUTHORIZED.into_response(),
             Error::Refused(Refusal::WrongCode) => why(StatusCode::FORBIDDEN, "code"),
+            Error::Refused(Refusal::TwoCodes) => why(StatusCode::FORBIDDEN, "two_codes"),
             // A page from before there were codes takes this status for a sign that it is too old, and says
             // that it has to be loaded again.
             Error::CodeNeeded => why(StatusCode::UNPROCESSABLE_ENTITY, "code_needed"),

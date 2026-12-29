@@ -128,4 +128,5 @@ fn signing_in_with_a_code_never_changes() {
     let login = ("a", "b", "c", Some("d"));
     assert_eq!(encode(&login), [1, b'a', 1, b'b', 1, b'c', 1, 1, b'd']);
     assert_eq!(encode(&Refusal::WrongCode), [6]);
+    assert_eq!(encode(&Refusal::TwoCodes), [7]);
 }

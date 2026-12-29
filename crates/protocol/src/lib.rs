@@ -105,6 +105,8 @@ pub enum Refusal {
     /// The password is right, but not the code of the second factor. Only for a program that has sent one,
     /// because those from before do not know this.
     WrongCode,
+    /// There were so many wrong codes that only two in a row count now, or one for an emergency.
+    TwoCodes,
 }
 
 pub fn encode(value: &impl Serialize) -> Vec<u8> {

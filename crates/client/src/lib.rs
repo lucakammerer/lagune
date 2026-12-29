@@ -59,6 +59,13 @@ impl Display for Error {
                 "the code is wrong, or it was used before. If it is the one that your phone shows \
                  now, its clock or that of the server may be wrong. One for an emergency works anyway"
             ),
+            Self::Refused(Refusal::TwoCodes) => write!(
+                f,
+                "there were many wrong codes with the right password, so one is not enough now. Sign \
+                 in again and type two in a row, for example 123456 654321: the one that your phone \
+                 shows now, and then the next one. One for an emergency works too. If the wrong ones \
+                 were not yours, somebody knows your password, so change it"
+            ),
             Self::Refused(refusal) => write!(f, "the server refused: {refusal:?}"),
             Self::Failed(error) => write!(f, "no valid answer from the server: {error}"),
             Self::Disk(error) => write!(f, "{error}"),
@@ -238,7 +245,8 @@ fn ask<T: DeserializeOwned>(
     let mut answer = request
         .header("Authorization", authorization)
         .send(encode(question))?;
-    if answer.status() == 426 {
+    // From anywhere else it is not from the server.
+    if what == "login" && answer.status() == 426 {
         return Err(Error::CodeNeeded);
     }
     if answer.status() != 200 {

@@ -38,7 +38,7 @@ The proxy runs on the same computer and passes everything on to `127.0.0.1:8000`
 
 Lagune expects from the proxy:
 
-- the address of the visitor as the last entry of `X-Forwarded-For`. There are ten tries to sign in for each address within ten minutes. With IPv6 a /64 is one address, and a /48 has 40 tries and a /32 160.
+- the address of the visitor as the last entry of `X-Forwarded-For`. There are ten tries to sign in for each address within ten minutes. With IPv6 a /64 is one address, and a /48 has 40 tries and a /32 160. The passwords of links have ten tries of their own, and the downloads of visitors count by address too.
 - `X-Forwarded-Proto` and `Host` as the visitor used them.
 - no limit for the size of a request, and none for how long it takes. A file is one request in the browser, and the server may verify a large file for minutes.
 
@@ -121,6 +121,8 @@ docker start lagune
 
 If the container does not start again, not all of it was restored. If you can only sign in with the password from the start and there are no files, nothing was. Computers that sync notice that the server is older and send again what it lacks.
 
+Links that you have ended since the backup work again, if their time is not over. Look at the list in the settings of the app and end them once more.
+
 ## Update
 
 Back up first. With compose:
@@ -141,7 +143,7 @@ docker rm -f lagune
 
 ## New password
 
-In the app, or here if you do not know the old one. The command reads the new one from its input, at least 12 characters, and signs out all browsers. Computers that sync stay signed in, unless you add `all` at the end.
+In the app, or here if you do not know the old one. The command reads the new one from its input, at least 12 characters, and signs out all browsers. Computers that sync stay signed in, unless you add `all` at the end. Links to files and folders go on working until you end them in the settings of the app.
 
 ```sh
 docker exec -i lagune /lagune-server password /data you
@@ -156,6 +158,8 @@ A browser is signed out after 30 days without use, and 180 days after signing in
 ## Log
 
 `docker logs lagune` says who signed in, with the address and the name of the device, and who tried to sign in with a wrong password. A wrong one when somebody changes the password or signs out others is not in it. No password is in it, and no name that is not an account, because some type their password there. Of an IPv6 address it has the /64. After 50 wrong tries within ten minutes for one account the others for it are not listed. The same goes for all names without an account together.
+
+It also says when a link was made or ended, with the account and the number of the link. The number is in the address too, but nobody gets in with it. Neither the secret of the link nor the name of the file is in the log.
 
 ## Variables
 

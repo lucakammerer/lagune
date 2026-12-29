@@ -354,7 +354,10 @@ fn a_visitor_sees_only_what_was_shared() {
     let answer = link.open(&process);
     assert_eq!(answer.json()["id"], id(1));
     let guest = link.visit(&process);
-    assert_eq!(guest.names(1), [vec!["Shared"], vec!["Below", "inside.txt"]]);
+    assert_eq!(
+        guest.names(1),
+        [vec!["Shared"], vec!["Below", "inside.txt"]]
+    );
     assert_eq!(guest.names(3), [vec!["Shared", "Below"], vec!["deep.txt"]]);
     assert_eq!(guest.file(4).body, b"deep");
     // Never an old version, whatever they ask for.
@@ -598,7 +601,10 @@ fn the_page_of_a_link_is_as_strict_as_the_app() {
     assert_eq!(real.status, 200);
     assert!(!real.headers.contains_key("set-cookie"));
     let none = page("0123456789abcdef");
-    assert!(real.body == none.body, "the page knows whether there is one");
+    assert!(
+        real.body == none.body,
+        "the page knows whether there is one"
+    );
     let app = ask(&process, "GET /", &[], b"");
     for header in ["content-security-policy", "referrer-policy"] {
         assert_eq!(real.headers[header], app.headers[header]);
@@ -612,7 +618,10 @@ fn the_page_of_a_link_is_as_strict_as_the_app() {
         assert!(policy.contains("frame-ancestors 'none'"), "{policy}");
     }
     let cookie = &link.open(&process).headers["set-cookie"];
-    let path = format!("; Path=/share/{}/; Secure; HttpOnly; SameSite=Strict", link.id);
+    let path = format!(
+        "; Path=/share/{}/; Secure; HttpOnly; SameSite=Strict",
+        link.id
+    );
     assert!(cookie.starts_with("__Secure-lagune-link=") && cookie.ends_with(&path));
     assert!(!cookie.contains(&link.token));
 
@@ -654,7 +663,11 @@ fn a_link_that_is_over_looks_like_one_that_never_was() {
     }
     loop {
         let before = now();
-        let answers = [guests[3].folder(1), guests[3].file(2), locked.open(&process)];
+        let answers = [
+            guests[3].folder(1),
+            guests[3].file(2),
+            locked.open(&process),
+        ];
         let statuses = answers.map(|answer| answer.status);
         let password = with_password.open(&process).status;
         if now() < ends {
@@ -894,7 +907,10 @@ fn links_belong_to_their_account() {
     let [only] = &links.as_array().unwrap()[..] else {
         panic!("{links}");
     };
-    assert_eq!((&only["id"], &only["name"]), (&json!(link.id), &json!("Shared")));
+    assert_eq!(
+        (&only["id"], &only["name"]),
+        (&json!(link.id), &json!("Shared"))
+    );
     let left = only["ends"].as_i64().unwrap() - now();
     assert!((364 * 86_400..=365 * 86_400).contains(&left));
     assert!(!links.to_string().contains(&link.token));
@@ -955,15 +971,19 @@ fn links_survive_a_restart_and_come_back_with_a_backup() {
         (fs::read(&file).unwrap(), file)
     });
     let process = start_again(&folder);
-    let guest = |process| Guest {
-        process,
-        link: link.id.clone(),
-        cookie: cookie.clone(),
-        from: HERE,
+    let inside = |process: &Process| {
+        let (link, cookie) = (link.id.clone(), cookie.clone());
+        let guest = Guest {
+            process,
+            link,
+            cookie,
+            from: HERE,
+        };
+        guest.file(2)
     };
-    assert_eq!(guest(&process).file(2).body, b"inside");
+    assert_eq!(inside(&process).body, b"inside");
     Owner::new(&process, "ada").end(&link);
-    assert_eq!(guest(&process).file(2).status, 401);
+    assert_eq!(inside(&process).status, 401);
     drop(process);
 
     // The one from then counts again, so its owner has to end it once more.
@@ -972,11 +992,11 @@ fn links_survive_a_restart_and_come_back_with_a_backup() {
         fs::write(file, bytes).unwrap();
     }
     let process = start_again(&folder);
-    assert_eq!(guest(&process).file(2).body, b"inside");
+    assert_eq!(inside(&process).body, b"inside");
     let ada = Owner::new(&process, "ada");
     assert_eq!(ada.links().as_array().unwrap().len(), 2);
     ada.end(&link);
-    assert_eq!(guest(&process).file(2).status, 401);
+    assert_eq!(inside(&process).status, 401);
 }
 
 #[test]
@@ -1016,6 +1036,10 @@ fn there_are_no_links_in_the_demo() {
         "GET /demo/web/shares",
         "POST /demo/web/share",
     ] {
-        assert_eq!(ask(&process, what, &[APP, JSON], b"{}").status, 404, "{what}");
+        assert_eq!(
+            ask(&process, what, &[APP, JSON], b"{}").status,
+            404,
+            "{what}"
+        );
     }
 }

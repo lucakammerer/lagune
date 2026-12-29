@@ -475,7 +475,9 @@ async fn file(
     let chunks = chunks.await?;
     // This also ends when the link ends, or when the file is moved out of the folder.
     let read = move |hash| {
-        look(accounts.clone(), visitor, Some(id), move |it| Ok(it.server.store.get(&hash)?))
+        look(accounts.clone(), visitor, Some(id), move |it| {
+            Ok(it.server.store.get(&hash)?)
+        })
     };
     Ok(web::send_file(chunks, place, read))
 }

@@ -941,6 +941,7 @@ fn a_device_that_starts_again_recognises_its_files() {
     let mut first = Computer::new(&process, &folder, "first");
     let mut second = Computer::new(&process, &folder, "second");
     first.write("own", "1");
+    first.write("in its place", "3");
     second.write("from the other one", "2");
     first.sync();
     second.sync();
@@ -948,21 +949,22 @@ fn a_device_that_starts_again_recognises_its_files() {
     second.sync();
     first.sync();
     let observer = Observer::new(&process);
-    assert_eq!(observer.journal().len(), 3);
+    assert_eq!(observer.journal().len(), 4);
 
     first.device = None;
+    first.write("in its place", "4");
     fs::rename(first.path("own"), first.path("moved")).unwrap();
     fs::rename(first.path("from the other one"), first.path("moved too")).unwrap();
     first.write("moved", "edited again");
     first.write("moved too", "edited");
     first.start();
     first.sync();
-    let later = &observer.journal()[3..];
+    let later = &observer.journal()[4..];
     let is_move = |op: &&Op| matches!(op, Op::Move { .. });
     let is_edit = |op: &&Op| matches!(op, Op::Edit { .. });
     assert_eq!(later.iter().filter(is_move).count(), 2, "{later:?}");
-    assert_eq!(later.iter().filter(is_edit).count(), 2, "{later:?}");
-    assert_eq!(later.len(), 4, "{later:?}");
+    assert_eq!(later.iter().filter(is_edit).count(), 3, "{later:?}");
+    assert_eq!(later.len(), 5, "{later:?}");
 }
 
 /// No other platform can have all of these beside each other. On Linux they are names like any other.

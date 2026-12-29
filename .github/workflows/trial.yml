@@ -5,27 +5,16 @@ on:
 permissions:
   contents: read
 jobs:
-  start:
+  notices:
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 0
       - run: |
-          git worktree add ../old origin/main
-          build() { docker build --target program --output type=local,dest=out-$2 $1 && mkdir -p out && mv out-$2/lagune out/$2; }
-          build ../old old & build . new & wait
-          cp out/old out/old-cold; cp out/new out/new-cold
-          printf '#!/bin/sh\nexec taskset -c 3 %s/out/new "$@"\n' "$PWD" > out/new-one
-          printf '#!/bin/sh\nexec taskset -c 2,3 %s/out/new "$@"\n' "$PWD" > out/new-two
-          chmod +x out/*; ls -l out
-          cargo bench --locked -p server --bench many_files --no-run
-      - shell: bash
-        env:
-          PROFILE: case $OTHER in *cold*) sync; echo 3 | sudo tee /proc/sys/vm/drop_caches;; esac
-        run: |
-          PROGRAMS=$(printf "$PWD/out/%s " old new new-two new-one old-cold new-cold)
-          export PROGRAMS=${PROGRAMS% }
-          timeout 70m cargo bench --locked -p server --bench many_files -- "$RUNNER_TEMP" "$PWD/out/new" 700000
+          test() { cargo test --locked -p server --test device a_device_that_starts_again; }
+          test
+          sed -i 's/ && hash(&file).ok()? == content;/ \&\& (hash(\&file).ok()? == content || true);/' crates/client/src/folder.rs
+          git diff --stat --exit-code && exit 1
+          if test; then echo "::error::not noticed"; exit 1; fi

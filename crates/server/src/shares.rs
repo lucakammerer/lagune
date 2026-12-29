@@ -217,14 +217,15 @@ impl Few {
             visitor.link,
         );
         if let Some(place) = Place::take_now(places.clone()) {
-            return Ok(place);
+            return Ok(place.staying());
         }
         // Whoever reads nothing never hears that a link is over by now, and would keep the place.
         let (links, accounts) = (self.links(), accounts.clone());
         for link in aside(move || accounts.over(links)).await? {
             connection::end(&holder(link));
         }
-        Place::take(places, 1, PATIENCE).await.ok_or(Error::Busy)
+        let place = Place::take(places, 1, PATIENCE).await;
+        Ok(place.ok_or(Error::Busy)?.staying())
     }
 
     /// What `link` and these networks have, each with how much that is. In this order for the same reason as

@@ -112,13 +112,13 @@ pub fn know(account: String, device: i64) {
     asks(Some((account, device)));
 }
 
-/// Ends every connection whose last request came with a key of this account, whatever is still on its way.
-/// Whoever reads nothing would keep it otherwise.
+/// Ends every connection of this account that has a [`Stay`], because whoever reads nothing would keep that.
+/// Not the others: a proxy could be about to send something of somebody else on one of them.
 pub fn end(account: &str) {
     let is_other = |entry: &Entry| entry.holder.as_ref().is_none_or(|it| it.0 != account);
     let _ = GUEST.try_with(|guest| {
         let mut open = lock(&guest.all.open);
-        open.guests.retain(|_, entry| is_other(entry));
+        open.guests.retain(|_, it| !it.stays || is_other(it));
     });
 }
 

@@ -167,9 +167,13 @@ impl Computer {
     }
 
     fn login(&self, url: &str, password: &str) -> Output {
-        let mut command = self.command();
-        command.args(["login", url, "ada", "a computer"]);
-        let mut child = command
+        self.with_password(&["login", url, "ada", "a computer"], password)
+    }
+
+    fn with_password(&self, args: &[&str], password: &str) -> Output {
+        let mut child = self
+            .command()
+            .args(args)
             .stdin(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
@@ -1204,6 +1208,69 @@ fn a_deleted_file_and_every_earlier_version_can_be_restored() {
     laptop.restore("a", first).unwrap();
     let _on_laptop = laptop.sync();
     wait_for(both, &[("a", "1"), ("a (conflict)", "not sent yet")]);
+}
+
+/// A laptop is lost, and its owner has only the desktop.
+#[test]
+fn a_computer_signs_out_another_one_and_itself() {
+    let (folder, _process, address) = start("cli-sign-out");
+    let url = format!("http://{address}");
+    let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
+    let devices = || {
+        let output = desktop.command().arg("devices").output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let lines = String::from_utf8(output.stdout).unwrap();
+        lines.lines().map(String::from).collect::<Vec<_>>()
+    };
+    let sign_out = |device: &str, password: &str| {
+        let output = desktop.with_password(&["sign-out", device], password);
+        let said = String::from_utf8(output.stderr).unwrap();
+        output.status.success().then_some(()).ok_or(said)
+    };
+    let log_in = |computer: &Computer| {
+        let output = computer.login(&url, PASSWORD);
+        assert!(output.status.success(), "{output:?}");
+    };
+    log_in(&laptop);
+    log_in(&desktop);
+    laptop.write("a", "kept");
+    let mut running = laptop.sync();
+    wait_for_upload(&url, "kept");
+
+    // Also the one that has just looked for the upload.
+    let list = devices();
+    assert_eq!(list.len(), 3, "{list:?}");
+    let is_own = |line: &&String| line.ends_with(", this computer");
+    assert_eq!(list.iter().filter(is_own).count(), 1, "{list:?}");
+    let lost = list.iter().find(|line| {
+        let is_here = line.ends_with(", this computer");
+        line.contains(": \"a computer\", last used ") && !is_here
+    });
+    let (lost, _) = lost.unwrap().split_once(": ").unwrap();
+    let reason = sign_out(lost, "a guess").unwrap_err();
+    assert_eq!(reason, "the password is wrong\n");
+    let reason = sign_out("7", PASSWORD).unwrap_err();
+    assert!(reason.contains("no device 7"), "{reason}");
+    assert_eq!(devices().len(), 3);
+    assert_eq!(running.0.try_wait().unwrap(), None);
+
+    sign_out(lost, PASSWORD).unwrap();
+    assert_eq!(running.0.wait().unwrap().code(), Some(1));
+    let said = fs::read_to_string(laptop.folder.join("said")).unwrap();
+    assert!(said.contains("`lagune sign-out`"), "{said}");
+    assert!(laptop.files().contains_key("a"));
+    assert_eq!(devices().len(), 2);
+    sign_out("others", PASSWORD).unwrap();
+    assert_eq!(devices().len(), 1);
+
+    // As it said, and also where nobody else has done it before.
+    for computer in [&laptop, &desktop] {
+        computer.run("sign-out");
+        let output = computer.command().arg("devices").output().unwrap();
+        assert!(!output.status.success());
+        log_in(computer);
+    }
+    assert_eq!(devices().len(), 2);
 }
 
 /// The user only knows that something is missing, not what it was called or in which folder it was.

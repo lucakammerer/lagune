@@ -15,7 +15,7 @@ use std::{
 
 use blake3::Hash;
 use engine::{Content, Op};
-use protocol::{Batch, Cursor, Deleted, LIMIT, Refusal, Token, Version, decode, encode};
+use protocol::{Batch, Cursor, Deleted, LIMIT, Refusal, SignedIn, Token, Version, decode, encode};
 use serde::{Serialize, de::DeserializeOwned};
 use ureq::Agent;
 
@@ -43,8 +43,9 @@ impl Display for Error {
         match self {
             Self::Refused(Refusal::Denied) => write!(
                 f,
-                "the server denies access: the account or the password is wrong, or this device was \
-                 revoked"
+                "this computer is signed out. Its files stay here. To sync them again, run \
+                 `lagune sign-out` and then `lagune login`. Every file that is both here and on \
+                 the server is there twice then"
             ),
             Self::Refused(Refusal::Full) => write!(
                 f,
@@ -170,9 +171,20 @@ impl Remote {
         self.ask("devices", &())
     }
 
-    /// When this returns, the token of that device is worth nothing.
+    /// Every device and browser of the account. An older server does not understand that.
+    pub fn signed_in(&self) -> Result<Vec<SignedIn>, Error> {
+        self.ask("signed-in", &())
+    }
+
+    /// Signs out this device, which has the number `device`. When this returns, its token is worth nothing.
     pub fn revoke(&self, device: i64) -> Result<(), Error> {
         self.ask("revoke", &device)
+    }
+
+    /// The same for another device or browser of the account, or for all others if it is `None`. Denied
+    /// if the password is wrong.
+    pub fn sign_out(&self, password: &str, device: Option<i64>) -> Result<(), Error> {
+        self.ask("sign-out", &(password, device))
     }
 
     fn ask<T: DeserializeOwned>(&self, what: &str, value: &impl Serialize) -> Result<T, Error> {
@@ -203,11 +215,16 @@ fn ask<T: DeserializeOwned>(
         .header("Authorization", authorization)
         .send(encode(question))?;
     if answer.status() != 200 {
-        let message = format!("status {}", answer.status());
+        let hint = match answer.status().as_u16() {
+            404 => ". It may be older than this program",
+            429 => ", too many tries. Wait ten minutes",
+            _ => "",
+        };
+        let message = format!("status {}{hint}", answer.status());
         return Err(io::Error::new(ErrorKind::InvalidData, message).into());
     }
     let limit = match what {
-        "login" | "room" | "put" | "get" | "revoke" => LIMIT as u64,
+        "login" | "room" | "put" | "get" | "revoke" | "sign-out" => LIMIT as u64,
         // A list.
         _ => u64::MAX,
     };

@@ -58,7 +58,7 @@ This is an early version. Keep a backup of everything you put in it.
 | Web app: upload, download, preview, move, search, undo | there |
 | Earlier versions and deleted files | there |
 | If two computers change the same file, both versions stay | there |
-| Signing out a computer that syncs, for example a stolen one | planned |
+| Signing out a computer that syncs, for example a stolen one | there |
 | Share links | planned |
 | Programs for macOS and Windows | planned |
 | Apps for phones | planned |

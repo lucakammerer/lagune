@@ -14,7 +14,7 @@ use std::{
 
 use blake3::Hash;
 use client::{Device, Error, Pace, Remote};
-use protocol::{RESTORED, Refusal};
+use protocol::{RESTORED, Refusal, SignedIn};
 use status::Status;
 
 const USAGE: &str = "\
@@ -45,7 +45,15 @@ usage: lagune login <url> <account> <device>
            restart. What is on its way at that moment is still finished, but not the rest of a large
            file.
        lagune resume
-           Ends the pause.";
+           Ends the pause.
+       lagune devices
+           Lists the computers and browsers that are signed in to the account, each with its number.
+       lagune sign-out
+           Signs this computer out. Its files stay, but nothing is synced any more.
+       lagune sign-out <number>
+       lagune sign-out others
+           Signs out another one, or all others. Reads the password of the account from the standard
+           input.";
 
 const PACE: Pace = Pace {
     scan: Duration::from_secs(10),
@@ -65,6 +73,10 @@ fn main() -> ExitCode {
         ["status"] => status().map_err(Error::Disk),
         ["pause"] => pause().map_err(Error::Disk),
         ["resume"] => resume().map_err(Error::Disk),
+        ["devices"] => devices(),
+        ["sign-out"] => sign_out(),
+        ["sign-out", "others"] => sign_out_others(None),
+        ["sign-out", device] if let Ok(device) = device.parse() => sign_out_others(Some(device)),
         _ => {
             say(USAGE);
             return ExitCode::FAILURE;
@@ -90,21 +102,37 @@ fn login(url: &str, account: &str, device: &str) -> Result<(), Error> {
     let path = folder.join("login");
     if path.exists() {
         let message = format!(
-            "this computer is logged in already. To log in as a new device, delete {path:?} first. \
-             Then every file that is both here and on the server is there twice"
+            "this computer is logged in already. To log in as a new device, run `lagune sign-out` \
+             first, or delete {path:?} if its server is gone. Then every file that is both here \
+             and on the server is there twice"
         );
         return Err(Error::Disk(io::Error::new(
             ErrorKind::AlreadyExists,
             message,
         )));
     }
-    let mut password = String::new();
-    io::stdin().read_line(&mut password).map_err(Error::Disk)?;
-    let password = password.trim_end_matches(['\r', '\n']);
+    let password = read_password().map_err(Error::Disk)?;
     let url = url.trim_end_matches('/');
-    let (number, token) = client::login(url, account, password, device)?;
+    let answer = client::login(url, account, &password, device);
+    let explain = |error| if_denied(error, "the account or the password is wrong");
+    let (number, token) = answer.map_err(explain)?;
     let login = format!("{url}\n{number}\n{}\n", Hash::from_bytes(token));
     store(&folder, &path, &login).map_err(Error::Disk)
+}
+
+fn read_password() -> io::Result<String> {
+    let mut password = String::new();
+    io::stdin().read_line(&mut password)?;
+    Ok(password.trim_end_matches(['\r', '\n']).into())
+}
+
+/// Says `reason` if the server denies something because of a password, and not because this computer is
+/// signed out.
+fn if_denied(error: Error, reason: &str) -> Error {
+    match error {
+        Error::Refused(Refusal::Denied) => Error::Disk(io::Error::other(reason)),
+        error => error,
+    }
 }
 
 /// Whole or not at all, also if the process is killed.
@@ -198,12 +226,17 @@ fn deleted() -> Result<(), Error> {
     written.map_err(Error::Disk)
 }
 
+/// When something happened.
+fn when(age: Option<u64>) -> String {
+    let age = age.map(Duration::from_secs);
+    age.map_or("nobody knows when".into(), |age| {
+        format!("{} ago", status::in_words(age))
+    })
+}
+
 /// When something happened, and which device did it.
 fn origin(age: Option<u64>, device: i64, devices: &HashMap<i64, String>) -> String {
-    let age = age.map(Duration::from_secs);
-    let age = age.map_or("nobody knows when".into(), |age| {
-        format!("{} ago", status::in_words(age))
-    });
+    let age = when(age);
     match devices.get(&device) {
         _ if device == RESTORED => format!("{age}, restored"),
         Some(name) => format!("{age}, from {name:?}"),
@@ -251,6 +284,56 @@ fn resume() -> io::Result<()> {
         Err(error) if error.kind() != ErrorKind::NotFound => Err(error),
         _ => storage::sync_folder(&state),
     }
+}
+
+fn devices() -> Result<(), Error> {
+    let state = state_folder().map_err(Error::Disk)?;
+    let login = Login::read(&state).map_err(Error::Disk)?;
+    let mut text = String::new();
+    for SignedIn { device, name, age } in login.server().signed_in()? {
+        let here = if device == login.number {
+            ", this computer"
+        } else {
+            ""
+        };
+        let used = when(age);
+        text += &format!("{device}: {name:?}, last used {used}{here}\n");
+    }
+    let written = io::stdout().write_all(text.as_bytes());
+    written.map_err(Error::Disk)
+}
+
+fn sign_out() -> Result<(), Error> {
+    let state = state_folder().map_err(Error::Disk)?;
+    let login = Login::read(&state).map_err(Error::Disk)?;
+    match login.server().revoke(login.number) {
+        // Somebody else did it before.
+        Ok(()) | Err(Error::Refused(Refusal::Denied)) => {}
+        Err(error) => return Err(error),
+    }
+    fs::remove_file(state.join("login")).map_err(Error::Disk)?;
+    storage::sync_folder(&state).map_err(Error::Disk)
+}
+
+/// Another device or browser, or all others.
+fn sign_out_others(device: Option<i64>) -> Result<(), Error> {
+    let state = state_folder().map_err(Error::Disk)?;
+    let login = Login::read(&state).map_err(Error::Disk)?;
+    if device == Some(login.number) {
+        return sign_out();
+    }
+    let server = login.server();
+    // Before the password, so that whatever is denied after this is about the password.
+    let signed_in = server.signed_in()?;
+    if let Some(device) = device
+        && !signed_in.iter().any(|it| it.device == device)
+    {
+        let message = format!("there is no device {device}, see `lagune devices`");
+        return Err(Error::Disk(io::Error::new(ErrorKind::NotFound, message)));
+    }
+    let password = read_password().map_err(Error::Disk)?;
+    let explain = |error| if_denied(error, "the password is wrong");
+    server.sign_out(&password, device).map_err(explain)
 }
 
 struct Login {

@@ -264,13 +264,18 @@ impl Events {
             if is_behind {
                 is_lost = self.flushes == FLUSHES;
                 self.flushes += 1;
+                super::log(format!("flush {}", self.flushes));
                 if !is_lost && stream.flush().is_err() {
+                    super::log("flush failed".into());
                     (is_lost, self.failed) = (true, Some(Instant::now()));
                 }
             }
             let heard = stream.wait(Duration::ZERO);
             #[cfg(debug_assertions)]
             let heard = if is_behind { self.delay(heard) } else { heard };
+            let odd: Vec<_> = heard.iter().filter(|event| event.kind != fsevents::Kind::Changed).collect();
+            let last: Vec<_> = heard.iter().rev().take(8).map(|event| (&event.path, event.id)).collect();
+            super::log(format!("heard {} odd {odd:?} last {last:?}", heard.len()));
             self.note(&heard, found);
             if is_lost {
                 self.lose();
@@ -306,6 +311,7 @@ impl Events {
 
     /// Everything has to be read, and usually the stream starts again with that.
     fn lose(&mut self) {
+        super::log("LOST".into());
         self.stream = None;
         self.waiting.push(Event::Dropped);
     }

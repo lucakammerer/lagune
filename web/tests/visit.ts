@@ -30,8 +30,9 @@ async function visitSecondFactor(page: Page, see: (what: string) => Promise<void
   };
   await manage();
   const { key } = await turnOnIn(page, async () => {
+    await page.keyboard.type("12345");
     await page.keyboard.press("Enter");
-    await page.getByText("Gib auch den Code aus der App").waitFor();
+    await page.getByText("Der Code ist falsch").waitFor();
     await see("second-factor-new");
   });
   await see("second-factor-codes");
@@ -53,7 +54,8 @@ export async function turnOnIn(page: Page, before = async () => {}): Promise<{ k
   const start = page.getByRole("dialog", { name: /^(Zweiten Faktor einschalten|Turn on the second factor)$/ });
   const key = (await start.locator("pre").innerText()).replaceAll(" ", "");
   await before();
-  await start.getByLabel(/^Code/).fill(codeOf(key));
+  // Key by key, because Enter twice without one between them is taken for a double one.
+  await start.getByLabel(/^Code/).pressSequentially(codeOf(key));
   await page.keyboard.press("Enter");
   const codes = page.getByRole("dialog", { name: /^Codes (für den Notfall|for an emergency)$/ }).locator("pre");
   return { key, codes: (await codes.innerText()).split("\n") };

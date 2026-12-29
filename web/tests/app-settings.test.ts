@@ -197,7 +197,7 @@ for (const [language, options] of [["de", {}], ["en", PHONE]] as const) {
     const { key, codes } = await turnOnIn(page, async () => {
       await pressIn(is("Schlüssel kopieren", "Copy the key"));
       assert.match(await copied(), /^([A-Z2-7]{4} ){7}[A-Z2-7]{4}$/);
-      await code.fill("12345");
+      await code.pressSequentially("12345");
       await page.keyboard.press("Enter");
       await isWrong();
       assert.equal(await code.evaluate((input) => input === document.activeElement), true);
@@ -216,11 +216,11 @@ for (const [language, options] of [["de", {}], ["en", PHONE]] as const) {
     await page.keyboard.press("Enter");
     await code.waitFor();
     assert.equal(await code.evaluate((input) => input === document.activeElement), true);
-    assert.equal(await page.getByRole("alert").innerText(), "", "nothing is wrong yet");
-    await code.fill(codeOf(key, 5));
+    assert.equal(await page.getByRole("alert").count(), 0, "nothing is wrong yet");
+    await code.pressSequentially(codeOf(key, 5));
     await page.keyboard.press("Enter");
     await isWrong();
-    await code.fill(codeOf(key, 1));
+    await code.pressSequentially(codeOf(key, 1));
     await page.keyboard.press("Enter");
     await page.locator(`${VIEW} h1`).waitFor();
 
@@ -230,21 +230,21 @@ for (const [language, options] of [["de", {}], ["en", PHONE]] as const) {
     await page.getByLabel(is("Bisheriges Passwort", "Current password")).fill(PASSWORD);
     await page.getByLabel(is("Neues Passwort", "New password")).fill(fresh);
     await page.keyboard.press("Enter");
-    await code.fill(codes[0] ?? "");
+    await code.pressSequentially(codes[0] ?? "");
     await page.keyboard.press("Enter");
     await said(page, is("Das Passwort ist geändert.", "The password is changed."));
 
     await manage(fresh);
     await dialogs(page).last().getByText(is("noch 9 übrig", "9 left")).waitFor();
     await pressIn(is("Neue erzeugen", "Make new ones"));
-    await code.fill(codes[1] ?? "");
+    await code.pressSequentially(codes[1] ?? "");
     await page.keyboard.press("Enter");
     const others = await window("Codes für den Notfall", "Codes for an emergency").locator("pre").innerText();
     assert.ok(codes.every((code) => !others.includes(code)));
     await pressIn(is("Fertig", "Done"));
     await manage(fresh);
     await pressIn(is("Ausschalten", "Turn off"));
-    await code.fill(others.split("\n")[0] ?? "");
+    await code.pressSequentially(others.split("\n")[0] ?? "");
     await page.keyboard.press("Enter");
     await said(page, is("Der zweite Faktor ist ausgeschaltet.", "The second factor is off."));
     await window("Einstellungen", "Settings").waitFor();

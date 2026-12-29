@@ -282,9 +282,26 @@ wait 2> /dev/null || true
 echo "newer" > first/Lagune/project/code
 as first bash -ec "$copy"
 is "a copy leaves alone what is newer" "$(cat first/Lagune/project/code)" newer
+# Not sent yet, so there is no other one.
+rm -r first/Lagune/{thing,link}
+echo "only here" | tee first/Lagune/thing > first/Lagune/link
+as first bash -ec "$copy"
+is "nor does it lose a file that is a folder or a link in Nextcloud" "$(cat first/Lagune-replaced/*/{thing,link} | paste -sd' ')" \
+  "only here only here"
+rm -r first/Nextcloud/deselected
+echo "a file now" > first/Nextcloud/deselected
+said=$(as first bash -c "$copy" 2>&1)
+is "a folder that became a file is named" "$(grep -c 'could not make way for new regular file: deselected$' <<< "$said")" 1
+is "and the sync goes on" "$(as first lagune status | grep -c paused || true)" 0
+said=$(as first bash -c "$compare" | grep -c '^File .*/Nextcloud/deselected is a regular file while file .*/Lagune/deselected is a directory$' || true)
+is "also by the comparison" "$said" 1
+mv first/Lagune/deselected first/Lagune/deselected-old
+as first bash -ec "$copy"
+is "with another name for the folder it arrives" "$(cat first/Lagune/deselected{,-old/film.mp4} | paste -sd' ')" "a file now a film"
 as first bash -ec "$(block docs/moving.md 'mv -T ~/Nextcloud ')"
 rm -r first/Lagune/{thing,later.txt}
-echo "in Lagune" | tee first/Lagune/new.txt > first/Lagune/thing
+mkdir first/Lagune/later.txt
+echo "in Lagune" | tee first/Lagune/{new.txt,later.txt/inside} > first/Lagune/thing
 now() { (cd first/Lagune && find . -type f -exec sha256sum {} + | sort | sha256sum); }
 before=$(now)
 as first bash -c "$copy" 2> /dev/null
@@ -296,8 +313,9 @@ back=$(block docs/moving.md 'mv -T ~/Nextcloud-old')
 if as first bash -ec "$back" 2> /dev/null; then fail "rsync does not say that a folder is in the way"; fi
 mv first/Nextcloud/thing first/Nextcloud/thing-old
 as first bash -ec "$(tail -n 1 <<< "$back")"
-is "and back" "$(cat first/Nextcloud/{new.txt,thing,project/code} | paste -sd' ') $([ -e first/Nextcloud/.cloud-unfinished ] || echo clean)" \
-  "in Lagune in Lagune newer clean"
+is "and back" "$(cat first/Nextcloud/{new.txt,later.txt/inside,thing,project/code} | paste -sd' ') $([ -e first/Nextcloud/.cloud-unfinished ] || echo clean)" \
+  "in Lagune in Lagune in Lagune newer clean"
+is "and what was replaced there is still there" "$(cat first/Nextcloud-replaced/*/{later.txt,project/code} | paste -sd' ')" "later code"
 docker rm -f lagune-cloud > /dev/null
 
 echo "--- new password"

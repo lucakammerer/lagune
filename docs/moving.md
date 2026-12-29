@@ -49,17 +49,21 @@ Set up the server as in [self-hosting.md](self-hosting.md), with TLS and a backu
 
 ```sh
 lagune pause
-rsync -a --update --exclude '.sync_*.db*' --exclude '._sync_*.db*' --exclude .nextcloudsync.log --exclude .cloud-unfinished ~/Nextcloud/ ~/Lagune/
+rsync -a --update --backup --backup-dir="$HOME/Lagune-replaced/$(date +%F-%H%M%S)" --exclude '.sync_*.db*' --exclude '._sync_*.db*' --exclude .nextcloudsync.log --exclude .cloud-unfinished ~/Nextcloud/ ~/Lagune/
 lagune resume
 ```
 
-What it leaves out are the notes of the two programs. Now start `lagune sync ~/Lagune` and let it run. `lagune status` says when everything is on the server.
+What it leaves out are the notes of the two programs. `rsync` says nothing if all went well. If it says something, not everything was copied, although the last line still runs. Step 4 names the usual reason.
+
+Now start `lagune sync ~/Lagune` and let it run. `lagune status` says when everything is on the server.
 
 On every other computer, only sign in and sync an empty folder. Do not copy there: the files come from the server.
 
 ## 3. Two weeks side by side
 
-Work in `~/Nextcloud` as before, and nowhere else. Run the copy from above again now and then, always on the same computer and best every evening. It only adds what is new or newer. It deletes nothing and leaves a file alone that is newer in `~/Lagune`. So what you delete or rename in Nextcloud stays in `~/Lagune` under its old name until step 5.
+Work in `~/Nextcloud` as before, and nowhere else. Run the copy from above again now and then, always on the same computer and best every evening. It only adds what is new or newer, and leaves a file alone that is newer in `~/Lagune`. What you delete or rename in Nextcloud stays in `~/Lagune` under its old name until step 5.
+
+Whatever a copy replaces in `~/Lagune` goes to `~/Lagune-replaced`, into a folder with the time of the copy. Mostly that is the version from before of a file that you have changed in Nextcloud. But if Nextcloud has a folder or a symbolic link where `~/Lagune` has a file, that file goes there too, even if it is newer. This folder is outside of `~/Lagune`, so it is not synced and only this computer has it. Look through it before you delete it.
 
 In these weeks, try in Lagune what you do every day: open files on the phone, bring a deleted file back, restore a backup.
 
@@ -76,6 +80,7 @@ This reads every byte. What it can name:
 - **Only in Nextcloud:** what `lagune check` has named. Anything else is missing.
 - **Only in Lagune:** what you have deleted or renamed in Nextcloud since the first copy, or what the program of Nextcloud itself leaves out.
 - **Files that differ:** the date of the one in `~/Lagune` was newer. Look at both and keep the right one.
+- **`is a regular file while file ... is a directory`:** a folder in Nextcloud has become a file. `rsync` does not replace the folder in `~/Lagune`, and says `could not make way for new regular file` with every copy. Give the folder in `~/Lagune` another name and copy once more.
 
 With one computer, do that with any other Linux computer that you sign in for an hour.
 
@@ -90,7 +95,7 @@ docker exec lagune /lagune-server verify /data
 1. Stop working for a moment, and let Nextcloud finish on all computers.
 2. End the program of Nextcloud on all of them, and take it out of what starts by itself. Do not delete anything.
 3. Copy once more as in step 2, and compare as in step 4. Delete in `~/Lagune` what you had deleted in Nextcloud.
-4. Run `rclone check` from step 1 again with `~/Lagune` instead of `~/Nextcloud`. It names what the server of Nextcloud has and `~/Lagune` does not. That may only be what you have just deleted.
+4. Run `rclone check` from step 1 again with `~/Lagune` instead of `~/Nextcloud`. It asks the server of Nextcloud once more. `file not in` must not come up, because then something is missing in `~/Lagune`. `sizes differ` may only name files of which you have kept the one from Lagune. What you have deleted in both is not named.
 5. Give the old folder another name. Then a copy that somebody starts out of habit, or that runs by itself, finds nothing and changes nothing:
 
 ```sh
@@ -114,9 +119,9 @@ Leave the server of Nextcloud and `~/Nextcloud-old` as they are. Nobody writes t
 
 ```sh
 mv -T ~/Nextcloud-old ~/Nextcloud &&
-rsync -a --exclude .cloud-unfinished ~/Lagune/ ~/Nextcloud/
+rsync -a --backup --backup-dir="$HOME/Nextcloud-replaced/$(date +%F-%H%M%S)" --exclude .cloud-unfinished ~/Lagune/ ~/Nextcloud/
 ```
 
 Start the program of Nextcloud only if `rsync` has said nothing. If a folder has become a file since, it cannot replace that folder and says so. Then give the folder in `~/Nextcloud` another name, and run the second line again.
 
-This deletes nothing, so what you have deleted or renamed since the switch is there again with its old name. What a `.gitignore` names was never synced, so what another computer has of that since the switch is only there. Earlier versions stay on the server of Lagune, so keep its last backup.
+What you have deleted or renamed since the switch is there again with its old name. Whatever `rsync` replaces in `~/Nextcloud` goes to `~/Nextcloud-replaced`: the version from before of every file that you have changed, and a file whose name is that of a folder by now. What a `.gitignore` names was never synced, so what another computer has of that since the switch is only there. Earlier versions stay on the server of Lagune, so keep its last backup.

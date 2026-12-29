@@ -114,7 +114,7 @@ sudo cp -alT lagune-backup "lagune-backup-$(date +%F)"
 
 To restore such a day, put its folder into the commands below. Delete a day whenever you like. `lagune-backup` itself never gets smaller. When it is too large, begin a new folder, and delete the old one when the new one is verified.
 
-A backup on the same disk does not help if the disk breaks. It is also not encrypted: whoever has it can read all files. Only root can read this folder. Keep it on a disk that is encrypted, and encrypt it before it goes to a computer of somebody else. If another program copies it from here, not while a backup runs, and verify the copy each time: a file of which only half arrived is never copied again. Never start a server on the backup itself. Copy it first.
+A backup on the same disk does not help if the disk breaks. It is also not encrypted: whoever has it can read all files. Only root can read this folder. Keep it on a disk that is encrypted, and encrypt it before it goes to a computer of somebody else. If another program copies it from here, not while a backup runs, and verify the copy each time: a file of which only half arrived is never copied again. Never start a server on the backup itself: it would write into it, and also into the one of the same day from the command above, because both have the same files. Copy it first, with `cp -a` and without `l`.
 
 ## Verify
 

@@ -62,7 +62,7 @@ impl<'a> Scan<'a> {
     pub(crate) fn is_replacement(&self, id: FileId, node: &Node) -> bool {
         let is_folder = node.kind == Kind::Folder;
         let old = self.synced_there(node.parent, &node.name, is_folder);
-        old.is_some() || !is_folder && self.synced.replaced(id, &node.name).is_some()
+        old.is_some() || !is_folder && self.synced.is_saved_on_detour(id, &node.name)
     }
 
     /// The same for a folder that others have deleted.
@@ -104,7 +104,7 @@ impl<'a> Scan<'a> {
         let exception = self.synced.exception(id, parent, name);
         exception.unwrap_or_else(|| {
             // The rules know the name that the file had, and not the one of its detour.
-            let is_saved_on_detour = !is_folder && self.synced.replaced(id, name).is_some();
+            let is_saved_on_detour = !is_folder && self.synced.is_saved_on_detour(id, name);
             // The last merge may know the new folder already, but not yet that the old one is gone.
             let mut folders = [parent, old_parent].into_iter();
             let stays_ignored = folders.any(|it| self.ignored_places.contains(&(it, name)));

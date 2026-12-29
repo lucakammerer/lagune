@@ -124,10 +124,8 @@ fn what_is_back_in_its_place_is_not_deleted_again_after_a_restore() {
     swap_with_one_out_of_the_sync_and_restore(false);
 }
 
-/// The same, but it arrived, only the other device does not know that yet. Then nothing tells the first one that
-/// the server ever was without the file.
+/// The same, but it arrived, only the other device does not know that yet.
 #[test]
-#[ignore = "the device does not store enough to know that: a decision, see \"A restored server\" in DECISIONS.md"]
 fn what_was_back_on_the_server_before_that_is_not_deleted_again_either() {
     swap_with_one_out_of_the_sync_and_restore(true);
 }
@@ -157,6 +155,44 @@ fn swap_with_one_out_of_the_sync_and_restore(is_sent: bool) {
             _ => ["a=2", "a (conflict)=1"],
         };
         assert_eq!(on_server(&world), paths(&expected));
+    }
+}
+
+/// A file is out of the sync of its user while it is deleted for the other device, and then it is back. The
+/// server is restored to before all that, and the other device sends the deletion once more. That is about the
+/// old file.
+#[test]
+fn what_was_out_of_the_sync_is_not_deleted_again_after_a_restore() {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Deletion {
+        ByThisDevice,
+        ByTheOther,
+        WithoutAnswer,
+    }
+    use Deletion::{ByTheOther, ByThisDevice, WithoutAnswer};
+    for (deletion, seed) in with_seeds([ByThisDevice, ByTheOther, WithoutAnswer]) {
+        let mut world = world(Engine::default(), seed, &["a=1"]);
+        add(&mut world, 1, &[".git/"]);
+        world.disks[1].relocate("a", ".git/a");
+        if deletion == ByTheOther {
+            world.disks[0].remove("a");
+        }
+        if deletion == WithoutAnswer {
+            world.devices[1].scan(&world.disks[1]).unwrap();
+            stop(&mut world, 1, Some(Fault::AnswerLost));
+            world.catch_up(0).unwrap();
+        } else {
+            sync(&mut world);
+        }
+        assert!(on_disk(&world, 0).is_empty());
+        world.disks[1].relocate(".git/a", "a");
+        if deletion != WithoutAnswer {
+            world.catch_up(1).unwrap();
+        }
+        world.restore();
+        world.catch_up(0).unwrap();
+        sync(&mut world);
+        assert_eq!(on_server(&world), paths(&["a=1"]));
     }
 }
 

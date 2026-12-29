@@ -1092,6 +1092,79 @@ fn what_replaces_a_file_on_a_detour_is_not_ignored() {
     assert!(!is_ignored(&synced, new_id, name));
 }
 
+/// A user takes a file out of the sync while it is on a detour. When it is back, all devices would get it with
+/// that name, because nobody else knows its own. Until then the rules decide as for anything new.
+#[test]
+fn what_was_out_of_the_sync_on_a_detour_gets_its_name_back() {
+    let [old_id, new_id] = [FileId(1), FileId(3)];
+    let file = |id, name: &str| Op::Create {
+        id,
+        parent: FileId::ROOT,
+        name: name.into(),
+        kind: Kind::File(Content([1; 32])),
+    };
+    let tree = |ops: &[Op]| changed(&Tree::default(), ops);
+    let merge = |synced: &mut Synced, remote: &Tree, local: &Tree| {
+        merge(synced, remote, local, &NONE, &Held::default())
+    };
+    let detour = format!(".cloud-{:032x}", old_id.0);
+    let remote = tree(&[file(old_id, "a")]);
+    let mut synced = synced_with(&remote);
+    merge(&mut synced, &remote, &tree(&[file(old_id, &detour)])).unwrap();
+    let merged = merge(&mut synced, &remote, &tree(&[]));
+    assert_eq!(merged, Ok(tree(&[])));
+    synced.separate(old_id, new_id);
+    synced.apply(&Op::Delete { id: old_id });
+    merge(&mut synced, &tree(&[]), &tree(&[])).unwrap();
+
+    let rules = Rules::new(IgnoreFiles {
+        gitignore: b"*",
+        ..IgnoreFiles::default()
+    });
+    let nothing = tree(&[]);
+    let scan = Scan::new(&synced, &nothing);
+    assert!(scan.is_ignored(&rules, new_id, FileId::ROOT, &detour, false));
+    let result = merge(&mut synced, &nothing, &tree(&[file(new_id, &detour)]));
+    let op = Op::Move {
+        id: new_id,
+        parent: FileId::ROOT,
+        name: "a".into(),
+    };
+    assert_eq!(result, Err(vec![Aside { id: new_id, op }]));
+}
+
+/// Something ignored has to make room, but its user deletes the folder before that. When the folder is back
+/// because of what others did in it, nothing there ever had the new name, so no file with it is left out.
+#[test]
+fn a_name_that_was_only_planned_is_not_ignored_when_its_folder_is_back() {
+    let [folder_id, ignored_id, new_id] = [FileId(1), FileId(2), FileId(3)];
+    let file = |id: FileId| Op::Create {
+        id,
+        parent: folder_id,
+        name: "a".into(),
+        kind: Kind::File(Content([id.0 as u8; 32])),
+    };
+    let before = changed(&Tree::default(), &[folder(1, 0, "f")]);
+    let mut synced = synced_with(&before);
+    let remote = changed(&before, &[file(new_id)]);
+    let local = changed(&before, &[file(ignored_id)]);
+    let ignored = BTreeSet::from([ignored_id]);
+    let asides = merge(&mut synced, &remote, &local, &ignored, &Held::default()).unwrap_err();
+    let name = "a (conflict)";
+    let aside = Aside {
+        id: ignored_id,
+        op: move_into(ignored_id.0, folder_id.0, name),
+    };
+    assert_eq!(asides, [aside]);
+    for local in [&Tree::default(), &remote] {
+        let merged = merge(&mut synced, &remote, local, &NONE, &Held::default());
+        assert_eq!(merged, Ok(remote.clone()));
+    }
+    let scan = Scan::new(&synced, &remote);
+    let rules = Rules::new(IgnoreFiles::default());
+    assert!(!scan.is_ignored(&rules, FileId(4), folder_id, name, false));
+}
+
 /// The device was killed when a file was back from its detour, but before it had noted that. Both sides have
 /// it as they had it at the last sync, so it has its old place again. Otherwise a new version that a program
 /// saves instead of it would count as something new, and a rule could leave it out.

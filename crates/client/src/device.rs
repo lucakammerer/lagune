@@ -469,6 +469,11 @@ impl Device {
     }
 
     fn make_plans(&mut self) -> Result<(), Error> {
+        let (local, ignored) = (self.folder.local(), self.folder.ignored());
+        for id in self.synced.deleted(&self.remote, local, ignored) {
+            self.is_outdated |= self.folder.local().get(id).is_some();
+            self.give_new_id(id);
+        }
         if self.is_outdated || !self.ignored_on_server().is_empty() {
             // It was sent before there was a rule, but the answer came after the scan. Or others
             // brought back what its user had moved to where it is ignored.
@@ -508,7 +513,8 @@ impl Device {
             .collect()
     }
 
-    /// Others still have `id`, or have it back. What is here is something else from now on.
+    /// Others still have `id`, or have it back, or have deleted it. What is here is something else from now
+    /// on.
     fn give_new_id(&mut self, id: FileId) {
         let new = new_id();
         self.folder.change_id(id, new);
@@ -599,8 +605,7 @@ impl Device {
         self.cursor = cursor;
         // What was sent without an answer came after something that this server does not have, so it is not
         // in `later` either. What looks like it is an older change by this device.
-        self.pending.clear();
-        self.state.set_pending(&self.pending);
+        self.take_pending();
         self.receive(later)?;
         self.scan()
     }
@@ -619,12 +624,28 @@ impl Device {
         Err(Error::Disk(io::Error::new(ErrorKind::InvalidData, message)))
     }
 
+    /// What this device asked the server to do before the answer that has just come. What that deletes is
+    /// something new if its user brings it back, see [`Synced::deleted`]. Also if the server has not done it:
+    /// others may have heard of it before a restore.
+    fn take_pending(&mut self) -> Vec<Op> {
+        let pending = mem::take(&mut self.pending);
+        if !pending.is_empty() {
+            self.state.set_pending(&self.pending);
+            let before = self.synced.clone();
+            for op in &pending {
+                if let Op::Delete { id } = op {
+                    self.is_outdated |= self.folder.local().get(*id).is_some();
+                    self.give_new_id(*id);
+                }
+            }
+            self.note_changes(&before);
+        }
+        pending
+    }
+
     /// `entries` are those of the journal after `cursor`.
     fn receive(&mut self, entries: Vec<(i64, Op)>) -> Result<(), Error> {
-        if !self.pending.is_empty() {
-            self.state.set_pending(&Vec::new());
-        }
-        let mut pending = mem::take(&mut self.pending).into_iter();
+        let mut pending = self.take_pending().into_iter();
         let mut created = Vec::new();
         for entry in entries {
             let cursor = self.cursor.after(&entry);

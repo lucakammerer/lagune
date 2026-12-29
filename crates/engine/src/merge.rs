@@ -203,6 +203,12 @@ impl Synced {
         (old != id && self.get(id).is_none() && is_on_detour).then_some(old)
     }
 
+    /// The same, if no rule applies to `id` because of that. They do if its user took it out of the sync on a
+    /// detour, see [`Synced::separate`].
+    pub(crate) fn is_saved_on_detour(&self, id: FileId, name: &str) -> bool {
+        self.replaced(id, name).is_some() && !self.left.contains(&id)
+    }
+
     /// Whether the server has rules for what `op` creates there that this device does not have yet, or
     /// a folder above in another place, where other rules match. The same goes for the folders in which
     /// it is on this device, if its user has moved one of them. Then it must not be sent before,
@@ -366,6 +372,10 @@ impl Synced {
     /// in it.
     pub fn separate(&mut self, old: FileId, new: FileId) {
         self.move_exceptions(old, new);
+        if let Some(name) = self.names.get(&old).cloned() {
+            self.names.insert(new, name);
+            self.left.insert(new);
+        }
         for exceptions in [&mut self.exceptions, &mut self.asides] {
             // The others are about what comes back or is about to be created.
             if exceptions.get(&old).is_some_and(|it| it.is_ignored)
@@ -398,6 +408,24 @@ impl Synced {
             is_kept || other == node
         });
         !self.is_shared(id) && !is_same
+    }
+
+    /// What was synced until now and is on neither side any more. If its user has only taken it out of the
+    /// sync, it needs a new id before [`merge`] forgets it, see [`Synced::separate`]. When it comes back, it is
+    /// something new: another device may only know that the old one was deleted, and after a restore of the
+    /// server it says so again.
+    pub fn deleted(
+        &self,
+        remote: &Tree,
+        local: &Tree,
+        ignored: &BTreeSet<FileId>,
+    ) -> Vec<FileId> {
+        let mut ids = self.nodes.differences(&remote.nodes);
+        ids.retain(|id| {
+            let is_here = local.get(*id).is_some() && !ignored.contains(id);
+            self.get(*id).is_some() && remote.get(*id).is_none() && !is_here
+        });
+        ids
     }
 
     /// The device was killed, and `local` is what the first scan after that found. If another device
@@ -706,9 +734,7 @@ impl Synced {
         done.retain(|&id, exception| is_there(id, exception) || is_hidden(exception));
         // Nobody can see which of its names something hidden had last, so both count until its folder is
         // seen.
-        let is_unsure = |id: &FileId, exception: &mut Exception| {
-            !is_there(*id, exception) && self.exceptions.contains_key(id)
-        };
+        let is_unsure = |id: &FileId, exception: &mut Exception| !is_there(*id, exception);
         self.asides = done.extract_if(.., is_unsure).collect();
         self.exceptions.append(&mut done);
         self.exceptions.retain(|&id, exception| match node(id) {
@@ -805,8 +831,10 @@ impl<'a> Local<'a> {
                 Some((id, Node { name, ..*node }))
             })
             .collect();
+        // What its user has moved to where nobody looks still has the name of its detour when it comes back.
+        synced.names.retain(|id, _| tree.get(*id).is_none());
         let names = on_detour.iter().map(|(&id, node)| (id, node.name.clone()));
-        synced.names = names.collect();
+        synced.names.extend(names);
         Self {
             tree,
             on_detour,

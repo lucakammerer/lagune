@@ -196,6 +196,9 @@ impl Users {
             reads.extend(is_moved.then_some(Part::Rules));
         }
         let returning = self.returning(old, new, deleted);
+        // Nobody wants the rest here: it is deleted elsewhere, or a copy that its user has not seen yet.
+        let unknown = returning.iter().filter(|id| !self.wanted.contains_key(id));
+        self.disputed.extend(unknown);
         for (&id, item) in old.iter().filter(|(id, _)| returning.contains(id)) {
             writes.extend(all_parts(id, item));
             reads.push(Part::Existence(item.place.0));

@@ -2878,6 +2878,43 @@ fn what_is_back_in_the_sync_stays_when_others_delete_it_again_after_a_restore() 
     }
 }
 
+/// The same if the server had it back before the restore, and only the other device had not heard of that. Its
+/// user may even have been the one who deleted the file.
+#[test]
+fn what_was_out_of_the_sync_is_not_deleted_again_after_a_restore() {
+    for is_deleted_by_other in [false, true] {
+        let (process, folder) = start("restored-new-id");
+        let mut server = Restorable::new(process, &folder);
+        let [mut first, mut second] =
+            ["first", "second"].map(|name| Computer::new(server.process(), &folder, name));
+        first.write("a", "mine");
+        first.sync();
+        second.sync();
+        server.back_up();
+
+        fs::create_dir(first.path(".git")).unwrap();
+        fs::rename(first.path("a"), first.path(".git/a")).unwrap();
+        if is_deleted_by_other {
+            fs::remove_file(second.path("a")).unwrap();
+            second.sync_after_restart().unwrap();
+        }
+        first.sync_after_restart().unwrap();
+        second.sync_after_restart().unwrap();
+        assert!(second.files().is_empty());
+        fs::rename(first.path(".git/a"), first.path("a")).unwrap();
+        first.sync();
+
+        server.restore();
+        for _ in 0..2 {
+            second.sync_after_restart().unwrap();
+            first.sync_after_restart().unwrap();
+        }
+        for computer in [&first, &second] {
+            assert_eq!(fs::read(computer.path("a")).unwrap(), b"mine");
+        }
+    }
+}
+
 /// The user had deleted the rules after the backup and writes new ones. The device sends both at once, so
 /// it must not wait until it has the old ones again. No other device is there to delete those.
 #[test]

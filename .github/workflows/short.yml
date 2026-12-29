@@ -1,0 +1,79 @@
+# Only while rare seeds are looked into.
+name: short
+on:
+  push:
+    branches: [work/engine-seeds]
+permissions:
+  contents: read
+concurrency:
+  group: short
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: 0
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: check-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - run: cargo fmt --all && git diff > fmt.patch; cat fmt.patch
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fmt
+          path: fmt.patch
+          retention-days: 5
+      - run: cargo clippy --locked -p engine -p sim -p server --all-targets -- -D warnings
+      - run: cargo test --release --locked --no-fail-fast -p engine -p sim
+      - run: cargo test --release --locked -p server --test device
+        if: always()
+      - run: sudo apt-get update -qq && sudo apt-get install -qq --no-install-recommends strace && cargo test --release --locked -p server --test device_kills
+        if: always()
+  # Every new test has to fail without what it is for.
+  without:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: check-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - shell: bash
+        run: |
+          fails() { if cargo test --release --locked "$@" 2>&1 | tee out; then echo "::error::passes: $*"; bad=1; else grep -q 'test result: FAILED' out || { echo "::error::broken: $*"; bad=1; }; fi; git checkout -q HEAD -- crates; }
+          without() { sed -i "$1" $2; git diff --stat; }
+          without '/others.extend(self.synced.deleted(/d' crates/sim/src/device.rs
+          fails -p sim --lib what_was_out_of_the_sync_is_not
+          without 's/self.others.extend(mem::take(&mut self.unanswered));/self.unanswered.clear();/' crates/sim/src/device.rs
+          fails -p sim --lib what_was_out_of_the_sync_is_not
+          without 's/self.others.extend(mem::take(&mut self.unanswered));/self.unanswered.clear();/' crates/sim/src/device.rs
+          fails -p sim --lib what_was_back_on_the_server
+          without 's/for id in self.synced.deleted(.*/for id in Vec::<FileId>::new() {/' crates/client/src/device.rs
+          fails -p server --test device what_was_out_of_the_sync_is_not
+          without 's/for op in &pending {/for op in \&pending[..0] {/' crates/client/src/device.rs
+          fails -p server --test device what_was_out_of_the_sync_is_not
+          without 's/synced.names.retain(.*/synced.names.clear();/' crates/engine/src/merge.rs
+          fails -p engine --test tree what_was_out_of_the_sync_on_a_detour
+          without '/self.left.insert(new);/d' crates/engine/src/merge.rs
+          fails -p engine --test tree what_was_out_of_the_sync_on_a_detour
+          without 's/!is_there(\*id, exception);/!is_there(*id, exception) \&\& self.exceptions.contains_key(id);/' crates/engine/src/merge.rs
+          fails -p engine --test tree a_name_that_was_only_planned
+          without '/self.disputed.extend(unknown);/d' crates/sim/src/users.rs
+          fails -p sim --lib what_only_a_computer_that_went_back
+          without 's/ | &(&unknown - &now)//' crates/sim/src/lib.rs
+          fails -p sim --lib what_goes_to_a_folder_that_was_sent
+          test -z "$bad"

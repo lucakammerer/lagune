@@ -522,7 +522,10 @@ impl World {
             is_there && server.has(id) && !ignored.contains(&id)
         };
         let now = this.ignored_on(&changed, stays_synced, |_, place| this.stays(place))?;
-        let switched = &now ^ &ignored;
+        // If the answer to an upload got lost, the device does not know yet that this is synced.
+        let is_known = |id, place: &_| stays_synced(id, place) && this.knows(id);
+        let unknown = this.ignored_on(&changed, is_known, |_, place| this.stays(place))?;
+        let switched = &(&now ^ &ignored) | &(&unknown - &now);
         let is_deleted = |id: &FileId| server.had(*id) && !server.has(*id) && !ignored.contains(id);
         let deleted = old.keys().copied().filter(is_deleted).collect();
         if self.users.change(device, &old, &new, &switched, &deleted) {
@@ -1034,6 +1037,50 @@ mod tests {
         world.disks[0].relocate("a", "b");
         let result = world.settle();
         assert!(result.is_err_and(|violation| violation.contains("nobody disputes")));
+    }
+
+    /// A computer that went back can still have what is deleted everywhere else, and its user renames the folder
+    /// of that. Then nobody can say whether it comes back.
+    #[test]
+    fn what_only_a_computer_that_went_back_still_has_may_be_gone() {
+        let mut world = World::new(Engine::default(), 2, Rand64::new(0));
+        change(&mut world, |disk, rng| {
+            disk.create("d".into(), None, rng);
+            disk.create("d/a".into(), Some(b"a".into()), rng);
+        });
+        world.settle().unwrap();
+        // Its user did that long ago, but the device sends it once more.
+        let id = world.disks[0].get("d/a").unwrap().id;
+        world.users.wanted.remove(&id);
+        world.users.latest.clear();
+        world.disks[0].remove("d/a");
+        world.catch_up(0).unwrap();
+        (world.users.contradicted, world.has_gone_back) = (true, true);
+        let mut changed = world.disks[1].clone();
+        changed.relocate("d", "e");
+        world.change_to(1, changed).unwrap();
+        assert_eq!(world.settle(), Ok(()));
+        assert!(world.disks[1].get("e/a").is_none());
+    }
+
+    /// The answer to an upload got lost, so the device does not know that the folder is synced, and its user
+    /// makes a rule for it. What they move in there counts as deleted, which contradicts an edit.
+    #[test]
+    fn what_goes_to_a_folder_that_was_sent_without_an_answer_may_count_as_deleted() {
+        let mut world = World::new(Engine::default(), 2, Rand64::new(0));
+        (world.users.have_rules, world.users.may_contradict) = (true, true);
+        change(&mut world, |disk, rng| disk.write("a".into(), rng));
+        world.settle().unwrap();
+        change(&mut world, |disk, rng| disk.create("d".into(), None, rng));
+        world.devices[0].scan(&world.disks[0]).unwrap();
+        world.step(0, Some(Fault::AnswerLost)).unwrap();
+        change_on(&mut world, 1, |disk, rng| disk.write("a".into(), rng));
+        assert!(!world.users.contradicted);
+        let mut changed = world.disks[0].clone();
+        changed.write_rule("d", &mut world.rng);
+        changed.relocate("a", "d/a");
+        world.change_to(0, changed).unwrap();
+        assert!(world.users.contradicted);
     }
 
     /// The computer goes back to before its `a` was sent, so that gets a new id and a conflict name. When it

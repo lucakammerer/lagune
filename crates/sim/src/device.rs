@@ -76,9 +76,12 @@ pub struct Device {
     pub overruled: Vec<FileId>,
     /// The same if others deleted it, because of what its user did.
     pub revived: Vec<FileId>,
-    /// What others have just created with an id that something else here may have. That one gets a new id
-    /// before the next plan. Stored together with `remote`.
+    /// What others have just created with an id that something else here may have, and what this device has
+    /// deleted. If something here still has such an id, it gets a new one before the next plan. Stored
+    /// together with `remote`.
     others: BTreeSet<FileId>,
+    /// What it asked the server to delete since the last answer. This is stored.
+    unanswered: Vec<FileId>,
     /// How many new ids this device made.
     next_id: u128,
     /// What is left to get out of the way before anything is planned.
@@ -154,6 +157,7 @@ impl Device {
             overruled: Vec::new(),
             revived: Vec::new(),
             others: BTreeSet::new(),
+            unanswered: Vec::new(),
             next_id: 0,
             asides: VecDeque::new(),
             held: Held::default(),
@@ -208,6 +212,7 @@ impl Device {
             making_room: self.making_room.clone(),
             exempt: self.exempt.clone(),
             others: self.others.clone(),
+            unanswered: self.unanswered.clone(),
             ..Self::new(id, self.engine)
         }
     }
@@ -593,6 +598,8 @@ impl Device {
                 .collect()
         };
         let mut others = mem::take(&mut self.others);
+        let (local, ignored) = (&self.local, &self.ignored);
+        others.extend(self.synced.deleted(&self.remote, local, ignored));
         if !others.is_empty() {
             let on_disk: BTreeSet<_> = disk.iter().map(|(_, entry)| entry.id).collect();
             others.retain(|id| on_disk.contains(id));
@@ -856,6 +863,8 @@ impl Device {
         kept: &mut BTreeSet<Vec<u8>>,
         fault: Option<Fault>,
     ) -> Result<(), String> {
+        let deleted = batch.iter().filter(|(op, _)| matches!(op, Op::Delete { .. }));
+        self.unanswered.extend(deleted.map(|(op, _)| op.id()));
         let answer = self.ask(self.cursor(), batch, server, kept, fault)?;
         answer.map_or(Ok(()), |answer| self.receive(&answer))
     }
@@ -993,6 +1002,7 @@ impl Device {
             self.is_restored = true;
             return Ok(());
         };
+        self.others.extend(mem::take(&mut self.unanswered));
         let mut created = Vec::new();
         for entry in entries {
             trace::log(|| format!("    {} receives {entry:?}", self.id));

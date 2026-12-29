@@ -112,8 +112,7 @@
     let running = 0;
     let last = 0;
     let time = 0;
-    /** How many of the first pictures came late, and the very late ones count up to three times. With a slow graphics card the water would slow down the page. */
-    let first = 40;
+    /** How many pictures came late, of which the very late ones count up to three times, and one less for each that did not. With a slow graphics card the water would slow down the page. */
     let late = 0;
     view.append(canvas);
 
@@ -133,9 +132,14 @@
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, image);
       measure();
       isQuick ??= quick();
-      if (!isQuick) return canvas.remove();
+      if (!isQuick) return end();
       canvas.dataset.ready = "";
       go();
+    }
+
+    function end() {
+      canvas.remove();
+      late = Infinity;
     }
 
     /** Draws a quarter of a picture before the water begins. While each one takes long, Chrome forgets to scroll when
@@ -178,11 +182,8 @@
 
     function draw(now) {
       running = 0;
-      if (first > 0) {
-        first -= 1;
-        if (now - last > 45 && first < 38) late += 1 + Math.min((now - last - 45) / 50, 2);
-        if (late > 10) return;
-      }
+      late = now - last > 45 ? late + 1 + Math.min((now - last - 45) / 50, 2) : Math.max(late - 1, 0);
+      if (late > 10) return;
       time += Math.min(now - last, 50) / 1000;
       last = now;
       gl.uniform1f(uniforms.time, time);
@@ -212,7 +213,12 @@
     }, { rootMargin: "200px" }).observe(view);
     new ResizeObserver(() => {
       void load();
-      if (shown) measure();
+      if (!shown) return;
+      measure();
+      if (!("ready" in canvas.dataset)) return;
+      // A larger picture can take much longer.
+      if (isQuick &&= quick()) gl.drawArrays(gl.TRIANGLES, 0, 3);
+      else end();
     }).observe(view);
     const again = () => {
       canvas.hidden = calm.matches;

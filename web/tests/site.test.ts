@@ -165,6 +165,7 @@ test("every page has one heading, its landmarks, and links that lead somewhere",
   assert.deepEqual([...elsewhere].sort(), [
     "https://github.com/lucakammerer/lagune",
     "https://github.com/lucakammerer/lagune#sync-a-folder",
+    "https://github.com/lucakammerer/lagune/blob/main/docs/self-hosting.md#proxy-with-tls",
     "https://lucakammerer.de",
     "https://lucakammerer.de/impressum",
     "https://www.baden-wuerttemberg.datenschutz.de/",
@@ -386,26 +387,35 @@ test("nothing scrolls sideways", async (t) => {
   }
 });
 
-test("nothing sticks out of its card, and the cards leave no hole", async (t) => {
-  const page = await open(t);
-  for (const width of [320, 360, 390, 620, 821, 1440]) {
-    await page.setViewportSize({ width, height: 800 });
-    const out = await page.locator(".card").evaluateAll((cards) =>
-      cards.flatMap((card) => {
-        const { left, right } = card.getBoundingClientRect();
-        return [...card.querySelectorAll(".art, .art *")]
-          .filter((it) => it.checkVisibility())
-          .filter((it) => it.getBoundingClientRect().left < left || it.getBoundingClientRect().right > right)
-          .map((it) => it.outerHTML.slice(0, 80));
-      }),
-    );
-    assert.deepEqual(out, [], `at ${width} px`);
-    const holes = await page.locator(".cards").evaluate((grid) => {
-      const boxes = [...grid.children].map((it) => it.getBoundingClientRect());
-      const last = boxes.filter(({ top, left }) => !boxes.some((it) => it.top === top && it.left > left));
-      return last.filter(({ right }) => Math.abs(right - grid.getBoundingClientRect().right) > 1).length;
-    });
-    assert.equal(holes, 0, `at ${width} px`);
+test("nothing sticks out of its card or lies on something else, and the cards leave no hole", async (t) => {
+  for (const path of ["/", "/en"]) {
+    const page = await open(t, path);
+    for (const width of [320, 360, 390, 620, 821, 1440]) {
+      await page.setViewportSize({ width, height: 800 });
+      const out = await page.locator(".card").evaluateAll((cards) =>
+        cards.flatMap((card) => {
+          const { left, right } = card.getBoundingClientRect();
+          return [...card.querySelectorAll(".art, .art *")]
+            .filter((it) => it.checkVisibility())
+            .filter((it) => it.getBoundingClientRect().left < left || it.getBoundingClientRect().right > right)
+            .map((it) => it.outerHTML.slice(0, 80));
+        }),
+      );
+      assert.deepEqual(out, [], `at ${width} px`);
+      const covered = await page.locator(".versions li").evaluateAll((rows) =>
+        rows.filter((row) => {
+          const [when, what, action] = [...row.children].map((it) => it.getBoundingClientRect());
+          return !when || !what || !action || Math.max(when.right, what.right) > action.left + 1;
+        }).map((row) => (row as HTMLElement).innerText),
+      );
+      assert.deepEqual(covered, [], `at ${width} px`);
+      const holes = await page.locator(".cards").evaluate((grid) => {
+        const boxes = [...grid.children].map((it) => it.getBoundingClientRect());
+        const last = boxes.filter(({ top, left }) => !boxes.some((it) => it.top === top && it.left > left));
+        return last.filter(({ right }) => Math.abs(right - grid.getBoundingClientRect().right) > 1).length;
+      });
+      assert.equal(holes, 0, `at ${width} px`);
+    }
   }
 });
 
@@ -485,11 +495,12 @@ for (const [name, viewport] of [["1440", WIDE], ["390", PHONE]] as const) {
   }
 }
 
-test("everything on the picture can be read, by day and in the evening", async (t) => {
-  // For the picture of the page, which the page itself would not let us look into.
-  const lens = await browser.newPage();
-  t.after(() => lens.close());
-  for (const viewport of [WIDE, PHONE, { width: 1920, height: 1080 }]) {
+for (const [width, height] of [[320, 568], [360, 640], [390, 844], [820, 1180], [1440, 900], [1920, 1080], [2560, 1440]] as const) {
+  test(`everything on the picture can be read at ${width} px, by day and in the evening`, async (t) => {
+    // For the picture of the page, which the page itself would not let us look into.
+    const lens = await browser.newPage();
+    t.after(() => lens.close());
+    const viewport = { width, height };
     for (const colorScheme of ["light", "dark"] as const) {
       const page = await open(t, "/", { viewport, colorScheme });
       for (const text of await page.locator(".scene :is(h1, h2, p, .btn), .top a").filter({ visible: true }).all()) {
@@ -539,8 +550,8 @@ test("everything on the picture can be read, by day and in the evening", async (
         assert.ok(worst >= limit, `${worst.toFixed(2)} for ${what} at ${viewport.width}, ${colorScheme}`);
       }
     }
-  }
-});
+  });
+}
 
 test("the water moves, and stands still for whoever wants less motion", async (t) => {
   const page = await open(t, "/", {}, 16);
@@ -580,6 +591,20 @@ test("the water does not begin where a picture of it takes long", async (t) => {
   });
   await page.reload({ waitUntil: "networkidle" });
   assert.equal(await page.locator(".scene").first().locator("canvas").count(), 0);
+});
+
+test("the water ends when the window grows and a picture of it takes long then", async (t) => {
+  const page = await open(t, "/", { viewport: { width: 900, height: 700 } });
+  await page.context().addInitScript(() => {
+    WebGLRenderingContext.prototype.readPixels = function (this: WebGLRenderingContext) {
+      if (this.canvas.width > 1000) for (const end = performance.now() + 30; performance.now() < end; );
+    };
+  });
+  await page.reload({ waitUntil: "networkidle" });
+  const water = page.locator(".scene").first().locator("canvas");
+  await water.and(page.locator("[data-ready]")).waitFor();
+  await page.setViewportSize(WIDE);
+  await water.waitFor({ state: "detached" });
 });
 
 test("a small scene plays once when it comes into view, and again under the mouse", async (t) => {

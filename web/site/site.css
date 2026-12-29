@@ -77,10 +77,11 @@ main:focus { outline: 0; }
 
 .btn.small:hover { background: light-dark(#dbeef0, #1e4b50); }
 
-/* The lagoon. The picture lies so that its horizon is always at --at, however wide the page is. */
+/* The lagoon. The picture lies so that its horizon is always at --at, however wide the page is.
+   The hills grow with the picture, and have to stay below the words. */
 
 .scene { position: relative; isolation: isolate; margin: 10px; overflow: clip; border-radius: 28px; color: var(--sky-ink); text-align: center; }
-.view { --at: 524px; --broad: max(100vw - 20px, 1330px, min(1080px, 100vw - 80px) * var(--high, 10) / var(--wide, 16) / 0.62 + 240px); --shape: 1.04; --share: 0.40385; position: absolute; inset: 0; z-index: -1; background: #135a61 no-repeat 50% calc(var(--at) - var(--broad) * var(--shape) * var(--share)) / var(--broad) calc(var(--broad) * var(--shape)); background-image: url("/site/day.webp"); }
+.view { --at: max(524px, 400px + var(--broad) * 0.064); --broad: max(100vw - 20px, 1330px, min(1080px, 100vw - 80px) * var(--high, 10) / var(--wide, 16) / 0.62 + 240px); --shape: 1.04; --share: 0.40385; position: absolute; inset: 0; z-index: -1; background: #135a61 no-repeat 50% calc(var(--at) - var(--broad) * var(--shape) * var(--share)) / var(--broad) calc(var(--broad) * var(--shape)); background-image: url("/site/day.webp"); }
 .view canvas { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; transition: opacity 0.8s; }
 .view canvas[data-ready] { opacity: 1; }
 :root[data-theme="dark"] .view, .end .view { background-color: #03151a; background-image: url("/site/dusk.webp"); }
@@ -353,6 +354,10 @@ footer a:hover { color: var(--ink); }
   .versions button { right: 0; margin: 0; }
 }
 @media (max-width: 380px) {
+  .view { --at: 510px; }
+  .sheet { padding: 14px 6px 8px; }
+  .versions li { padding: 0 8px; }
+  .versions button { padding: 0 6px; font-size: 13px; }
   .sync .mark { width: 38px; height: 38px; }
   .pc { padding: 6px; }
   .pc .file i, .pc em { display: none; }
@@ -370,9 +375,10 @@ footer a:hover { color: var(--ink); }
 @view-transition { navigation: auto; }
 ::view-transition-group(window) { animation-duration: 0.52s; animation-timing-function: var(--smooth); }
 /* The corners and the shadow of the window come with it. Otherwise they would appear at the end. */
-::view-transition-image-pair(window) { overflow: clip; border-radius: var(--round); box-shadow: var(--deep); animation: land 0.52s var(--smooth); }
-/* What was the whole page stays until it is as small as the window. By then the window shows the same. */
-::view-transition-old(window), ::view-transition-new(window) { width: 100%; height: 100%; object-fit: cover; object-position: 0 0; animation: none; mix-blend-mode: normal; }
+::view-transition-image-pair(window) { overflow: clip; border-radius: var(--round); background: var(--frame); box-shadow: var(--deep); animation: land 0.52s var(--smooth); }
+/* What was the whole page stays until it is as small as the window. By then the window shows the same. On a phone
+   that is only the upper part of it, so both are as wide as the window, whatever their height is. */
+::view-transition-old(window), ::view-transition-new(window) { width: 100%; height: auto; animation: none; mix-blend-mode: normal; }
 ::view-transition-old(window) { z-index: 1; animation: leave 0.16s 0.36s both; }
 ::view-transition-old(root), ::view-transition-new(root) { animation-duration: 0.24s; }
 @keyframes leave { to { opacity: 0; } }

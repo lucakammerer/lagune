@@ -55,8 +55,6 @@ pub struct Users {
     pub disputed_before: Ids,
     /// Everything a user ever wanted. What else there is comes from the engine.
     pub known: Ids,
-    /// What a user deleted that was wanted. Only for the review.
-    deleted: Ids,
     /// Which users deleted something since the last pause, without those whose deletion lost, see
     /// [`Users::overrule`].
     deletions: BTreeMap<FileId, BTreeSet<usize>>,
@@ -116,7 +114,6 @@ impl Users {
             disputed: Ids::new(),
             disputed_before: Ids::new(),
             known: Ids::new(),
-            deleted: Ids::new(),
             deletions: BTreeMap::new(),
             settled: Items::new(),
             moves: BTreeMap::new(),
@@ -153,14 +150,11 @@ impl Users {
         self.sent[device] = known.sent;
         self.arrived[device] = known.arrived;
 
-        for id in unsent.into_iter().filter(|_| crate::allows(3)) {
+        for id in unsent {
             if let Some(item) = snapshot.get(&id) {
                 let wanted = self.wanted.get(&id).map(|wanted| (id, wanted.clone()));
                 let sent = Items::from([(id, item.clone())]);
-                let (mut writes, _) = parts(&wanted.into_iter().collect(), &sent);
-                if crate::old(3) && !writes.is_empty() {
-                    writes = all_parts(id, item).into();
-                }
+                let (writes, _) = parts(&wanted.into_iter().collect(), &sent);
                 self.log_writes(device, id, writes);
             }
         }
@@ -222,7 +216,6 @@ impl Users {
         let returning = self.returning(old, new, deleted);
         // Nobody wants the rest here: it is deleted elsewhere, or a copy that its user has not seen yet.
         let unknown = returning.iter().filter(|id| !self.wanted.contains_key(id));
-        let unknown = unknown.filter(|_| crate::allows(4));
         self.disputed.extend(unknown);
         for (&id, item) in old.iter().filter(|(id, _)| returning.contains(id)) {
             writes.extend(all_parts(id, item));
@@ -290,9 +283,6 @@ impl Users {
         let edits = edits.map(|(id, item)| (*id, item.bytes.clone()));
         self.edits.extend(edits);
         self.record(old, new);
-        let gone = self.wanted.keys();
-        let gone = gone.filter(|id| old.contains_key(id) && !new.contains_key(id));
-        self.deleted.extend(gone);
         for id in old.keys().filter(|id| !new.contains_key(id)) {
             self.deletions.entry(*id).or_default().insert(device);
         }
@@ -356,19 +346,11 @@ impl Users {
     /// and with nothing else in that circle. Or whether that move would still close one, because another
     /// device, which does not know of this one, has undone another move.
     pub fn is_undone(&self, id: FileId, now: &Items) -> bool {
-        // The device may have only some of the moves of another user, so the rest is still where it was.
-        let movers = self.moves.get(&id).filter(|_| !crate::old(11));
-        let on_the_way = |id: FileId| {
-            let moves = self.moves.get(&id).into_iter().flatten();
-            let others = moves.filter(move |(user, _)| movers.is_some_and(|it| !it.contains_key(*user)));
-            others.flat_map(|(_, places)| places)
-        };
         let above = |id: FileId| {
             let mut above = Ids::new();
             let mut left = vec![id];
             while let Some(id) = left.pop() {
-                let places = self.last_places(id).chain(on_the_way(id));
-                let parents = places.map(|place| place.0);
+                let parents = self.last_places(id).map(|place| place.0);
                 left.extend(parents.filter(|&parent| above.insert(parent)));
             }
             above
@@ -392,8 +374,7 @@ impl Users {
             let mut above = iter::successors(Some(*parent), |id| Some(now.get(id)?.place.0));
             above.any(|above| above == id)
         };
-        before.any(|place| is_in(id, place))
-            && (is_only_one || !crate::old(2) && self.last_places(id).any(is_within))
+        before.any(|place| is_in(id, place)) && (is_only_one || self.last_places(id).any(is_within))
     }
 
     /// Everybody has the same from now on.
@@ -447,31 +428,29 @@ impl Users {
                 continue;
             };
             let old = old_id(*new);
-            if self.disputed.contains(&old) && !crate::old(7) {
+            if self.disputed.contains(&old) {
                 self.disputed_before.insert(*new);
             }
             // Others can have `old` as well, somewhere else.
             let (parent, name) = (old_id(item.place.0), &item.place.1);
-            // It may have made room before.
+            // It may have made room before, but not only now.
             let has_collided = self.collided.contains(&old) && name.contains("(conflict");
-            let made_room = !crate::old(1) && has_collided && server.had_name(old, name);
-            let is_there = |wanted: &Item| {
-                wanted.place.0 == parent && (wanted.place.1 == *name || made_room)
-            };
+            let made_room = has_collided && server.had_name(old, name);
+            let is_there =
+                |wanted: &Item| wanted.place.0 == parent && (wanted.place.1 == *name || made_room);
             if let Some(wanted) = self.wanted.get_mut(&old).filter(|it| is_there(it)) {
-                let place = server.place(old).filter(|_| wanted.bytes != item.bytes);
-                match place.filter(|_| !crate::old(14)) {
+                // Rules that another user has changed stay where the server has them. This one could not know
+                // that the folder in which they are now stays ignored.
+                let had_rules = RULE_FILES.iter().any(|name| server.had_name(old, name));
+                let is_changed = had_rules && wanted.bytes != item.bytes;
+                match server.place(old).filter(|_| is_changed) {
                     Some(place) => wanted.place = place,
                     None => drop(self.wanted.remove(&old)),
                 }
             }
             // If it was combined with a new folder of the server, that one is in there already. Or its user
             // has deleted it since or taken it out of the sync, and then both go as soon as that arrives.
-            let is_known = match crate::allows(5) {
-                true => self.known.contains(new),
-                false => self.deleted.contains(new),
-            };
-            if !is_known {
+            if !self.known.contains(new) {
                 self.wanted.entry(*new).or_insert_with(|| item.clone());
             }
         }

@@ -1,0 +1,87 @@
+# Only while rare seeds are looked into.
+name: seeds
+on:
+  push:
+    branches: [work/engine-measure]
+permissions:
+  contents: read
+concurrency:
+  group: seeds
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: 0
+jobs:
+  long:
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        part: [0, 1, 2, 3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      LENGTH: 3600
+      FIRST: 1400000000000
+      PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: a26db617fd2044c90c1cba40cc876dd74b9f0f2c
+      - run: git log -1 --format=%H
+      - run: cargo build --release --locked -p sim
+      - run: |
+          one() {
+            seed=$1 count=0 end=$((SECONDS + LENGTH))
+            while left=$((end - SECONDS)); ((left > 0)); do
+              if target/release/sim --seed $seed --seconds $left > out.$1 2>&1; then
+                count=$((count + $(cut -d' ' -f1 out.$1)))
+                break
+              fi
+              failed=$(grep -oE -- '--seed [0-9]+' out.$1 | tail -1 | cut -d' ' -f2)
+              head -1 out.$1 | tee -a violations
+              count=$((count + failed - seed + 1)) seed=$((failed + 1))
+            done
+            echo "$count histories from $1"
+          }
+          touch violations
+          for process in 0 1 2 3; do one $((FIRST + (PART * 4 + process) * 1000000000)) & done
+          wait
+          cat violations
+          ! test -s violations
+  # Whether the stricter check of names finds more, with the correction for them taken out.
+  names:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      LENGTH: 1500
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: a26db617fd2044c90c1cba40cc876dd74b9f0f2c
+          fetch-depth: 0
+      - run: |
+          sed -i 's/for id in self.left.iter().filter(|id| local.tree.get(\*\*id).is_none()) {/for id in self.left.iter().filter(|_| false) {/' crates/engine/src/merge.rs
+          git diff --stat --exit-code && exit 1
+          cargo build --release --locked -p sim && cp target/release/sim ../strict
+          git show HEAD~2:crates/sim/src/lib.rs > crates/sim/src/lib.rs
+          cargo build --release --locked -p sim && cp target/release/sim ../lenient
+      - run: |
+          one() {
+            seed=$1 count=0 end=$((SECONDS + LENGTH))
+            while left=$((end - SECONDS)); ((left > 0)); do
+              if ../$2 --seed $seed --seconds $left > out.$1.$2 2>&1; then
+                count=$((count + $(cut -d' ' -f1 out.$1.$2)))
+                break
+              fi
+              failed=$(grep -oE -- '--seed [0-9]+' out.$1.$2 | tail -1 | cut -d' ' -f2)
+              head -1 out.$1.$2 >> violations.$2
+              count=$((count + failed - seed + 1)) seed=$((failed + 1))
+            done
+            echo "$count histories from $1"
+          }
+          for seed in 1380000000000 1381000000000; do one $seed strict & one $seed lenient & done
+          wait
+          wc -l violations.* || true
+          cut -c1-200 violations.* || true

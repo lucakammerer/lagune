@@ -713,7 +713,11 @@ impl Folder {
         let folders = keys.filter_map(|key| {
             let folder = system::folder_of(&self.root, key, &self.found)?;
             // Another name of a hard link was found there.
-            let is_there = |id| self.local().get(id).is_some_and(|node| node.parent == folder);
+            let is_there = |id| {
+                self.local()
+                    .get(id)
+                    .is_some_and(|node| node.parent == folder)
+            };
             (!self.keys.ids(key).any(is_there)).then_some(folder)
         });
         let folders: Vec<_> = folders.collect();

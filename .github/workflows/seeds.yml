@@ -27,7 +27,8 @@ jobs:
       - run: |
           mkdir histories
           for seed in 36000534150 37000444569 38000282596 39000414304; do
-            SHRINK=1 timeout 300 target/release/sim --seed $seed > histories/$seed.txt 2>&1 &
+            SHRINK=1 EXACT=1 timeout 300 target/release/sim --seed $seed > histories/$seed.txt 2>&1 &
+            SHRINK=1 FULL=1 timeout 300 target/release/sim --seed $seed > histories/$seed.full.txt 2>&1 &
           done
           wait
           head -n 2 histories/*

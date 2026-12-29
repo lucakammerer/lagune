@@ -36,7 +36,11 @@ pub fn skips(step: usize, generators: &mut [&mut Rand64]) -> bool {
         script.saved.push(generators.iter().map(|it| **it).collect());
         return false;
     }
-    for (generator, saved) in generators.iter_mut().zip(&script.saved[step]) {
+    // The whole history failed before this one.
+    let Some(saved) = script.saved.get(step) else {
+        return true;
+    };
+    for (generator, saved) in generators.iter_mut().zip(saved) {
         **generator = *saved;
     }
     script.skipped.contains(&step)
@@ -111,8 +115,12 @@ impl Script {
     }
 }
 
-/// Without the seed and all numbers.
+/// Without the seed and all numbers, or only without how it looks now.
 fn kind(violation: &str) -> String {
+    if std::env::var_os("EXACT").is_some() {
+        let same = violation.split(": disks have").next();
+        return same.unwrap_or_default().into();
+    }
     let (_, text) = violation.split_once(": ").unwrap_or(("", violation));
     let letters = text.chars().filter(|it| it.is_ascii_alphabetic());
     letters.take(14).collect()
@@ -141,7 +149,7 @@ pub fn shrink(seed: u64) {
     let mut skipped = BTreeSet::new();
     assert!(fails(&skipped));
     let mut size = steps.div_ceil(2);
-    loop {
+    while std::env::var_os("FULL").is_none() {
         let left: Vec<_> = (0..steps).filter(|it| !skipped.contains(it)).collect();
         let mut has_changed = false;
         for part in left.chunks(size) {
@@ -159,7 +167,7 @@ pub fn shrink(seed: u64) {
         }
     }
     // One step may only be possible to leave out together with another one.
-    loop {
+    while std::env::var_os("FULL").is_none() {
         let left: Vec<_> = (0..steps).filter(|it| !skipped.contains(it)).collect();
         let pairs = left.iter().flat_map(|one| left.iter().map(move |other| (*one, *other)));
         let with = |(one, other)| {
@@ -171,6 +179,9 @@ pub fn shrink(seed: u64) {
             break;
         };
         skipped = more;
+    }
+    if std::env::var_os("FULL").is_some() {
+        skipped.clear();
     }
     println!("{} of {steps} steps are left", steps - skipped.len());
     println!("{:?}", run(&skipped, true));

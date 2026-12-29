@@ -124,6 +124,16 @@ export interface Browser {
   current: boolean;
 }
 
+/** For people without an account, to a file or a folder. Its address is only known when it is made. */
+export interface Link {
+  id: string;
+  /** Where the file or folder is now. Nothing if it was deleted. */
+  path: string | null;
+  hasPassword: boolean;
+  /** In seconds since 1970. */
+  ends: number;
+}
+
 /** What the page has in it already, so that its first frame needs no request. */
 export interface Start {
   isDemo: boolean;
@@ -150,10 +160,14 @@ export type Target = Place | { id: string; seen: string };
  * - `inside itself`: a folder should go into itself, or into one of its own.
  * - `taken`: something else has this name.
  * - `changed`: another device was faster. Nothing was done, because nobody has seen that here.
+ * - `too many links`: the account cannot have another one.
  * - `gone`: it is not there any more.
  * - `over`: the copy of the demo is gone, and the page has to make a new one.
  * - `password`: the one that the account has now is wrong.
  * - `short`: the new password is.
+ * - `code needed`: the password is right, but the account has a second factor.
+ * - `code`: the one of the second factor is wrong, or somebody has used it before.
+ * - `two codes`: there were so many wrong ones that only two in a row count now.
  * - `too often`: the server does not try any more passwords from here for ten minutes, or the demo has
  *   got too many requests.
  * - `busy`: so many files are being loaded, or so many sign in, that the server begins with no other one.
@@ -170,11 +184,15 @@ export type Why =
   | "inside itself"
   | "taken"
   | "changed"
+  | "too many links"
   | "gone"
   | "signed out"
   | "over"
   | "password"
   | "short"
+  | "code needed"
+  | "code"
+  | "two codes"
   | "too often"
   | "too many here"
   | "busy"
@@ -234,20 +252,35 @@ export function workAs(name: string | undefined, isDemo = false): void {
   session += 1;
 }
 
+/** Where the files are. The page of a link has an address of its own, and they are right below that. */
+let place = "web/";
+
+/** For the page of a link. The server asks for the cookie of the link, and for no account. */
+export function workAsVisitor(): void {
+  place = "";
+  workAs("");
+}
+
+/** What the link is for. From then on a cookie lets this browser in, so the token is in no address. */
+export async function openLink(token: string, password?: string): Promise<Entry> {
+  const answer = password === undefined ? send("open", { token }) : send("password", { token, password });
+  return parseEntry(await jsonOf(await answer));
+}
+
 /** `callback` hears that this window is not let in any more, whatever has asked the server. */
 export function onSignedOut(callback: (why: Why) => void): void {
   signedOut = callback;
 }
 
 /** The cookie with the token comes with the answer. No script can read it, this one included. */
-export async function login(name: string, password: string): Promise<void> {
+export async function login(name: string, password: string, code: string): Promise<void> {
   // Every login is a device of its own. With the time, its user knows which one to lock out.
   const now = new Date();
   const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString();
   const device = ["Web browser", browserName(navigator.userAgent), local.slice(0, 16).replace("T", " ")];
   // On the home screen of an iPhone, the app is closed again and again, and with it goes what is only for a session.
   const stays = matchMedia("(display-mode: standalone)").matches;
-  await send("web/login", { name, password, stays, device: device.filter((part) => part).join(", ") });
+  await send("web/login", { name, password, code, stays, device: device.filter((part) => part).join(", ") });
   workAs(name);
 }
 
@@ -278,7 +311,7 @@ export async function logout(): Promise<void> {
 }
 
 export async function folder(id: string, signal?: AbortSignal): Promise<Folder> {
-  return parseFolder(await read(`web/folder/${id}`, signal));
+  return parseFolder(await read(`${place}folder/${id}`, signal));
 }
 
 /** All versions of a file that is there, newest first, and the path under which they are kept. */
@@ -336,8 +369,65 @@ export async function signOutDevice(which: Which, password: string): Promise<voi
 }
 
 /** All other browsers are signed out by that, and with `devices` also all devices that sync. */
-export async function changePassword(old: string, fresh: string, devices: boolean): Promise<void> {
-  await send("web/password", { old, new: fresh, devices });
+export async function changePassword(old: string, fresh: string, devices: boolean, code: string): Promise<void> {
+  await send("web/password", { old, new: fresh, devices, code });
+}
+
+/** Nothing of it counts before `turnOnSecondFactor`. */
+export interface NewFactor {
+  key: string;
+  /** Of the picture for the camera of a phone: how many squares it is wide, and the path of the dark ones. */
+  size: number;
+  path: string;
+}
+
+/** If it is on, only how many codes for an emergency are left, and how many wrong ones came with the password today. */
+export type Factor = NewFactor | { codes: number; wrong: number };
+
+export async function secondFactor(password: string): Promise<Factor> {
+  const { codes, wrong, key, size, path } = Object(await jsonOf(await send("web/second-factor", { password })));
+  if (typeof codes === "number") return { codes, wrong: Number(wrong) || 0 };
+  if (typeof key !== "string" || typeof size !== "number" || typeof path !== "string") throw unknown();
+  return { key, size, path };
+}
+
+/** The answer has the codes for an emergency, which the server never says again. */
+export async function turnOnSecondFactor(password: string, key: string, code: string): Promise<string[]> {
+  return codesOf(await send("web/second-factor/on", { password, key, code }));
+}
+
+/** Those from before are worth nothing then. */
+export async function renewCodes(password: string, code: string): Promise<string[]> {
+  return codesOf(await send("web/second-factor/codes", { password, code }));
+}
+
+export async function turnOffSecondFactor(password: string, code: string): Promise<void> {
+  await send("web/second-factor/off", { password, code });
+}
+
+async function codesOf(answer: Response): Promise<string[]> {
+  return list(Object(await jsonOf(answer)).codes).map(String);
+}
+
+/** Those that still work, the one that ends first before the others. */
+export async function links(signal?: AbortSignal): Promise<Link[]> {
+  return list(Object(await read("web/shares", signal)).links).map((value) => {
+    const { id, path, password, ends } = Object(value);
+    if (typeof id !== "string" || typeof password !== "boolean" || typeof ends !== "number") throw unknown();
+    return { id, path: text(path), hasPassword: password, ends };
+  });
+}
+
+/** The server keeps no copy of the token, so nobody can see it again. */
+export async function makeLink(item: string, days: number, password: string): Promise<{ id: string; token: string }> {
+  const body = { id: item, days, ...(password && { password }) };
+  const { id, token } = Object(await jsonOf(await send("web/share", body)));
+  if (typeof id !== "string" || typeof token !== "string") throw unknown();
+  return { id, token };
+}
+
+export async function endLink(id: string): Promise<void> {
+  await send("web/share/end", { id });
 }
 
 export async function createFolder(place: Place): Promise<void> {
@@ -373,7 +463,7 @@ export async function restore(path: string, version: number, seen: string): Prom
 }
 
 export function fileUrl(id: string, version?: number): string {
-  return `web/file/${id}${version === undefined ? "" : `?version=${version}`}`;
+  return `${place}file/${id}${version === undefined ? "" : `?version=${version}`}`;
 }
 
 /** With so many bytes, everybody can tell what kind of file it is. A PDF has the most time for that. */
@@ -700,13 +790,16 @@ export function whyOf(status: number, body: string, isDemo = false): Why {
     case 401:
       return /"demo_over"/.test(body) ? "over" : "signed out";
     case 403:
+      if (/"two_codes"/.test(body)) return "two codes";
+      if (/"code"/.test(body)) return "code";
       return /"password"/.test(body) ? "password" : "server";
     case 404:
       return "gone";
     case 409:
+      if (/"links"/.test(body)) return "too many links";
       return /"changed"/.test(body) ? "changed" : "taken";
     case 422:
-      return "outdated";
+      return /"code_needed"/.test(body) ? "code needed" : "outdated";
     case 429:
       return isDemo ? "too many here" : "too often";
     case 503:

@@ -25,7 +25,7 @@ export interface Row {
   /** The folder it is in, if the list is not one of a folder. */
   where?: string;
   /** What it does besides opening. */
-  act: { kind: "menu" } | { kind: "put back" } | { kind: "stop" };
+  act: { kind: "menu" | "put back" | "stop" | "download" | "none" };
   /** From 0 to 1, while it is on its way to the server. */
   sent?: number;
   /** A file or a folder can be dragged somewhere else. */
@@ -461,7 +461,7 @@ export class List {
       names,
       create("div", { className: "dt", role: "cell" }, time, create("span", { className: "at", textContent: below.map((text) => ` · ${text}`).join("") })),
       amount,
-      create("div", { className: "mo", role: "cell" }, this.#button(row, name)),
+      create("div", { className: "mo", role: "cell" }, ...(row.act.kind === "none" ? [] : [this.#button(row, name)])),
     );
     if (sent) element.classList.add("up");
     if (row.isInside) element.classList.add("inside");
@@ -511,9 +511,12 @@ export class List {
         ? iconButton("ib", words.more(name), "more", act)
         : kind === "put back"
           ? iconButton("ib always", words.putBackThis(name), "undo", act)
-          : iconButton("ib always", words.stopThis(name), "close", act);
+          : kind === "download"
+            ? iconButton("ib always", words.downloadThis(name), "down", act)
+            : iconButton("ib always", words.stopThis(name), "close", act);
     if (kind === "menu") made.ariaHasPopup = "menu";
     if (kind === "put back") made.title = words.putBack;
+    if (kind === "download") made.title = words.download;
     if (kind === "stop") made.title = words.stop;
     return made;
   }

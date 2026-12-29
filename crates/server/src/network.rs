@@ -30,7 +30,7 @@ use crate::{
     history::age,
     is_missing,
     places::{Place, within},
-    sign_ins, web,
+    shares, sign_ins, web,
 };
 
 /// What the server reads from anybody. Unless it is a login, it keeps nothing of that.
@@ -87,7 +87,9 @@ pub fn serve_the_internet(
     days: Option<u32>,
 ) -> Result<(), Error> {
     listen(accounts, address, days, |router| {
-        router.layer(from_fn(sign_ins::limit))
+        router
+            .layer(from_fn(sign_ins::limit))
+            .layer(from_fn(shares::limit))
     })
 }
 
@@ -235,16 +237,20 @@ pub async fn turn_to_hash() -> Result<impl Send + 'static, Error> {
 
 async fn login(State(accounts): Shared, extensions: Extensions, Login(body): Login) -> Answer {
     let turn = turn_to_hash().await?;
-    answer(
-        body,
-        move |(name, password, device): (String, String, String)| {
-            let _turn = turn;
-            let token = accounts.login(&name, &password, &device);
-            sign_ins::note(&accounts, &name, &device, &extensions, &token);
-            let token = token?;
-            Ok((accounts.find(&token)?.0, token))
-        },
-    )
+    aside(move || {
+        let _turn = turn;
+        // A program sends a code only after it was told to, and those from before there were any never do.
+        let login: (String, String, String, Option<String>) = decode(&body)
+            .map(|(name, password, device)| (name, password, device, None))
+            .or_else(|_| decode(&body))
+            .map_err(|_| Error::NotUnderstood)?;
+        let (name, password, device, code) = login;
+        let token = accounts.add(&name, &password, code.as_deref(), &device, false);
+        sign_ins::note(&accounts, &name, &device, &extensions, &token);
+        let token = token?;
+        let answer = (accounts.find(&token)?.0, token);
+        Ok(encode(&Ok::<_, Refusal>(answer)).into_response())
+    })
     .await
 }
 
@@ -479,6 +485,9 @@ impl IntoResponse for Error {
         match self {
             Self::Refused(refusal) => encode(&Err::<(), _>(refusal)).into_response(),
             Self::NotUnderstood => StatusCode::BAD_REQUEST.into_response(),
+            // A program from before there were codes shows no more of any answer than this number. A
+            // refusal would look like a wrong password there.
+            Self::CodeNeeded => StatusCode::UPGRADE_REQUIRED.into_response(),
             Self::Busy => {
                 let later = [(RETRY_AFTER, SOON)];
                 (StatusCode::SERVICE_UNAVAILABLE, later).into_response()

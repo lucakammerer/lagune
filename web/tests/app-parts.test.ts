@@ -135,7 +135,8 @@ for (const [name, launch] of Object.entries(browsers)) {
     await writeFile(join(folder, "same.txt"), same);
     await send(page, ...paths, join(folder, "same.txt"));
     while (!server.log.includes("POST /web/part 200")) await page.waitForTimeout(20);
-    for (const path of paths) {
+    // The film last: as soon as the app notices that, it sends the next one, which has to be longer by then.
+    for (const path of paths.toReversed()) {
       appendFileSync(path, randomBytes(3_000_000));
       // Safari only looks at the time.
       utimesSync(path, new Date(), new Date(Date.now() + 10_000));

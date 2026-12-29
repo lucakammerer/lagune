@@ -197,12 +197,12 @@ export function gate(): { wait: Promise<void>; open: () => void } {
   return { wait, open };
 }
 
-export async function pick(page: Page, ...files: [string, string][]): Promise<void> {
+export async function pick(page: Page, ...files: [string, string | Uint8Array][]): Promise<void> {
   const [chooser] = await Promise.all([
     page.waitForEvent("filechooser"),
     page.getByRole("button", { name: "Hochladen", exact: true }).click(),
   ]);
-  const chosen = files.map(([name, body]) => ({ name, mimeType: "text/plain", buffer: text(body) }));
+  const chosen = files.map(([name, body]) => ({ name, mimeType: "text/plain", buffer: typeof body === "string" ? text(body) : Buffer.from(body) }));
   await chooser.setFiles(chosen);
 }
 

@@ -159,6 +159,8 @@ final class Sync: ObservableObject {
         (process, input) = (nil, nil)
         if isStopping { return }
         ended = why ?? Why(code: "crashed", text: "")
+        // Otherwise it would seem to run until the next look.
+        Task { await refresh() }
         // Trying again changes nothing about the first, and macOS would ask for a password each time
         // with the second.
         if ["signed_out", "keychain"].contains(why?.code) { return }

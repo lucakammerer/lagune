@@ -30,7 +30,7 @@ use crate::{
     history::age,
     is_missing,
     places::{Place, within},
-    sign_ins, web,
+    shares, sign_ins, web,
 };
 
 /// What the server reads from anybody. Unless it is a login, it keeps nothing of that.
@@ -87,7 +87,9 @@ pub fn serve_the_internet(
     days: Option<u32>,
 ) -> Result<(), Error> {
     listen(accounts, address, days, |router| {
-        router.layer(from_fn(sign_ins::limit))
+        router
+            .layer(from_fn(sign_ins::limit))
+            .layer(from_fn(shares::limit))
     })
 }
 

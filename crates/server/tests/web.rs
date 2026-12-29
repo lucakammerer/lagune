@@ -308,6 +308,9 @@ fn only_the_app_gets_an_answer_with_the_cookie() {
         "POST /web/browsers/out",
         "POST /web/devices/out",
         "POST /web/password",
+        "GET /web/shares",
+        "POST /web/share",
+        "POST /web/share/end",
         "POST /web/logout",
         // Or a page of somebody else could sign in as them, and get what is uploaded then.
         "POST /web/login",

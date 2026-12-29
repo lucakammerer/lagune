@@ -21,7 +21,7 @@ use tokio::sync::Semaphore;
 
 use crate::{
     Error, Server, Space, demo::Demo, history::seconds, lock, network, open_database, places,
-    random, web,
+    random, shares, web,
 };
 
 /// In characters, for everybody who chooses one in the app or for the first start.
@@ -29,7 +29,7 @@ pub const SHORTEST_PASSWORD: usize = 12;
 
 pub struct Accounts {
     folder: PathBuf,
-    database: Mutex<Connection>,
+    pub(crate) database: Mutex<Connection>,
     /// The accounts that were used since the start.
     servers: Mutex<HashMap<String, Arc<Server>>>,
     /// What every device has said since the start.
@@ -45,6 +45,8 @@ pub struct Accounts {
     /// them.
     pub(crate) downloads: Arc<Semaphore>,
     pub(crate) answers: Arc<Semaphore>,
+    /// For whoever has a link and no account.
+    pub(crate) visits: shares::Places,
 }
 
 /// From the last `sync` of a device, or the last request of a browser.
@@ -157,6 +159,7 @@ impl Accounts {
             )?;
             change.commit()?;
         }
+        database.execute_batch(shares::TABLE)?;
         for id in database
             .prepare("SELECT id FROM accounts")?
             .query_map((), |row| row.get::<_, String>(0))?
@@ -189,6 +192,7 @@ impl Accounts {
             uploads: Arc::new(Semaphore::new(web::UPLOADS)),
             downloads: Arc::new(Semaphore::new(web::DOWNLOADS)),
             answers: places::memory(network::ANSWERS),
+            visits: shares::Places::default(),
         }
     }
 
@@ -297,14 +301,7 @@ impl Accounts {
             hash(password)?;
             return Ok(None);
         };
-        let expected = PasswordHash::new(&stored).map_err(io::Error::other)?;
-        match Argon2::default().verify_password(password.as_bytes(), &expected) {
-            Err(password_hash::Error::PasswordInvalid) => Ok(None),
-            result => {
-                result.map_err(io::Error::other)?;
-                Ok(Some((account, stored)))
-            }
-        }
+        Ok(is_right(password, &stored)?.then_some((account, stored)))
     }
 
     /// For whoever runs the server and has forgotten it. All browsers are signed out, and `with_devices`
@@ -503,7 +500,12 @@ impl Accounts {
             return demo.enter(token);
         }
         let (device, account) = self.find(token)?;
-        let server = match lock(&self.servers).entry(account) {
+        Ok((device, self.server(account)?))
+    }
+
+    /// The files of the account with this id.
+    pub(crate) fn server(&self, account: String) -> Result<Arc<Server>, Error> {
+        Ok(match lock(&self.servers).entry(account) {
             Entry::Occupied(entry) => entry.get().clone(),
             Entry::Vacant(entry) => {
                 let folder = self.folder.join(entry.key());
@@ -511,14 +513,16 @@ impl Accounts {
                 self.space.share(&server);
                 entry.insert(server).clone()
             }
-        };
-        Ok((device, server))
+        })
     }
 
     /// [`Server::collect`] for every account that was used since the start. The others do not grow. Also
-    /// removes the browsers whose time is over.
+    /// removes the browsers and the links whose time is over.
     pub(crate) fn collect(&self, days: Option<u32>) {
         self.expire(None);
+        if let Err(error) = shares::delete_expired(&lock(&self.database)) {
+            eprintln!("{error:?}");
+        }
         let servers: Vec<_> = lock(&self.servers).values().cloned().collect();
         for server in servers {
             if let Err(error) = server.collect(seconds(), days) {
@@ -643,7 +647,7 @@ impl Accounts {
     }
 
     /// The name of the account that a device belongs to.
-    fn name(&self, token: &Token) -> Result<String, Error> {
+    pub(crate) fn name(&self, token: &Token) -> Result<String, Error> {
         let sql =
             "SELECT accounts.name FROM devices JOIN accounts ON id = account WHERE token = ?1";
         lock(&self.database)
@@ -692,7 +696,7 @@ fn close_to_others(path: &Path) -> io::Result<()> {
     }
 }
 
-fn find(database: &Connection, token: &Token) -> Result<(i64, String), Error> {
+pub fn find(database: &Connection, token: &Token) -> Result<(i64, String), Error> {
     let (device, account, _) = look_up(database, token)?;
     Ok((device, account))
 }
@@ -711,12 +715,21 @@ fn look_up(database: &Connection, token: &Token) -> Result<(i64, String, bool), 
 }
 
 /// What the database knows of a token. It is random, so unlike a password it needs no slow hash.
-fn key(token: &Token) -> [u8; 32] {
+pub fn key(token: &Token) -> [u8; 32] {
     blake3::hash(token).into()
 }
 
 /// The parameters and the salt are in the result, so other ones later do not lock anyone out.
-fn hash(password: &str) -> io::Result<PasswordHash> {
+pub fn hash(password: &str) -> io::Result<PasswordHash> {
     let hash = Argon2::default().hash_password(password.as_bytes());
     hash.map_err(io::Error::other)
+}
+
+/// Whether `stored` is a [`hash`] of it.
+pub fn is_right(password: &str, stored: &str) -> io::Result<bool> {
+    let expected = PasswordHash::new(stored).map_err(io::Error::other)?;
+    match Argon2::default().verify_password(password.as_bytes(), &expected) {
+        Err(password_hash::Error::PasswordInvalid) => Ok(false),
+        result => result.map(|()| true).map_err(io::Error::other),
+    }
 }

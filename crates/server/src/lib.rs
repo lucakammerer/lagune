@@ -8,6 +8,7 @@ mod garbage;
 mod history;
 mod network;
 mod places;
+mod shares;
 mod sign_ins;
 mod space;
 mod trash;

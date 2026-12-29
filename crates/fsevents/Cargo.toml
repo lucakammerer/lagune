@@ -1,0 +1,11 @@
+[package]
+name = "fsevents"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+repository.workspace = true
+
+# Not those of the workspace: these forbid `unsafe`, and this crate is the one that needs it.
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

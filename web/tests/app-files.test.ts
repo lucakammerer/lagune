@@ -155,7 +155,7 @@ test("what the server cannot give is said, and can be tried again", async (t) =>
   server.isBusy = true;
   await choose(page, "Noten.csv", "Öffnen");
   const window = look(page, "Noten.csv");
-  await window.getByText("Gerade werden zu viele Dateien geladen.").waitFor();
+  await window.getByText("Gerade ist zu viel los.").waitFor();
   server.isBusy = false;
   await window.getByRole("button", { name: "Nochmal versuchen" }).press("Enter");
   await window.getByText("Analysis").waitFor();
@@ -163,7 +163,7 @@ test("what the server cannot give is said, and can be tried again", async (t) =>
   await page.keyboard.press("Escape");
   server.leftOut = 3;
   await page.getByRole("link", { name: "Papierkorb" }).click();
-  await page.getByText("3 weitere Dateien fehlen in der Liste, weil ihr Pfad zu lang ist.").waitFor();
+  await page.getByText("3 weitere Dateien fehlen, weil die Liste sonst zu lang wäre.").waitFor();
 });
 
 test("whoever is faster than a window that closes is not taken back", async (t) => {
@@ -198,6 +198,7 @@ test("files are uploaded with the button and by dropping them", async (t) => {
   await page.getByText("Hier ablegen").waitFor();
   await page.screenshot({ path: `${SHOTS}drop.png` });
   await page.dispatchEvent("#stage", "drop", { dataTransfer: data });
+  await said(page, "1 Datei hochgeladen.");
   await file(page, "drei.txt").waitFor();
   await page.getByText("Hier ablegen").waitFor({ state: "hidden" });
   assert.deepEqual(names(server, ids["Leer"]), ["drei.txt", "eins.txt", "zwei.txt"]);

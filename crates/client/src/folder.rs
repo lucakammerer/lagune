@@ -1048,9 +1048,11 @@ impl Folder {
             laguneignore: b"*",
             ..IgnoreFiles::default()
         });
-        let is_ignored = |rules: &Rules, id, parent, name: &str, is_folder: bool| {
-            let is_from_finder = !is_folder && system::FINDER_FILES.contains(&name);
-            let rules = if is_from_finder { &everything } else { rules };
+        let is_ignored = |rules: &FolderRules, id, parent, name: &str, is_folder: bool| {
+            let rules = match rules.composed_ignore(name, is_folder) {
+                true => &everything,
+                false => &rules.written,
+            };
             scan.is_ignored(rules, id, parent, name, is_folder)
         };
         let start = system::time(&self.root);
@@ -1073,7 +1075,7 @@ impl Folder {
         now.is_guess = false;
         let mut lost = Vec::new();
         // With the rules of the folder above.
-        let mut folders: Vec<(FileId, Option<Rules>)> = vec![(FileId::ROOT, None)];
+        let mut folders: Vec<(FileId, Option<FolderRules>)> = vec![(FileId::ROOT, None)];
         while let Some((parent, above)) = folders.pop() {
             let was_settled = !now.unsettled.contains(&parent);
             let read = || {
@@ -1980,7 +1982,7 @@ impl Found {
     }
 
     /// `rules` are those of the folder in which `id` is.
-    fn ignore(&mut self, rules: &Rules, id: FileId, name: &str, is_folder: bool) {
+    fn ignore(&mut self, rules: &FolderRules, id: FileId, name: &str, is_folder: bool) {
         self.close(id);
         self.stamps.remove(&id);
         self.left_out.remove(&id);
@@ -2050,9 +2052,9 @@ fn unreadable(error: io::Error) -> Reason {
 /// The rules for what is in `folder`, which is `node`. `above` are those of the folder it is in.
 fn read_rules(
     folder: &OwnedFd,
-    above: Option<Rules>,
+    above: Option<FolderRules>,
     node: Option<&Node>,
-) -> Result<Rules, Reason> {
+) -> Result<FolderRules, Reason> {
     let read_with = |path: &Path, flags| -> io::Result<Option<Vec<u8>>> {
         let Some(mut file) = open_file_with(folder, path.as_ref(), flags)? else {
             return Ok(None);
@@ -2097,10 +2099,51 @@ fn read_rules(
 }
 
 /// The same with the bytes of the files that decide.
-fn rules_below(above: Option<Rules>, node: Option<&Node>, files: IgnoreFiles) -> Rules {
-    match (above, node) {
-        (Some(above), Some(node)) => above.enter(&node.name, files),
+fn rules_below(above: Option<FolderRules>, node: Option<&Node>, files: IgnoreFiles) -> FolderRules {
+    let texts = [files.gitignore, files.cloudignore, files.laguneignore];
+    let has_composed = above.as_ref().is_some_and(|above| above.composed.is_some())
+        || system::TAKES_SIMILAR_NAMES && texts.iter().any(|text| !text.is_ascii());
+    let composed = has_composed.then(|| {
+        let texts = texts.map(|text| system::composed(&String::from_utf8_lossy(text)));
+        let files = IgnoreFiles {
+            gitignore: texts[0].as_bytes(),
+            cloudignore: texts[1].as_bytes(),
+            laguneignore: texts[2].as_bytes(),
+            repository: files.repository.clone(),
+        };
+        match (&above, node) {
+            (Some(above), Some(node)) => {
+                let above = above.composed.as_ref().unwrap_or(&above.written);
+                above.enter(&system::composed(&node.name), files)
+            }
+            _ => Rules::new(files),
+        }
+    });
+    let written = match (above, node) {
+        (Some(above), Some(node)) => above.written.enter(&node.name, files),
         _ => Rules::new(files),
+    };
+    FolderRules { written, composed }
+}
+
+/// The rules for what is in a folder.
+#[derive(Clone)]
+struct FolderRules {
+    /// As they are in the files.
+    written: Rules,
+    /// The same with one sign for every `ä`, if they have any. In a name on the disk it can also be an `a` with
+    /// dots, and nobody sees the difference.
+    composed: Option<Rules>,
+}
+
+impl FolderRules {
+    fn is_ignored(&self, name: &str, is_folder: bool) -> bool {
+        self.written.is_ignored(name, is_folder) || self.composed_ignore(name, is_folder)
+    }
+
+    fn composed_ignore(&self, name: &str, is_folder: bool) -> bool {
+        let rules = self.composed.as_ref();
+        rules.is_some_and(|rules| rules.is_ignored(&system::composed(name), is_folder))
     }
 }
 

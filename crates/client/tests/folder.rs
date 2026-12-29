@@ -2997,6 +2997,33 @@ fn what_is_below_a_mounted_disk_is_not_deleted() {
     assert!(are_there(&device));
 }
 
+/// Programs of macOS write names in one way, and users write rules in the other. Git takes both for the same.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_rule_with_an_umlaut_counts_for_both_spellings() {
+    let mut device = Device::new("umlaut");
+    let [short, long] = ["\u{e4}", "a\u{308}"];
+    for (folder, rule, name) in [("d", short, long), ("e", long, short), (long, "x", "x")] {
+        fs::create_dir(device.path.join(folder)).unwrap();
+        device.write(&format!("{folder}/.gitignore"), format!("{rule}.env\n"));
+        device.write(&format!("{folder}/{name}.env"), "secret");
+        device.write(&format!("{folder}/{name}.txt"), "text");
+    }
+    device.write(".gitignore", format!("/{short}/*.txt\n"));
+    device.scan();
+    let ignored = device.folder.ignored().iter();
+    let ignored: BTreeSet<_> = ignored
+        .map(|id| device.path_of(device.folder.local().get(*id).unwrap()))
+        .collect();
+    let expected = [
+        format!("d/{long}.env"),
+        format!("e/{short}.env"),
+        format!("{long}/x.env"),
+        format!("{long}/x.txt"),
+    ];
+    assert_eq!(ignored, BTreeSet::from(expected));
+}
+
 /// As `touch -t`, `rsync -t` and an unpacked archive do. The file was created earlier then, too.
 #[cfg(target_os = "macos")]
 #[test]

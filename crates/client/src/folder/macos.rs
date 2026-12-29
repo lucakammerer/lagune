@@ -30,6 +30,7 @@ use rustix::{
     io::Errno,
     time::{ClockId, clock_gettime},
 };
+use unicode_normalization::UnicodeNormalization;
 
 use super::{Event, Found, MOUNTED, PARTIAL, Reason, Time, entries, mounted_key, open_folder};
 use crate::keys::Key;
@@ -478,6 +479,11 @@ pub(super) fn acl(file: &File) -> io::Result<Acl> {
 
 pub(super) fn set_acl(file: impl AsFd, acl: &[AclEntry]) -> io::Result<()> {
     exacl::setfacl(&[place(file)?], acl, None)
+}
+
+/// `text` with one sign for every `ä`, and not an `a` with dots.
+pub(super) fn composed(text: &str) -> String {
+    text.nfc().collect()
 }
 
 /// Where the system has this file by its number. By its name, it could be another one by now.

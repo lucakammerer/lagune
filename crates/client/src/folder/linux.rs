@@ -273,6 +273,11 @@ pub(super) fn set_acl(file: &File, acl: &[u8]) -> Result<(), Errno> {
     }
 }
 
+/// Only for disks with [`TAKES_SIMILAR_NAMES`].
+pub(super) fn composed(text: &str) -> String {
+    text.into()
+}
+
 /// Nobody else may look into a folder with the mode for that, whatever the one that it is in says.
 pub(super) fn make_private(_: &OwnedFd) -> io::Result<()> {
     Ok(())

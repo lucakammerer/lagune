@@ -997,8 +997,8 @@ pub struct Aside {
 }
 
 impl Aside {
-    /// Whether this only gives a folder another id. Then [`merge`] returns nothing else, and nothing on
-    /// the disk changes.
+    /// Whether this only gives a folder another id. That comes first, so [`merge`] returns nothing else with
+    /// it, and nothing on the disk changes.
     pub fn gives_new_id(&self) -> bool {
         matches!(self.op, Op::Create { .. }) && self.op.content().is_none()
     }
@@ -1141,18 +1141,19 @@ pub fn merge(
         .filter(|(id, _)| !held.copies.contains(id))
         .filter_map(|(id, node)| copy(synced, &nodes, remote, local, &mut taken, id, node))
         .collect();
-    let result = if copies.is_empty() {
-        let is_possible = |aside: &Aside| !held.names.contains(&aside.id);
-        let (merged, mut asides) = build(&ids, &nodes, remote, local);
-        asides.retain(is_possible);
+    let is_possible = |aside: &Aside| !held.names.contains(&aside.id);
+    let (merged, mut asides) = build(&ids, &nodes, remote, local);
+    asides.retain(is_possible);
+    let (_, mut in_the_way) = add_ignored(synced, &merged, local.tree, ignored);
+    in_the_way.retain(is_possible);
+    let result = if in_the_way.iter().any(Aside::gives_new_id) {
+        // Before anything else, see `keep_ignored`. What is noted about a folder says nothing about what is
+        // in it, so after that it could not become the same as a new one.
+        in_the_way.retain(Aside::gives_new_id);
+        Err(in_the_way)
+    } else if copies.is_empty() {
         if asides.is_empty() {
-            (_, asides) = add_ignored(synced, &merged, local.tree, ignored);
-            asides.retain(is_possible);
-            // First, see `keep_ignored`. What is noted about a folder says nothing about what is in it, so
-            // after that no other one could become the same as a new one.
-            if asides.iter().any(Aside::gives_new_id) {
-                asides.retain(Aside::gives_new_id);
-            }
+            asides = in_the_way;
             for Aside { id, op } in &asides {
                 if let Op::Move { name, .. } = op
                     && !ignored.contains(id)

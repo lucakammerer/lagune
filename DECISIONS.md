@@ -272,6 +272,20 @@ The simulated device and server do this already. The real ones have to do the sa
 - **Every password that somebody chooses needs 12 characters**, also with `lagune-server create`. One that is shorter and there already still works.
 - **Nobody can delete an account yet.**
 
+## The second factor
+- **Codes from an app, as in RFC 6238:** SHA-1, six digits, 30 seconds, because every app can do that and some ignore any other choice. Everybody decides for their own account. The server draws the QR code (`qrcodegen`, MIT, without dependencies) as the path of an SVG, so no other service sees the key and the page needs no library.
+- **Password and code are in the same request**, so nobody is ever half signed in, and the server has no such state to keep. Whoever sends the right password without a code hears that it needs one. Whoever does not know the password gets the same answer as ever, whether there is a second factor or not. The price: a sign-in in the app takes two of the ten tries of an address.
+- **Turning it on keeps nothing before the first right code.** The key goes to the browser and comes back with password and code. So a key that nobody has scanned locks nobody out.
+- **A code counts once.** The server keeps the step of 30 seconds of the last one, and takes only later ones, of the step before now, of now and of the one after it. That, and the deletion of a code for an emergency, is in the same transaction as what the code allows. So of two at the same moment one gets in, a restart changes nothing, and a sign-in that fails uses none up. The price: whoever needs two within 30 seconds has to wait for the next one.
+- **Ten codes for an emergency have 80 random bits each**, so their hash can be a fast one (BLAKE3). Nobody can try so many. They are shown once.
+- **The key itself is in `accounts.sqlite` as it is**, because without it nobody could check a code. The key to a cipher would lie beside it. So whoever has the folder of the server or a backup has the second factor too, but still needs the password. After a backup is lost, turn it off and on again. A backup that is restored also brings back the codes for an emergency that were used since then, so new ones are better.
+- **A new password needs a code, and signing out others does not.** Both are about a thief with a browser that is signed in. Without the code, one who also knows the password could take the account for good. Signing out others with a code would keep the owner from doing it who has just lost the phone together with the computer. The thief can sign out the owner too, but the owner signs in again with password and code, and the thief does not. For the same reason turning it off and making new codes need both.
+- **With only the token of a browser nobody learns whether there is one**, so the settings ask for the password before they say so.
+- **Wrong codes count as tries at a password do, and there is no limit for each account**, or strangers who know the password could lock its owner out. The log says that the password was right, because then somebody knows it. Known limit: with the password and very many addresses somebody can guess codes. Each guess is right with three in a million.
+- **`lagune-server second-factor-off` is the only way without a code**, for whoever can read the files of the server anyway. `lagune-server password` leaves it on, because a forgotten password says nothing about the phone.
+- **A program of 0.1.0 or 0.1.1 hears 426 (Upgrade Required).** All that it can show of an answer that it does not know is this number. `Denied` would tell its user that the password is wrong. A page of the app from before gets 422, which it takes for a sign to load again. Devices that are signed in go on, because a token is not a sign-in.
+- **A server of 0.1.1 or before does not know the two new tables**, and lets everybody in with the password alone. Whoever goes back to one should know that.
+
 ## Network
 - **HTTP, with `axum` on the server and `ureq` on the devices.** The web app needs HTTP anyway, and proxies understand it. The server has to hold many slow connections at once, so it is asynchronous there. A device does one thing after the other, so it is not.
 - **`crates/protocol` says what is sent, `crates/client` is the side of the device.** So a device needs nothing of the server.
@@ -534,4 +548,4 @@ The simulated device and server do this already. The real ones have to do the sa
 - **`a_browser_that_is_signed_out_does_nothing_more`** expects 422 without a password, and 400 if it says neither which one nor all others.
 - **`a_password_may_be_tried_ten_times`** asks all routes that take a password, and `a_forgotten_password_is_replaced` also signs out all devices.
 - **The tests of the settings in the web app** type the password before a browser is signed out. A new password signs out the devices there, unless somebody takes the tick away.
-- **`damaged_requests_do_no_harm`** leaves out who signed in and who had a wrong password when it looks for errors, because the server says that now.
+- **`damaged_requests_do_no_harm`** leaves out who signed in and who had a wrong password when it looks for errors, because the server says that now. The same for names without an account, which the damage makes only sometimes, so nobody had noticed.

@@ -529,10 +529,135 @@ fn a_folder_that_becomes_a_repository_is_not_sent() {
     assert_eq!(on_disk(&world, 1), paths(&[".git/", ".git/HEAD=0"]));
 }
 
+/// The first user changes the rules, so that none leaves out what is ignored on the second device. That
+/// is for the second user to decide, but what is new there follows the new rules.
+#[test]
+fn rules_of_others_do_not_send_what_was_ignored() {
+    let cases = [
+        &[".laguneignore=!.env\n!out"][..],
+        &[".cloudignore=!.env\n!out"],
+        &[".gitignore=other"],
+        &[".gitignore=.env\nout\n!.env\n!out"],
+        &[".gitignore=out", ".cloudignore=.env", ".laguneignore=!*"],
+    ];
+    for (rules, seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[ENV_RULES]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=secret", "out/x=hidden"]);
+        world.catch_up(1).unwrap();
+        add(&mut world, 0, rules);
+        sync(&mut world);
+        add(&mut world, 1, &["p/.env=later"]);
+        sync(&mut world);
+        assert!(world.kept.contains(&b"later"[..]), "{rules:?}");
+        assert!(!world.kept.contains(&b"secret"[..]), "{rules:?}");
+
+        world.disks[1].relocate(".env", "mine");
+        sync(&mut world);
+        assert!(on_server(&world).contains("mine=secret"), "{rules:?}");
+        assert!(!world.kept.contains(&b"hidden"[..]), "{rules:?}");
+    }
+}
+
+/// Two folders are ignored on the second device. Others change the rules and sync a file in each of them.
+/// Both become the same as the new ones, and what else is in them stays here. It does not matter that another
+/// file has to make room, or that both users have edited one.
+#[test]
+fn ignored_folders_keep_their_names_when_others_sync_something_in_them() {
+    for (rules, seed) in with_seeds(["log\ntmp\nother", "log/*\ntmp/*\n!.keep"]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=log\ntmp", "both=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["log/x=1", "tmp/x=2"]);
+        world.catch_up(1).unwrap();
+        add(&mut world, 1, &["both=3", "new=4"]);
+        let rules = format!(".gitignore={rules}");
+        let mut new = vec![&*rules, "log/", "log/.keep=", "tmp/", "tmp/.keep="];
+        new.extend(["both=5", "new=6"]);
+        add(&mut world, 0, &new);
+        add(&mut world, 0, &[".git/"]);
+        let (id, bytes) = (FileId(1), Some(index(&["log/.keep", "tmp/.keep"])));
+        world.disks[0].put(".git/index".into(), Entry { id, bytes });
+        sync(&mut world);
+        let mut expected = paths(&new);
+        expected.extend(paths(&["both (conflict)=3", "new (conflict)=4"]));
+        assert_eq!(on_server(&world), expected, "seed {seed}");
+        expected.extend(paths(&["log/x=1", "tmp/x=2"]));
+        assert_eq!(on_disk(&world, 1), expected, "seed {seed}");
+    }
+}
+
+/// Its user deletes an ignored file after the scan that saw it, while others take the rules away. A new one
+/// in its place stays ignored, and the simulator must not call that a mistake.
+#[test]
+fn what_takes_the_place_of_a_file_deleted_after_the_scan_may_stay_ignored() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=1"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.disks[1].remove(".env");
+        while world.sync_one(1).unwrap() {}
+        add(&mut world, 1, &[".env=2"]);
+        sync(&mut world);
+        assert!(!world.kept.contains(&b"2"[..]), "seed {seed}");
+        world.users.contradicted = true;
+        assert_eq!(world.settle(), Ok(()), "seed {seed}");
+    }
+}
+
+/// The first user takes the rules away, and nothing is sent. Then the second one adds it to a repository,
+/// although a rule for something else did not change anything.
+#[test]
+fn what_its_user_tracks_after_the_rules_are_gone_is_sent() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=1", ".git/"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        add(&mut world, 1, &[".gitignore=dist"]);
+        sync(&mut world);
+        assert!(!world.kept.contains(&b"1"[..]), "seed {seed}");
+        let (id, bytes) = (FileId(1), Some(index(&[".env"])));
+        world.disks[1].put(".git/index".into(), Entry { id, bytes });
+        sync(&mut world);
+        assert!(on_server(&world).contains(".env=1"), "seed {seed}");
+    }
+}
+
+/// This engine lets the rules decide, whoever changed them.
+#[test]
+fn catches_an_engine_that_sends_what_others_allow() {
+    let engine = Engine {
+        keep_ignored: |_, _, _, _, _| {},
+        ..Engine::default()
+    };
+    for rules in [".laguneignore=!.env", ".gitignore=other"] {
+        let mut world = World::new(engine, 2, Rand64::new(0));
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".env=secret"]);
+        world.catch_up(1).unwrap();
+        add(&mut world, 0, &[rules]);
+        world.catch_up(0).unwrap();
+        let failure = world.catch_up(1).unwrap_err();
+        assert!(failure.contains("which is ignored"), "{failure}");
+    }
+}
+
 /// Programs often save a file as a new one, and others get that as a deletion and a new file. A scan
 /// between the two finds no rules.
 #[test]
-fn replaced_rules_count_only_when_they_are_there() {
+fn replaced_rules_send_nothing_until_the_user_there_changes_them() {
     for (is_still_ignored, seed) in with_seeds([false, true]) {
         let mut world = world(seed);
         add(&mut world, 0, &[".gitignore=*.log"]);
@@ -547,11 +672,12 @@ fn replaced_rules_count_only_when_they_are_there() {
         };
         add(&mut world, 0, &[&format!(".gitignore={rules}")]);
         catch_up(&mut world, 0);
-        // If it is killed before it notes that there are new rules, it needs another scan.
         catch_up(&mut world, 1);
         sync(&mut world);
-        assert_eq!(world.disks[0].has(b"1"), !is_still_ignored);
-        assert!(world.disks[1].get("a.log").is_some());
+        assert!(!world.disks[0].has(b"1") && world.disks[1].has(b"1"));
+        add(&mut world, 1, &[".gitignore=!*.log"]);
+        sync(&mut world);
+        assert!(world.disks[0].has(b"1"));
     }
 }
 
@@ -577,10 +703,10 @@ fn a_new_file_is_not_sent_between_the_old_and_the_new_rules() {
     }
 }
 
-/// Like `replaced_rules_count_only_when_they_are_there`, but the new rules come late. As soon as
-/// there are some in that place, they decide.
+/// Like `replaced_rules_send_nothing_until_the_user_there_changes_them`, but the new rules come late. If
+/// they are about something else, it does not matter who wrote them.
 #[test]
-fn replaced_rules_decide_also_if_they_come_late() {
+fn replaced_rules_send_nothing_also_if_they_come_late() {
     type Replace = fn(&mut World);
     let cases: [(&str, Replace); 4] = [
         (
@@ -622,11 +748,13 @@ fn replaced_rules_decide_also_if_they_come_late() {
         world.catch_up(1).unwrap();
         let (name, replace) = cases[case];
         replace(&mut world);
-        // They count when it is noted that they are there, and then it needs another scan.
         catch_up(&mut world, 0);
         catch_up(&mut world, 1);
         sync(&mut world);
-        assert!(on_server(&world).contains("a.log=1"), "{name}, seed {seed}");
+        assert!(!world.disks[0].has(b"1"), "{name}, seed {seed}");
+        add(&mut world, 1, &[".gitignore=!*.log"]);
+        sync(&mut world);
+        assert!(world.disks[0].has(b"1"), "{name}, seed {seed}");
     }
 }
 
@@ -652,6 +780,144 @@ fn what_made_room_stays_ignored_when_rules_are_replaced() {
         world.disks[1].relocate(".env (conflict)", "notes");
         sync(&mut world);
         assert!(world.disks[0].has(b"secret"));
+    }
+}
+
+/// The file with the rules has to make room for a folder of others. Then no rule is left on the second
+/// device, but its user did not do that.
+#[test]
+fn rules_that_make_room_send_nothing() {
+    let cases = [".gitignore", ".cloudignore", ".laguneignore"];
+    for (name, seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[&format!("{name}/x=1")]);
+        add(&mut world, 1, &[&format!("{name}=.env"), ".env=secret"]);
+        sync(&mut world);
+        let made_room = format!("{name} (conflict)=.env");
+        let mut expected = paths(&[&format!("{name}/"), &format!("{name}/x=1"), &made_room]);
+        assert_eq!(on_server(&world), expected);
+        expected.insert(".env=secret".into());
+        assert_eq!(on_disk(&world, 1), expected);
+    }
+}
+
+/// The same, but the device cannot rename the file with the rules yet. What others write into it still gets
+/// there.
+#[test]
+fn rules_that_cannot_make_room_send_nothing() {
+    let mut world = world(0);
+    add(&mut world, 0, &["rules=.env"]);
+    sync(&mut world);
+    world.disks[1].relocate("rules", ".gitignore");
+    add(&mut world, 1, &[".env=secret"]);
+    add(&mut world, 0, &["rules=other", ".gitignore/"]);
+    world.catch_up(0).unwrap();
+    world.devices[1].scan(&world.disks[1]).unwrap();
+    world.pull(1, None).unwrap();
+    let mut steps = 0;
+    while world.step(1, Some(Fault::NamesFail)).unwrap() {
+        steps += 1;
+        assert!(steps < 10, "no end");
+    }
+    assert!(on_disk(&world, 1).contains(".gitignore=other"));
+    sync(&mut world);
+    let mut expected = paths(&[".gitignore/", ".gitignore (conflict)=other"]);
+    assert_eq!(on_server(&world), expected);
+    expected.insert(".env=secret".into());
+    assert_eq!(on_disk(&world, 1), expected);
+}
+
+/// Others swap a file with rules with another one, and swap them back while the first one still has the name
+/// of a detour here. Its user has made other rules in that place meanwhile, which have to make room.
+#[test]
+fn rules_that_make_room_for_some_on_a_detour_send_nothing() {
+    let mut detours = 0;
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=old", "x=new"]);
+        sync(&mut world);
+        let swap = |world: &mut World| {
+            for (old, new) in [(".gitignore", "y"), ("x", ".gitignore"), ("y", "x")] {
+                world.disks[0].relocate(old, new);
+            }
+            world.catch_up(0).unwrap();
+        };
+        swap(&mut world);
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.sync_one(1).unwrap();
+        if world.disks[1].get(".gitignore").is_some() {
+            continue;
+        }
+        detours += 1;
+        swap(&mut world);
+        add(&mut world, 1, &[".gitignore=.env", ".env=secret"]);
+        sync(&mut world);
+        assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
+        assert!(world.disks[1].has(b"secret"), "seed {seed}");
+    }
+    assert!(detours > 0);
+}
+
+/// Others change the rules, and then a folder takes the place of an ignored file, or the other way round.
+/// Some rules only match folders, but nobody here has changed them.
+#[test]
+fn what_others_say_about_folders_does_not_send_what_takes_the_place_of_a_file() {
+    let cases = [
+        (".env=old", ".gitignore=!.env/", ".env/x=secret"),
+        (".env/x=old", ".gitignore=.env/\n!.env/", ".env=secret"),
+    ];
+    for ((old, rules, new), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[old]);
+        world.catch_up(1).unwrap();
+        add(&mut world, 0, &[rules]);
+        sync(&mut world);
+        remove(&mut world.disks[1], ".env");
+        add(&mut world, 1, &[new]);
+        sync(&mut world);
+        assert!(!world.kept.contains(&b"secret"[..]), "{new}");
+
+        add(&mut world, 1, &[&format!("{rules}\n!.env")]);
+        sync(&mut world);
+        assert!(world.kept.contains(&b"secret"[..]), "{new}");
+        assert!(!world.kept.contains(&b"old"[..]), "{new}");
+    }
+}
+
+/// Others take the rule away, so `.env` stays ignored without one. Its user makes a folder of it, or the
+/// other way round, and says something about it before the next sync. That counts for what is there now.
+#[test]
+fn what_its_user_allows_is_sent_also_if_its_kind_changed() {
+    let (folder, file) = ((".env=old", ".env/x"), (".env/x=old", ".env"));
+    let cases = [
+        (folder, Some("!.env/"), true),
+        (folder, None, true),
+        (file, Some("!.env"), true),
+        (file, Some("!.env/"), false),
+    ];
+    for (((old, new), rule, is_allowed), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[old, ".git/"]);
+        world.catch_up(1).unwrap();
+        add(&mut world, 0, &[".gitignore=other"]);
+        sync(&mut world);
+        remove(&mut world.disks[1], ".env");
+        add(&mut world, 1, &[&format!("{new}=new")]);
+        if let Some(rule) = rule {
+            add(&mut world, 1, &[&format!(".laguneignore={rule}")]);
+        } else {
+            let (id, bytes) = (FileId(1), Some(index(&[new])));
+            world.disks[1].put(".git/index".into(), Entry { id, bytes });
+        }
+        sync(&mut world);
+        let is_sent = world.kept.contains(&b"new"[..]);
+        assert_eq!(is_sent, is_allowed, "{new}, {rule:?}, seed {seed}");
+        assert!(!world.kept.contains(&b"old"[..]));
     }
 }
 
@@ -2335,7 +2601,6 @@ fn what_is_forbidden_where_its_folder_goes_is_not_sent() {
 /// The first user renames a folder and changes the rule to its new name, but the server gets that one by
 /// one. If the second device syncs in between, no rule matches the `.env` there.
 #[test]
-#[ignore = "the server would have to get both at once, and how is not decided"]
 fn what_is_ignored_stays_so_between_a_renaming_and_its_rule() {
     for (steps, seed) in with_seeds([1, 2]) {
         let mut world = world(seed);
@@ -2359,7 +2624,6 @@ fn what_is_ignored_stays_so_between_a_renaming_and_its_rule() {
 /// Both users change the same file with rules, so that of the second one gets a conflict name. Only
 /// that one forbids `.env`.
 #[test]
-#[ignore = "the rules of the first one count then, and whether those of the second one still do is not decided"]
 fn what_only_the_rules_forbid_that_lost_a_conflict_is_not_sent() {
     for seed in 0..32 {
         let mut world = world(seed);

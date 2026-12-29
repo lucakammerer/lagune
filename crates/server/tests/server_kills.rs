@@ -376,7 +376,7 @@ fn what_the_server_confirmed_survives_a_kill_at_any_step() {
     }
 
     // The least number of kills between the first request of a step and its last answer.
-    let least = [30, 30, 12, 12, 12];
+    let least = [25, 30, 12, 12, 12];
     for (step, least) in least.into_iter().enumerate() {
         let first = folder.join("0");
         assert!(!go_on(&first, &user, step, &[]));

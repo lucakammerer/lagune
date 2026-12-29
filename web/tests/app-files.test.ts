@@ -198,6 +198,7 @@ test("files are uploaded with the button and by dropping them", async (t) => {
   await page.getByText("Hier ablegen").waitFor();
   await page.screenshot({ path: `${SHOTS}drop.png` });
   await page.dispatchEvent("#stage", "drop", { dataTransfer: data });
+  await said(page, "1 Datei hochgeladen.");
   await file(page, "drei.txt").waitFor();
   await page.getByText("Hier ablegen").waitFor({ state: "hidden" });
   assert.deepEqual(names(server, ids["Leer"]), ["drei.txt", "eins.txt", "zwei.txt"]);

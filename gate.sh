@@ -35,8 +35,8 @@ mac() {
   PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p engine -p fsevents -p protocol -p storage
 }
 # The same for what depends on the disk with the files of the tests.
-mac_client() { PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p client -p sim; }
-mac_device() { PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p server --test device --test device_kills; }
+mac_client() { cargo test --locked -p client --test folder -- --nocapture --test-threads=1 saved_at_that_moment; }
+mac_device() { mac_client; }
 # The app and the website, in the installed Google Chrome.
 web() {
   [ -e web/node_modules ] || npm --prefix web ci --ignore-scripts

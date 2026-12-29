@@ -499,6 +499,13 @@ impl Synced {
         // ones can be forgotten.
         let different = remote.differences(local);
         let local = &Local::new(self, local, ignored, &different);
+        // The same for what its user has moved from there to where nobody looks.
+        for id in self.left.iter().filter(|id| local.tree.get(**id).is_none()) {
+            if let Some(node) = self.nodes.get(id) {
+                let name = || node.name.clone();
+                self.names.entry(*id).or_insert_with(name);
+            }
+        }
         let place = |id| self.place(id, remote);
         let is_shared = |id| self.is_shared(id);
         let places = self.nodes.iter().filter_map(|(&id, _)| {

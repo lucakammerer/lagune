@@ -917,3 +917,40 @@ fn new_rules_do_not_wait_for_deleted_ones_that_are_back() {
         all_have(&world, &expected);
     }
 }
+
+/// Something is on a detour, and its user puts it where it is ignored. Then the server is restored to before it
+/// had that. When its user has put it back, it has the name again that a user gave it.
+#[test]
+fn what_left_the_sync_on_a_detour_has_its_name_back_after_a_restore() {
+    let mut detours = 0;
+    let cases = [("a=0", 0), ("a=0", 1), ("a/x=0", 0), ("a/x=0", 1)];
+    for ((entry, first), seed) in with_seeds(cases) {
+        let mut world = world(Engine::default(), seed, &[]);
+        add(&mut world, 0, &[entry, &entry.replace('a', "b")]);
+        sync(&mut world);
+        world.disks[0].swap("a", "b");
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.step(1, None).unwrap();
+        let mut paths = world.disks[1].iter().map(|(path, _)| path);
+        let on_detour = paths.find(|path| path.starts_with(DETOUR) && !path.contains('/'));
+        let Some(detour) = on_detour.map(str::to_string) else {
+            continue;
+        };
+        drop(paths);
+        detours += 1;
+        add(&mut world, 1, &[".git/"]);
+        let hidden = format!(".git/{detour}");
+        world.disks[1].relocate(&detour, &hidden);
+        world.restore();
+        for device in [first, 1 - first] {
+            world.catch_up(device).unwrap();
+        }
+        world.disks[1].relocate(&hidden, &detour);
+        sync(&mut world);
+        let now = on_server(&world);
+        assert!(!now.iter().any(|path| path.contains(DETOUR)), "{now:?}");
+    }
+    assert!(detours > 0);
+}

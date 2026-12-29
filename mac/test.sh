@@ -44,7 +44,7 @@ press() { ui "click button 1 of group 1 of window \"Lagune\""; }
 syncs() { pgrep -f "Helpers/lagune sync $HOME"; }
 no_syncs() { ! syncs; }
 is_one() { [ "$(pgrep -x Lagune | wc -l)" -eq 1 ]; }
-is_state() { [ "$("$lagune" status --json | plutil -extract state raw -)" = "$1" ]; }
+is_state() { [ "$("$lagune" status --json | plutil -extract state raw - || true)" = "$1" ]; }
 # By its name, because what macOS suggests for a password is a window too.
 has_window() { ui "get name of window \"Lagune\""; }
 no_window() { ! has_window; }

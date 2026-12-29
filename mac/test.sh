@@ -259,6 +259,9 @@ no_syncs || fail "lagune outlives the app"
 say "Sign out"
 start en
 wait_for "it does not start again" says "Up to date"
+choose "Last changes"
+is_in_front() { [ "$(ui "get frontmost")" = true ]; }
+wait_for "the window stays behind the others" is_in_front
 menu
 # With the keys, because macOS lets an app come to the front only after a real input.
 type Sign

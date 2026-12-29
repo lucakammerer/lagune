@@ -99,7 +99,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menu.addItem(.separator())
             add(words("Bei der Anmeldung am Mac starten", "Start when you log in to this Mac"), canStartAtLogin ? #selector(toggleLogin) : nil)
             menu.items.last?.state = SMAppService.mainApp.status == .enabled ? .on : .off
-            add(words("Diesen Mac abmelden …", "Sign this Mac out…"), #selector(signOut))
+            add(words("Diesen Mac abmelden …", "Sign this Mac out…"), #selector(askToSignOut))
         }
         menu.addItem(.separator())
         menu.addItem(withTitle: words("Lagune beenden", "Quit Lagune"), action: #selector(NSApplication.terminate), keyEquivalent: "q")
@@ -140,6 +140,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
             tell(words("Das hat nicht geklappt", "That did not work"), error.localizedDescription)
         }
     }
+
+    /// Only when the menu is gone. Before that, the question would not get the keys.
+    @objc private func askToSignOut() { perform(#selector(signOut), with: nil, afterDelay: 0) }
 
     @objc private func signOut() {
         let alert = NSAlert()

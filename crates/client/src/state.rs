@@ -313,9 +313,7 @@ impl State {
             }
             transaction.commit()
         };
-        let start = std::time::Instant::now();
         commit().map_err(failed)?;
-        eprintln!("MEASURE commit {:?}", start.elapsed());
         self.changes.clear();
         Ok(())
     }

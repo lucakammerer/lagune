@@ -941,7 +941,9 @@ fn fill(remote: &Remote, files: u128) -> Cursor {
 /// So many changes with long names that the whole journal needs all the memory of an account.
 fn fill_with_names(remote: &Remote) {
     let mut cursor = Cursor::START;
-    remote.sync(1, cursor, &vec![folder(7, 0, "first")]).unwrap();
+    remote
+        .sync(1, cursor, &vec![folder(7, 0, "first")])
+        .unwrap();
     cursor = cursor_after(cursor, &remote.sync(0, cursor, &Batch::new()).unwrap());
     for part in 0..5 {
         let rename = |number: u32| {
@@ -970,7 +972,11 @@ fn a_device_that_does_not_read_holds_up_no_other_one() {
     let (_, _, new) = log_in(&process, "new");
     let start = Instant::now();
     let entries = new.sync(1, Cursor::START, &Batch::new()).unwrap();
-    println!("new device: {:?}, {:?} MB", start.elapsed(), memory(&process));
+    println!(
+        "new device: {:?}, {:?} MB",
+        start.elapsed(),
+        memory(&process)
+    );
     assert_eq!(entries.len(), 700_000);
     drop(entries);
     let another = asleep(&process, &token);
@@ -996,7 +1002,9 @@ fn syncs_that_nobody_reads_do_not_take_all_memory() {
     let process = quiet(&place);
     let (_, token, first) = log_in(&process, "first");
     let one = |id| folder(id, 0, &format!("{id:0250}"));
-    first.sync(1, Cursor::START, &(1..=40_000).map(one).collect()).unwrap();
+    first
+        .sync(1, Cursor::START, &(1..=40_000).map(one).collect())
+        .unwrap();
     println!("before: {:?} MB", memory(&process));
     let open: Vec<_> = (0..40).map(|_| asleep(&process, &token)).collect();
     thread::sleep(Duration::from_secs(10));
@@ -1034,7 +1042,10 @@ fn saving_hides_nothing_that_was_deleted() {
     let names = list["files"].as_array().unwrap().iter();
     let names: Vec<_> = names.map(|it| it["path"].as_str().unwrap().len()).collect();
     println!("{} files, left out {}", names.len(), list["left_out"]);
-    println!("the program: {} files", laptop.remote.deleted().unwrap().len());
+    println!(
+        "the program: {} files",
+        laptop.remote.deleted().unwrap().len()
+    );
     assert_eq!(names, ["thesis.pdf".len()]);
     assert_eq!(list["left_out"], Value::Null);
 }
@@ -1056,7 +1067,11 @@ fn a_folder_comes_back_whole() {
     let list = browser.json("deleted");
     let shown = list["files"].as_array().unwrap().len();
     let folders = list["folders"].as_array().unwrap();
-    println!("{shown} files, {} left out, {} folders", list["left_out"], folders.len());
+    println!(
+        "{shown} files, {} left out, {} folders",
+        list["left_out"],
+        folders.len()
+    );
     assert_eq!(folders[0]["files"], json!(files as u64));
     let head = browser.head("GET /web/deleted");
     let ask = |_| {
@@ -1069,11 +1084,17 @@ fn a_folder_comes_back_whole() {
     let start = Instant::now();
     let deletion = json!({ "deletion": folders[0]["deletion"] });
     let status = browser.post("undelete", &deletion);
-    println!("undelete behind 40 windows: {status} after {:?}", start.elapsed());
+    println!(
+        "undelete behind 40 windows: {status} after {:?}",
+        start.elapsed()
+    );
     assert_eq!(status, 200);
     drop(open);
     laptop.sync(&Batch::new());
-    let back = laptop.tree.iter().filter(|(_, node)| node.kind != Kind::Folder);
+    let back = laptop
+        .tree
+        .iter()
+        .filter(|(_, node)| node.kind != Kind::Folder);
     assert_eq!(back.count() as u128, files);
     assert_eq!(browser.post("undelete", &deletion), 200);
     assert_eq!(laptop.sync(&Batch::new()), 0);

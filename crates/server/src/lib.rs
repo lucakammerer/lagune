@@ -406,8 +406,8 @@ impl Server {
         // Before anybody has to wait for the journal, because much may have to go for it.
         let verified = verified.and_then(|sizes| Ok((sizes, self.reserve(&request.batch)?)));
         let mut journal = lock(&self.journal);
-        let result = verified
-            .and_then(|(sizes, _reserved)| journal.apply(request, &sizes, Note::Nothing));
+        let result =
+            verified.and_then(|(sizes, _reserved)| journal.apply(request, &sizes, Note::Nothing));
         if result.is_err() {
             // What failed took the number back with it.
             is_latest(&journal.database, request.device, request.number)?;
@@ -641,12 +641,7 @@ impl Journal {
 
     /// `sizes` is from [`Server::verify`]. A visitor of the demo may undo a deletion when they may do nothing
     /// else.
-    fn apply(
-        &mut self,
-        request: &Request,
-        sizes: &[Option<u64>],
-        note: Note,
-    ) -> Result<(), Error> {
+    fn apply(&mut self, request: &Request, sizes: &[Option<u64>], note: Note) -> Result<(), Error> {
         let Some(quota) = self.quota.clone() else {
             return self.write(request, sizes, note);
         };
@@ -660,12 +655,7 @@ impl Journal {
         result
     }
 
-    fn write(
-        &mut self,
-        request: &Request,
-        sizes: &[Option<u64>],
-        note: Note,
-    ) -> Result<(), Error> {
+    fn write(&mut self, request: &Request, sizes: &[Option<u64>], note: Note) -> Result<(), Error> {
         let Request {
             device,
             number,

@@ -71,3 +71,29 @@ fn measure() {
         report(&format!("flush {place:?} with 3 syncing"), times);
     }
 }
+
+#[test]
+fn deleted() {
+    use rustix::fs::{CWD, Mode, OFlags, fstat, getpath, openat, stat};
+    let place = std::env::var("PLACES").unwrap();
+    let path = Path::new(place.split(':').next().unwrap()).join("deleted");
+    for is_new in [false, true] {
+        fs::create_dir_all(path.join("below")).unwrap();
+        fs::write(path.join("file"), "").unwrap();
+        let root = openat(CWD, &path, OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty()).unwrap();
+        for _ in 0..2 {
+            let found = fstat(&root).unwrap();
+            let by_number = format!("/.vol/{}/{}", found.st_dev, found.st_ino);
+            println!(
+                "MEASURE deleted: nlink {} path {:?} by number {:?}",
+                found.st_nlink,
+                getpath(&root),
+                stat(by_number).map(|it| it.st_ino)
+            );
+            let _ = fs::remove_dir_all(&path);
+            if is_new {
+                fs::create_dir(&path).unwrap();
+            }
+        }
+    }
+}

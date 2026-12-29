@@ -231,6 +231,9 @@ a.brand:hover { background: var(--hover); }
 .ph canvas { display: block; width: 100%; height: 100%; object-fit: cover; }
 .fs.g { display: grid; grid-template-columns: repeat(auto-fill, minmax(142px, 1fr)); gap: 14px 10px; padding-top: 6px; }
 .fs.g .f, .ghosts.g .f { display: block; height: auto; padding: 16px 8px 12px; text-align: center; }
+/* Nobody sees it, and what is in it comes later. It is as high as with one line. */
+.fs .f.far > * { display: none; }
+.g .f.far { min-height: 154px; }
 .g .f::after, .g .dt, .g .f:has(.where) .sz { display: none; }
 .g .where { display: block; max-width: 100%; margin-top: 2px; font-size: 12.5px; }
 .g .nm { display: block; }

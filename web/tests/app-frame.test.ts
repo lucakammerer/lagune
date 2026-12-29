@@ -405,6 +405,39 @@ test("10,000 files in a folder do not freeze the app", async (t) => {
   assert.ok(Math.max(...Object.values(longest)) < 1000, all);
 });
 
+test("in the other view, far rows come later, and what is seen stays where it is", async (t) => {
+  const { page, server, ids } = await openIn(t);
+  const parent = ids["Leer"] ?? "";
+  for (let index = 1; index <= 1000; index += 1) {
+    const id = index.toString(16).padStart(32, "0");
+    // With two lines it is higher than expected.
+    const node = { id, parent, name: `file ${index} ${"with a long name ".repeat(3)}.txt`, bytes: text("x"), changed: index };
+    server.ada.tree.set(id, node);
+  }
+  await file(page, "Leer").click();
+  await heading(page, "Leer").waitFor();
+  const { later, tops } = await page.locator(VIEW).evaluate(async (view) => {
+    const wait = (time: number) => new Promise((resolve) => setTimeout(resolve, time));
+    for (let steps = 0; steps < 6; steps += 1) {
+      view.scrollTop = view.scrollHeight;
+      await wait(100);
+    }
+    document.querySelector<HTMLElement>("button[aria-label=Kacheln]")?.click();
+    const rows = [...view.querySelectorAll(".fs .f")];
+    const isLater = (row: Element) => !row.querySelector(".cut")?.checkVisibility();
+    const later = rows.filter(isLater).length;
+    const seen = rows.find((row) => row.getBoundingClientRect().top > 100);
+    const tops = [];
+    do {
+      tops.push(seen?.getBoundingClientRect().top ?? 0);
+      await wait(20);
+    } while (rows.some(isLater));
+    return { later, tops: [...tops, seen?.getBoundingClientRect().top ?? 0] };
+  });
+  assert.ok(later > 750, `${later} rows`);
+  assert.ok(Math.max(...tops) - Math.min(...tops) < 2, JSON.stringify(tops));
+});
+
 test("an answer that comes late changes nothing", async (t) => {
   const { page, server, ids } = await openIn(t);
   let release = () => {};

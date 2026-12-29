@@ -1,4 +1,4 @@
-//! Kills the real program at each of its writes and answers, while a device sends, while a browser
+//! Kills the real program at its writes and answers, while a device sends, while a browser
 //! uploads and deletes, and while old versions go. `tests/kills.rs` does the same without the network.
 
 mod common;
@@ -59,7 +59,8 @@ fn start(folder: &Path, args: &[&str], options: &[&str]) -> Option<Process> {
     Process::try_spawn(command)
 }
 
-/// Every step at which one of the threads can be killed. strace counts the calls of each for itself.
+/// strace counts the calls of each thread for itself. So this kills the first thread that comes to a number,
+/// up to the highest one of any.
 fn kills(trace: &str) -> Vec<String> {
     let mut counts = BTreeMap::<_, usize>::new();
     for line in trace.lines() {
@@ -261,66 +262,64 @@ fn read(answer: Result<Answer, ureq::Error>) -> Result<Value, String> {
     Ok(serde_json::from_slice(&bytes).unwrap())
 }
 
-/// Does all steps. If the server is killed, everything until then must be there, and nothing by half, not
-/// even the step that had no answer. Then the user goes on. Returns whether it was killed.
-fn go_on(folder: &Path, user: &User, args: &[&str]) -> bool {
-    copy_of_template(folder);
+/// Does one step after those before it, with these arguments for strace. Then the server is gone, and when it
+/// starts again, the step must be there if there was an answer, and otherwise whole or not at all. The user
+/// goes on from there. Returns whether there was no answer.
+fn go_on(folder: &Path, user: &User, step: usize, args: &[&str]) -> bool {
+    copy(&folder.with_file_name(format!("template-{step}")), folder);
     let states = user.states();
     let look = |process: &Process| {
         let remote = Remote::new(&process.url(), &user.token);
         files(&whole_journal(&remote, &[]))
     };
-    let mut process = start(folder, args, &[]);
-    let (mut done, mut is_killed) = (0, false);
-    while done < STEPS {
-        let running = process.as_ref();
-        let number = 1 + i64::from(is_killed);
-        let result = running.map(|process| user.step(process, done, number));
-        if let Some(Ok(())) = result {
-            done += 1;
-            continue;
-        }
-        assert!(!is_killed, "not possible after a kill: {done} {result:?}");
-        is_killed = true;
-        drop(process);
-        let again = Process::start(folder);
-        let there = look(&again);
-        if there == states[done + 1] {
-            done += 1;
-        }
-        assert_eq!(there, states[done], "after {done} steps");
-        process = Some(again);
-    }
+    let process = start(folder, args, &[]);
+    let result = process.as_ref().map(|process| user.step(process, step, 1));
     drop(process);
-    assert_eq!(look(&Process::start(folder)), states[STEPS]);
-    is_killed
+    let is_told = matches!(result, Some(Ok(())));
+
+    let process = Process::start(folder);
+    let there = look(&process);
+    let done = step + usize::from(is_told || there == states[step + 1]);
+    assert_eq!(there, states[done], "step {step}: {result:?}");
+    for step in done..STEPS {
+        user.step(&process, step, 2).unwrap();
+    }
+    assert_eq!(look(&process), states[STEPS]);
+    !is_told
 }
 
 #[test]
-fn what_the_server_confirmed_survives_every_kill() {
+fn what_the_server_confirmed_survives_a_kill_at_any_step() {
     let folder = empty_folder("server-kills");
-    let template = folder.join("template");
+    let template = folder.join("template-0");
     fs::create_dir(&template).unwrap();
     create_account(&template, "ada");
     let user = User::new(&Process::start(&template));
-
-    assert!(!go_on(&folder.join("0"), &user, &[]));
-    let trace = fs::read_to_string(folder.join("0.trace")).unwrap();
-    let faults = kills(&trace);
-    for call in ["pwrite64", "fsync", "rename", "writev"] {
-        let is_it = |fault: &String| fault.starts_with(&format!("inject={call}:"));
-        assert!(faults.iter().any(is_it), "no {call} in {faults:?}");
+    for step in 0..STEPS {
+        let [before, after] = [step, step + 1].map(|it| folder.join(format!("template-{it}")));
+        copy(&before, &after);
+        user.step(&Process::start(&after), step, 1).unwrap();
     }
-    let killed = AtomicUsize::new(0);
-    strace::try_all(&faults, |thread, fault| {
-        let folder = folder.join(format!("{}", thread + 1));
-        let is_killed = go_on(&folder, &user, &["-e", fault]);
-        killed.fetch_add(is_killed.into(), Ordering::Relaxed);
-    });
-    // The threads do not share the work in the same way every time.
-    let (killed, faults) = (killed.into_inner(), faults.len());
-    println!("killed {killed} of {faults} times");
-    assert!(killed * 2 > faults, "killed {killed} of {faults} times");
+
+    for step in 0..STEPS {
+        let first = folder.join("0");
+        assert!(!go_on(&first, &user, step, &[]));
+        let faults = kills(&fs::read_to_string(folder.join("0.trace")).unwrap());
+        for call in ["pwrite64", "fsync", "writev"] {
+            let is_it = |fault: &String| fault.starts_with(&format!("inject={call}:"));
+            assert!(faults.iter().any(is_it), "no {call} in {faults:?}");
+        }
+        let killed = AtomicUsize::new(0);
+        strace::try_all(&faults, |thread, fault| {
+            let folder = folder.join(format!("{}", thread + 1));
+            let is_killed = go_on(&folder, &user, step, &["-e", fault]);
+            killed.fetch_add(is_killed.into(), Ordering::Relaxed);
+        });
+        // The threads do not share the work in the same way every time, and some of it is after the answer.
+        let (killed, faults) = (killed.into_inner(), faults.len());
+        println!("step {step}: no answer {killed} of {faults} times");
+        assert!(killed * 2 > faults, "step {step}: {killed} of {faults}");
+    }
 }
 
 /// The server removes versions that are old enough, and what an upload left behind. Wherever it is killed,

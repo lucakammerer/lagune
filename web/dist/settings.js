@@ -2,7 +2,8 @@
 import * as api from "./api.js";
 import { failure } from "./folder.js";
 import { ago, date } from "./names.js";
-import { ask, button, copyable, create, newName, openDialog, rowOf, say, segments, shown, shut, topOf, windowOf } from "./page.js";
+import { afterwards, ask, button, copyable, create, newName, openDialog, rowOf, say, segments, shown, shut, topOf, windowOf } from "./page.js";
+import { codeField, isAboutCode, secondFactor } from "./second-factor.js";
 import { chosenTheme, chooseTheme } from "./theme.js";
 import { language, website, words } from "./words.js";
 /** A new password has at least so many characters. The server counts them too. */
@@ -91,10 +92,19 @@ export function settings(options) {
             void showBrowsers(browsers, closing.signal);
             void reload();
         };
+        const factor = button("link", words.manage, () => {
+            let next = () => { };
+            const look = async (password) => {
+                const found = await api.secondFactor(password);
+                next = () => secondFactor(password, found);
+            };
+            askPassword(words.secondFactor, words.factorText, words.goOn, look, (dialog) => afterwards(dialog, next));
+        });
+        factor.ariaLabel = words.manageFactor;
         parts.push(heading(words.account), create("div", {}, rowOf(words.signedInAs(shown(api.account ?? "")), button("link", words.signOut, () => {
             shut(dialog);
             options.signOut();
-        })), rowOf(words.password, button("link", words.changePassword, () => changePassword(lookAgain)))), heading(words.browsers), browsers, heading(words.devices), devices, heading(words.links), links);
+        })), rowOf(words.password, button("link", words.changePassword, () => changePassword(lookAgain))), rowOf(words.secondFactor, factor)), heading(words.browsers), browsers, heading(words.devices), devices, heading(words.links), links);
         void showLinks(links, closing.signal);
         // Until the answer is there, which may have one that has just signed in.
         showDevices(devices, options.devices, reload);
@@ -226,12 +236,15 @@ function passwordField(label, autocomplete) {
 const user = () => create("input", { type: "text", autocomplete: "username", value: api.account ?? "", hidden: true });
 /** Asks for the password first. */
 function signOut(title, text, act, done) {
+    askPassword(title, text, words.signOut, act, done);
+}
+function askPassword(title, text, action, act, done) {
     const { input, label } = passwordField(words.password, "current-password");
-    const { wrong } = ask({
+    const { dialog, wrong } = ask({
         title,
         ...(text && { text }),
         content: [user(), label],
-        action: words.signOut,
+        action,
         act: async () => {
             const why = input.value ? await failure(() => act(input.value)) : "password";
             if (api.isOut(why))
@@ -244,7 +257,7 @@ function signOut(title, text, act, done) {
             }
             if (why)
                 return words.why[why];
-            done();
+            done(dialog);
             return undefined;
         },
     });
@@ -255,6 +268,9 @@ function signOut(title, text, act, done) {
 function changePassword(done) {
     const old = passwordField(words.oldPassword, "current-password");
     const fresh = passwordField(words.newPassword, "new-password");
+    // Until the server asks for one.
+    const code = codeField();
+    code.place.hidden = true;
     const rule = create("p", { className: "s", id: newName(), textContent: words.newPasswordRule });
     const isSeen = create("input", { type: "checkbox" });
     isSeen.addEventListener("change", () => {
@@ -272,6 +288,7 @@ function changePassword(done) {
             old.label,
             fresh.label,
             rule,
+            code.place,
             create("label", { className: "check" }, isSeen, words.showPasswords),
             create("label", { className: "check" }, withDevices, words.devicesToo),
         ],
@@ -290,13 +307,21 @@ function changePassword(done) {
             if ([...fresh.input.value].length < SHORTEST)
                 return bad(fresh.input, "short");
             const devices = withDevices.checked;
-            const why = await failure(() => api.changePassword(old.input.value, fresh.input.value, devices));
+            const why = await failure(() => api.changePassword(old.input.value, fresh.input.value, devices, code.input.value));
             if (api.isOut(why))
                 return undefined;
             if (why === "password")
                 return bad(old.input, why);
             if (why === "short")
                 return bad(fresh.input, why);
+            if (why === "code needed" && code.place.hidden) {
+                code.place.hidden = false;
+                code.input.focus();
+                // Nothing is wrong yet.
+                return "";
+            }
+            if (isAboutCode(why))
+                return bad(code.input, why);
             if (why)
                 return words.why[why];
             say(words.passwordChanged(devices));
@@ -304,7 +329,7 @@ function changePassword(done) {
             return undefined;
         },
     });
-    for (const { input } of [old, fresh]) {
+    for (const { input } of [old, fresh, code]) {
         input.setAttribute("aria-errormessage", wrong.id);
         input.addEventListener("input", () => {
             input.ariaInvalid = null;

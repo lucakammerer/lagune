@@ -123,6 +123,8 @@ If the container does not start again, not all of it was restored. If you can on
 
 Links that you have ended since the backup work again, if their time is not over. Look at the list in the settings of the app and end them once more.
 
+The password and the second factor are those of the backup too. If it is from before you turned the second factor on, it is off now, and nothing says so. So look in the settings of the app, and make new codes for an emergency there, because those that were used since then count again.
+
 ## Update
 
 Back up first. With compose:
@@ -149,6 +151,14 @@ In the app, or here if you do not know the old one. The command reads the new on
 docker exec -i lagune /lagune-server password /data you
 ```
 
+A second factor stays on, and the command says so. If the phone and the codes for an emergency are lost, or if somebody else had your password and turned it on, turn it off as well. After that the password is enough again.
+
+```sh
+docker exec lagune /lagune-server second-factor-off /data you
+```
+
+With a second factor, `lagune login` needs a program that is newer than 0.1.1. An older one only says `http status: 426`. Computers that are signed in already go on with it.
+
 ## Sign out
 
 The settings of the app list all browsers and computers that are signed in, each with a button to sign it out. On a computer, `lagune devices` lists them with their numbers, and `lagune sign-out <number>` or `lagune sign-out others` signs them out. Both ask for the password. `lagune sign-out` alone signs out the computer itself. The files on a computer that is signed out stay there.
@@ -157,7 +167,7 @@ A browser is signed out after 30 days without use, and 180 days after signing in
 
 ## Log
 
-`docker logs lagune` says who signed in, with the address and the name of the device, and who tried to sign in with a wrong password. A wrong one when somebody changes the password or signs out others is not in it. No password is in it, and no name that is not an account, because some type their password there. Of an IPv6 address it has the /64. After 50 wrong tries within ten minutes for one account the others for it are not listed. The same goes for all names without an account together.
+`docker logs lagune` says who signed in, with the address and the name of the device, and who tried to sign in with a wrong password. A wrong one when somebody changes the password or signs out others is not in it. If an account has a second factor, `right password, wrong code` or `right password, one code after too many wrong ones` means that somebody knows the password, also with `in the settings` at the end. If that was not you, change it. The log also says when a second factor was turned on or off. No password is in it, and no name that is not an account, because some type their password there. Of an IPv6 address it has the /64. After 50 wrong passwords within ten minutes for one account the others for it are not listed, and the same goes for wrong codes. The same goes for all names without an account together.
 
 It also says when a link was made or ended, with the account and the number of the link. The number is in the address too, but nobody gets in with it. Neither the secret of the link nor the name of the file is in the log.
 

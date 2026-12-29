@@ -8,6 +8,7 @@ mod garbage;
 mod history;
 mod network;
 mod places;
+mod second_factor;
 mod shares;
 mod sign_ins;
 mod space;
@@ -72,6 +73,8 @@ pub enum Error {
     Demo(Limit),
     /// So much is on its way to others that there is no memory for one more answer.
     Busy,
+    /// The password is right, but the account has a second factor, and there was no code.
+    CodeNeeded,
     /// Whoever asks says something that no version of the program has ever said.
     NotUnderstood,
 }

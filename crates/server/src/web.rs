@@ -14,7 +14,9 @@ use axum::{
     Json, Router,
     body::{Body, BodyDataStream, Bytes},
     extract::{DefaultBodyLimit, FromRequest, FromRequestParts, Path, Query, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Version, header, request::Parts},
+    http::{
+        Extensions, HeaderMap, HeaderValue, Method, StatusCode, Version, header, request::Parts,
+    },
     middleware::{Next, from_fn, from_fn_with_state, map_response},
     response::{IntoResponse, Redirect, Response},
     routing::{MethodRouter, get, post},
@@ -116,7 +118,20 @@ pub fn routes(base: &str, accounts: &Arc<Accounts>) -> Router<Arc<Accounts>> {
                 &at("web/devices/out"),
                 post(sign_out_devices).layer(small()),
             )
-            .route(&at("web/password"), post(password).layer(small()));
+            .route(&at("web/password"), post(password).layer(small()))
+            .route(&at("web/second-factor"), post(factor).layer(small()))
+            .route(
+                &at("web/second-factor/on"),
+                post(turn_on_second_factor).layer(small()),
+            )
+            .route(
+                &at("web/second-factor/codes"),
+                post(renew_codes).layer(small()),
+            )
+            .route(
+                &at("web/second-factor/off"),
+                post(turn_off_second_factor).layer(small()),
+            );
     }
     router = router
         .layer(from_fn(only_for_the_app))
@@ -182,7 +197,7 @@ include!(concat!(env!("OUT_DIR"), "/files.rs"));
 const PAGE: &str = include_str!("../../../web/index.html");
 
 /// In place of `{{name}}` in our pages.
-const NAME: &str = "Lagune";
+pub const NAME: &str = "Lagune";
 
 pub fn with_name(page: &str) -> String {
     page.replace("{{name}}", NAME)
@@ -570,6 +585,8 @@ fn visitor(demo: &Demo, headers: &HeaderMap) -> Option<Token> {
 struct Login {
     name: String,
     password: String,
+    /// The app asks its user for one only after [`Error::CodeNeeded`].
+    code: Option<String>,
     /// What its user sees in the list of devices.
     device: String,
 }
@@ -600,7 +617,8 @@ async fn login(State(accounts): Shared, request: Request) -> Result<Response, Fa
     let turn = turn_to_hash().await?;
     let token = aside(move || {
         let _turn = turn;
-        let token = accounts.login_browser(&login.name, &login.password, &login.device);
+        let code = login.code.as_deref();
+        let token = accounts.add(&login.name, &login.password, code, &login.device, true);
         sign_ins::note(&accounts, &login.name, &login.device, &extensions, &token);
         token
     })
@@ -717,28 +735,128 @@ fn done_or_wrong_password(is_done: bool) -> Response {
     }
 }
 
+fn json_or_wrong_password(answer: Option<impl Serialize>) -> Response {
+    match answer {
+        Some(answer) => Json(answer).into_response(),
+        None => done_or_wrong_password(false),
+    }
+}
+
 #[derive(Deserialize)]
 struct Password {
     old: String,
+    /// As in [`Login`].
+    code: Option<String>,
     new: String,
     /// Whether to sign out all devices that sync too.
     #[serde(default)]
     devices: bool,
 }
 
+/// Does `work` for whoever has this `token`, when it is their turn. A code may be needed for it, and the log
+/// has to say if it was wrong. For `done` see [`sign_ins::note_change`].
+async fn with_password<T: Send + 'static>(
+    accounts: Arc<Accounts>,
+    token: Token,
+    extensions: Extensions,
+    done: Option<&'static str>,
+    work: impl FnOnce(&Accounts) -> Result<Option<T>, Error> + Send + 'static,
+) -> Result<Option<T>, Failure> {
+    let work = move || {
+        let name = accounts.name(&token)?;
+        let result = work(&accounts);
+        sign_ins::note_change(&accounts, &name, done, &extensions, &result);
+        result
+    };
+    Ok(aside(work).await?)
+}
+
 async fn password(
     State(accounts): Shared,
+    extensions: Extensions,
     Ask(who, ask): Ask<Password>,
 ) -> Result<Response, Failure> {
     if ask.new.chars().count() < SHORTEST_PASSWORD {
         return Ok(why(StatusCode::BAD_REQUEST, "short"));
     }
     let turn = turn_to_hash().await?;
-    let is_changed = aside(move || {
-        let Password { old, new, devices } = ask;
-        accounts.change_password(&who.token, &old, &new, devices, turn)
-    });
-    Ok(done_or_wrong_password(is_changed.await?))
+    let work = move |accounts: &Accounts| {
+        let code = ask.code.as_deref();
+        let is_changed =
+            accounts.change_password(&who.token, &ask.old, code, &ask.new, ask.devices, turn)?;
+        Ok(is_changed.then_some(()))
+    };
+    let changed = with_password(accounts, who.token, extensions, None, work).await?;
+    Ok(done_or_wrong_password(changed.is_some()))
+}
+
+/// What everything about the second factor needs.
+#[derive(Deserialize)]
+struct Factor {
+    password: String,
+    /// As in [`Login`].
+    code: Option<String>,
+}
+
+/// Not a `GET` with only the cookie: whoever has taken that must not learn whether there is one.
+async fn factor(State(accounts): Shared, Ask(who, ask): Ask<Factor>) -> Result<Response, Failure> {
+    let turn = turn_to_hash().await?;
+    let work = move || accounts.second_factor(&who.token, &ask.password, turn);
+    Ok(json_or_wrong_password(aside(work).await?))
+}
+
+#[derive(Deserialize)]
+struct NewFactor {
+    password: String,
+    key: String,
+    code: String,
+}
+
+/// Those for an emergency.
+#[derive(Serialize)]
+struct Codes {
+    codes: Vec<String>,
+}
+
+async fn turn_on_second_factor(
+    State(accounts): Shared,
+    extensions: Extensions,
+    Ask(who, ask): Ask<NewFactor>,
+) -> Result<Response, Failure> {
+    let turn = turn_to_hash().await?;
+    let work = move |accounts: &Accounts| {
+        accounts.turn_on_second_factor(&who.token, &ask.password, &ask.key, &ask.code, turn)
+    };
+    let done = Some("second factor turned on");
+    let codes = with_password(accounts, who.token, extensions, done, work).await?;
+    Ok(json_or_wrong_password(codes.map(|codes| Codes { codes })))
+}
+
+async fn renew_codes(
+    State(accounts): Shared,
+    extensions: Extensions,
+    Ask(who, ask): Ask<Factor>,
+) -> Result<Response, Failure> {
+    let turn = turn_to_hash().await?;
+    let work = move |accounts: &Accounts| {
+        accounts.renew_codes(&who.token, &ask.password, ask.code.as_deref(), turn)
+    };
+    let codes = with_password(accounts, who.token, extensions, None, work).await?;
+    Ok(json_or_wrong_password(codes.map(|codes| Codes { codes })))
+}
+
+async fn turn_off_second_factor(
+    State(accounts): Shared,
+    extensions: Extensions,
+    Ask(who, ask): Ask<Factor>,
+) -> Result<Response, Failure> {
+    let turn = turn_to_hash().await?;
+    let work = move |accounts: &Accounts| {
+        accounts.turn_off_second_factor(&who.token, &ask.password, ask.code.as_deref(), turn)
+    };
+    let done = Some("second factor turned off");
+    let done = with_password(accounts, who.token, extensions, done, work).await?;
+    Ok(done_or_wrong_password(done.is_some()))
 }
 
 #[derive(Serialize)]
@@ -1827,6 +1945,12 @@ impl IntoResponse for Failure {
         use engine::Error::{NotEmpty, ParentNotAFolder, ParentNotFound};
         match self.0 {
             Error::Refused(Refusal::Denied) => StatusCode::UNAUTHORIZED.into_response(),
+            Error::Refused(Refusal::WrongCode) => why(StatusCode::FORBIDDEN, "code"),
+            Error::Refused(Refusal::TwoCodes) => why(StatusCode::FORBIDDEN, "two_codes"),
+            // A page from before there were codes takes this status for a sign that it is too old, and says
+            // that it has to be loaded again.
+            Error::CodeNeeded => why(StatusCode::UNPROCESSABLE_ENTITY, "code_needed"),
+            Error::NotUnderstood => StatusCode::BAD_REQUEST.into_response(),
             Error::Changed => why(StatusCode::CONFLICT, "changed"),
             Error::Taken(path) => {
                 let why = serde_json::json!({ "error": "taken", "path": path });

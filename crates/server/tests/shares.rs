@@ -589,6 +589,10 @@ fn a_visitor_changes_nothing() {
             "browsers/out",
             "devices/out",
             "password",
+            "second-factor",
+            "second-factor/on",
+            "second-factor/codes",
+            "second-factor/off",
             "share",
             "share/end",
         ] {
@@ -834,6 +838,36 @@ fn a_link_with_a_password_needs_it() {
     let mut links: Vec<_> = links.map(|it| it["password"].as_bool().unwrap()).collect();
     links.sort();
     assert_eq!(links, [false, true]);
+}
+
+/// Visitors have no account, so nobody asks them for its code. And what they have replaces no code.
+#[test]
+fn a_second_factor_is_only_for_the_account() {
+    let (process, folder) = start("shares-factor");
+    let ada = Owner::new(&process, "ada");
+    fill(&ada);
+    let open = ada.share(1);
+    // Even if somebody has chosen the same password for a link.
+    let locked = ada.share_with(json!({ "id": id(2), "days": 7, "password": PASSWORD }));
+    let sql = "INSERT INTO second_factors SELECT id, x'00', 0 FROM accounts WHERE name = 'ada'";
+    assert_eq!(database(&folder).execute(sql, ()).unwrap(), 1);
+    let body = json!({ "name": "ada", "password": PASSWORD, "device": "x" }).to_string();
+    let sign_in = ask(&process, "POST /web/login", &[APP, JSON], body.as_bytes());
+    assert_eq!(sign_in.outcome(), (422, "code_needed".into()));
+
+    let guest = open.visit(&process);
+    assert_eq!(guest.file(2).body, b"inside");
+    let unlocked = locked.unlock(&process, HERE, PASSWORD);
+    assert_eq!(unlocked.status, 200);
+    for cookie in [guest.cookie, unlocked.cookie()] {
+        let (_, pass) = cookie.split_once('=').unwrap();
+        let cookie = format!("{cookie}; __Host-token={pass}");
+        let headers = [APP, JSON, ("cookie", &*cookie), ("lagune-account", "ada")];
+        for what in ["GET /web/recent", "POST /web/second-factor"] {
+            let answer = ask(&process, what, &headers, body.as_bytes());
+            assert_eq!(answer.status, 401, "{what}");
+        }
+    }
 }
 
 /// Neither way round, although both are for the same address.

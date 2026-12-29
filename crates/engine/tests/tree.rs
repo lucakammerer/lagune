@@ -875,19 +875,35 @@ fn synced_with(tree: &Tree) -> Synced {
     synced
 }
 
+fn move_into(id: u128, parent: u128, name: &str) -> Op {
+    Op::Move {
+        id: FileId(id),
+        parent: FileId(parent),
+        name: name.into(),
+    }
+}
+
+/// Two local moves close a circle with a remote one. The old place of the folder 1 is in that circle, so
+/// only the move of the other one has to be undone.
+#[test]
+fn no_more_moves_are_undone_than_needed() {
+    let start = [folder(6, 0, "6"), folder(5, 0, "5"), folder(1, 6, "1")];
+    let old = changed(&Tree::default(), &start);
+    let remote = changed(&old, &[move_into(5, 6, "5")]);
+    let local = changed(&old, &[move_into(1, 5, "1"), move_into(6, 1, "6")]);
+    let mut synced = synced_with(&old);
+    let merged = merge(&mut synced, &remote, &local, &NONE, &Held::default());
+    assert_eq!(merged, Ok(changed(&remote, &[move_into(1, 5, "1")])));
+}
+
 /// Two local moves are undone because they close a circle with a remote one. If only one of them is
 /// back in its old place when the sync stops, the other one must not count again.
 #[test]
 fn moves_that_were_undone_stay_undone() {
     let start = [folder(6, 0, "6"), folder(5, 0, "5"), folder(1, 6, "1")];
     let old = changed(&Tree::default(), &start);
-    let move_into = |id, parent, name: &str| Op::Move {
-        id: FileId(id),
-        parent: FileId(parent),
-        name: name.into(),
-    };
-    let remote = changed(&old, &[move_into(5, 6, "5")]);
-    let mut local = changed(&old, &[move_into(1, 5, "1"), move_into(6, 1, "6")]);
+    let remote = changed(&old, &[move_into(5, 1, "5")]);
+    let mut local = changed(&old, &[move_into(1, 5, "1"), move_into(6, 5, "6")]);
     let mut synced = synced_with(&old);
     let merged = merge(&mut synced, &remote, &local, &NONE, &Held::default()).unwrap();
     for op in plan(&local, &merged) {
@@ -898,7 +914,7 @@ fn moves_that_were_undone_stay_undone() {
             Ok(&merged)
         );
     }
-    assert_eq!(local, merged);
+    assert_eq!(local, remote);
 }
 
 /// Each user moved one of two folders into the other one, and the sync stopped right after the local

@@ -24,6 +24,8 @@ pub enum Part {
     Rules,
 }
 
+type Place = (FileId, String);
+
 struct Touch {
     device: usize,
     /// Which change this belongs to.
@@ -57,6 +59,8 @@ pub struct Users {
     deletions: BTreeMap<FileId, BTreeSet<usize>>,
     /// What everybody had after the last pause.
     pub settled: Items,
+    /// Every place where a user had a folder since the last pause, if that user has moved it.
+    pub moves: BTreeMap<FileId, BTreeMap<usize, Vec<Place>>>,
     /// What every change was about.
     changes: Vec<Ids>,
     /// The bytes that no user replaced or deleted after seeing them. Bytes that were written
@@ -109,6 +113,7 @@ impl Users {
             deleted: Ids::new(),
             deletions: BTreeMap::new(),
             settled: Items::new(),
+            moves: BTreeMap::new(),
             changes: Vec::new(),
             latest: BTreeSet::new(),
             written: BTreeSet::new(),
@@ -239,6 +244,12 @@ impl Users {
         }
         self.changes.push(about);
         self.log.extend(touches);
+        for (id, item) in new.iter().filter(|(_, item)| item.bytes.is_none()) {
+            if let Some(old) = old.get(id).filter(|old| old.place != item.place) {
+                let places = self.moves.entry(*id).or_default().entry(device).or_default();
+                places.extend([old.place.clone(), item.place.clone()]);
+            }
+        }
         self.record(old, new);
         let wanted = self.wanted.keys();
         let deleted = wanted.filter(|id| old.contains_key(id) && !new.contains_key(id));
@@ -289,6 +300,45 @@ impl Users {
     pub fn is_overruled(&self, id: FileId) -> bool {
         let users = self.deletions.get(&id);
         users.is_some_and(BTreeSet::is_empty)
+    }
+
+    /// Where the users want `id` now, as far as each of them knows.
+    fn last_places(&self, id: FileId) -> impl Iterator<Item = &Place> {
+        let moves = self.moves.get(&id);
+        let wanted = self.wanted.get(&id).filter(|_| moves.is_none());
+        let moved = moves.into_iter().flat_map(BTreeMap::values);
+        moved
+            .filter_map(|places| places.last())
+            .chain(wanted.map(|item| &item.place))
+    }
+
+    /// All moves of the users together can put a folder into itself, although no two of them contradict each
+    /// other. Then the engine has to undo one of them, no matter which. Says whether it did that with `id`,
+    /// and with nothing else in that circle.
+    pub fn is_undone(&self, id: FileId, now: &Items) -> bool {
+        let above = |id: FileId| {
+            let mut above = Ids::new();
+            let mut left = vec![id];
+            while let Some(id) = left.pop() {
+                let parents = self.last_places(id).map(|place| place.0);
+                left.extend(parents.filter(|&parent| above.insert(parent)));
+            }
+            above
+        };
+        let is_in = |id: FileId, (parent, name): &Place| {
+            now.get(&id).is_some_and(|item| {
+                let made_room = item.place.1.contains("(conflict");
+                item.place.0 == *parent && (item.place.1 == *name || made_room)
+            })
+        };
+        let circle = above(id).into_iter().filter(|&other| above(other).contains(&id));
+        let circle: Ids = circle.collect();
+        let mut others = circle.iter().filter(|&&other| other != id);
+        let moves = self.moves.get(&id).into_iter().flat_map(BTreeMap::values);
+        let mut before = moves.flat_map(|places| places.split_last().map_or(&[][..], |it| it.1));
+        circle.contains(&id)
+            && before.any(|place| is_in(id, place))
+            && others.all(|&other| self.last_places(other).any(|place| is_in(other, place)))
     }
 
     /// Everybody has the same from now on.

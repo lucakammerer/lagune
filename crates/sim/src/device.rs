@@ -390,6 +390,11 @@ impl Device {
         node.is_some_and(|node| (node.parent, &node.name) == (place.0, &place.1))
     }
 
+    /// Whether it knows that the server has `id`.
+    pub fn knows(&self, id: FileId) -> bool {
+        self.remote.get(id).is_some()
+    }
+
     /// What is new here, but the server has something else in its place that never was there on this disk.
     /// So it has to make room. If its user has replaced what was there, it has not.
     pub fn in_the_way(&self, disk: &Disk) -> impl Iterator<Item = FileId> {

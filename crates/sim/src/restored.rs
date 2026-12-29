@@ -116,6 +116,32 @@ fn what_the_server_has_forgotten_is_done_again() {
     }
 }
 
+/// A user takes a file out of the sync, puts another one in its place, and then swaps the two. Before that is
+/// sent, the server is restored and has the first file again. The other device sends once more that it was
+/// deleted, which must not take it from its user.
+#[test]
+fn what_is_back_in_its_place_is_not_deleted_again_after_a_restore() {
+    for (first, seed) in with_seeds([0, 1]) {
+        let mut world = world(Engine::default(), seed, &["a=1"]);
+        add(&mut world, 0, &[".git/"]);
+        world.disks[0].relocate("a", ".git/a");
+        add(&mut world, 0, &["a=2"]);
+        sync(&mut world);
+        assert_eq!(on_server(&world), paths(&["a=2"]));
+        world.disks[0].relocate("a", ".git/b");
+        world.disks[0].relocate(".git/a", "a");
+        world.restore();
+        world.catch_up(first).unwrap();
+        sync(&mut world);
+        // The other device still has the second file, and nobody knows any more which one came later.
+        let expected = match first {
+            0 => ["a=1", "a (conflict)=2"],
+            _ => ["a=2", "a (conflict)=1"],
+        };
+        assert_eq!(on_server(&world), paths(&expected));
+    }
+}
+
 /// The device was offline since before the backup, so it has seen nothing that the server has
 /// forgotten. Its user changed something too.
 #[test]

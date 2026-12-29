@@ -149,6 +149,22 @@ fn a_deleted_copy_may_be_made_again() {
     assert_eq!(check(4797799956056016941, Engine::default()), Ok(()));
 }
 
+/// These were rare enough for many hours. One lost a file after a restore of the server, one undid two folder
+/// moves instead of one, and in the others the simulator was wrong. The tests that say how are in `restored.rs`,
+/// `lib.rs`, and `tree.rs` of the engine.
+#[test]
+fn histories_that_only_long_runs_found_pass() {
+    for seed in [
+        36000534150,
+        17350226354865291933,
+        37000444569,
+        38000282596,
+        39000414304,
+    ] {
+        assert_eq!(check(seed, Engine::default()), Ok(()));
+    }
+}
+
 /// This engine deletes what got a new id after a computer went back, as soon as the server has it. The same
 /// bytes are often still in another file, so only its user would notice. The simulator does before anything is
 /// sent. For what gets lost without a deletion, see `catches_the_loss_of_what_got_a_new_id` in `lib.rs`.

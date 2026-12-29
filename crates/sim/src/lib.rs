@@ -536,6 +536,13 @@ impl World {
             let folders = gone.flat_map(|(id, _)| iter::successors(above(id), above));
             let returned = folders.filter(|&id| server.has_returned(id));
             self.users.returned.extend(returned);
+            // All had it after the last pause, but this device does not know that. So its computer went back,
+            // and it has made this conflict copy again. For the engine that is another version.
+            let changed_here = old.iter().filter(|&(id, item)| new.get(id) != Some(item));
+            let made_again = changed_here.map(|(id, _)| *id);
+            let settled = &self.users.settled;
+            let made_again = made_again.filter(|id| settled.contains_key(id) && !this.knows(*id));
+            self.users.disputed.extend(made_again);
             let names = now.iter().filter_map(|id| Some(&new.get(id)?.place.1));
             let on_detour = names.filter(|name| name.starts_with(DETOUR));
             self.users.names.extend(on_detour.cloned());
@@ -746,6 +753,7 @@ impl World {
             self.check_undisputed(&now, has_gone_back)?;
         }
         self.users.disputed.clear();
+        self.users.moves.clear();
         self.users.forget_deletions();
         self.users.known.extend(now.keys());
         self.users.settled.clone_from(&now);
@@ -893,7 +901,7 @@ impl World {
                 let made_room = now.place.0 == wanted.place.0 && now.place.1.contains("(conflict");
                 now.bytes == wanted.bytes && (now.place == wanted.place || made_room)
             });
-            if !is_same {
+            if !is_same && !self.users.is_undone(*id, now) {
                 let now = now.get(id);
                 return Err(format!(
                     "nobody disputes {id:?}: disks have {now:?}, users want {wanted:?}"
@@ -1053,6 +1061,77 @@ mod tests {
             let message = format!("nobody disputes {id:?}: disks have None");
             let is_noticed = world.settle().is_err_and(|it| it.starts_with(&message));
             assert_eq!(is_noticed, is_lost);
+        }
+    }
+
+    /// The computer goes back to just before it made a conflict copy that the server has by now. It makes the
+    /// copy again, and its user edits that before the device hears of the other one. So both versions stay.
+    #[test]
+    fn a_copy_that_is_made_again_can_be_edited_before_it_is_synced() {
+        let mut world = World::new(Engine::default(), 2, Rand64::new(0));
+        world.users.may_contradict = true;
+        let put = |disk: &mut Disk, path: &str, bytes: &str| {
+            let id = disk.get(path).unwrap().id;
+            let bytes = Some(bytes.into());
+            disk.put(path.into(), Entry { id, bytes });
+        };
+        change(&mut world, |disk, rng| {
+            disk.create("a".into(), Some("old".into()), rng);
+        });
+        world.settle().unwrap();
+        change(&mut world, |disk, _| put(disk, "a", "first"));
+        world.catch_up(0).unwrap();
+        change_on(&mut world, 1, |disk, _| put(disk, "a", "second"));
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.take_snapshot(1);
+        world.settle().unwrap();
+
+        world.go_back(1).unwrap();
+        world.sync_one(1).unwrap();
+        let mut changed = world.disks[1].clone();
+        put(&mut changed, "a (conflict)", "third");
+        world.change_to(1, changed).unwrap();
+        assert_eq!(world.settle(), Ok(()));
+        let expected = [
+            "a=first",
+            "a (conflict)=second",
+            "a (conflict) (conflict)=third",
+        ];
+        assert_eq!(ignored::on_server(&world), ignored::paths(&expected));
+    }
+
+    /// The first user puts `a` into `b`. The second one has put `c` into `d`, then `b` into `c`, and `d` into
+    /// `a`. The first and the third of these moves have nothing to do with each other, but all four together
+    /// are a circle. Which one is undone depends on the ids. A second one must not be.
+    #[test]
+    fn one_move_of_a_circle_may_be_undone_although_nobody_disputes_it() {
+        for (is_wrong, seed) in ignored::with_seeds([false, true]) {
+            let mut world = World::new(Engine::default(), 2, Rand64::new(seed));
+            world.users.may_contradict = true;
+            change(&mut world, |disk, rng| {
+                for path in ["a", "b", "c", "d"] {
+                    disk.create(path.into(), None, rng);
+                }
+            });
+            world.settle().unwrap();
+            for (from, to) in [("c", "d/c"), ("b", "d/c/b"), ("d", "a/d")] {
+                change_on(&mut world, 1, |disk, _| disk.relocate(from, to));
+            }
+            change(&mut world, |disk, _| disk.relocate("a", "b/a"));
+            if is_wrong {
+                // As an engine would leave it that undoes two of them.
+                world.disks[1].relocate("a/d/c", "c");
+                world.disks[1].relocate("c/b", "b");
+            }
+            let result = world.settle();
+            if is_wrong {
+                assert!(result.is_err_and(|violation| violation.contains("nobody disputes")));
+            } else {
+                assert_eq!(result, Ok(()));
+                let mut paths = world.disks[0].iter().map(|(path, _)| path);
+                assert!(paths.any(|path| path.split('/').count() == 4));
+            }
         }
     }
 

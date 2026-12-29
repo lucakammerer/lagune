@@ -2834,6 +2834,39 @@ fn what_was_out_of_the_sync_follows_the_rules_of_others_after_a_restore() {
     assert_eq!(fs::read(first.path("web/.env")).unwrap(), b"secret");
 }
 
+/// Its user had taken a file out of the sync and puts it back, and the backup is from before both. The other
+/// device sends once more that the file was deleted, but that is about the old one.
+#[test]
+fn what_is_back_in_the_sync_stays_when_others_delete_it_again_after_a_restore() {
+    let (process, folder) = start("restored-back");
+    let mut server = Restorable::new(process, &folder);
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(server.process(), &folder, name));
+    first.write("a", "mine");
+    first.sync();
+    second.sync();
+    server.back_up();
+
+    fs::create_dir(first.path(".git")).unwrap();
+    fs::rename(first.path("a"), first.path(".git/a")).unwrap();
+    first.write("a", "other");
+    first.sync_after_restart().unwrap();
+    second.sync_after_restart().unwrap();
+    assert_eq!(fs::read(second.path("a")).unwrap(), b"other");
+    fs::rename(first.path("a"), first.path(".git/b")).unwrap();
+    fs::rename(first.path(".git/a"), first.path("a")).unwrap();
+
+    server.restore();
+    for _ in 0..2 {
+        first.sync_after_restart().unwrap();
+        second.sync_after_restart().unwrap();
+    }
+    for computer in [&first, &second] {
+        assert_eq!(fs::read(computer.path("a")).unwrap(), b"mine");
+        assert_eq!(fs::read(computer.path("a (conflict)")).unwrap(), b"other");
+    }
+}
+
 /// The user had deleted the rules after the backup and writes new ones. The device sends both at once, so
 /// it must not wait until it has the old ones again. No other device is there to delete those.
 #[test]

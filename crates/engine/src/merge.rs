@@ -382,7 +382,9 @@ impl Synced {
     /// forbid it, so [`merge`] must not take it for a new version. `local` and `ignored` are from the last
     /// scan.
     ///
-    /// Not if both are alike, or if a conflict keeps it here: two devices can have made the same copy.
+    /// Not if both are alike, or if a conflict keeps it here: two devices can have made the same copy. But
+    /// what `remote` does not have was deleted there, also if it is in the place of something synced by now. A
+    /// restored server has it back, and will hear of that deletion again.
     pub fn is_another(
         &self,
         id: FileId,
@@ -391,9 +393,9 @@ impl Synced {
         ignored: &BTreeSet<FileId>,
     ) -> bool {
         let node = local.get(id).filter(|_| !ignored.contains(&id));
-        let is_same = node.is_some_and(|node| {
+        let is_same = node.zip(remote.get(id)).is_some_and(|(node, other)| {
             let is_kept = self.exception(id, node.parent, &node.name) == Some(false);
-            is_kept || remote.get(id) == Some(node)
+            is_kept || other == node
         });
         !self.is_shared(id) && !is_same
     }
@@ -1336,13 +1338,26 @@ fn connect(
         let mut above = id;
         while !connected.contains(&above) {
             if !way.insert(above) {
-                // The remote tree has no circle, so something in this one is elsewhere there.
-                let (moved, old) = iter::successors(Some(above), |id| Some(nodes.get(id)?.parent))
-                    .find_map(|id| {
-                        let old = remote.get(id)?;
-                        (old.parent != nodes.get(&id)?.parent).then_some((id, old))
-                    })
-                    .expect("one side alone has no circle");
+                // The remote tree has no circle, so something in this one is elsewhere there. If the old
+                // place of that is in the circle too, its user would lose this move for nothing.
+                let circle = iter::successors(Some(above), |id| Some(nodes.get(id)?.parent));
+                let mut moved = circle.take(way.len()).filter_map(|id| {
+                    let old = remote.get(id)?;
+                    (old.parent != nodes.get(&id)?.parent).then_some((id, old))
+                });
+                let is_open = |&(id, old): &(FileId, &Node)| {
+                    let parent = |id: &FileId| {
+                        let node = nodes.get(id).or(remote.get(*id)).or(local.get(*id))?;
+                        Some(node.parent)
+                    };
+                    let mut seen = BTreeSet::new();
+                    let above = iter::successors(Some(old.parent), parent);
+                    let mut above = above.take_while(|above| seen.insert(*above));
+                    !above.any(|above| above == id)
+                };
+                let first = moved.clone().next();
+                let moved = moved.find(is_open).or(first);
+                let (moved, old) = moved.expect("one side alone has no circle");
                 if let (Some(node), Some(base)) =
                     (nodes.get_mut(&moved), synced.nodes.get_mut(&moved))
                 {

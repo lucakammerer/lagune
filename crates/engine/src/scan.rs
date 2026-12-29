@@ -101,8 +101,8 @@ impl<'a> Scan<'a> {
         // Its user has changed the rules for it since then, so they decide again.
         let is_allowed = |parent: FileId| {
             let old = self.ignored_places.get(&(parent, name)).copied().flatten();
-            let is_more = |old| rules.said(name, is_folder).is_some_and(|it| it.allows_more(old));
-            old.is_some_and(is_more)
+            let is_more = |(old, said): (Said, Said)| said.allows_more(old);
+            old.zip(rules.said(name, is_folder)).is_some_and(is_more)
         };
         let exception = self.synced.exception(id, parent, name);
         let exception = exception.filter(|&is_ignored| !(is_ignored && is_allowed(parent)));

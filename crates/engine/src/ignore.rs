@@ -164,7 +164,8 @@ impl Rules {
         let path = format!("{}{name}", self.0.path);
         for folder in self.folders() {
             let path = &path[folder.path.len()..];
-            let above = path.match_indices('/').map(|(slash, _)| (&path[..slash], true));
+            let slashes = path.match_indices('/');
+            let above = slashes.map(|(slash, _)| (&path[..slash], true));
             for (path, is_folder) in above.chain([(path, is_folder)]) {
                 let patterns = folder.gitignore.iter().chain(&folder.own);
                 for pattern in patterns.filter(|it| it.matches(path.as_bytes(), is_folder)) {

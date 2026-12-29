@@ -208,7 +208,8 @@ fn a_folder_does_not_become_a_repository_because_of_another_device() {
     );
     let has_run = |path: &Path| {
         let mut git = Command::new("git");
-        git.arg("-C").arg(path).arg("status").output().unwrap();
+        git.arg("-C").arg(path).arg("status");
+        git.output().unwrap();
         ran.exists()
     };
     let (tree, cursor) = look(&stolen, 1);

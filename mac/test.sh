@@ -20,6 +20,8 @@ fail() {
   screencapture -x "$shots/failed.png" || true
   "$lagune" status --json || true
   ps -axo pid,ppid,etime,command | grep -i lagune || true
+  ui "get entire contents of window 1" || true
+  head -c 6000 ~/Library/Logs/DiagnosticReports/*agune* || true
   exit 1
 }
 # Until a command succeeds.

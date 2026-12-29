@@ -13,9 +13,11 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     static func main() {
         // `lagune` may have ended before it has read all that it gets.
         signal(SIGPIPE, SIG_IGN)
+        // Before anything in the menu bar.
+        let app = NSApplication.shared
         let delegate = App()
-        NSApplication.shared.delegate = delegate
-        withExtendedLifetime(delegate) { NSApplication.shared.run() }
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
     }
 
     func applicationDidFinishLaunching(_: Notification) {

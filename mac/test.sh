@@ -20,7 +20,7 @@ fail() {
   screencapture -x "$shots/failed.png" || true
   "$lagune" status --json || true
   ps -axo pid,ppid,etime,command | grep -i lagune || true
-  ui "get entire contents of window 1" || true
+  ui "get entire contents of every window" || true
   head -c 6000 ~/Library/Logs/DiagnosticReports/*agune* || true
   exit 1
 }
@@ -42,12 +42,13 @@ type() { events "keystroke \"$1\""; }
 syncs() { pgrep -f "Helpers/lagune sync $HOME"; }
 no_syncs() { ! syncs; }
 is_state() { [ "$("$lagune" status --json | plutil -extract state raw -)" = "$1" ]; }
-has_window() { ui "get name of window 1"; }
+# By its name, because what macOS suggests for a password is a window too.
+has_window() { ui "get name of window \"Lagune\""; }
 # What the window says to VoiceOver.
 shows() {
   osascript -e 'tell application "System Events" to tell process "Lagune"
     set texts to ""
-    repeat with part in (get entire contents of window 1)
+    repeat with part in (get entire contents of window "Lagune")
       try
         set texts to texts & (value of part as text) & linefeed
       end try
@@ -73,7 +74,7 @@ choose() {
 picture() {
   local place
   sleep 1
-  place=$(ui "get {position, size} of window 1" | tr -d ' ')
+  place=$(ui "get {position, size} of window \"Lagune\"" | tr -d ' ')
   screencapture -x -R "$place" "$shots/$1.png"
 }
 picture_of_menu() {

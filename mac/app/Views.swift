@@ -97,7 +97,7 @@ private struct SignIn: View {
                 if isRunning { ProgressView().controlSize(.small) }
                 Spacer()
                 Button(words("Anmelden", "Sign in"), action: submit)
-                    .buttonStyle(.borderedProminent).tint(accent)
+                    .buttonStyle(.borderedProminent).controlSize(.large).tint(accent)
                     .keyboardShortcut(.defaultAction)
                     .disabled(isRunning || [address, account, password, name].contains(""))
             }
@@ -177,7 +177,7 @@ private struct ChooseFolder: View {
             HStack {
                 Spacer()
                 Button(words("Synchronisieren", "Sync"), action: submit)
-                    .buttonStyle(.borderedProminent).tint(accent)
+                    .buttonStyle(.borderedProminent).controlSize(.large).tint(accent)
                     .keyboardShortcut(.defaultAction)
             }
         }

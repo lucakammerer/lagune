@@ -96,7 +96,7 @@ See the [README](../README.md#sync-a-folder). The address is then that of the pr
 
 ## Back up
 
-This copies all accounts with all versions into the folder `lagune-backup`, while the server runs and devices sync. The next time it only takes what is new, so it can run every night. The folder is a whole backup at any time, also if the computer is switched off in the middle.
+This copies all accounts with every version that the server still has into the folder `lagune-backup`, while the server runs and devices sync. The next time it only takes what is new, so it can run every night. The folder is a whole backup at any time, also if the computer is switched off in the middle.
 
 ```sh
 mkdir -p -m 700 lagune-backup
@@ -106,13 +106,19 @@ docker run --rm --user 0 -v lagune:/data -v "$PWD/lagune-backup":/backup \
 
 If it fails, it says why, and what was there before is still good. For example, it refuses if the server has less than the backup, because then the backup is what you need. After you have restored an older one on purpose, choose a new folder.
 
-It never deletes anything in the backup. If the server lets old versions go after some days, the backup keeps them. When it gets too large, begin a new folder and delete the old one after that.
+The backup is the server as it was then. If you let old versions go after some days, they are not in the next backup either. Whoever wants to go further back needs more than one. Run this after a backup, at most once a day. It keeps what is there now under its date and takes almost no space, because both have the same files on the disk:
 
-A backup on the same disk does not help if the disk breaks. It is also not encrypted: whoever has it can read all files. Only root can read this folder. Keep it on a disk that is encrypted, and encrypt it before it goes to a computer of somebody else. If another program copies it from here, not while a backup runs. Never start a server on the backup itself. Copy it first.
+```sh
+sudo cp -alT lagune-backup "lagune-backup-$(date +%F)"
+```
+
+To restore such a day, put its folder into the commands below. Delete a day whenever you like. `lagune-backup` itself never gets smaller. When it is too large, begin a new folder, and delete the old one when the new one is verified.
+
+A backup on the same disk does not help if the disk breaks. It is also not encrypted: whoever has it can read all files. Only root can read this folder. Keep it on a disk that is encrypted, and encrypt it before it goes to a computer of somebody else. If another program copies it from here, not while a backup runs, and verify the copy each time: a file of which only half arrived is never copied again. Never start a server on the backup itself. Copy it first.
 
 ## Verify
 
-This reads every byte and names every file and version that is not whole any more. It changes nothing. Do it now and then, because nobody notices a broken disk otherwise.
+This reads every byte and names every file and version that is not whole any more. It changes none of them. Do it now and then, because nobody notices a broken disk otherwise.
 
 ```sh
 docker run --rm --user 0 -v "$PWD/lagune-backup":/backup:ro ghcr.io/lucakammerer/lagune verify /backup
@@ -124,7 +130,9 @@ The same for the server itself, which goes on meanwhile:
 docker exec lagune /lagune-server verify /data
 ```
 
-If something is damaged on the server and whole in the backup, restore the backup. If something is damaged in the backup, begin a new folder.
+If something is damaged on the server, back up once more into the same folder first. That takes what is new and keeps what is whole there, even if it says in the end that something was not whole. If it refuses, the last backup is what you have. Verify the backup, and restore it.
+
+If something is damaged in the backup, back up and verify once more. If it still is, begin a new folder. Delete the old one only when the new one is verified.
 
 ## Restore
 
@@ -139,6 +147,13 @@ docker start lagune
 ```
 
 If the container does not start again, not all of it was restored. If you can only sign in with the password from the start and there are no files, nothing was. Computers that sync notice that the server is older and send again what it lacks. What somebody only had in the browser since the backup is lost.
+
+Who may sign in is as old as the backup too. So do this right after it, if it has happened since:
+
+- **The password was changed:** the old one is good again, and the new one is not. Set it once more with `docker exec -i lagune /lagune-server password /data you`.
+- **A computer or browser was signed out:** it gets in again. `lagune devices` lists them, and `lagune sign-out <number>` signs it out once more. The app can do both too.
+- **A computer was signed in:** the server does not know it. Run `lagune sign-out` and `lagune login` there, and sync a new, empty folder. In the old one, every file would be there twice after that. What is only in the old one, copy over by hand.
+- **An account was made:** it is gone with its files, unless they are on a computer.
 
 A backup from before `lagune-backup`, which is a file `lagune.tar.gz`, comes back like this:
 

@@ -21,15 +21,27 @@ Lagune is young. Keep a backup of Nextcloud until long after the move.
 
 ## 1. Look
 
+Load everything onto this computer first. What is not here cannot come along, and the program of Nextcloud does not always say that something is missing:
+
+- In its settings, choose all folders. Those that somebody has deselected are only on the server, and so are large ones, if it asked before loading them and nobody answered.
+- If it only shows files and loads them when needed, tell it to keep all of them on this computer.
+
 `lagune check` changes nothing and needs no server. Every version after 0.1.1 has it.
 
 ```sh
 lagune check ~/Nextcloud
 ```
 
-It says how much there is, and what will not come along: what a `.gitignore` names, the data of Git, symbolic links, and what cannot be read. If you miss something of that on another computer later, this is why. `--all` lists every single file. Commits that you have not pushed are only in the `.git` folder, so push them.
+It says how much there is, and what will not come along: what a `.gitignore` names, the data of Git, symbolic links, and what cannot be read. If you miss something of that on another computer later, this is why. It also names files like `film.mp4.nextcloud`, which only stand for one on the server. `--all` lists every single file. Commits that you have not pushed are only in the `.git` folder, so push them.
 
-If Nextcloud only shows some of the files here and downloads them when needed, let it download all of them first. What is not here cannot come along.
+Then ask the server of Nextcloud itself, with [rclone](https://rclone.org/install/). The address is in the settings of its Files app under WebDAV, and an app password is made in the settings under Security. Delete that password when you have moved.
+
+```sh
+rclone config create nextcloud webdav vendor=nextcloud url=https://cloud.example.com/remote.php/dav/files/you user=you pass=app-password
+rclone check nextcloud: ~/Nextcloud --one-way --size-only
+```
+
+This changes nothing. It compares the name and size of every file on the server with this computer, and names what is not here. Go on when it says `0 differences found`.
 
 ## 2. Copy
 
@@ -37,7 +49,7 @@ Set up the server as in [self-hosting.md](self-hosting.md), with TLS and a backu
 
 ```sh
 lagune pause
-rsync -a --delete --exclude '.sync_*' --exclude '._sync_*' --exclude .nextcloudsync.log --exclude .cloud-unfinished ~/Nextcloud/ ~/Lagune/
+rsync -a --update --exclude '.sync_*.db*' --exclude '._sync_*.db*' --exclude .nextcloudsync.log --exclude .cloud-unfinished ~/Nextcloud/ ~/Lagune/
 lagune resume
 ```
 
@@ -47,7 +59,7 @@ On every other computer, only sign in and sync an empty folder. Do not copy ther
 
 ## 3. Two weeks side by side
 
-Work in `~/Nextcloud` as before, and nowhere else. Run the copy from above again now and then, always on the same computer and best every evening. It makes `~/Lagune` the same as `~/Nextcloud`, so what you change only in `~/Lagune` is gone after that. The server still has it as an earlier version.
+Work in `~/Nextcloud` as before, and nowhere else. Run the copy from above again now and then, always on the same computer and best every evening. It only adds what is new or newer. It deletes nothing and leaves a file alone that is newer in `~/Lagune`. So what you delete or rename in Nextcloud stays in `~/Lagune` under its old name until step 5.
 
 In these weeks, try in Lagune what you do every day: open files on the phone, bring a deleted file back, restore a backup.
 
@@ -56,10 +68,16 @@ In these weeks, try in Lagune what you do every day: open files on the phone, br
 On a second computer, both folders came from their servers. When neither program has anything left to do, compare them there:
 
 ```sh
-diff -r --no-dereference -x '.sync_*' -x '._sync_*' -x .nextcloudsync.log -x .cloud-unfinished ~/Nextcloud ~/Lagune
+diff -r --no-dereference -x '.sync_*.db*' -x '._sync_*.db*' -x .nextcloudsync.log -x .cloud-unfinished ~/Nextcloud ~/Lagune
 ```
 
-This reads every byte. It may only name what `lagune check` has named. With one computer, do that with any other Linux computer that you sign in for an hour.
+This reads every byte. What it can name:
+
+- **Only in Nextcloud:** what `lagune check` has named. Anything else is missing.
+- **Only in Lagune:** what you have deleted or renamed in Nextcloud since the first copy, or what the program of Nextcloud itself leaves out.
+- **Files that differ:** the date of the one in `~/Lagune` was newer. Look at both and keep the right one.
+
+With one computer, do that with any other Linux computer that you sign in for an hour.
 
 Also compare the server with itself. This reads all of its files and prints what is damaged, see [Verify](self-hosting.md#verify):
 
@@ -71,19 +89,34 @@ docker exec lagune /lagune-server verify /data
 
 1. Stop working for a moment, and let Nextcloud finish on all computers.
 2. End the program of Nextcloud on all of them, and take it out of what starts by itself. Do not delete anything.
-3. Copy once more as in step 2, and compare as in step 4.
-4. From now on, work only in `~/Lagune`.
+3. Copy once more as in step 2, and compare as in step 4. Delete in `~/Lagune` what you had deleted in Nextcloud.
+4. Run `rclone check` from step 1 again with `~/Lagune` instead of `~/Nextcloud`. It names what the server of Nextcloud has and `~/Lagune` does not. That may only be what you have just deleted.
+5. Give the old folder another name. Then a copy that somebody starts out of habit, or that runs by itself, finds nothing and changes nothing:
 
-Leave the server of Nextcloud and its folders as they are for some more weeks. Nobody writes to them any more. Delete them only when you have restored a backup of Lagune once.
+```sh
+mv -T ~/Nextcloud ~/Nextcloud-old
+```
+
+From now on, work only in `~/Lagune`.
+
+Leave the server of Nextcloud and `~/Nextcloud-old` as they are. Nobody writes to them any more, and they are your way back. Whether they ever go is up to you. Before that, all of this has to be certain:
+
+- Step 4 of the switch has found nothing missing, and it asked the server, not only a computer. The same goes for everybody else who has an account there.
+- What Lagune does not have is somewhere else: calendars, contacts, earlier versions, the trash.
+- You have restored a backup of Lagune once, and found your files in it.
+- There is a verified backup of Lagune on another disk.
 
 ## Going back
 
 **During the two weeks:** Nextcloud has everything. End `lagune sync`, run `lagune sign-out`, and delete `~/Lagune`.
 
-**After the switch:** what is new is only in Lagune. End `lagune sync` on all computers. Then copy on the computer that has made the copies before, and start the program of Nextcloud after that:
+**After the switch:** what is new is only in Lagune. End `lagune sync` on all computers when `lagune status` has nothing left to say there. Then copy on the computer that has made the copies before:
 
 ```sh
+mv -T ~/Nextcloud-old ~/Nextcloud &&
 rsync -a --exclude .cloud-unfinished ~/Lagune/ ~/Nextcloud/
 ```
 
-This deletes nothing, so what you have deleted or renamed since the switch is there again with its old name. Nothing is missing. Earlier versions stay on the server of Lagune, so keep its last backup.
+Start the program of Nextcloud only if `rsync` has said nothing. If a folder has become a file since, it cannot replace that folder and says so. Then give the folder in `~/Nextcloud` another name, and run the second line again.
+
+This deletes nothing, so what you have deleted or renamed since the switch is there again with its old name. What a `.gitignore` names was never synced, so what another computer has of that since the switch is only there. Earlier versions stay on the server of Lagune, so keep its last backup.

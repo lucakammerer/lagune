@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds the image and the program, and tries both as the documents say: every command is taken out of README.md,
 # docs/self-hosting.md and the website and run literally. `./image.sh published` builds nothing and only starts what
-# ghcr.io has. Needs Linux, Docker, curl, jq and Python, the ports 443, 8000 and 8001, and no container or volume
+# ghcr.io has. Needs Linux, Docker, curl, jq and Python, the ports 443, 8000, 8001 and 8002, and no container or volume
 # called `lagune`, because those of the documents have that name.
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -153,6 +153,7 @@ wait %1 2> /dev/null || true
 echo "--- back up while a computer syncs, and restore"
 cd "$work"
 backup=$(block docs/self-hosting.md 'mkdir -p -m 700 lagune-backup')
+keep=$(block docs/self-hosting.md 'sudo cp')
 verify=$(block docs/self-hosting.md 'docker run --rm --user 0 -v "$PWD/lagune-backup":/backup:ro')
 restore=$(block docs/self-hosting.md $'docker stop lagune\ndocker run --rm -v lagune:/data -v "$PWD/lagune-backup"')
 whole() { is "$1" "$(bash -ec "$2" | cut -d, -f1)" "accounts: 1"; }
@@ -163,7 +164,12 @@ until_there "$work/home/Lagune/part-1"
 for number in 1 2 3; do
   bash -ec "$backup"
   whole "backup $number, made under load, is whole" "$verify"
+  [ $number != 1 ] || bash -ec "$keep"
 done
+kept=$(echo lagune-backup-*)
+whole "the first one is still whole" "${verify//lagune-backup/$kept}"
+is "and still another one" \
+  "$(sudo sh -c "cmp -s lagune-backup/lagune/*/journal.sqlite $kept/lagune/*/journal.sqlite && echo the same || echo another")" another
 kill $writes
 is "only root can read it" "$(stat -c %a lagune-backup) $(sudo stat -c '%a %u' lagune-backup/lagune)" "700 700 0"
 # Not in the backup.
@@ -193,7 +199,7 @@ here_and_there "and what was newer comes back from the computer"
 whole "the server is whole" "$(block docs/self-hosting.md 'docker exec lagune /lagune-server verify')"
 pkill -x lagune
 wait 2> /dev/null || true
-sudo rm -rf lagune-backup nothing
+sudo rm -rf lagune-backup "$kept" nothing
 
 echo "--- a backup from before"
 docker stop lagune > /dev/null
@@ -216,39 +222,83 @@ echo "--- moving from Nextcloud"
 as() { env HOME="$work/$1" XDG_STATE_HOME= PATH="$work/bin:$PATH" "${@:2}"; }
 moving="a password for moving"
 docker exec -i lagune /lagune-server create /data/lagune mover <<< "$moving"
-mkdir -p first/Nextcloud/project/build second/Lagune
+mkdir -p first/Nextcloud/{project/build,thing} second/Lagune
 git init -q first/Nextcloud/project
 echo "build/" > first/Nextcloud/project/.gitignore
 echo "code" | tee first/Nextcloud/project/{code,build/out} > first/Nextcloud/.sync_0123456789ab.db
+echo "mine" | tee first/Nextcloud/.sync_notes.txt > first/Nextcloud/thing/old
 ln -s project first/Nextcloud/link
 cp "$work/file" first/Nextcloud/photo.jpg
+# Something else that speaks WebDAV is the server of Nextcloud. It has a file and a folder that are not here.
+rclone=rclone/rclone:1.76
+cp -a first/Nextcloud cloud
+rm cloud/.sync_*.db
+mkdir cloud/deselected
+echo "a film" | tee cloud/deselected/film.mp4 > cloud/film.mp4
+printf ' ' > first/Nextcloud/film.mp4.nextcloud
+others+=(lagune-cloud)
+docker run -d --name lagune-cloud -v "$work/cloud":/data:ro -p 127.0.0.1:8002:8080 $rclone serve webdav /data \
+  --addr :8080 --baseurl /remote.php/dav/files/you --user you --pass app-password > /dev/null
+cat > bin/rclone <<SH
+#!/bin/sh
+exec docker run --rm --network host --user $(id -u):$(id -g) -e XDG_CONFIG_HOME="\$HOME/.config" -v "$work":"$work" $rclone "\$@"
+SH
+chmod +x bin/rclone
 said=$(as first bash -ec "$(block docs/moving.md 'lagune check')")
 is "check names what stays" "$(grep -cE '^  "(project/\.git|project/build|link)": ' <<< "$said")" 3
+is "and what is not here" "$(grep -c '^  "film\.mp4\.nextcloud"$' <<< "$said")" 1
 is "and that Nextcloud is there" "$(grep -c '^  Nextcloud .*\.sync_0123456789ab\.db"$' <<< "$said")" 1
+ask_cloud=$(block docs/moving.md 'rclone config' | sed 's|https://cloud.example.com|http://127.0.0.1:8002|')
+for _ in $(seq 60); do [ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:8002/)" = 000 ] || break; sleep 0.5; done
+if as first bash -ec "$ask_cloud" > said-cloud 2>&1; then cat said-cloud; fail "rclone does not miss anything"; fi
+is "the server of Nextcloud has more" "$(grep -oE '(deselected/)?film\.mp4: file not in' said-cloud | sort | paste -sd';')" \
+  "deselected/film.mp4: file not in;film.mp4: file not in"
+rm first/Nextcloud/film.mp4.nextcloud
+cp -a cloud/{deselected,film.mp4} first/Nextcloud
+has_all() { as first bash -ec "$2" > said-cloud 2>&1 || { cat said-cloud; fail "$1"; }; echo "ok: $1"; }
+has_all "not when everything is loaded" "$ask_cloud"
 copy=$(block docs/moving.md 'lagune pause')
 compare=$(block docs/moving.md 'diff -r')
 for one in first second; do as $one lagune login http://localhost:8000 mover $one <<< "$moving"; done
 as first bash -ec "$copy"
+has_all "nor is anything missing in the copy" "$(sed -n '/^rclone check/s/Nextcloud /Lagune /p' <<< "$ask_cloud")"
 for one in first second; do as $one lagune sync "$work/$one/Lagune" 2>> "$work/said" & done
 different() { as second bash -c "$compare" | sed "s|$work/second/||g" | LC_ALL=C sort | paste -sd';'; }
 moved() {
   # As if Nextcloud had brought them there.
   rm -rf second/Nextcloud
   cp -a first/Nextcloud second
-  local expected="Only in Nextcloud/project: .git;Only in Nextcloud/project: build;Only in Nextcloud: link"
+  local expected="$2Only in Nextcloud/project: .git;Only in Nextcloud/project: build;Only in Nextcloud: link"
   for _ in $(seq 120); do [ "$(different || true)" != "$expected" ] || break; sleep 0.5; done
   is "$1" "$(different || true)" "$expected"
 }
-moved "the second computer only lacks what check has named"
+moved "the second computer only lacks what check has named" ""
 echo "later" > first/Nextcloud/later.txt
 rm first/Nextcloud/photo.jpg
 as first bash -ec "$copy"
-moved "also after copying again"
+moved "also after copying again, and nothing was deleted" "Only in Lagune: photo.jpg;"
 pkill -x lagune
 wait 2> /dev/null || true
-echo "in Lagune" > first/Lagune/new.txt
-as first bash -ec "$(block docs/moving.md 'rsync -a --exclude')"
-is "and back" "$(cat first/Nextcloud/new.txt) $([ -e first/Nextcloud/.cloud-unfinished ] || echo clean)" "in Lagune clean"
+echo "newer" > first/Lagune/project/code
+as first bash -ec "$copy"
+is "a copy leaves alone what is newer" "$(cat first/Lagune/project/code)" newer
+as first bash -ec "$(block docs/moving.md 'mv -T ~/Nextcloud ')"
+rm -r first/Lagune/{thing,later.txt}
+echo "in Lagune" | tee first/Lagune/new.txt > first/Lagune/thing
+now() { (cd first/Lagune && find . -type f -exec sha256sum {} + | sort | sha256sum); }
+before=$(now)
+as first bash -c "$copy" 2> /dev/null
+is "after the switch, a copy changes nothing" "$(now)" "$before"
+mkdir first/Nextcloud
+as first bash -c "$copy"
+is "nor if there is an empty folder" "$(now)" "$before"
+back=$(block docs/moving.md 'mv -T ~/Nextcloud-old')
+if as first bash -ec "$back" 2> /dev/null; then fail "rsync does not say that a folder is in the way"; fi
+mv first/Nextcloud/thing first/Nextcloud/thing-old
+as first bash -ec "$(tail -n 1 <<< "$back")"
+is "and back" "$(cat first/Nextcloud/{new.txt,thing,project/code} | paste -sd' ') $([ -e first/Nextcloud/.cloud-unfinished ] || echo clean)" \
+  "in Lagune in Lagune newer clean"
+docker rm -f lagune-cloud > /dev/null
 
 echo "--- new password"
 cd "$here"

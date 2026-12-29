@@ -887,6 +887,40 @@ fn what_others_say_about_folders_does_not_send_what_takes_the_place_of_a_file() 
     }
 }
 
+/// Others take the rule away, so `.env` stays ignored without one. Its user makes a folder of it, or the
+/// other way round, and says something about it before the next sync. That counts for what is there now.
+#[test]
+fn what_its_user_allows_is_sent_also_if_its_kind_changed() {
+    let (folder, file) = ((".env=old", ".env/x"), (".env/x=old", ".env"));
+    let cases = [
+        (folder, Some("!.env/"), true),
+        (folder, None, true),
+        (file, Some("!.env"), true),
+        (file, Some("!.env/"), false),
+    ];
+    for (((old, new), rule, is_allowed), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[old, ".git/"]);
+        world.catch_up(1).unwrap();
+        add(&mut world, 0, &[".gitignore=other"]);
+        sync(&mut world);
+        remove(&mut world.disks[1], ".env");
+        add(&mut world, 1, &[&format!("{new}=new")]);
+        if let Some(rule) = rule {
+            add(&mut world, 1, &[&format!(".laguneignore={rule}")]);
+        } else {
+            let (id, bytes) = (FileId(1), Some(index(&[new])));
+            world.disks[1].put(".git/index".into(), Entry { id, bytes });
+        }
+        sync(&mut world);
+        let is_sent = world.kept.contains(&b"new"[..]);
+        assert_eq!(is_sent, is_allowed, "{new}, {rule:?}, seed {seed}");
+        assert!(!world.kept.contains(&b"old"[..]));
+    }
+}
+
 /// The first user replaces the rules, but deletes the new ones before the second device has them. Then
 /// the rules in the folder are replaced. These are there again, but the others are still missing.
 #[test]

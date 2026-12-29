@@ -415,15 +415,16 @@ mod tests {
         fs::remove_dir_all(folder).unwrap();
     }
 
-    /// The exceptions of version 0.1.0 have the files with rules that went away, and those that came
-    /// instead. What they are about stays ignored until its user changes the rules here.
+    /// The exceptions of versions 0.1.0 and 0.1.1 have the files with rules that went away, and those that
+    /// came instead. Their ids are no counts, so what this is about stays ignored until its user changes the
+    /// rules here.
     #[test]
-    fn what_was_ignored_in_version_0_1_0_stays_so() {
+    fn what_was_ignored_in_versions_0_1_0_and_0_1_1_stays_so() {
         type RuleFile = (FileId, FileId, &'static str);
         type Exception = (FileId, &'static str, bool, Vec<RuleFile>, Vec<RuleFile>);
         const NONE: Option<()> = None;
         let rules = |id| vec![(FileId(id), FileId::ROOT, ".gitignore")];
-        let exception: Exception = (FileId::ROOT, ".env", true, rules(1), rules(2));
+        let exception: Exception = (FileId::ROOT, ".env", true, rules(1), rules(u128::MAX));
         let record = (NONE, NONE, NONE, false, NONE, Some(exception), NONE, false);
         let (id, remote) = (FileId(3), Tree::default());
         let mut synced = Synced::default();

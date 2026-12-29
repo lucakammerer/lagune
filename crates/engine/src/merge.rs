@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Content, FileId, Kind, Map, Node, Op, RULE_FILES, Said, Tree,
     foreign::{Repositories, without_foreign},
+    ignore::Counts,
     plan::{detour_id, is_detour},
     scan::Scan,
 };
@@ -108,15 +109,18 @@ impl Exception {
     /// What the rules here said about it at the last merge. If they allow more now, its user did that.
     /// `None` as long as something from another device is on its way, because then nobody can tell.
     ///
-    /// Stored as a file without a name, because version 0.1.0 had files with rules there.
+    /// Stored as a file without a name, because versions 0.1.0 and 0.1.1 had files with rules there.
     fn said(&self) -> Option<Said> {
         let [RuleFile { id, name, .. }] = &self.said[..] else {
             return None;
         };
+        let counts = |bits: u128| Counts {
+            against: (bits >> 32) as u32,
+            in_favour: bits as u32,
+        };
         name.is_empty().then_some(Said {
-            against: (id.0 >> 32) as u32,
-            in_favour: id.0 as u32,
-            is_folder: id.0 >> 64 != 0,
+            file: counts(id.0 >> 64),
+            folder: counts(id.0),
         })
     }
 
@@ -126,8 +130,8 @@ impl Exception {
             parent: FileId::ROOT,
             name: String::new(),
         };
-        let counts = u128::from(said.against) << 32 | u128::from(said.in_favour);
-        self.said = vec![without_name(u128::from(said.is_folder) << 64 | counts)];
+        let bits = |it: Counts| u128::from(it.against) << 32 | u128::from(it.in_favour);
+        self.said = vec![without_name(bits(said.file) << 64 | bits(said.folder))];
         self.changed = vec![without_name(0)];
     }
 }

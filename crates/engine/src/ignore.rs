@@ -96,19 +96,25 @@ enum Source {
 
 /// How many rules match something that none leaves out in the end, or a folder above it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Said {
+pub struct Counts {
     pub(crate) against: u32,
     /// Those with `!`, and one more if Git tracks it.
     pub(crate) in_favour: u32,
-    pub(crate) is_folder: bool,
+}
+
+/// The same for a file and for a folder with that name, because some rules only match folders.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Said {
+    pub(crate) file: Counts,
+    pub(crate) folder: Counts,
 }
 
 impl Said {
-    /// Whether that has changed in its favour since `old`. A rule about something else changes nothing. Nor
-    /// does a folder in the place of a file, or the other way round, because some rules only match folders.
-    pub(crate) fn allows_more(self, old: Self) -> bool {
-        self.is_folder == old.is_folder
-            && (self.against < old.against || self.in_favour > old.in_favour)
+    /// Whether that has changed in favour of what is there now since `old`. A rule about something else
+    /// changes nothing.
+    pub(crate) fn allows_more(self, old: Self, is_folder: bool) -> bool {
+        let [now, old] = [self, old].map(|said| if is_folder { said.folder } else { said.file });
+        now.against < old.against || now.in_favour > old.in_favour
     }
 }
 
@@ -157,13 +163,17 @@ impl Rules {
 
     /// What the rules say about `name` in this folder. `None` if they leave it out.
     pub fn said(&self, name: &str, is_folder: bool) -> Option<Said> {
-        if self.is_ignored(name, is_folder) {
-            return None;
-        }
-        let mut said = Said {
+        let said = || Said {
+            file: self.counts(name, false),
+            folder: self.counts(name, true),
+        };
+        (!self.is_ignored(name, is_folder)).then(said)
+    }
+
+    fn counts(&self, name: &str, is_folder: bool) -> Counts {
+        let mut said = Counts {
             against: 0,
             in_favour: u32::from(self.is_tracked(name, is_folder)),
-            is_folder,
         };
         let path = format!("{}{name}", self.0.path);
         for folder in self.folders() {
@@ -180,7 +190,7 @@ impl Rules {
                 }
             }
         }
-        Some(said)
+        said
     }
 
     fn ignored_by(&self, name: &str, is_folder: bool) -> Option<Source> {

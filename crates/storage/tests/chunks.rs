@@ -1,7 +1,7 @@
 use std::{collections::BTreeSet, io::Read};
 
 use oorandom::Rand64;
-use storage::chunks;
+use storage::{chunks, chunks_of_part};
 
 const KIB: usize = 1024;
 
@@ -57,6 +57,31 @@ impl Read for SmallPieces<'_> {
     fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
         let len = buffer.len().min(4099);
         self.0.read(&mut buffer[..len])
+    }
+}
+
+/// Wherever a part ends, whoever goes on after the last chunk that is certain gets those of the whole file.
+#[test]
+fn a_file_in_parts_is_cut_like_the_whole_one() {
+    let mut mixed = random(9_000 * KIB + 1);
+    mixed.extend(vec![0; 9_000 * KIB]);
+    let expected = cut(&mixed);
+    // Twice the largest one, one byte more than it, and where a chunk of the file ends.
+    for len in [8192 * KIB, 4096 * KIB + 1, expected[0].len() + expected[1].len()] {
+        let (mut parts, mut start) = (Vec::new(), 0);
+        while start < mixed.len() {
+            let end = mixed.len().min(start + len.max(4096 * KIB + 1));
+            let before = start;
+            for chunk in chunks_of_part(&mixed[start..end]) {
+                let (chunk, is_whole) = chunk.unwrap();
+                if is_whole || start + chunk.len() == mixed.len() {
+                    start += chunk.len();
+                    parts.push(chunk);
+                }
+            }
+            assert!(start > before, "{len}");
+        }
+        assert!(parts == expected, "{len}");
     }
 }
 

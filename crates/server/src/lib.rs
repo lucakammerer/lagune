@@ -11,6 +11,7 @@ mod places;
 mod sign_ins;
 mod space;
 mod trash;
+mod uploads;
 mod web;
 
 use std::{
@@ -34,6 +35,7 @@ use demo::Quota;
 use garbage::{Sending, Uses};
 use history::{History, seconds};
 use space::Reserved;
+use uploads::Uploads;
 
 pub use accounts::{Accounts, SHORTEST_PASSWORD};
 pub use demo::{Limit, Limits};
@@ -109,6 +111,8 @@ pub struct Server {
     answers: Arc<Semaphore>,
     /// What each device is sending.
     sent: Mutex<HashMap<i64, Arc<Mutex<Sending>>>>,
+    /// What browsers are sending in parts.
+    unfinished: Uploads,
     space: Arc<Space>,
     /// Only for a visitor of the demo.
     quota: Option<Arc<Quota>>,
@@ -214,6 +218,7 @@ impl Server {
             downloads: Arc::new(Semaphore::new(web::DOWNLOADS_OF_ONE)),
             answers: places::memory(network::ANSWERS_OF_ONE),
             sent: Mutex::default(),
+            unfinished: Uploads::default(),
             space,
             quota,
         })
@@ -232,8 +237,8 @@ impl Server {
         Ok(journal.database.query_row(shorter, (), |_| Ok(()))?)
     }
 
-    /// For a file of `len` bytes that comes with one request, if somebody knows that. Nobody else gets its
-    /// space meanwhile.
+    /// For a file of `len` bytes from a browser, if somebody knows that. Nobody else gets its space
+    /// meanwhile.
     fn begin(&self, len: Option<u64>) -> Result<Sending, Error> {
         if let (Some(quota), Some(len)) = (&self.quota, len) {
             quota.check(len)?;
@@ -479,7 +484,9 @@ impl Server {
     /// From now on this device changes nothing, not even with a request that is under way.
     fn retire(&self, device: i64) -> rusqlite::Result<bool> {
         lock(&self.sent).remove(&device);
-        is_latest(&lock(&self.journal).database, device, i64::MAX)
+        let result = is_latest(&lock(&self.journal).database, device, i64::MAX);
+        self.forget_uploads(device, None);
+        result
     }
 
     /// The chunks of a content, in order. `None` if no file ever had it, or if it is gone.

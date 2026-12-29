@@ -53,8 +53,8 @@ pub(crate) struct Holding {
 /// A file on its way to the server.
 #[derive(Default)]
 pub(crate) struct Sending {
-    /// Only if all of it comes in one request. A device can be gone for days between two chunks, and hears
-    /// in the end what is missing.
+    /// Only from a browser. A device can be gone for days between two chunks, and hears in the end what is
+    /// missing.
     pub held: Option<Held>,
     /// Space for the rest of it, if somebody knows how much that is.
     pub reserved: Option<Reserved>,
@@ -67,6 +67,7 @@ impl Server {
     /// deleted at least `days` ago. `now` is in seconds since 1970. If the clock is wrong, devices may
     /// have to send something again, but nothing else is lost before it has been wrong for that long.
     pub fn collect(&self, now: i64, days: Option<u32>) -> Result<(), Error> {
+        self.forget_old_uploads();
         let chunks = self.store.list()?;
         for chunk in self.condemn(chunks, now, days)? {
             self.remove(&chunk, |uses| uses.doomed.remove(&chunk))?;

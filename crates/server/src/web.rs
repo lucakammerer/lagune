@@ -19,7 +19,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{MethodRouter, get, post},
 };
-use blake3::{Hash, Hasher};
+use blake3::Hash;
 use engine::{Content, FileId, Kind, Node, Op, Tree};
 use futures_util::{StreamExt, stream};
 use percent_encoding::percent_decode;
@@ -32,7 +32,6 @@ use unicode_normalization::UnicodeNormalization;
 use crate::{
     Accounts, Error, Limit, SHORTEST_PASSWORD, Server, connection,
     demo::{self, Demo, Who},
-    garbage::Sending,
     history::{self, Detail},
     lock,
     network::{
@@ -41,6 +40,7 @@ use crate::{
     },
     places::{Place as Reserved, within},
     refuse_foreign, sign_ins, space, trash,
+    uploads::Partial,
 };
 
 /// The names of the cookie with the session. `__Host-` makes browsers refuse it from any other computer,
@@ -91,6 +91,8 @@ pub fn routes(base: &str, accounts: &Arc<Accounts>) -> Router<Arc<Accounts>> {
         .route(&at("web/folders"), get(folders))
         .route(&at("web/file/{id}"), get(file))
         .route(&at("web/upload"), post(upload))
+        .route(&at("web/part"), post(part))
+        .route(&at("web/part/end"), post(end_parts).layer(small()))
         .route(&at("web/create"), post(create).layer(limited()))
         .route(&at("web/move"), post(relocate).layer(limited()))
         .route(&at("web/delete"), post(delete).layer(limited()))
@@ -1019,11 +1021,67 @@ pub const UPLOADS_OF_ONE: usize = 16;
 /// upload may take as long as it needs.
 const SILENCE: Duration = Duration::from_secs(30);
 
+/// One of the parts in which the app sends a large file, see [`crate::uploads`].
+#[derive(Deserialize)]
+struct Part {
+    /// New and random, the same for all of them.
+    upload: String,
+    /// How many bytes of the file come before it.
+    start: u64,
+    /// That of the whole file.
+    size: u64,
+}
+
+#[derive(Serialize)]
+struct Arrived {
+    /// Where the next part has to begin. At the end of the file, that is where it should be.
+    arrived: u64,
+}
+
+/// What the browser has stopped.
+#[derive(Deserialize)]
+struct Stopped {
+    upload: String,
+}
+
+/// A whole file in one request.
 async fn upload(
     State(accounts): Shared,
     session: Result<Session, Response>,
     headers: HeaderMap,
     body: Body,
+) -> Result<Response, Failure> {
+    receive(accounts, session, headers, body, false).await
+}
+
+/// Not the same address as for a whole file: a server that knows no parts would take the first one for all.
+/// Without a body, this only asks where the next one begins.
+async fn part(
+    State(accounts): Shared,
+    session: Result<Session, Response>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, Failure> {
+    receive(accounts, session, headers, body, true).await
+}
+
+async fn end_parts(
+    State(accounts): Shared,
+    Ask(who, Stopped { upload }): Ask<Stopped>,
+) -> Result<(), Failure> {
+    let work = move |device, server: &Server| {
+        server.forget_uploads(device, Some(parse(&upload)?.0));
+        Ok(())
+    };
+    Ok(with_files(accounts, who.token, None, work).await?)
+}
+
+async fn receive(
+    accounts: Arc<Accounts>,
+    session: Result<Session, Response>,
+    headers: HeaderMap,
+    body: Body,
+    is_part: bool,
 ) -> Result<Response, Failure> {
     let who = match session {
         Ok(Session(who)) => who,
@@ -1032,27 +1090,29 @@ async fn upload(
             return Ok(refused);
         }
     };
-    let place = headers.get("lagune-file");
-    let Some(place) =
-        place.and_then(|place| serde_json::from_slice::<Uploaded>(place.as_bytes()).ok())
-    else {
+    let part: Option<Part> = read_header(&headers, "lagune-part").filter(|_| is_part);
+    let place: Option<Uploaded> =
+        read_header(&headers, "lagune-file").filter(|_| is_part == part.is_some());
+    let Some(place) = place else {
         return Ok(StatusCode::BAD_REQUEST.into_response());
     };
     if let Uploaded::New(place) = &place {
         check_len(&place.name)?;
     }
+    let name = part.as_ref().map(|part| parse(&part.upload)).transpose()?;
     let token = who.token;
     let same = accounts.clone();
     let (device, server) = aside(move || same.enter(&token)).await?;
-    let same = server.clone();
     let len = headers.get(header::CONTENT_LENGTH);
-    let len: Option<i64> = len.and_then(|len| len.to_str().ok()?.parse().ok());
-    let bytes = len.map(i64::unsigned_abs);
+    let len: Option<u64> = len.and_then(|len| len.to_str().ok()?.parse().ok());
+    let size = part.as_ref().map_or(len, |part| Some(part.size));
     // This waits for the journal, so it needs a place as any other question.
     let work = move |_, server: &Server| {
-        foresee(server, &place, len)?;
-        // Whoever only waits for their turn must not have the space already.
-        drop(server.begin(bytes)?);
+        foresee(server, &place, size.map(u64::cast_signed))?;
+        if !is_part {
+            // Whoever only waits for their turn must not have the space already.
+            drop(server.begin(size)?);
+        }
         Ok(place)
     };
     let foreseen = with_files(accounts.clone(), token, None, work);
@@ -1064,7 +1124,7 @@ async fn upload(
         }
     };
     let reserved = match &accounts.demo {
-        Some(demo) => demo.place_for_upload(&who, bytes).await,
+        Some(demo) => demo.place_for_upload(&who, len).await,
         None => {
             // In this order for the same reason as in `wait_for_place`. They wait as long as they have to.
             let places = [server.uploads.clone(), accounts.uploads.clone()];
@@ -1075,48 +1135,74 @@ async fn upload(
         read_the_rest(body);
         return Err(Error::from(Limit::Busy).into());
     };
-    let mut sending = match aside(move || same.begin(bytes)).await {
-        Ok(sending) => sending,
-        Err(error) => {
-            read_the_rest(body);
-            return Err(error.into());
-        }
-    };
     let end = accounts.demo.as_ref().map(Demo::end_of_upload);
-    aside(move || {
+    let arrived = aside(move || {
         let _reserved = reserved;
-        let store = |sending: &mut Sending| -> Result<(), Error> {
-            let (mut hasher, mut chunks) = (Hasher::new(), Vec::new());
-            for chunk in storage::chunks(Upload::new(body, end)) {
-                let chunk = chunk?;
+        let result = server.upload(device, name.map(|name| name.0), |file| {
+            // One that comes twice, late or too early changes nothing.
+            let is_next = part.is_none_or(|part| !file.is_done && part.start == file.arrived);
+            if !is_next || len == Some(0) {
+                read_the_rest(body);
+            } else if let Err(error) = server.make_room_for(file, size) {
+                read_the_rest(body);
+                return Err(error);
+            } else {
+                let body = Upload::new(body, end);
                 // Otherwise a browser that was locked out could go on until the disk is full.
-                accounts.find(&token)?;
-                hasher.update(&chunk);
-                chunks.push(server.put(&chunk, sending)?);
-            }
-            // What is left of it is for the journal.
-            sending.reserved = None;
-            let content = Content(hasher.finalize().into());
-            match place {
-                Uploaded::New(place) => {
-                    let op = place.create(Kind::File(content))?;
-                    server.create(device, op, chunks)
-                }
-                Uploaded::Version(Seen { id, seen }) => {
-                    server.replace(device, parse(&id)?, parse_seen(&seen)?, content, chunks)
+                let check = || accounts.find(&token).map(drop);
+                let received = server.receive(file, body, size, check)?;
+                if !is_part {
+                    // Nobody goes on with this one.
+                    received?;
                 }
             }
-        };
-        let result = store(&mut sending);
-        if let Err(error) = &result {
-            server.give_up_after(error, &mut sending);
-        }
+            if !file.is_done && size.is_none_or(|size| size == file.arrived) {
+                put_in_place(&server, device, &place, file)?;
+            }
+            Ok(file.arrived)
+        });
         // As in `with_files`. The files of a visitor may be gone, which looks like another error.
-        accounts.find(&token)?;
+        if let Err(error) = accounts.find(&token) {
+            // It may have begun after the others of this browser were forgotten.
+            server.forget_uploads(device, None);
+            return Err(error);
+        }
         result
     })
     .await?;
-    Ok(StatusCode::OK.into_response())
+    Ok(match is_part {
+        true => Json(Arrived { arrived }).into_response(),
+        false => StatusCode::OK.into_response(),
+    })
+}
+
+/// All of the file has arrived.
+fn put_in_place(
+    server: &Server,
+    device: i64,
+    place: &Uploaded,
+    file: &mut Partial,
+) -> Result<(), Error> {
+    // What is left of it is for the journal.
+    file.sending.reserved = None;
+    let content = Content(file.hasher.finalize().into());
+    let chunks = file.chunks.clone();
+    match place {
+        Uploaded::New(place) => {
+            let op = place.create(Kind::File(content))?;
+            server.create(device, op, chunks)?;
+        }
+        Uploaded::Version(Seen { id, seen }) => {
+            server.replace(device, parse(id)?, parse_seen(seen)?, content, chunks)?;
+        }
+    }
+    file.finish();
+    Ok(())
+}
+
+/// JSON that is only ASCII.
+fn read_header<T: DeserializeOwned>(headers: &HeaderMap, name: &str) -> Option<T> {
+    serde_json::from_slice(headers.get(name)?.as_bytes()).ok()
 }
 
 /// Some browsers only look at an answer after all is sent, and lose it if the server hangs up.

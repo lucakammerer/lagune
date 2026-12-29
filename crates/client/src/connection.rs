@@ -26,11 +26,13 @@ use crate::pulse::{beat, wait};
 /// which may take as long as it needs for an answer.
 const SILENCE: Duration = Duration::from_secs(30);
 
-pub fn agent() -> Agent {
+/// `patience` is for the whole answer.
+pub fn agent(patience: Option<Duration>) -> Agent {
     let tls = TlsConfig::builder().root_certs(RootCerts::PlatformVerifier);
     let config = Agent::config_builder()
         .tls_config(tls.build())
         .timeout_connect(Some(SILENCE))
+        .timeout_global(patience)
         // Nobody else may get the password or the token.
         .max_redirects(0)
         .proxy(None)

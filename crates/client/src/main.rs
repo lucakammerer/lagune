@@ -164,7 +164,7 @@ fn login(url: &str, account: &str, device: &str) -> Result<(), Error> {
     let (number, token) = answer.map_err(explain)?;
     let kept = Token::keep(Hash::from_bytes(token)).inspect_err(|_| {
         // Nobody can use that login any more.
-        let _ = Remote::new(url, &token).revoke(number);
+        let _ = Remote::new(url, &token).impatient().revoke(number);
     })?;
     let login = format!("{url}\n{number}\n{kept}\n");
     store(&folder, &path, &login).map_err(Error::Disk)
@@ -214,7 +214,7 @@ fn sync(folder: &Path) -> Result<(), Error> {
         // There is nothing before the first one, or it is from an earlier version.
         let _ = status::begin(&state, login.number);
     }
-    let asked = server.clone();
+    let asked = server.clone().impatient();
     let device = Device::open(&login.state(&state), folder, server, login.number);
     let mut device = device.map_err(|error| {
         let message = format!("cannot sync {folder:?}: {error}");
@@ -387,7 +387,7 @@ fn sign_out() -> Result<(), Error> {
     };
     match login
         .server()
-        .and_then(|server| server.revoke(login.number))
+        .and_then(|server| server.impatient().revoke(login.number))
     {
         // Somebody else did it before.
         Ok(()) | Err(Error::Refused(Refusal::Denied)) => {}
@@ -409,7 +409,7 @@ fn sign_out_others(device: Option<i64>) -> Result<(), Error> {
     if device == Some(login.number) {
         return sign_out();
     }
-    let server = login.server()?;
+    let server = login.server()?.impatient();
     // Before the password, so that whatever is denied after this is about the password.
     let signed_in = server.signed_in()?;
     if let Some(device) = device

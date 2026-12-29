@@ -195,7 +195,8 @@ fn has_wrong_certificate(error: &io::Error) -> bool {
 /// Adds the device `device` to the account `name`. The number is what the journal calls it. `url` is
 /// as for [`Remote::new`].
 pub fn login(url: &str, name: &str, password: &str, device: &str) -> Result<(i64, Token), Error> {
-    ask(&agent(), url, "login", "", &(name, password, device))
+    let question = (name, password, device);
+    ask(&agent(Some(PATIENCE)), url, "login", "", &question)
 }
 
 /// The same with a code of the second factor, or one for an emergency. An older server does not
@@ -208,7 +209,7 @@ pub fn login_with_code(
     code: &str,
 ) -> Result<(i64, Token), Error> {
     let question = (name, password, device, Some(code));
-    ask(&agent(), url, "login", "", &question)
+    ask(&agent(Some(PATIENCE)), url, "login", "", &question)
 }
 
 /// The connection of a device that is logged in.
@@ -225,7 +226,7 @@ impl Remote {
     /// with `https`.
     pub fn new(url: &str, token: &Token) -> Self {
         Self {
-            agent: agent(),
+            agent: agent(None),
             url: url.into(),
             authorization: format!("Bearer {}", Hash::from_bytes(*token)),
             pause: None,
@@ -239,10 +240,15 @@ impl Remote {
         Self { pause, ..self }
     }
 
+    /// Gives up if there is no answer after half a minute, because somebody waits for it.
+    pub fn impatient(self) -> Self {
+        let agent = agent(Some(PATIENCE));
+        Self { agent, ..self }
+    }
+
     /// Whether the server says anything at all.
     pub fn is_there(&self) -> bool {
         let request = self.agent.get(format!("{}/health", self.url));
-        let request = request.config().timeout_global(Some(PATIENCE)).build();
         request.call().is_ok()
     }
 
@@ -396,9 +402,7 @@ fn post(
     authorization: &str,
     question: &impl Serialize,
 ) -> Result<Response<Body>, Error> {
-    let patience = matches!(what, "login" | "revoke" | "sign-out").then_some(PATIENCE);
     let request = agent.post(format!("{url}/{what}"));
-    let request = request.config().timeout_global(patience).build();
     let answer = request
         .header("Authorization", authorization)
         .send(encode(question))?;

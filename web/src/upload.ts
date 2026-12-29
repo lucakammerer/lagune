@@ -79,9 +79,13 @@ class Sum {
 
 /** Fails for a folder that was dropped here, and in some browsers for a file that has changed since. */
 async function read(file: File, start: number, end: number): Promise<ArrayBuffer> {
-  const bytes = await file.slice(start, end).arrayBuffer().catch(() => undefined);
-  if (bytes?.byteLength !== Math.min(end, file.size) - start) throw new Unreadable();
-  return bytes;
+  try {
+    const bytes = await file.slice(start, end).arrayBuffer();
+    if (bytes.byteLength === Math.min(end, file.size) - start) return bytes;
+  } catch {
+    // Browsers do not say more than that either.
+  }
+  throw new Unreadable();
 }
 
 /**

@@ -34,10 +34,15 @@ class Sum {
 }
 /** Fails for a folder that was dropped here, and in some browsers for a file that has changed since. */
 async function read(file, start, end) {
-    const bytes = await file.slice(start, end).arrayBuffer().catch(() => undefined);
-    if (bytes?.byteLength !== Math.min(end, file.size) - start)
-        throw new Unreadable();
-    return bytes;
+    try {
+        const bytes = await file.slice(start, end).arrayBuffer();
+        if (bytes.byteLength === Math.min(end, file.size) - start)
+            return bytes;
+    }
+    catch {
+        // Browsers do not say more than that either.
+    }
+    throw new Unreadable();
 }
 /**
  * In bytes. A larger file goes in parts, the first of which is so long. A proxy may give each of them only a

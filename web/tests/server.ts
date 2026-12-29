@@ -617,7 +617,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       return;
     }
     const policy = isDemo ? DEMO_POLICY : PAGE_POLICY;
-    const cookie = /(?:^|; )__Host-token=(\w+)/.exec(request.headers.cookie ?? "")?.[1] ?? "";
+    const cookie = /(?:^|; )(?:__Host-|lagune-)token=(\w+)/.exec(request.headers.cookie ?? "")?.[1] ?? "";
     const visitor = { id: "", name: "demo", files: filesOf("ada"), device: "visitor", seen: 0 };
     const session = isDemo ? visitor : sessions.get(cookie);
     if (url.pathname === base) {
@@ -660,7 +660,10 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     let status = 200;
     let answer: object | Buffer = {};
     try {
-      if (request.headers["sec-fetch-site"] !== "same-origin") throw new Refusal(403);
+      // Safari says nothing about that without TLS, and takes no cookie that needs TLS.
+      const { host, origin, "sec-fetch-site": from } = request.headers;
+      const isSafari = from === undefined && (origin === `http://${host}` || "lagune-account" in request.headers);
+      if (from !== "same-origin" && !isSafari) throw new Refusal(403);
       const [what = "", id = ""] = url.pathname.slice(`${base}web/`.length).split("/");
       if (isDemo && server.isOver) throw new Refusal(401, "demo_over");
       if (isDemo && ["login", "logout", "devices", "browsers", "password"].includes(what)) throw new Refusal(404);
@@ -696,8 +699,9 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
         signedIn += 1;
         const { files } = account;
         sessions.set(token, { id: String(signedIn), name: String(name), files, device: String(device), seen });
-        const rules = "Path=/; Secure; HttpOnly; SameSite=Strict";
-        response.setHeader("set-cookie", `__Host-token=${token}; ${rules}`);
+        const rules = "Path=/; HttpOnly; SameSite=Strict";
+        const own = isSafari ? `lagune-token=${token}` : `__Host-token=${token}; Secure`;
+        response.setHeader("set-cookie", `${own}; ${rules}`);
       } else if (session) {
         const { files, device } = session;
         if (what === "logout") sessions.delete(cookie);

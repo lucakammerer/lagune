@@ -434,7 +434,7 @@ test("in the other view, far rows come later, and what is seen stays where it is
     view.scrollBy(0, top(rows[599]) - 20);
     const isLater = (row: Element) => !row.querySelector(".cut")?.checkVisibility();
     const [later, tops, first]: [number[], number[], number[]] = [[], [], []];
-    for (const mode of ["Kacheln", "Liste", "Kacheln", "Liste", "Kacheln", "Liste"]) {
+    for (const mode of Array.from({ length: 5 }, () => ["Kacheln", "Liste"]).flat()) {
       document.querySelector<HTMLElement>(`button[aria-label=${mode}]`)?.click();
       later.push(rows.filter(isLater).length);
       do {
@@ -447,8 +447,48 @@ test("in the other view, far rows come later, and what is seen stays where it is
     return { later, tops, first };
   });
   assert.ok(Math.min(...later) > 750, `${later} rows`);
-  assert.deepEqual(first, [600, 600, 600]);
-  assert.ok(Math.max(...tops.map((top) => Math.abs(top - 20))) < 6, JSON.stringify(tops));
+  assert.deepEqual(first, [600, 600, 600, 600, 600]);
+  assert.ok(Math.max(...tops.map((top) => Math.abs(top - 20))) < 2, JSON.stringify(tops));
+});
+
+test("whoever scrolls up a little in the tiles still sees the first of them in the list", async (t) => {
+  const page = await openLong(t);
+  const { tile, before, after } = await page.locator(VIEW).evaluate(async (view) => {
+    const rows = [...view.querySelectorAll(".fs .f")];
+    const top = (row?: Element) => (row?.getBoundingClientRect().top ?? 0) - view.getBoundingClientRect().top;
+    const go = async (mode: string) => {
+      document.querySelector<HTMLElement>(`button[aria-label=${mode}]`)?.click();
+      do await new Promise((resolve) => setTimeout(resolve, 20));
+      while (rows.some((row) => !row.querySelector(".cut")?.checkVisibility()));
+    };
+    view.scrollBy(0, top(rows[599]) - 20);
+    await go("Kacheln");
+    view.scrollBy(0, -300);
+    const tile = rows.findIndex((row) => top(row) >= -1);
+    const before = top(rows[tile]);
+    await go("Liste");
+    return { tile, before, after: top(rows[tile]) };
+  });
+  assert.ok(tile < 595, `row ${tile}`);
+  assert.ok(Math.abs(after - before) < 2, `row ${tile} from ${before} to ${after}`);
+});
+
+test("another order arranges the list only a few times", async (t) => {
+  const page = await openLong(t);
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Performance.enable");
+  const count = async () => {
+    const { metrics } = await cdp.send("Performance.getMetrics");
+    return metrics.find(({ name }) => name === "LayoutCount")?.value ?? 0;
+  };
+  await page.locator(VIEW).evaluate((view) => { view.scrollTop = 0; });
+  await still(page);
+  const before = await count();
+  await page.getByRole("button", { name: "Geändert" }).evaluate((button: HTMLElement) => button.click());
+  const layouts = (await count()) - before;
+  t.diagnostic(`layouts: ${layouts}`);
+  assert.equal(await page.locator(`${VIEW} .fs .go .cut`).first().textContent(), "file 1500 with a long name with a long name with a long name.txt");
+  assert.ok(layouts < 15, `${layouts} layouts`);
 });
 
 test("the keyboard goes to the next row, also while that one is still empty", async (t) => {

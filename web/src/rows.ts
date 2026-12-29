@@ -2,7 +2,7 @@
 // pictures and whatever is just done to it stay, and so that a new order can be seen as a movement.
 
 import type { Entry } from "./api.ts";
-import { enter, flip, leave, places, toPixels } from "./motion.ts";
+import { enter, flip, leave, lookOf, places, toPixels } from "./motion.ts";
 import { type By, date, size } from "./names.ts";
 import { button, create, drawing, icon, iconButton, newName, type Place, refocus, ring, shown } from "./page.ts";
 import { isImage, showThumb } from "./thumbs.ts";
@@ -89,8 +89,8 @@ export class List {
   /** The name that was typed is on its way. */
   #sending: Promise<void> | undefined;
   #settling: ReturnType<typeof setTimeout> | undefined;
-  /** The row that stays where it is in the other view. */
-  #first: HTMLElement | undefined;
+  /** The row that stays where it is in the other view, and where that is. */
+  #first: { element: HTMLElement; place: number } | undefined;
 
   constructor(label: string, heads: { by: By; text: string }[], handlers: Handlers, sort?: (by: By) => void) {
     this.#handlers = handlers;
@@ -153,12 +153,13 @@ export class List {
       next.set(row.id, this.#update(row, old));
     }
     const order = [...this.#shown.keys()];
+    const going = new Map<HTMLElement, DOMRect>();
     for (const [id, old] of this.#shown) {
       if (next.get(id)?.element === old.element) continue;
       const place = before.get(id);
       // The new one of the same file takes its place at once.
-      if (place && !next.has(id)) this.#fade(old.element, place);
-      else old.element.remove();
+      if (place && !next.has(id)) going.set(old.element, place);
+      old.element.remove();
     }
     this.#shown = next;
     let cursor = this.#rows.firstChild;
@@ -172,6 +173,7 @@ export class List {
       if (element === cursor) cursor = cursor.nextSibling;
       else this.#rows.insertBefore(element, cursor);
     }
+    this.#fade(going);
     this.#count();
     this.#watch();
     if (isMoving) {
@@ -231,12 +233,7 @@ export class List {
         }),
       );
     const before = isMoving ? parts() : undefined;
-    const view = this.element.closest(".view");
-    const edge = (view?.getBoundingClientRect().top ?? 0) - 1;
-    const whole = [...(before?.keys() ?? [])].filter((element) => element.getBoundingClientRect().top >= edge);
-    // A line of tiles has several, so whoever goes back and forth keeps the one of the first time.
-    if (!this.#first || !whole.includes(this.#first)) this.#first = whole[0];
-    const hold = this.#hold(view && view.scrollTop > 0 ? this.#first : undefined);
+    const hold = this.#hold([...(before?.keys() ?? [])]);
     // Whoever comes with the keyboard, from above or from below, finds the first one and the last one.
     const far = this.elements
       .slice(1, -1)
@@ -247,8 +244,6 @@ export class List {
     this.#ghosts.classList.toggle("g", isTiles);
     this.#head.hidden = isTiles;
     if (!before) return;
-    hold();
-    this.#bringSeen();
     hold();
     for (const [element, { thumb, name, from, text, picture }] of parts()) {
       const old = before.get(element);
@@ -275,7 +270,7 @@ export class List {
     this.#settling = setTimeout(() => {
       const far = [...this.#rows.querySelectorAll(".far")];
       if (far.length === 0) return;
-      const hold = this.#hold(places(this.elements).keys().next().value);
+      const hold = this.#hold([...places(this.elements).keys()]);
       this.#bringSeen();
       for (const element of far.slice(0, PART)) element.classList.remove("far");
       hold();
@@ -290,14 +285,34 @@ export class List {
     return seen;
   }
 
-  /** What this gives back brings `element` to where it is now, however high those above it have become. */
-  #hold(element: HTMLElement | undefined): () => void {
-    const top = () => element?.getBoundingClientRect().top ?? 0;
-    const before = top();
-    return () => {
-      const by = top() - before;
+  /**
+   * What this gives back brings the first whole row of `seen` to where it is now, however high those above it have
+   * become. Whoever has not scrolled since the last time keeps the row and the place of that time: a line of tiles
+   * has several rows, and what is left of a pixel would add up.
+   */
+  #hold(seen: HTMLElement[]): () => void {
+    const view = this.element.closest(".view");
+    if (!view || view.scrollTop <= 0) return () => {};
+    const top = (element: Element) => element.getBoundingClientRect().top;
+    const old = this.#first;
+    if (!old || !seen.includes(old.element) || Math.abs(top(old.element) - old.place) > 2) {
+      const edge = top(view) - 1;
+      const element = seen.find((one) => top(one) >= edge);
+      this.#first = element && { element, place: top(element) };
+    }
+    const first = this.#first;
+    if (!first) return () => {};
+    const go = () => {
+      const by = top(first.element) - first.place;
       // Safari forgets a turn of the wheel that comes at the same time, so only if it is needed.
-      if (Math.abs(by) >= 1) this.element.closest(".view")?.scrollBy(0, by);
+      if (Math.abs(by) >= 1) view.scrollBy(0, by);
+    };
+    return () => {
+      go();
+      this.#bringSeen();
+      go();
+      // At the end of the list there is nothing left to scroll.
+      if (Math.abs(top(first.element) - first.place) > 2) first.place = top(first.element);
     };
   }
 
@@ -513,19 +528,26 @@ export class List {
     );
   }
 
-  /** It stays where it was until nobody sees it any more, below the others that take its place. */
-  #fade(element: HTMLElement, place: DOMRect): void {
+  /**
+   * They stay where they were until nobody sees them any more, below the others that take their place. All of them
+   * at once, or the browser would arrange the whole list again for each one.
+   */
+  #fade(going: Map<HTMLElement, DOMRect>): void {
+    if (going.size === 0) return;
     const box = this.#ghosts.getBoundingClientRect();
-    for (const one of [element, ...element.querySelectorAll<HTMLElement>("[data-id]")]) delete one.dataset["id"];
-    element.classList.remove("moving", "busy");
-    Object.assign(element.style, {
-      left: `${place.left - box.left}px`,
-      top: `${place.top - box.top}px`,
-      width: `${place.width}px`,
-      height: `${place.height}px`,
-    });
-    this.#ghosts.append(element);
-    leave(element, { opacity: 0, transform: "scale(.96)" }, 180);
+    for (const [element, place] of going) {
+      for (const one of [element, ...element.querySelectorAll<HTMLElement>("[data-id]")]) delete one.dataset["id"];
+      element.classList.remove("moving", "busy");
+      Object.assign(element.style, {
+        left: `${place.left - box.left}px`,
+        top: `${place.top - box.top}px`,
+        width: `${place.width}px`,
+        height: `${place.height}px`,
+      });
+      this.#ghosts.append(element);
+    }
+    const looks = [...going.keys()].map((element) => [element, lookOf(element)] as const);
+    for (const [element, look] of looks) leave(element, { opacity: 0, transform: "scale(.96)" }, 180, undefined, false, look);
   }
 
   #watch(): void {
@@ -604,7 +626,9 @@ export class List {
   }
 }
 
+/** What has just arrived was another entry before, and nobody has asked for a picture of that. */
 const isSamePicture = (a: Row, b: Row) =>
+  a.entry.id === b.entry.id &&
   a.entry.folder === b.entry.folder &&
   isImage(a.entry) === isImage(b.entry) &&
   a.sent === undefined &&

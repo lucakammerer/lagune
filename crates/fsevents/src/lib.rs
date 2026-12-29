@@ -52,7 +52,7 @@ pub enum Kind {
 }
 
 /// The id of the last event on this computer. Whoever stores it, then calls [`Stream::flush`] and handles
-/// what [`Stream::wait`] returns, can start there the next time.
+/// what [`Stream::wait`] returns, can start there the next time. What the flush missed has a higher id.
 pub fn now() -> u64 {
     // SAFETY: It takes nothing and can be called at any time.
     unsafe { sys::FSEventsGetCurrentEventId() }
@@ -176,8 +176,12 @@ impl Stream {
         mem::take(&mut state.events)
     }
 
-    /// Afterwards [`Stream::wait`] has everything that happened before. If it fails, nobody knows that, and
-    /// everything has to be read.
+    /// Afterwards [`Stream::wait`] has what happened before, unless another stream starts or ends at the same
+    /// time. Then the system can hold back some events, and in all measurements the next flush had them. So
+    /// if there is no event, something can still have happened. Whoever would lose something by that has to look
+    /// at the disk first. What another program is just doing can be visible before there is an event about it.
+    ///
+    /// If this fails, nobody knows what is missing, and everything has to be read.
     pub fn flush(&self) -> io::Result<()> {
         let start = Instant::now();
         // The event of a marker can be among those that the system dropped. That of the next one comes after
@@ -193,7 +197,7 @@ impl Stream {
     /// False if the event of its marker did not come.
     fn flush_once(&self) -> io::Result<bool> {
         // The system only sends on what it has already heard from the kernel, and the newest changes are not
-        // among that. They come in order, so all of them are there when that of the marker is.
+        // among that. They nearly always come in order, so they are there when that of the marker is.
         let mut state = self.shared.state();
         let number = now().max(state.last_marker + 1);
         state.last_marker = number;
@@ -395,8 +399,12 @@ fn array_of(path: &Path) -> io::Result<sys::Object> {
 mod tests {
     use super::*;
 
+    /// Without that they start and end streams at the same time, and then a flush can miss something.
+    static ALONE: Mutex<()> = Mutex::new(());
+
     #[test]
     fn too_many_events_become_one_that_says_so() {
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/too-many");
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();
@@ -421,6 +429,7 @@ mod tests {
 
     #[test]
     fn a_marker_that_was_left_behind_stays_as_it_is() {
+        let _alone = ALONE.lock().unwrap_or_else(PoisonError::into_inner);
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/left-behind");
         let _ = fs::remove_dir_all(&path);
         fs::create_dir_all(&path).unwrap();

@@ -216,13 +216,11 @@ export class List {
 
   /** The pictures and the names go from where they are to where they are in the other view. */
   setMode(mode: Mode, isMoving: boolean): void {
-    // Everything is measured before anything moves. Otherwise each file would make the browser lay out all of them again.
     const parts = () =>
       new Map(
         [...places(this.elements)].map(([element]) => {
           const [thumb, name] = [element.querySelector(".th"), element.querySelector(".go .cut")];
-          const picture = thumb?.firstElementChild?.getBoundingClientRect();
-          return [element, { thumb, name, picture, from: thumb?.getBoundingClientRect(), text: name?.getBoundingClientRect() }];
+          return [element, { thumb, name, from: thumb?.getBoundingClientRect(), text: name?.getBoundingClientRect() }];
         }),
       );
     const before = isMoving ? parts() : undefined;
@@ -231,7 +229,7 @@ export class List {
     this.#ghosts.classList.toggle("g", isTiles);
     this.#head.hidden = isTiles;
     if (!before) return;
-    for (const [element, { thumb, name, picture, from, text }] of parts()) {
+    for (const [element, { thumb, name, from, text }] of parts()) {
       const old = before.get(element);
       if (!old?.from || !old.text) {
         enter(element, { opacity: 0 }, { time: 300, easing: "ease-out" });
@@ -239,6 +237,7 @@ export class List {
       }
       // On the way into a list the small picture is out of the way before the name comes.
       const time = isTiles ? 520 : 400;
+      const picture = thumb?.firstElementChild?.getBoundingClientRect();
       if (thumb && from && picture) {
         enter(thumb, { transform: between(old.from, from, true) }, { time, to: `${toPixels(picture)} scale(1)` });
       }

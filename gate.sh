@@ -35,17 +35,8 @@ mac() {
   PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p engine -p fsevents -p protocol -p storage
 }
 # The same for what depends on the disk with the files of the tests.
-mac_client() {
-  cargo test --locked -p client --test folder --no-run
-  cargo test --locked -p client --test folder -- --nocapture saved_at_that_moment &
-  for minute in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    sleep 60
-    kill -0 $! 2>/dev/null || { wait $!; return; }
-  done
-  for process in $(pgrep -f 'out/folder-'); do sample "$process" 3 -mayDie || true; done
-  return 1
-}
-mac_device() { mac_client; }
+mac_client() { PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p client -p sim; }
+mac_device() { PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p server --test device --test device_kills; }
 # The app and the website, in the installed Google Chrome.
 web() {
   [ -e web/node_modules ] || npm --prefix web ci --ignore-scripts

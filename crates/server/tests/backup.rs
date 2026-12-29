@@ -3,6 +3,8 @@
 mod common;
 #[path = "common/cursor.rs"]
 mod cursor;
+#[path = "common/lock.rs"]
+mod lock;
 #[path = "common/strace.rs"]
 mod strace;
 
@@ -21,6 +23,7 @@ use client::{Device, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
 use cursor::cursor_after;
 use engine::{Content, FileId, Kind, Op, Tree};
+use lock::wait_for_lock;
 use oorandom::Rand64;
 use protocol::{Batch, Cursor, Refusal};
 use rusqlite::Connection;
@@ -428,6 +431,9 @@ fn check_order(trace: &str) {
 #[test]
 fn a_backup_that_breaks_off_leaves_a_whole_one() {
     let (folder, good, rest) = start("backup-kills");
+    // As with a running server. Otherwise the first of several backups at once would write more than the
+    // others.
+    let _accounts = Accounts::open(&folder).unwrap();
     let server = Server::open(&account(&folder)).unwrap();
     let mut sender = Sender::new(&server, 1);
     let first = [&b"some "[..], b"bytes"];
@@ -566,7 +572,11 @@ fn a_backup_of_something_else_is_never_replaced() {
     let old = rest.join("old");
     let path = account(&folder);
     let send = |id: u128| {
-        let server = Server::open(&path).unwrap();
+        let open = || match Server::open(&path) {
+            Err(Error::Storage(error)) => Err(error),
+            server => Ok(server.unwrap()),
+        };
+        let server = wait_for_lock(open).unwrap();
         let mut sender = Sender::new(&server, id.try_into().unwrap());
         sender.cursor = cursor_after(Cursor::START, &journal(&server));
         let op = create(id, FileId::ROOT, &id.to_string(), Kind::Folder);
@@ -592,7 +602,8 @@ fn a_backup_of_something_else_is_never_replaced() {
     is_refused(&old);
     // As long as before by now, but with something else in it.
     let journal = Connection::open(account(&old).join("journal.sqlite")).unwrap();
-    let more = "INSERT INTO journal SELECT 2, 9, op, x'09', parent, '9', content, time FROM journal";
+    let more =
+        "INSERT INTO journal SELECT 2, 9, op, x'09', parent, '9', content, time FROM journal";
     assert_eq!(journal.execute(more, ()).unwrap(), 1);
     drop(journal);
     is_refused(&old);

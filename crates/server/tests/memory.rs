@@ -1,6 +1,6 @@
 //! How much memory a device needs for each file. It has to be so little that 700,000 of them stay below
-//! the 300 MB of SPEC.md, see `benches/many_files.rs`. This is the only test here, because everything in
-//! the process counts.
+//! the 300 MB of SPEC.md, see `benches/many_files.rs`. The same for `lagune check`. This is the only test
+//! here, because everything in the process counts.
 
 mod common;
 #[path = "common/many_files.rs"]
@@ -65,4 +65,11 @@ fn a_device_needs_little_memory_for_each_file() {
     let [old, new] = [path(FILES / 2), "moved".into()].map(|path| synced.join(path));
     fs::rename(old, new).unwrap();
     sync(&mut device, "one moved file");
+    drop(device);
+
+    MEMORY.reset_peak_usage();
+    client::check(&synced, true).unwrap();
+    let most = MEMORY.peak_usage() - before;
+    let limit = FILES * BYTES_PER_FILE + BYTES;
+    assert!(most < limit, "check: {most} bytes, not {limit}");
 }

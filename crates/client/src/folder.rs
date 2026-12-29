@@ -1930,7 +1930,7 @@ fn rules_below(above: Option<Rules>, node: Option<&Node>, files: IgnoreFiles) ->
     }
 }
 
-fn open_folder(folder: impl AsFd, path: impl Arg) -> Result<OwnedFd, Errno> {
+pub(crate) fn open_folder(folder: impl AsFd, path: impl Arg) -> Result<OwnedFd, Errno> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     openat(folder, path, flags, Mode::empty())
 }
@@ -2023,7 +2023,7 @@ fn wait_for_event(folder: &OwnedFd) {
     }
 }
 
-fn entries(folder: &OwnedFd) -> io::Result<Vec<OsString>> {
+pub(crate) fn entries(folder: &OwnedFd) -> io::Result<Vec<OsString>> {
     let names = Dir::read_from(folder)?.map(|entry| {
         let entry = entry?;
         Ok(OsStr::from_bytes(entry.file_name().to_bytes()).to_owned())

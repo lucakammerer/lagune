@@ -180,7 +180,9 @@ fn name_versions(
             true => (path_of(&now, id), ", as it is now,"),
             false => (path, ""),
         };
-        say(format!("{path:?}, version {number}{note} is not whole any more"));
+        say(format!(
+            "{path:?}, version {number}{note} is not whole any more"
+        ));
     }
     Ok(())
 }

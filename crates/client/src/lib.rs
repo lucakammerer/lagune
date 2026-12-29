@@ -1,5 +1,6 @@
 //! The server and the synced folder as a device sees them.
 
+mod check;
 mod connection;
 mod device;
 mod folder;
@@ -20,6 +21,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use ureq::Agent;
 
 use connection::agent;
+pub use check::check;
 pub use device::{Device, Pace, Report};
 pub use folder::{Folder, Reason};
 pub use plan::Plan;

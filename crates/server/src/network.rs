@@ -8,7 +8,7 @@ use axum::{
     extract::{self, DefaultBodyLimit, FromRequest, State},
     http::{
         Extensions, HeaderMap, StatusCode,
-        header::{AUTHORIZATION, CONNECTION, ORIGIN, RETRY_AFTER},
+        header::{AUTHORIZATION, CONNECTION, CONTENT_TYPE, ORIGIN, RETRY_AFTER},
     },
     middleware::{Next, from_fn},
     response::{IntoResponse, Response},
@@ -339,12 +339,19 @@ async fn sync(State(accounts): Shared, question: Question) -> Answer {
             };
             match part.await {
                 Ok((part, left)) => Ok(Some((within(&place, part), left))),
-                Err(error) => Err(io::Error::other(format!("{error:?}"))),
+                Err(error) => {
+                    // The device only sees that the answer breaks off.
+                    if !matches!(error, Error::Refused(_)) {
+                        eprintln!("{error:?}");
+                    }
+                    Err(io::Error::other(format!("{error:?}")))
+                }
             }
         }
     });
     let parts = stream::iter(first.map(Ok)).chain(rest);
-    Ok(Body::from_stream(parts).into_response())
+    let kind = [(CONTENT_TYPE, "application/octet-stream")];
+    Ok((kind, Body::from_stream(parts)).into_response())
 }
 
 /// Before a device sends many chunks, it says how many bytes they are together. Then none of them travels

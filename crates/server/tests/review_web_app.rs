@@ -1014,6 +1014,29 @@ fn syncs_that_nobody_reads_do_not_take_all_memory() {
     assert!(most < 256, "{most} MB");
 }
 
+/// Whoever runs the server would look for the reason in the network otherwise.
+#[test]
+fn the_log_says_why_an_answer_broke_off() {
+    let place = empty_folder("review-broken");
+    create_account(&place, "ada");
+    let log = place.join("log");
+    let mut command = Command::new("env");
+    command.stderr(fs::File::create(&log).unwrap());
+    let process = Process::start_with(command, &place, "127.0.0.1:0", &[]);
+    let (_, _, remote) = log_in(&process, "first");
+    let one = |id| folder(id, 0, &format!("{id:0250}"));
+    let batch = (1..=5_000).map(one).collect();
+    remote.sync(1, Cursor::START, &batch).unwrap();
+    let journal = only_account(&place).join("journal.sqlite");
+    let journal = Connection::open(journal).unwrap();
+    let damage = "UPDATE journal SET op = 'lost' WHERE entry = 5000";
+    journal.execute(damage, ()).unwrap();
+    let answer = remote.sync(0, Cursor::START, &Batch::new());
+    assert!(answer.is_err());
+    let said = fs::read_to_string(&log).unwrap();
+    assert!(said.contains("unknown operation"), "{said}");
+}
+
 /// Programs that save again and again do not fill the trash, because nobody sees any of that there.
 #[test]
 fn saving_hides_nothing_that_was_deleted() {

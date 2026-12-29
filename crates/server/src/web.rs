@@ -190,7 +190,7 @@ include!(concat!(env!("OUT_DIR"), "/files.rs"));
 const PAGE: &str = include_str!("../../../web/index.html");
 
 /// In place of `{{name}}` in our pages.
-const NAME: &str = "Lagune";
+pub const NAME: &str = "Lagune";
 
 fn with_name(page: &str) -> String {
     page.replace("{{name}}", NAME)

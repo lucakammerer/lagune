@@ -11,7 +11,7 @@ use rusqlite::{Connection, OptionalExtension};
 use serde::Serialize;
 use sha1::Sha1;
 
-use crate::{Error, random};
+use crate::{Error, random, web::NAME};
 
 /// How long a code counts, in seconds.
 const STEP: i64 = 30;
@@ -52,7 +52,7 @@ pub fn look(database: &Connection, account: &str, name: &str) -> Result<Factor, 
     // A longer one might not fit.
     let name: String = name.chars().take(64).collect();
     let name = utf8_percent_encode(&name, NON_ALPHANUMERIC);
-    let address = format!("otpauth://totp/Lagune:{name}?secret={key}&issuer=Lagune");
+    let address = format!("otpauth://totp/{NAME}:{name}?secret={key}&issuer={NAME}");
     let image = QrCode::encode_text(&address, QrCodeEcc::Medium).map_err(io::Error::other)?;
     let size = image.size();
     let dark = (0..size).flat_map(|y| (0..size).map(move |x| (x, y)));

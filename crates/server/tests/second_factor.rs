@@ -267,9 +267,10 @@ fn a_program_needs_a_code_too() {
     assert!(matches!(asked, Err(Error::CodeNeeded)), "{asked:?}");
     let refused = sign_in("wrong", &codes[0]);
     assert!(matches!(refused, Err(Error::Refused(Refusal::Denied))));
-    let refused = sign_in(PASSWORD, &phone.code(step));
+    let [used, next] = [step, step + 1].map(|step| phone.code(step));
+    let refused = sign_in(PASSWORD, &used);
     assert!(matches!(refused, Err(Error::Refused(Refusal::WrongCode))));
-    sign_in(PASSWORD, &phone.code(step + 1)).unwrap();
+    sign_in(PASSWORD, &next).unwrap();
     sign_in(PASSWORD, &codes[0]).unwrap();
 
     // The one that was signed in before goes on.

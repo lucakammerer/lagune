@@ -37,8 +37,8 @@ use crate::{
     history::{self, Detail},
     lock,
     network::{
-        self, HALF, LISTS, PATIENCE, SMALL, SOON, Shared, aside, read_login, tell, turn_to_hash,
-        with_files,
+        self, ANSWERS_OF_ONE, HALF, LISTS, PATIENCE, SMALL, SOON, Shared, aside, read_login, tell,
+        turn_to_hash, with_files,
     },
     places::{Place as Reserved, within},
     refuse_foreign, shares, sign_ins, space, trash,
@@ -288,11 +288,25 @@ async fn page(State(accounts): Shared, headers: HeaderMap) -> Result<Response, F
     if let Some(token) = token {
         let address = sign_ins::address(&headers);
         let write = move |_, server: &Server| {
-            start.root = Some(list(server, FileId::ROOT)?);
-            start.folders = Some(list_folders(server)?);
+            let start = Start {
+                root: Some(list(server, FileId::ROOT)?),
+                folders: Some(list_folders(server)?),
+                account: start.account.clone(),
+                ..start
+            };
             write_page(&start, is_demo)
         };
-        let written = tell(accounts.clone(), Who { token, address }, None, write).await;
+        let size = |_, server: &Server| {
+            let folders = list_folders(server)?.folders;
+            let folders: usize = folders.iter().map(|it| size_of_entry(&it.name)).sum();
+            Ok(folders + size_of_folder(server, FileId::ROOT)?)
+        };
+        let who = Who { token, address };
+        let written = async {
+            let size = with_files(accounts.clone(), token, None, size).await?;
+            tell(accounts.clone(), who, None, for_browsers, Some(size), write).await
+        };
+        let written = written.await;
         if is_demo && matches!(written, Err(Error::Busy)) {
             return Ok(sorry(StatusCode::SERVICE_UNAVAILABLE));
         }
@@ -400,17 +414,21 @@ impl Write for InPage<'_> {
     }
 }
 
+fn for_browsers(server: &Server) -> (Arc<Semaphore>, usize) {
+    (server.lists.clone(), ANSWERS_OF_ONE)
+}
+
 /// [`tell`] for the app.
 async fn tell_app<T: Serialize>(
     accounts: Arc<Accounts>,
     who: Who,
     places: Option<&'static Semaphore>,
-    work: impl FnOnce(i64, &Server) -> Result<T, Error> + Send + 'static,
+    size: Option<usize>,
+    work: impl Fn(i64, &Server) -> Result<T, Error> + Send + Sync + 'static,
 ) -> Result<Response, Failure> {
     let is_demo = accounts.demo.is_some();
-    let answer = tell(accounts, who, places, move |device, server| {
-        write_json(&work(device, server)?, is_demo)
-    });
+    let write = move |device, server: &Server| write_json(&work(device, server)?, is_demo);
+    let answer = tell(accounts, who, places, for_browsers, size, write);
     let kind = [(header::CONTENT_TYPE, "application/json")];
     Ok((kind, answer.await?).into_response())
 }
@@ -963,8 +981,39 @@ async fn folder(
     Session(who): Session,
     Path(id): Path<String>,
 ) -> Result<Response, Failure> {
+    let same = id.clone();
+    let size = move |_, server: &Server| size_of_folder(server, parse(&same)?);
+    let size = with_files(accounts.clone(), who.token, None, size).await?;
     let work = move |_, server: &Server| list(server, parse(&id)?);
-    tell_app(accounts, who, None, work).await
+    tell_app(accounts, who, None, Some(size), work).await
+}
+
+/// What it takes to have something in a list, in bytes, and never too little. The name is there twice for a
+/// moment. In JSON, and in a page, some characters are longer.
+fn size_of_entry(name: &str) -> usize {
+    let bytes = name.bytes().map(|byte| match byte {
+        b'"' | b'\\' => 3,
+        ..b' ' | b'<' => 7,
+        _ => 2,
+    });
+    500 + bytes.sum::<usize>()
+}
+
+/// The same for all that is in `folder`, with `above` for the way to it.
+pub fn size_of_list<'a>(
+    tree: &'a Tree,
+    folder: FileId,
+    above: impl Iterator<Item = &'a Node>,
+) -> usize {
+    let nodes = tree.children(folder).map(|(_, node)| node).chain(above);
+    nodes.map(|node| size_of_entry(&node.name)).sum()
+}
+
+/// What [`list`] needs.
+fn size_of_folder(server: &Server, id: FileId) -> Result<usize, Error> {
+    let (tree, _) = server.look()?;
+    let above = iter::successors(tree.get(id), |node| tree.get(node.parent));
+    Ok(size_of_list(&tree, id, above))
 }
 
 fn list(server: &Server, id: FileId) -> Result<Folder, Error> {
@@ -1016,7 +1065,8 @@ struct Folders {
 }
 
 async fn folders(State(accounts): Shared, Session(who): Session) -> Result<Response, Failure> {
-    tell_app(accounts, who, None, |_, server| list_folders(server)).await
+    let work = |_, server: &Server| list_folders(server);
+    tell_app(accounts, who, None, Some(0), work).await
 }
 
 /// Those that are the nearest to the root come first.
@@ -1479,7 +1529,11 @@ async fn undelete(
     State(accounts): Shared,
     Ask(who, ask): Ask<Undelete>,
 ) -> Result<Json<Undeleted>, Failure> {
+    let (same, token) = (accounts.clone(), who.token);
+    let (_, server) = aside(move || same.enter(&token)).await?;
+    let turn = server.turn.clone().acquire_owned().await;
     let work = move |device, server: &Server| {
+        let _turn = turn;
         let parent = ask.parent.as_deref().map(parse).transpose()?;
         let name = ask.name.as_deref();
         name.map_or(Ok(()), check_len)?;
@@ -1500,9 +1554,8 @@ async fn undelete(
             made,
         })
     };
-    // It reads the journal, like the list of what is gone.
-    let undeleted = with_files(accounts, who.token, Some(&LISTS), work).await?;
-    Ok(Json(undeleted))
+    // It reads the journal, like the list of what is gone, and needs as much. But never twice, see `tell`.
+    Ok(Json(with_files(accounts, token, Some(&LISTS), work).await?))
 }
 
 #[derive(Serialize)]
@@ -1562,7 +1615,7 @@ async fn versions(
             versions,
         })
     };
-    tell_app(accounts, who, Some(&LISTS), work).await
+    tell_app(accounts, who, Some(&LISTS), None, work).await
 }
 
 #[derive(Serialize)]
@@ -1572,7 +1625,7 @@ struct DeletedFiles {
     files: Vec<DeletedFile>,
     /// Those that can come back whole, see [`Undelete`].
     folders: Vec<DeletedFolder>,
-    /// How many are not in the list, because their path is longer than [`LONGEST_PATH`].
+    /// How many are not in the list, because it would be too long with them, see [`trash::deletions`].
     #[serde(skip_serializing_if = "Option::is_none")]
     left_out: Option<usize>,
 }
@@ -1644,7 +1697,7 @@ async fn deleted(State(accounts): Shared, Session(who): Session) -> Result<Respo
             left_out: (left_out > 0).then_some(left_out),
         })
     };
-    tell_app(accounts, who, Some(&LISTS), work).await
+    tell_app(accounts, who, Some(&LISTS), None, work).await
 }
 
 /// How many files a list from everywhere has at most.
@@ -1666,7 +1719,7 @@ async fn recent(State(accounts): Shared, Session(who): Session) -> Result<Respon
             files: ids.into_iter().map(found).collect::<Result<_, _>>()?,
         })
     };
-    tell_app(accounts, who, Some(&LISTS), work).await
+    tell_app(accounts, who, Some(&LISTS), Some(0), work).await
 }
 
 #[derive(Deserialize)]
@@ -1694,6 +1747,11 @@ async fn search(
             if let Some(place) = name.find(&text) {
                 matches.push((place > 0, name, id));
             }
+            // Nearly all of them can match.
+            if matches.len() > 20 * LONGEST_LIST {
+                matches.sort_unstable();
+                matches.truncate(LONGEST_LIST);
+            }
         }
         matches.sort_unstable();
         matches.truncate(LONGEST_LIST);
@@ -1703,7 +1761,7 @@ async fn search(
             found: matches.into_iter().map(found).collect::<Result<_, _>>()?,
         })
     };
-    tell_app(accounts, who, Some(&LISTS), work).await
+    tell_app(accounts, who, Some(&LISTS), Some(0), work).await
 }
 
 /// The same for names that differ only in upper and lower case, or in how a letter like `ä` is written:
@@ -1750,7 +1808,7 @@ async fn devices(State(accounts): Shared, Session(who): Session) -> Result<Respo
             devices: devices.collect(),
         })
     };
-    tell_app(accounts, who, None, work).await
+    tell_app(accounts, who, None, Some(0), work).await
 }
 
 /// Without those that were revoked or have signed out.
@@ -1994,6 +2052,31 @@ impl IntoResponse for Failure {
                     StatusCode::INTERNAL_SERVER_ERROR.into_response()
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nothing_in_a_list_needs_more_than_the_guess() {
+        for letter in ["a", "ä", "\"", "\\", "<", "\0", "\n", "\u{1f}", "\u{7f}"] {
+            let name = letter.repeat(255 / letter.len());
+            let guess = size_of_entry(&name);
+            let entry = Entry {
+                id: write_id(FileId(u128::MAX)),
+                name: name.clone(),
+                folder: false,
+                size: Some(i64::MIN),
+                changed: Some(i64::MIN),
+                files: Some(usize::MAX),
+            };
+            let mut answer = Answer::new(false);
+            serde_json::to_writer(InPage(&mut answer), &entry).unwrap();
+            let needed = size_of::<Entry>() + entry.id.len() + name.len() + answer.bytes.len();
+            assert!(needed <= guess, "{letter:?}: {needed} bytes, not {guess}");
         }
     }
 }

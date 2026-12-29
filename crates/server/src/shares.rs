@@ -505,14 +505,6 @@ struct Folder {
     entries: Vec<Entry>,
 }
 
-/// About what it takes to make the list, in bytes. Each name is there twice for a moment.
-fn size_of_list(view: &View) -> usize {
-    let inside = view.tree.children(view.way[0]).map(|(_, node)| node);
-    let above = view.way.iter().filter_map(|id| view.tree.get(*id));
-    let nodes = inside.chain(above);
-    nodes.map(|node| 2 * node.name.len() + 500).sum()
-}
-
 async fn folder(
     State(accounts): Shared,
     Path((link, id)): Path<(String, String)>,
@@ -522,7 +514,8 @@ async fn folder(
     let mut place = accounts.visits.lists.place(&accounts, visitor).await?;
     let id = web::parse(&id)?;
     let size = look(accounts.clone(), visitor, Some(id), |it| {
-        Ok(size_of_list(it))
+        let above = it.way.iter().filter_map(|id| it.tree.get(*id));
+        Ok(web::size_of_list(it.tree, it.way[0], above))
     });
     let size = size.await?;
     let mut memory = None;

@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [lint, crates, server, kills, network, sim, seeds, real]
+        part: [lint, crates, server, kills, network, update, sim, seeds, real]
     name: ${{ matrix.part }}
     runs-on: ubuntu-24.04
     timeout-minutes: 25
@@ -71,7 +71,7 @@ jobs:
       # They sync thousands of times, and each time wait for the disk. It is the same file system there.
       - name: Keep the files of the tests in memory
         run: |
-          truncate -s 2G /dev/shm/tests
+          truncate -s 4G /dev/shm/tests
           mkfs.ext4 -q -i 8192 -E root_owner="$(id -u):$(id -g)" /dev/shm/tests
           mkdir -p target/tmp
           sudo mount /dev/shm/tests target/tmp

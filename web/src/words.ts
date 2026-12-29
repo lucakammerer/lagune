@@ -72,8 +72,8 @@ const de = {
   emptyTrashText: "Gelöschte Dateien liegen erst einmal hier.",
   leftOut: (number: number) =>
     number === 1
-      ? "1 weitere Datei fehlt in der Liste, weil ihr Pfad zu lang ist."
-      : `${count(number)} weitere Dateien fehlen in der Liste, weil ihr Pfad zu lang ist.`,
+      ? "1 weitere Datei fehlt, weil die Liste sonst zu lang wäre."
+      : `${count(number)} weitere Dateien fehlen, weil die Liste sonst zu lang wäre.`,
   toFiles: "Zu den Dateien",
   notShown: "Das lässt sich nicht anzeigen",
   loading: "Wird geladen",
@@ -417,8 +417,8 @@ const en: Words = {
   emptyTrashText: "Deleted files stay here for a while.",
   leftOut: (number) =>
     number === 1
-      ? "1 more file is missing in the list, because its path is too long."
-      : `${count(number)} more files are missing in the list, because their paths are too long.`,
+      ? "1 more file is missing, because the list would be too long."
+      : `${count(number)} more files are missing, because the list would be too long.`,
   toFiles: "Go to files",
   notShown: "This cannot be shown",
   loading: "Loading",

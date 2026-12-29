@@ -5,6 +5,7 @@ It is formatting, clippy with warnings as errors, all tests, a minute of simulat
 
 ## The gate on GitHub
 - **`.github/workflows/gate.yml` runs the parts of `./gate.sh` and nothing else**, for every pull request and every push to `main` and `work/**`. It only prepares the computers, so there is no second list of checks. The parts run at the same time, each on a computer of its own. The tests of the server are three parts, because one after the other they took six minutes, twice as long as any other part. Those that take long are named in `gate.sh`, and all others are in `server`, so a new one cannot be forgotten.
+- **`./gate.sh update` syncs the program of 0.1.0 with the server of today**, because people update the two at different times, and nothing else notices if only an older program does not understand an answer. It loads that program from its release and knows its hash.
 - **On main a run that has started is never cancelled.** Elsewhere a new push ends the run of the last one. If several wait on main, only the newest one is checked, which contains the others.
 - **The tests are built with `opt-level = 1` there**, which saves over a minute and a half. Overflow checks and debug assertions stay on.
 - **The files of the tests are on an `ext4` in memory there**, which saves another 40 seconds, because the tests sync all the time. The system calls and the file system are the same, and no test can notice whether something survives a power failure.

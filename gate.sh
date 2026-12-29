@@ -20,10 +20,24 @@ server() {
   set --
   for file in crates/server/tests/*.rs; do
     test=$(basename "$file" .rs)
-    case " $kills $network " in *" $test "*) ;; *) set -- "$@" --test "$test" ;; esac
+    case " $kills $network update " in *" $test "*) ;; *) set -- "$@" --test "$test" ;; esac
   done
   cargo test -p server --locked --no-fail-fast --lib --bins "$@"
   cargo test -p server --locked --doc
+}
+# The program of the first release with this server.
+update() {
+  name=lagune-linux-$(uname -m).tar.gz
+  case $(uname -m) in
+    x86_64) hash=5a50bb7f8644f7ef10063b158384a0ddbb94c9049e21fe69ae2d37e01f473a22 ;;
+    aarch64) hash=d7e4b066eaa37225dbb2767020e41a11327f1734295b287784971b5b2fdab398 ;;
+  esac
+  mkdir -p target/0.1.0
+  curl -fsSL --retry 5 --retry-all-errors -o "target/0.1.0/$name" "https://github.com/lucakammerer/lagune/releases/download/v0.1.0/$name"
+  echo "$hash  target/0.1.0/$name" | sha256sum -c -
+  tar xzf "target/0.1.0/$name" -C target/0.1.0 lagune
+  export LAGUNE_0_1_0="$PWD/target/0.1.0/lagune"
+  only update
 }
 sim() { cargo test -p sim --locked; }
 seeds() { cargo run --release --locked -p sim -- --seconds 60; }
@@ -57,7 +71,7 @@ real() {
 }
 
 case ${1:-all} in
-  all) lint; crates; server; kills; network; sim; seeds; web; real ;;
-  lint | crates | server | kills | network | sim | seeds | web | real | mac) "$1" ;;
-  *) echo "usage: ./gate.sh [lint | crates | server | kills | network | sim | seeds | web | real | mac]" >&2; exit 1 ;;
+  all) lint; crates; server; kills; network; update; sim; seeds; web; real ;;
+  lint | crates | server | kills | network | update | sim | seeds | web | real | mac) "$1" ;;
+  *) echo "usage: ./gate.sh [lint | crates | server | kills | network | update | sim | seeds | web | real | mac]" >&2; exit 1 ;;
 esac

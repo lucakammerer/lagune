@@ -235,7 +235,9 @@ impl Device {
             self.note_replaced_stays(&items);
             let files = items.values().filter(|item| item.bytes.is_some());
             let files: BTreeSet<_> = files.map(|item| &item.place).collect();
-            for (id, stay) in &mut self.stays {
+            let before = self.stays_before.iter_mut();
+            let before = before.map(|(id, stay)| (&*id, stay));
+            for (id, stay) in self.stays.iter_mut().chain(before) {
                 let has_rules = stay.rules.as_ref().is_some_and(|it| files.contains(it));
                 let is_there = items.get(id).is_some_and(|item| item.place == stay.place);
                 stay.must_stay &= is_there && !has_rules;
@@ -375,6 +377,11 @@ impl Device {
     pub fn has_synced(&self, id: FileId, place: &Place) -> bool {
         let node = self.synced.get(id);
         node.is_some_and(|node| (node.parent, &node.name) == (place.0, &place.1))
+    }
+
+    /// Where the server has `id`, as far as it knows.
+    pub fn last_seen(&self, id: FileId) -> Option<Place> {
+        self.remote.get(id).map(place)
     }
 
     /// Whether it knows that the server has `id`.

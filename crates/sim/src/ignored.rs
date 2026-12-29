@@ -2737,3 +2737,46 @@ fn what_made_room_may_leave_the_sync_under_its_new_name() {
         }
     }
 }
+
+/// The first user puts `a` where it is ignored and makes a new one. The old one comes back, because something in
+/// it is not ignored any more on the other device, so the new one makes room. Then the first user deletes the
+/// old one. The new one keeps its name.
+#[test]
+fn what_made_room_for_a_folder_that_came_back_keeps_its_new_name() {
+    for seed in 0..8 {
+        let mut world = world(seed);
+        world.users.have_rules = true;
+        let rule = |rule: &'static [u8]| {
+            move |disk: &mut Disk, rng: &mut Rand64| match disk.get(".gitignore").cloned() {
+                Some(Entry { id, .. }) => {
+                    let bytes = Some(rule.to_vec());
+                    disk.put(".gitignore".into(), Entry { id, bytes });
+                }
+                None => disk.create(".gitignore".into(), Some(rule.to_vec()), rng),
+            }
+        };
+        act(&mut world, 1, rule(b"c"));
+        world.settle().unwrap();
+        act(&mut world, 0, rule(b"x"));
+        for path in ["a", "a/c"] {
+            act(&mut world, 1, |disk, rng| {
+                disk.create(path.into(), None, rng);
+            });
+        }
+        for device in [1, 0, 1] {
+            world.catch_up(device).unwrap();
+        }
+        act(&mut world, 0, |disk, rng| {
+            disk.create(".git".into(), None, rng);
+            disk.relocate("a", ".git/a");
+            disk.create("a".into(), None, rng);
+        });
+        world.catch_up(0).unwrap();
+        act(&mut world, 0, |disk, _| {
+            disk.remove("a/c");
+            disk.remove("a");
+        });
+        assert_eq!(world.settle(), Ok(()), "seed {seed}");
+        assert_eq!(on_server(&world), paths(&[".gitignore=x", "a (conflict)/"]));
+    }
+}

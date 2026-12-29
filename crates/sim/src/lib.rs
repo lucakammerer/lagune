@@ -622,6 +622,16 @@ impl World {
             self.users.change_ids(&new_ids, &items, &only_here, had);
         }
         let returning = std::mem::take(&mut self.devices[device].returning);
+        if !returning.is_empty() {
+            // Its user can delete it again before the next pause, but what made room keeps its new name.
+            let this = &self.devices[device];
+            let places = returning.iter().filter_map(|id| this.last_seen(*id));
+            let places: BTreeSet<_> = places.collect();
+            let items = self.disks[device].items().into_iter();
+            let in_the_way =
+                items.filter(|(id, item)| places.contains(&item.place) && !returning.contains(id));
+            self.users.collided.extend(in_the_way.map(|(id, _)| id));
+        }
         self.users.returned.extend(returning);
         for id in std::mem::take(&mut self.devices[device].overruled) {
             self.users.overrule(device, id);
@@ -733,6 +743,7 @@ impl World {
             self.check_undisputed(&now, has_gone_back)?;
         }
         self.users.disputed.clear();
+        self.users.disputed_before.clear();
         self.users.moves.clear();
         self.users.edits.clear();
         self.users.forget_deletions();
@@ -878,6 +889,7 @@ impl World {
         let Users {
             wanted,
             disputed,
+            disputed_before,
             known,
             edits,
             ..
@@ -906,7 +918,8 @@ impl World {
         let place = |id: &FileId| now.get(id).map(|item| &item.place);
         let is_moved = |id: &FileId| {
             let is_new_place = place(id) != self.users.settled.get(id).map(|item| &item.place);
-            place(id).is_some() && disputed.contains(id) && is_new_place
+            let is_disputed = disputed.contains(id) || disputed_before.contains(id);
+            place(id).is_some() && is_disputed && is_new_place
         };
         let above =
             |id: &FileId| iter::successors(place(id).map(|it| it.0), |id| Some(place(id)?.0));
@@ -1238,6 +1251,36 @@ mod tests {
             is_rare |= world.disks[0].get("a/x/q/p/t").is_some();
         }
         assert!(is_rare);
+    }
+
+    /// One user puts something in a folder and moves it, and another one deletes it, first the file in it. The
+    /// device of the first one hears of that before it sees the move. A third one puts something in it too, so
+    /// it comes back in its old place, and the moved one gets a new id. The file in it comes back with it.
+    #[test]
+    fn what_is_in_a_moved_folder_comes_back_with_it_also_if_that_has_a_new_id() {
+        let mut world = World::new(Engine::default(), 3, Rand64::new(0));
+        world.users.may_contradict = true;
+        change(&mut world, |disk, rng| {
+            disk.create("d".into(), None, rng);
+            disk.create("d/x".into(), Some(b"1".to_vec()), rng);
+        });
+        world.settle().unwrap();
+        change_on(&mut world, 1, |disk, rng| {
+            disk.create("d/y".into(), None, rng);
+        });
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        change_on(&mut world, 1, |disk, _| disk.relocate("d", "a"));
+        change_on(&mut world, 2, |disk, _| drop(disk.remove("d/x")));
+        change_on(&mut world, 2, |disk, _| drop(disk.remove("d")));
+        change_on(&mut world, 0, |disk, rng| {
+            disk.create("d/new".into(), None, rng);
+        });
+        world.catch_up(2).unwrap();
+        world.pull(1, None).unwrap();
+        world.devices[1].prepare(&mut world.disks[1]).unwrap();
+        world.catch_up(0).unwrap();
+        assert_eq!(world.settle(), Ok(()));
+        assert!(world.disks[0].get("a/x").is_some());
     }
 
     /// A user deletes a conflict copy, and before the next pause the same version is in conflict again. So the

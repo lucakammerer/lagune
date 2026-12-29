@@ -50,6 +50,8 @@ pub struct Users {
     /// What the changes were about that contradicted each other since the last pause. How the rest
     /// has to end is still known.
     pub disputed: Ids,
+    /// What of that has a new id since then. How it has to end is known, but what is in it may come back.
+    pub disputed_before: Ids,
     /// Everything a user ever wanted. What else there is comes from the engine.
     pub known: Ids,
     /// Which users deleted something since the last pause, without those whose deletion lost, see
@@ -109,6 +111,7 @@ impl Users {
             not_recorded: None,
             contradicted: false,
             disputed: Ids::new(),
+            disputed_before: Ids::new(),
             known: Ids::new(),
             deletions: BTreeMap::new(),
             settled: Items::new(),
@@ -425,6 +428,9 @@ impl Users {
                 continue;
             };
             let old = old_id(*new);
+            if self.disputed.contains(&old) {
+                self.disputed_before.insert(*new);
+            }
             // Others can have `old` as well, somewhere else.
             let (parent, name) = (old_id(item.place.0), &item.place.1);
             // It may have made room before, but not only now.

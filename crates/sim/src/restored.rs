@@ -600,6 +600,44 @@ fn what_stays_ignored_does_so_when_the_old_one_replaced_something_before_a_resto
     }
 }
 
+/// Two ignored files made room. Their user puts the first one in the place of the second one, and something
+/// synced in the place of the first one. The server has forgotten that one, another device sends it again and
+/// then deletes it, so it gets a new id here. It is still not what had to stay ignored in its place.
+#[test]
+fn what_was_synced_is_sent_with_a_new_id_from_the_place_of_something_ignored() {
+    for ((), seed) in with_seeds([()]) {
+        let mut world = world(Engine::default(), seed, &["x=0"]);
+        let rules = ".laguneignore=.env\nkey\n.laguneignore";
+        add(&mut world, 1, &[rules, ".env=secret", "key=old", ".git/"]);
+        world.catch_up(1).unwrap();
+        add(&mut world, 0, &[".env=shared", "key=shared"]);
+        sync(&mut world);
+        backup(&mut world);
+        for file in ["y=1", "a=1"] {
+            add(&mut world, 0, &[file]);
+            sync(&mut world);
+        }
+        world.restore();
+        // Otherwise the server tells device 1 just what it has seen before.
+        world.disks[0].remove("y");
+        world.catch_up(0).unwrap();
+        world.disks[0].remove("a");
+        world.catch_up(0).unwrap();
+        world.disks[1].relocate("key (conflict)", ".git/key");
+        world.disks[1].relocate(".env (conflict)", "key (conflict)");
+        world.disks[1].relocate("a", ".env (conflict)");
+        sync(&mut world);
+        let expected = [
+            "x=0",
+            "y=1",
+            ".env=shared",
+            "key=shared",
+            ".env (conflict)=1",
+        ];
+        assert_eq!(on_server(&world), paths(&expected));
+    }
+}
+
 /// The user deletes a folder and gives its place to another one, which the server has forgotten. Only the
 /// old one had an `.env` that was synced before there was a rule, so the new one is ignored.
 #[test]

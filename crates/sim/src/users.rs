@@ -52,8 +52,6 @@ pub struct Users {
     pub disputed: Ids,
     /// Everything a user ever wanted. What else there is comes from the engine.
     pub known: Ids,
-    /// What a user deleted that was wanted. The other devices may not know that yet.
-    deleted: Ids,
     /// Which users deleted something since the last pause, without those whose deletion lost, see
     /// [`Users::overrule`].
     deletions: BTreeMap<FileId, BTreeSet<usize>>,
@@ -110,7 +108,6 @@ impl Users {
             contradicted: false,
             disputed: Ids::new(),
             known: Ids::new(),
-            deleted: Ids::new(),
             deletions: BTreeMap::new(),
             settled: Items::new(),
             moves: BTreeMap::new(),
@@ -272,9 +269,6 @@ impl Users {
             }
         }
         self.record(old, new);
-        let wanted = self.wanted.keys();
-        let deleted = wanted.filter(|id| old.contains_key(id) && !new.contains_key(id));
-        self.deleted.extend(deleted);
         for id in old.keys().filter(|id| !new.contains_key(id)) {
             self.deletions.entry(*id).or_default().insert(device);
         }
@@ -419,8 +413,8 @@ impl Users {
                 self.wanted.remove(&old);
             }
             // If it was combined with a new folder of the server, that one is in there already. Or its user
-            // has deleted it since, and then both go as soon as that arrives.
-            if !self.deleted.contains(new) {
+            // has deleted it since or taken it out of the sync, and then both go as soon as that arrives.
+            if !self.known.contains(new) {
                 self.wanted.entry(*new).or_insert_with(|| item.clone());
             }
         }

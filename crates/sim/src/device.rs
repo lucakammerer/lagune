@@ -319,7 +319,9 @@ impl Device {
             let parents = BTreeSet::from([folder_now(old_parent), folder_seen(old_parent)]);
             for parent in parents.into_iter().flatten() {
                 let place = (parent, stay.place.1.clone());
-                if let Some(&other) = ids.get(&place).filter(|other| **other != id) {
+                // That can be itself, if its user has taken it out and put it back in the new folder.
+                let is_new = |other: &&FileId| **other != id || parent != old_parent;
+                if let Some(&other) = ids.get(&place).filter(is_new) {
                     let rules = stay.rules.clone();
                     let stay = Stay {
                         place,
@@ -674,8 +676,10 @@ impl Device {
         let created = created.chain(&self.downloads);
         let created = created.filter(|op| matches!(op, Op::Create { .. }));
         let created: BTreeSet<_> = created.map(Op::id).collect();
-        let ids = disk.iter().map(|(_, entry)| entry.id);
-        let taken: Vec<_> = ids.filter(|id| created.contains(id)).collect();
+        // Its user can have deleted that since the last scan.
+        let entries = disk.iter().chain(self.scanned.iter());
+        let ids = entries.map(|(_, entry)| entry.id);
+        let taken: BTreeSet<_> = ids.filter(|id| created.contains(id)).collect();
         for id in taken {
             self.give_new_id(id, disk);
         }

@@ -2596,3 +2596,86 @@ fn what_is_new_where_something_has_just_made_room_may_stay_ignored() {
         assert!(world.disks[1].has(b"new"));
     }
 }
+
+/// The second user makes the folder `d` again, and then puts it where it is ignored. The first device hears of
+/// that later. Its `d` is only left because of what is ignored in it, so it goes when its user takes that out.
+#[test]
+fn a_folder_that_others_took_out_of_the_sync_goes_with_what_is_ignored_in_it() {
+    for seed in 0..8 {
+        let mut world = world(seed);
+        world.users.have_rules = true;
+        act(&mut world, 0, |disk, rng| {
+            disk.create(".gitignore".into(), Some(b"x".into()), rng);
+            disk.create("d".into(), None, rng);
+        });
+        world.settle().unwrap();
+        act(&mut world, 0, |disk, rng| {
+            disk.create("d/x".into(), Some(b"1".into()), rng);
+        });
+        world.settle().unwrap();
+        act(&mut world, 1, |disk, rng| {
+            disk.remove("d");
+            disk.create("d".into(), None, rng);
+        });
+        world.catch_up(1).unwrap();
+        world.pull(0, None).unwrap();
+        act(&mut world, 1, |disk, rng| {
+            disk.create(".git".into(), None, rng);
+            disk.relocate("d", ".git/d");
+        });
+        world.catch_up(1).unwrap();
+        world.sync_one(0).unwrap();
+        world.catch_up(0).unwrap();
+        act(&mut world, 0, |disk, _| disk.relocate("d/x", "y"));
+        assert_eq!(world.settle(), Ok(()), "seed {seed}");
+        assert_eq!(on_server(&world), paths(&[".gitignore=x", "y=1"]));
+    }
+}
+
+/// A user puts a conflict copy where it is ignored, and deletes it there. The conflict is still there, so the
+/// device makes the same copy again. That has the id of the first one, but nothing forbids to send it.
+#[test]
+fn a_copy_that_is_made_again_after_it_was_ignored_is_sent() {
+    for seed in 0..8 {
+        let mut world = world(seed);
+        add(&mut world, 0, &["a=0"]);
+        sync(&mut world);
+        add(&mut world, 0, &["a=1"]);
+        world.catch_up(0).unwrap();
+        add(&mut world, 1, &["a=2"]);
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.sync_one(1).unwrap();
+        world.disks[1].create(".git".into(), None, &mut world.rng);
+        world.disks[1].relocate("a (conflict)", ".git/b");
+        world.sync_one(1).unwrap();
+        assert!(world.disks[1].remove(".git/b").is_some());
+        while world.sync_one(1).unwrap() {}
+        sync(&mut world);
+        assert_eq!(on_server(&world), paths(&["a=1", "a (conflict)=2"]));
+    }
+}
+
+/// The `x` stays ignored without a rule. Its user puts it into `.git`, and later that folder in the place of
+/// `a`. For the device that is `a`, made again, so `x` stays ignored in there too.
+#[test]
+fn what_is_back_in_a_folder_that_was_made_again_may_stay_ignored() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=x", "a/y=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["a/x=1"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        add(&mut world, 1, &[".git/"]);
+        world.disks[1].relocate("a/x", ".git/x");
+        sync(&mut world);
+        world.disks[1].swap("a", ".git");
+        sync(&mut world);
+        world.users.contradicted = true;
+        assert_eq!(world.settle(), Ok(()), "seed {seed}");
+        assert!(world.disks[1].get("a/x").is_some());
+        assert!(!world.kept.contains(&b"1"[..]), "seed {seed}");
+    }
+}

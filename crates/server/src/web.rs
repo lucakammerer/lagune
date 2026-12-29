@@ -770,10 +770,7 @@ struct Factor {
 }
 
 /// Not a `GET` with only the cookie: whoever has taken that must not learn whether there is one.
-async fn factor(
-    State(accounts): Shared,
-    Ask(who, ask): Ask<Factor>,
-) -> Result<Response, Failure> {
+async fn factor(State(accounts): Shared, Ask(who, ask): Ask<Factor>) -> Result<Response, Failure> {
     let turn = turn_to_hash().await?;
     let work = move || accounts.second_factor(&who.token, &ask.password, turn);
     Ok(json_or_wrong_password(aside(work).await?))
@@ -809,9 +806,8 @@ async fn renew_codes(
     Ask(who, ask): Ask<Factor>,
 ) -> Result<Response, Failure> {
     let turn = turn_to_hash().await?;
-    let codes = aside(move || {
-        accounts.renew_codes(&who.token, &ask.password, ask.code.as_deref(), turn)
-    });
+    let codes =
+        aside(move || accounts.renew_codes(&who.token, &ask.password, ask.code.as_deref(), turn));
     let codes = codes.await?.map(|codes| Codes { codes });
     Ok(json_or_wrong_password(codes))
 }

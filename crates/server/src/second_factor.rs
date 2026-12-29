@@ -36,7 +36,7 @@ pub enum Factor {
     },
     On {
         /// How many of those for an emergency are left.
-        codes: usize,
+        codes: u32,
     },
 }
 
@@ -200,7 +200,9 @@ const LETTERS: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 fn write(bytes: &[u8]) -> String {
     let mut text = String::new();
     for part in bytes.chunks(5) {
-        let bits = part.iter().fold(0_u64, |bits, byte| bits << 8 | u64::from(*byte));
+        let bits = part
+            .iter()
+            .fold(0_u64, |bits, byte| bits << 8 | u64::from(*byte));
         let letters = (0..8).rev().map(|at| bits >> (5 * at) & 31);
         text.extend(letters.map(|letter| char::from(LETTERS[letter as usize])));
     }

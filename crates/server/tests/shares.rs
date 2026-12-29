@@ -289,9 +289,7 @@ impl Guest<'_> {
         let request = format!(
             "GET /share/{}/{path} HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\n\
              X-Forwarded-For: {}\r\nCookie: {}\r\nConnection: close\r\n\r\n",
-            self.link,
-            self.from,
-            self.cookie
+            self.link, self.from, self.cookie
         );
         stream.write_all(request.as_bytes()).unwrap();
         stream

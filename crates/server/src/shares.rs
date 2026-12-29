@@ -756,13 +756,7 @@ impl Accounts {
         )?;
         let links = links.query_map((account, seconds()), |row| {
             let item = FileId(u128::from_be_bytes(row.get(1)?));
-            Ok((
-                row.get(0)?,
-                item,
-                row.get(2)?,
-                row.get(3)?,
-                row.get(4)?,
-            ))
+            Ok((row.get(0)?, item, row.get(2)?, row.get(3)?, row.get(4)?))
         })?;
         Ok(links.collect::<Result<_, _>>()?)
     }

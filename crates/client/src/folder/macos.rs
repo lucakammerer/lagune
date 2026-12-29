@@ -39,6 +39,7 @@ pub(super) const TAKES_SIMILAR_NAMES: bool = true;
 
 /// What the Finder writes into folders: how it shows them, and their picture.
 pub(super) const FINDER_FILES: &[&str] = &[".DS_Store", "Icon\r"];
+pub(super) const HAS_FINDER: bool = true;
 
 /// Set for a file or folder whose content is elsewhere (`SF_DATALESS`). Whoever reads it waits until the
 /// program that has it has brought it back.

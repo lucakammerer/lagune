@@ -3825,3 +3825,77 @@ fn an_older_date_deletes_nothing_on_the_others() {
     files.insert("e".into(), None);
     assert_eq!([first.files(), second.files()], [files.clone(), files]);
 }
+
+/// The Finder writes one into every folder that its user opens.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_deleted_folder_goes_away_although_the_finder_was_there() {
+    let (process, folder) = start("finder-folder");
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(&process, &folder, name));
+    for name in ["d", "e"] {
+        fs::create_dir(first.path(name)).unwrap();
+        first.write(&format!("{name}/x"), "x");
+    }
+    first.sync();
+    second.sync();
+    second.write("d/.DS_Store", "finder");
+    second.write("e/.DS_Store", "finder");
+    second.write("e/.gitignore", "mine\n");
+    second.write("e/mine", "mine");
+    second.sync();
+    for name in ["d", "e"] {
+        fs::remove_dir_all(first.path(name)).unwrap();
+    }
+    first.sync();
+    second.sync();
+    assert!(!second.path("d").exists());
+    assert!(second.path("e/mine").exists());
+}
+
+/// Such as Linux, where these are files like any other.
+#[cfg(target_os = "macos")]
+#[test]
+fn what_the_finder_wrote_on_the_server_stays_there() {
+    let (process, folder) = start("finder-server");
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(&process, &folder, name));
+    fs::create_dir(first.path("d")).unwrap();
+    first.write("d/x", "x");
+    first.sync();
+    second.sync();
+    let observer = Observer::new(&process);
+    let journal = observer.journal();
+    let is_folder = |op: &&Op| matches!(op, Op::Create { name, .. } if name == "d");
+    let d = journal.iter().find(is_folder).unwrap().id();
+    observer.create(1, d.0, ".DS_Store", Some("linux"));
+    observer.create(2, 0, "new", None);
+    observer.create(3, 2, ".DS_Store", Some("linux"));
+    first.write("d/.DS_Store", "first");
+    second.write("d/.DS_Store", "second");
+    let journal = observer.journal();
+    for _ in 0..2 {
+        first.sync();
+        second.sync();
+        first.start();
+    }
+    first.sync();
+    assert_eq!(observer.journal(), journal);
+    let files = first.files();
+    assert!(files.keys().eq(["d", "d/.DS_Store", "d/x", "new"]));
+    assert_eq!(files["d/.DS_Store"].as_deref(), Some("first"));
+
+    // It is nobody else's reason to keep the folder.
+    fs::remove_dir_all(first.path("d")).unwrap();
+    first.sync();
+    second.sync();
+    assert!(!second.path("d").exists());
+
+    observer.send(vec![Op::Move {
+        id: FileId(3),
+        parent: FileId(2),
+        name: "text".into(),
+    }]);
+    first.sync();
+    assert_eq!(fs::read(first.path("new/text")).unwrap(), b"linux");
+}

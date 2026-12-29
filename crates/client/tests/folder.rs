@@ -2566,27 +2566,14 @@ fn new_files_and_folders_belong_only_to_their_user() {
 /// Every Mac writes its own. If they were synced, they would change on all devices all the time.
 #[cfg(target_os = "macos")]
 #[test]
-fn what_the_finder_writes_is_left_out_unless_it_is_synced_already() {
+fn what_the_finder_writes_is_left_out() {
     let mut device = Device::new("finder");
-    for folder in ["old", "new"] {
-        fs::create_dir(device.path.join(folder)).unwrap();
-    }
-    let files = [".DS_Store", "Icon\r"];
-    // As an earlier version may have done.
-    device.sync();
-    for (id, name) in (1000..).zip(files) {
-        let op = create(id, device.id("old"), name, Some("synced"));
-        device.remote.apply(&op).unwrap();
-        assert!(device.folder.apply(&op, &mut &b"synced"[..]).unwrap());
-        device.synced.apply(&op);
-        device.write(&format!("new/{name}"), "new");
+    fs::create_dir(device.path.join("d")).unwrap();
+    for path in ["d/.DS_Store", "d/Icon\r", ".DS_Store"] {
+        device.write(path, "finder");
     }
     device.scan();
-    let left_out: BTreeMap<_, _> = device.folder.not_synced().collect();
-    assert_eq!(left_out.len(), files.len(), "{left_out:?}");
-    for name in files {
-        assert!(left_out[&format!("new/{name}")].contains("Finder"));
-    }
+    assert_eq!(device.paths(), BTreeSet::from(["d".into()]));
 }
 
 /// Otherwise another device could send bytes that others here run as if they were this user.

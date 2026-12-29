@@ -446,6 +446,9 @@ impl Folder {
     /// [`Folder::local`] and [`Folder::ignored`], but without what is closed where the server has
     /// something else. Merging would move that away, or make it one with a folder of the server. It
     /// stays, and only what the server has there has to wait, see [`Folder::in_the_way`].
+    ///
+    /// What the server has from the Finder, for example because a device with Linux sent it, is in there. It stays
+    /// out of the folder, but nobody has deleted it.
     pub(crate) fn without_closed(
         &self,
         remote: &Tree,
@@ -462,7 +465,33 @@ impl Folder {
                 ignored.to_mut().remove(&id);
             }
         }
+        for id in self.not_here(remote) {
+            if let Some(node) = remote.get(id)
+                && is_file_of_finder(node)
+                && self.found.is_open(node.parent)
+            {
+                let Node { parent, name, kind } = node.clone();
+                let op = Op::Create {
+                    id,
+                    parent,
+                    name,
+                    kind,
+                };
+                // Not if a folder is called like that here.
+                let _ = local.to_mut().apply(&op);
+            }
+        }
         (local, ignored)
+    }
+
+    /// What only the server has, if files of the Finder can be among that.
+    pub(crate) fn not_here(&self, remote: &Tree) -> Vec<FileId> {
+        if !system::HAS_FINDER {
+            return Vec::new();
+        }
+        let mut ids = remote.differences(self.local());
+        ids.retain(|&id| self.local().get(id).is_none());
+        ids
     }
 
     /// What has the place that `op` needs, and stays there. It is something closed, or something whose name
@@ -529,9 +558,6 @@ impl Folder {
                 None if names.last() == Some(&".git") => {
                     "Git's own data is never synced, so commits that were not pushed are only here"
                         .into()
-                }
-                None if names.last().is_some_and(|name| system::FINDER_FILES.contains(name)) => {
-                    "the Finder of macOS writes it anew on every computer".into()
                 }
                 None if self.found.without_rule.contains(&id) => {
                     "it was left out before and still is, although no rule says so any more. To sync \
@@ -1133,6 +1159,10 @@ impl Folder {
                     self.events.wait_for_news(&folder);
                     continue;
                 };
+                let file_type = FileType::from_raw_mode(stat.st_mode);
+                if file_type != FileType::Directory && is_from_finder(&name) {
+                    continue;
+                }
                 let before = gone.get(&*name).copied();
                 // Most files are like this, so nothing else may take long for them.
                 if let Some(id) = before
@@ -1666,7 +1696,18 @@ impl Folder {
         };
         if self.local().get(id).map(|node| node.kind) == Some(Kind::Folder) {
             // Nothing happens if there is something in it.
-            if let Err(error) = unlinkat(&folder, &name, AtFlags::REMOVEDIR) {
+            let mut result = unlinkat(&folder, &name, AtFlags::REMOVEDIR);
+            if result == Err(Errno::NOTEMPTY)
+                && let Some(within) = self.folder(self.local(), id)?
+                && let names = entries(&within)?
+                && names.iter().all(|name| is_from_finder(name))
+            {
+                for name in &names {
+                    unlinkat(&within, name, AtFlags::empty())?;
+                }
+                result = unlinkat(&folder, &name, AtFlags::REMOVEDIR);
+            }
+            if let Err(error) = result {
                 return was_faster(error);
             }
         } else {
@@ -2098,6 +2139,25 @@ fn try_swap(root: &OwnedFd) -> io::Result<()> {
         let _ = unlinkat(&unfinished, name, AtFlags::empty());
     }
     Ok(result?)
+}
+
+/// Whether the Finder writes files with this name. Every Mac has its own, so they are not synced there.
+fn is_from_finder(name: &OsStr) -> bool {
+    system::FINDER_FILES.iter().any(|file| name == *file)
+}
+
+/// The same for something in a tree.
+pub(crate) fn is_file_of_finder(node: &Node) -> bool {
+    node.kind != Kind::Folder && is_from_finder(node.name.as_ref())
+}
+
+/// Whether `op` would put one here.
+pub(crate) fn makes_file_of_finder(op: &Op) -> bool {
+    match op {
+        Op::Create { name, kind, .. } => *kind != Kind::Folder && is_from_finder(name.as_ref()),
+        Op::Move { name, .. } => is_from_finder(name.as_ref()),
+        _ => false,
+    }
 }
 
 /// How `name` in `folder` looks, without following a link. `None` if there is nothing.

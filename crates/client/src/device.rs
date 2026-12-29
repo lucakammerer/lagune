@@ -18,6 +18,7 @@ use rustix::time::{ClockId, clock_gettime};
 
 use crate::{
     Error, Folder, Plan, Remote,
+    folder::{is_file_of_finder, makes_file_of_finder},
     state::{Loaded, State},
 };
 
@@ -480,12 +481,21 @@ impl Device {
         }
         self.left_out = false;
         self.waiting.clear();
+        for id in self.folder.not_here(&self.remote) {
+            let is_from_finder = |node: Option<&Node>| node.is_some_and(is_file_of_finder);
+            if is_from_finder(self.synced.get(id)) && !is_from_finder(self.remote.get(id)) {
+                // It was never here, so with another name it is new.
+                self.synced.apply(&Op::Delete { id });
+            }
+        }
         let (local, ignored) = self.folder.without_closed(&self.remote);
         let (local, ignored) = (&*local, &*ignored);
         match engine::merge(&mut self.synced, &self.remote, local, ignored, &self.held) {
             Ok(merged) => {
                 let on_disk = engine::with_ignored(&self.synced, &merged, local, ignored);
                 self.downloads = engine::plan(local, &on_disk).into();
+                // Only for a new folder. As soon as that is there, it counts as if it were in it.
+                self.downloads.retain(|op| !makes_file_of_finder(op));
                 self.uploads = engine::plan(&self.remote, &merged).into();
             }
             Err(asides) => self.asides = asides.into(),

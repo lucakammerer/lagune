@@ -36,6 +36,7 @@ pub(super) const TAKES_SIMILAR_NAMES: bool = false;
 
 /// There is no Finder, so these are names like any other.
 pub(super) const FINDER_FILES: &[&str] = &[];
+pub(super) const HAS_FINDER: bool = false;
 
 /// There is an event as soon as a program writes to a file.
 pub(super) const PAUSE_PER_FILE: Option<Duration> = None;

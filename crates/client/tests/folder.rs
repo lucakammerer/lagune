@@ -1479,9 +1479,10 @@ fn a_file_with_many_names_does_not_hold_up_a_scan() {
         fs::write(path(0), "x").unwrap();
         (1..1500).for_each(|number| fs::hard_link(path(0), path(number)).unwrap());
         let [first, second] = [(); 2].map(|()| {
-            let start = Instant::now();
+            // Without what the system lets it wait for: on macOS the events can take a second.
+            let start = clock_gettime(ClockId::ThreadCPUTime);
             device.scan();
-            start.elapsed()
+            clock_gettime(ClockId::ThreadCPUTime) - start
         });
         assert!(second < first, "{test}: {first:?}, then {second:?}");
     }

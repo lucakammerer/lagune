@@ -1025,8 +1025,8 @@ fn a_pipe_in_the_place_of_a_file_is_not_opened_after_a_restart() {
     run("mkfifo", &[pipe.to_str().unwrap()]);
     let opened = Opened::new(&pipe);
     first.start();
-    let error = first.device.as_mut().unwrap().sync().unwrap_err();
-    assert!(!opened.has_come(), "{error:?}");
+    first.sync();
+    assert!(!opened.has_come());
 }
 
 /// No other platform can have all of these beside each other. On Linux they are names like any other.

@@ -210,6 +210,8 @@ pub struct Folder {
     has_news: bool,
     /// And that this was about a file with rules.
     has_new_rules: bool,
+    /// How the files with rules looked that were not as at the last scan, see [`Folder::compare_rules`].
+    new_rules: BTreeMap<(FileId, &'static str), Option<Stamp>>,
     /// When everything was looked at, see [`Folder::look_for_open_files`].
     looked: Instant,
 }
@@ -297,6 +299,7 @@ impl Folder {
             events: Events::new(),
             has_news: false,
             has_new_rules: false,
+            new_rules: BTreeMap::new(),
             looked: Instant::now(),
         })
     }
@@ -759,8 +762,15 @@ impl Folder {
 
     /// Whether the rules for `ids` may be other ones than at the last scan. Without events nobody knows.
     pub(crate) fn has_new_rules(&mut self, ids: &[FileId]) -> io::Result<bool> {
-        if system::HAS_LATE_EVENTS && self.has_same_rules(ids) {
-            return Ok(false);
+        if system::HAS_LATE_EVENTS {
+            let (is_same, is_new) = self.compare_rules(ids);
+            if is_new {
+                // There may be no event that makes the scan read what they are about.
+                self.found.distrust_all();
+            }
+            if is_same || is_new {
+                return Ok(is_new);
+            }
         }
         // One about rules can be among the lost ones. Those lost in the last look of a scan do not count:
         // if a program writes all the time, that can happen in every scan, and nothing would be sent.
@@ -768,8 +778,10 @@ impl Folder {
         Ok(self.has_new_rules || is_dropped)
     }
 
-    /// Whether all files with rules above `ids` look as at the last scan. False if nobody can say.
-    fn has_same_rules(&self, ids: &[FileId]) -> bool {
+    /// Whether all files with rules above `ids` look as at the last scan, which is false if nobody can say.
+    /// Then, whether one of them looks new. It may be nothing that a scan can read, such as a folder, so that
+    /// counts only once.
+    fn compare_rules(&mut self, ids: &[FileId]) -> (bool, bool) {
         let mut folders = BTreeSet::new();
         for id in ids {
             let mut id = *id;
@@ -779,21 +791,29 @@ impl Folder {
                 id = node.parent;
             }
         }
-        folders.into_iter().all(|id| {
+        let (mut is_same, mut is_new) = (true, false);
+        for id in folders {
             let Ok(Some(folder)) = self.folder(self.local(), id) else {
-                return false;
+                is_same = false;
+                continue;
             };
-            RULE_FILES.iter().all(|name| {
+            for name in RULE_FILES {
+                let Ok(now) = look(&folder, name.as_ref()) else {
+                    is_same = false;
+                    continue;
+                };
+                let now = now.map(|stat| Stamp::of(&stat));
                 let before = self.local().at(id, name);
-                match (before, look(&folder, name.as_ref())) {
-                    (None, Ok(None)) => true,
-                    (Some(id), Ok(Some(stat))) => {
-                        self.found.stamps.get(&id) == Some(&Stamp::of(&stat))
-                    }
-                    _ => false,
+                let stamp = before.and_then(|id| self.found.stamps.get(&id));
+                if before.is_some() == now.is_some() && stamp == now.as_ref() {
+                    self.new_rules.remove(&(id, name));
+                } else {
+                    is_same = false;
+                    is_new |= self.new_rules.insert((id, name), now) != Some(now);
                 }
-            })
-        })
+            }
+        }
+        (is_same, is_new)
     }
 
     /// Fails if something synced only looks deleted: it is still there, or where it was, in `synced`, in

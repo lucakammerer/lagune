@@ -3666,6 +3666,76 @@ fn a_file_that_is_too_large_leaves_space_for_small_ones() {
     );
 }
 
+/// Writes a rule while a large file is sent. Whether that was sent nevertheless.
+#[cfg(target_os = "macos")]
+fn is_sent_against_a_rule(process: &Process, folder: &Path, first: &mut Computer) -> bool {
+    let mut rng = Rand64::new(1);
+    let numbers = iter::repeat_with(|| rng.rand_u64().to_le_bytes());
+    let bytes: Vec<u8> = numbers.take(4 << 20).flatten().collect();
+    fs::write(first.path("large"), bytes).unwrap();
+    let rules = first.path(".laguneignore");
+    let entries = |path: &Path| fs::read_dir(path).unwrap().map(|it| it.unwrap().path());
+    let account = entries(&folder.join("server")).find(|path| path.is_dir());
+    let account = account.unwrap();
+    let count = || {
+        let folders = entries(&account).filter(|path| path.file_name().unwrap().len() == 2);
+        folders
+            .map(|folder| entries(&folder).count())
+            .sum::<usize>()
+    };
+    let before = count();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            while count() == before {
+                thread::yield_now();
+            }
+            fs::write(&rules, "large\n").unwrap();
+        });
+        first.sync();
+    });
+    let journal = Observer::new(process).journal();
+    let is_large = |op: &Op| matches!(op, Op::Create { name, .. } if name == "large");
+    journal.iter().any(is_large)
+}
+
+/// A flush of the events has failed before.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_rule_during_an_upload_counts_without_events() {
+    let (process, folder) = start("deaf-rule");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("old", "old");
+    first.sync();
+    let unfinished = first.path(".cloud-unfinished");
+    set_mode(&unfinished, 0o500);
+    let is_sent = is_sent_against_a_rule(&process, &folder, &mut first);
+    set_mode(&unfinished, 0o700);
+    assert!(!is_sent, "it was sent although the rule was there before");
+}
+
+/// The event about the rule comes later than the flush.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_rule_during_an_upload_counts_with_a_late_event() {
+    const NAME: &str = "a_rule_during_an_upload_counts_with_a_late_event";
+    if env::var_os("LAGUNE_SILENT").is_none() {
+        let mut command = Command::new(env::current_exe().unwrap());
+        command
+            .args(["--exact", NAME])
+            .env("LAGUNE_SILENT", ".laguneignore");
+        let output = command.output().unwrap();
+        let told = String::from_utf8_lossy(&output.stdout);
+        assert!(told.contains("1 passed; 0 failed"), "{told}");
+        return;
+    }
+    let (process, folder) = start("late-rule");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("old", "old");
+    first.sync();
+    let is_sent = is_sent_against_a_rule(&process, &folder, &mut first);
+    assert!(!is_sent, "it was sent although the rule was there before");
+}
+
 /// The disk goes back to an older state, for example from the image of a backup, but what the device knows is
 /// on another disk. Its files get numbers that others had since.
 #[cfg(target_os = "macos")]

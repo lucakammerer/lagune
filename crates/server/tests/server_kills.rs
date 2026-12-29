@@ -50,7 +50,7 @@ fn some_bytes(name: &str, len: usize) -> Vec<u8> {
     bytes
 }
 
-/// The server in the hands of strace from the start, with these arguments. `None` if it is killed before it listens.
+/// The server under strace from the start, with these arguments. `None` if it is killed before it listens.
 fn start(folder: &Path, args: &[&str]) -> Option<Process> {
     let calls = format!("trace={}", strace::WRITES);
     let mut command = Command::new("strace");

@@ -521,6 +521,41 @@ test("a request that does not end because its file has changed keeps no other fi
   assert.deepEqual(there(server), ["a: a"]);
 });
 
+test("a disk that is slow and fails now and then ends no request", async (t) => {
+  let looks = 0;
+  let [now, most] = [0, 0];
+  let isSending = false;
+  const { server, queue, add, rest } = await setUp(t, [], async (...args) => {
+    isSending = args[4]?.start === 5 * MIB;
+    while (isSending && looks < 5) await new Promise((resolve) => setTimeout(resolve, 2));
+    args[2].throwIfAborted();
+    isSending = false;
+    return send(...args);
+  });
+  const film = large("film", 12);
+  const { slice } = film;
+  film.slice = (...range) => {
+    const part = slice.apply(film, range);
+    if (!isSending || part.size > 1) return part;
+    const look = async () => {
+      const number = (looks += 1);
+      now += 1;
+      most = Math.max(most, now);
+      // Longer than until the next one if they did not wait for each other.
+      if (number === 3) await new Promise((resolve) => setTimeout(resolve, 1200));
+      now -= 1;
+      if (number !== 3) throw new DOMException("no", "NotReadableError");
+      return new ArrayBuffer(1);
+    };
+    return Object.assign(part, { arrayBuffer: look });
+  };
+  await add(film);
+  await rest();
+  assert.deepEqual(states(queue), ["film: done"]);
+  assert.ok(await isWhole(server, "film", film));
+  assert.equal(most, 1);
+});
+
 test("a disk that does not answer keeps nobody from stopping", async (t) => {
   asFirefox(t);
   const { queue, add, rest } = await setUp(t);

@@ -640,6 +640,7 @@ impl Device {
         let on_disk: BTreeSet<_> = disk.iter().map(|(_, entry)| entry.id).collect();
         forgotten.retain(|id| self.engine.gives_new_ids && on_disk.contains(id));
         if !forgotten.is_empty() {
+            self.synced = before;
             for id in forgotten {
                 self.give_new_id(id, disk);
             }
@@ -1077,6 +1078,7 @@ impl Device {
 
     /// Does the next step, on either side. False if there is none, or if what is left is not
     /// possible now.
+    #[cfg(test)]
     pub fn sync_one(
         &mut self,
         disk: &mut Disk,
@@ -1085,10 +1087,32 @@ impl Device {
         rng: &mut Rand64,
         fault: Option<Fault>,
     ) -> Result<bool, String> {
+        Ok(!self.start(disk, server, kept, fault)? || self.go_on(disk, server, kept, rng, fault)?)
+    }
+
+    /// The first half of a step, which only plans. False if a restored server needs something else before.
+    pub fn start(
+        &mut self,
+        disk: &mut Disk,
+        server: &mut Server,
+        kept: &mut BTreeSet<Vec<u8>>,
+        fault: Option<Fault>,
+    ) -> Result<bool, String> {
         if self.is_restored && !self.start_over(disk, server, kept, fault)? {
-            return Ok(true);
+            return Ok(false);
         }
         self.prepare(disk)?;
+        Ok(true)
+    }
+
+    pub fn go_on(
+        &mut self,
+        disk: &mut Disk,
+        server: &mut Server,
+        kept: &mut BTreeSet<Vec<u8>>,
+        rng: &mut Rand64,
+        fault: Option<Fault>,
+    ) -> Result<bool, String> {
         let is_full = self.is_full || fault == Some(Fault::DiskFull);
         let names_fail = fault == Some(Fault::NamesFail);
         let is_possible = |op: &Op| match op {
@@ -1216,7 +1240,14 @@ impl Device {
                     rules: None,
                     must_stay: true,
                 };
-                self.stays.insert(id, stay);
+                // The engine does not know yet that this is done, so it may take what is new in the old place
+                // for the same file, saved anew.
+                let before = self.stays.insert(id, stay);
+                let before = before.map(|stay| Stay {
+                    must_stay: false,
+                    ..stay
+                });
+                self.stays_before.extend(before.map(|stay| (id, stay)));
             } else if id != aside.id || self.is_exempt(id, had_place.as_ref()) {
                 self.exempt.entry(id).or_default().push(place);
             }

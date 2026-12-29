@@ -2466,3 +2466,131 @@ fn what_stays_ignored_does_so_when_it_is_made_again() {
     }
     assert_eq!(sent, [0; 3], "sent in so many of 32 for {cases:?}");
 }
+
+/// A change of the user that the simulator knows about.
+fn act(world: &mut World, device: usize, change: impl FnOnce(&mut Disk, &mut Rand64)) {
+    let mut changed = world.disks[device].clone();
+    change(&mut changed, &mut world.rng);
+    world.change_to(device, changed).unwrap();
+}
+
+/// The second user moves the folder `a` to `.git`, and the old `.git` to `a`, where a new rule matches. The
+/// first one has deleted `a` and has a folder with the name of the rules. So the folder in `.git` gets a new id,
+/// and the rules get a conflict name. What was planned before the new id must not say that `b` stays ignored.
+#[test]
+fn nothing_stays_ignored_because_of_a_plan_from_before_a_new_id() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &["a/"]);
+        sync(&mut world);
+        add(&mut world, 1, &[".git/b=1"]);
+        world.disks[1].swap("a", ".git");
+        add(&mut world, 1, &[".cloudignore=a\n!.cloudignore\n"]);
+        world.disks[0].remove("a");
+        add(&mut world, 0, &[".cloudignore/"]);
+        sync(&mut world);
+        world.disks[1].relocate("a", "c");
+        sync(&mut world);
+        assert!(on_server(&world).contains("c/b=1"), "seed {seed}");
+    }
+}
+
+/// A folder is out of the sync, and nobody has heard yet that it is deleted. Then its user puts it into a new
+/// folder with the name of a file, and that file into it. All of that is sent at once, with a new id for the
+/// first folder.
+#[test]
+fn what_is_in_a_folder_with_a_new_id_is_still_in_it() {
+    for seed in 0..8 {
+        let mut world = world(seed);
+        world.users.have_rules = true;
+        act(&mut world, 0, |disk, rng| {
+            disk.create("a".into(), Some(b"1".into()), rng);
+            disk.create("d".into(), None, rng);
+        });
+        world.settle().unwrap();
+        act(&mut world, 0, |disk, rng| {
+            disk.create(".git".into(), None, rng);
+            disk.relocate("d", ".git/d");
+        });
+        world.devices[0].scan(&world.disks[0]).unwrap();
+        world.step(0, Some(Fault::RequestLost)).unwrap();
+        act(&mut world, 0, |disk, rng| {
+            disk.relocate("a", "b");
+            disk.create("a".into(), None, rng);
+            disk.relocate(".git/d", "a/d");
+            disk.relocate("b", "a/d/b");
+        });
+        assert_eq!(world.settle(), Ok(()), "seed {seed}");
+        assert!(on_server(&world).contains("a/d/b=1"));
+    }
+}
+
+/// A folder is on a detour when its user puts it where it is ignored. When it is not ignored any more, it may
+/// have its own name again.
+#[test]
+fn what_was_on_a_detour_when_it_left_the_sync_may_have_its_own_name_back() {
+    for seed in 0..8 {
+        let mut world = world(seed);
+        (world.users.have_rules, world.users.may_contradict) = (true, true);
+        act(&mut world, 0, |disk, rng| {
+            disk.create("a".into(), None, rng);
+            disk.create("b".into(), None, rng);
+        });
+        world.settle().unwrap();
+        act(&mut world, 0, |disk, _| disk.swap("a", "b"));
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.sync_one(1).unwrap();
+        let detour = on_disk(&world, 1).into_iter().find(|path| path.starts_with(DETOUR));
+        let detour = detour.unwrap().trim_end_matches('/').to_string();
+        act(&mut world, 1, |disk, rng| {
+            disk.create(".git".into(), None, rng);
+            disk.relocate(&detour, &format!(".git/{detour}"));
+        });
+        assert_eq!(world.settle(), Ok(()), "seed {seed}");
+        act(&mut world, 1, |disk, _| disk.relocate(".git", "x"));
+        assert_eq!(world.settle(), Ok(()), "seed {seed}");
+        let is_own = ["x/a/", "x/b/"].map(|path| on_server(&world).contains(path));
+        assert!(is_own.contains(&true), "seed {seed}");
+    }
+}
+
+/// Something that stays ignored makes room, but the device is killed before it has noted that. Then its user
+/// saves something new in the old place, which may be the same file for the device.
+#[test]
+fn what_is_new_where_something_has_just_made_room_may_stay_ignored() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=x", "d/"]);
+        sync(&mut world);
+        add(&mut world, 1, &["d/x=old"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        add(&mut world, 0, &["d/x=shared"]);
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        let World {
+            rng,
+            server,
+            devices,
+            disks,
+            kept,
+            ..
+        } = &mut world;
+        let killed = Some(Fault::Killed);
+        devices[1]
+            .sync_one(&mut disks[1], server, kept, rng, killed)
+            .unwrap();
+        assert!(disks[1].get("d/x (conflict)").is_some());
+        add(&mut world, 1, &["d/x=new"]);
+        world.devices[1].restart(&mut world.disks[1]).unwrap();
+        world.disks[0].relocate("d/x", "d/y");
+        world.catch_up(0).unwrap();
+        world.users.contradicted = true;
+        assert_eq!(world.settle(), Ok(()), "seed {seed}");
+        assert!(world.disks[1].has(b"new"));
+    }
+}

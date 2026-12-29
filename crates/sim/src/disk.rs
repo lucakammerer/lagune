@@ -323,7 +323,7 @@ fn rules(names: &[&str], rng: &mut Rand64) -> String {
     lines.collect()
 }
 
-fn is_on_detour(path: &str) -> bool {
+pub fn is_on_detour(path: &str) -> bool {
     let name = path.rsplit('/').next();
     name.is_some_and(|name| name.starts_with(DETOUR) && name != CHOSEN_DETOUR)
 }

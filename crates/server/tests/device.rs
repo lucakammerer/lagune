@@ -2919,6 +2919,33 @@ fn what_was_out_of_the_sync_is_not_deleted_again_after_a_restore() {
     }
 }
 
+/// A folder gets a new id because others deleted it while it was out of the sync, and at the same moment the
+/// rules lose their name to a folder. What the device noted before the new id must not leave out anything.
+#[test]
+fn a_new_id_leaves_out_nothing_else() {
+    let (process, folder) = start("new-id-nothing-else");
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(&process, &folder, name));
+    fs::create_dir(first.path("a")).unwrap();
+    first.sync();
+    second.sync();
+
+    fs::rename(second.path("a"), second.path(".git")).unwrap();
+    fs::create_dir(second.path("a")).unwrap();
+    second.write("a/b", "mine");
+    second.write(".cloudignore", "a\n!.cloudignore\n");
+    fs::remove_dir(first.path("a")).unwrap();
+    fs::create_dir(first.path(".cloudignore")).unwrap();
+    first.sync_after_restart().unwrap();
+    for _ in 0..2 {
+        second.sync_after_restart().unwrap();
+    }
+    fs::rename(second.path("a"), second.path("c")).unwrap();
+    second.sync_after_restart().unwrap();
+    first.sync_after_restart().unwrap();
+    assert_eq!(fs::read(first.path("c/b")).unwrap(), b"mine");
+}
+
 /// The user had deleted the rules after the backup and writes new ones. The device sends both at once, so
 /// it must not wait until it has the old ones again. No other device is there to delete those.
 #[test]

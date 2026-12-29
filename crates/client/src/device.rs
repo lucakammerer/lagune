@@ -494,6 +494,8 @@ impl Device {
         let mut forgotten = self.synced.forgotten_since(&before, local, ignored);
         forgotten.retain(|&id| self.folder.knows(id));
         if !forgotten.is_empty() {
+            // Whatever else it noted would be about a state that never was.
+            self.synced = before;
             forgotten.into_iter().for_each(|id| self.give_new_id(id));
             self.scan()?;
             return self.make_plans();

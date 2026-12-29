@@ -586,13 +586,22 @@ impl World {
             let in_the_way = self.devices[device].in_the_way(&self.disks[device]);
             self.users.collided.extend(in_the_way);
         }
-        let is_done = self.devices[device].sync_one(
+        let is_planned = self.devices[device].start(
             &mut self.disks[device],
             &mut self.server,
             &mut self.kept,
-            &mut self.rng,
             fault,
         )?;
+        // What the rest of the step says about a folder is about its new id.
+        self.change_ids(device)?;
+        let is_done = !is_planned
+            || self.devices[device].go_on(
+                &mut self.disks[device],
+                &mut self.server,
+                &mut self.kept,
+                &mut self.rng,
+                fault,
+            )?;
         for (id, bytes) in std::mem::take(&mut self.devices[device].had) {
             // Another user may have replaced or deleted it already. The other device can still send that,
             // also after this one has sent it again.
@@ -881,7 +890,10 @@ impl World {
                 // A deleted folder that comes back may have been faster than a new one.
                 let may_make_room = self.users.collided.contains(id) || taken.contains(&item.place);
                 let made_room = now.place.0 == item.place.0 && now.place.1.contains("(conflict");
-                (now.place == item.place || may_make_room && made_room) && now.bytes == item.bytes
+                // If its user moved it while it was on a detour, the engine may give it its own name back.
+                let was_on_detour = now.place.0 == item.place.0 && disk::is_on_detour(&item.place.1);
+                (now.place == item.place || may_make_room && made_room || was_on_detour)
+                    && now.bytes == item.bytes
             })
         };
         let mut ids = wanted.keys().chain(now.keys());

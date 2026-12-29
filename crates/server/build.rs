@@ -21,8 +21,9 @@ fn main() {
     let mut app = String::new();
     for folder in APP {
         for path in files(&web.join(folder)) {
-            // The page itself is another one for every visitor, see `src/web.rs`.
-            if path != web.join("index.html")
+            // The page itself is another one for every visitor, see `src/web.rs`. That for a link has an
+            // address of its own.
+            if !["index.html", "share.html"].contains(&name(&path))
                 && let Some(kind) = kind(&path)
             {
                 // Browsers also ask for this one without having read it in a page.

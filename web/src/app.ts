@@ -8,6 +8,7 @@ import * as api from "./api.ts";
 import { Bar, type Step } from "./bar.ts";
 import { letDrag, letDrop, letDropFiles } from "./drag.ts";
 import { type Address, Current, failure, parseAddress, placeOf, writeAddress } from "./folder.ts";
+import { share } from "./links.ts";
 import { hideLogin, isSigningIn, showLogin } from "./login.ts";
 import { downloadLink, type Item, Look } from "./look.ts";
 import { enter, leave, rise } from "./motion.ts";
@@ -43,7 +44,7 @@ import { connect, deviceLines, isNow, settings } from "./settings.ts";
 import { Side } from "./side.ts";
 import { followTheme } from "./theme.ts";
 import { forgetThumbs, recallThumbs, saveThumbs } from "./thumbs.ts";
-import { asking, endUploads, forgetLost, lose, onUploads, pendingIn, upload, uploaded, uploading } from "./transfer.ts";
+import { asking, endUploads, forgetLost, leaveUploads, lose, onUploads, pendingIn, upload, uploaded, uploading } from "./transfer.ts";
 import { language, words } from "./words.ts";
 
 const NAME = document.documentElement.dataset["name"] ?? "";
@@ -509,7 +510,7 @@ function render(isMoving: boolean, near?: string): void {
 }
 
 /** As in style.css. The button for uploads is only an arrow there. */
-const isPhone = matchMedia("(max-width: 820px)");
+const isPhone = matchMedia("(max-width: 820px), (max-height: 500px) and (pointer: coarse)");
 
 function noneOf({ view }: Address): HTMLElement {
   const [title, text] = {
@@ -720,6 +721,7 @@ function actOn(row: Row, at: Place): unknown {
   const open: Action = { text: words.open, icon: entry.folder ? "folder" : "file", act: () => openRow(row) };
   const load: Action = { text: words.download, icon: "down", act: () => downloadLink(entry.id, entry.name).click() };
   const groups: Action[][] = [[open, ...(entry.folder ? [] : [load])]];
+  if (!isDemo) groups[0]?.push({ text: words.makeLink, icon: "link", act: () => share(entry) });
   const found = address.view === "recent" ? recent?.find(({ id }) => id === row.id) : undefined;
   if (found) {
     groups[0]?.push({ text: words.openFolder, icon: "folder", act: () => go({ view: "folder", id: found.parent }) });
@@ -857,16 +859,18 @@ function showFile(isMoving: boolean): void {
       close: closeFile,
       beside,
       go: ({ id }) => go({ ...address, file: id }, "instead"),
-      remove: ({ id }) => {
-        closeFile();
-        remove(id);
-      },
-      putBack: ({ id }) => {
-        closeFile();
-        void putBack(id);
-      },
-      bringBack: (item, versions, version, time) => actions.bringBack(place, item.id, versions, version, { name: item.name, time }),
       thumb: (id) => view?.list?.thumb(id),
+      owner: {
+        remove: ({ id }) => {
+          closeFile();
+          remove(id);
+        },
+        putBack: ({ id }) => {
+          closeFile();
+          void putBack(id);
+        },
+        bringBack: (item, versions, version, time) => actions.bringBack(place, item.id, versions, version, { name: item.name, time }),
+      },
     },
     isMoving,
   );
@@ -929,7 +933,8 @@ function choose(): void {
   const { id } = address;
   const { account } = api;
   let folder = current.id === id ? current.folder : undefined;
-  const chosen = create("input", { type: "file", multiple: true });
+  document.getElementById("chosen")?.remove();
+  const chosen = create("input", { type: "file", id: "chosen", multiple: true, hidden: true });
   chosen.addEventListener("change", async () => {
     const files = [...(chosen.files ?? [])];
     // The window of the system stays open, whoever signs in meanwhile.
@@ -945,6 +950,8 @@ function choose(): void {
     }
     if (folder) upload(files, id, folder);
   });
+  // Safari can forget one that is nowhere in the page while its user still looks for photos.
+  document.body.append(chosen);
   chosen.click();
 }
 
@@ -1255,6 +1262,7 @@ function setUp(): void {
   addEventListener("beforeunload", (event) => {
     if (notThere() > 0 || isTakingBack()) event.preventDefault();
   });
+  addEventListener("pagehide", leaveUploads);
   if (isDemo) addEventListener("pagehide", saveDemo);
   if (isDemo && start.until !== null) watchEnd(start.until * 1000);
 }

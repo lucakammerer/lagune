@@ -8,7 +8,7 @@ lint() {
   cargo clippy --workspace --all-targets --locked -- -D warnings
 }
 # All tests are in one of these. A new crate is in `crates` and a new file of the server in `server` without a word here.
-kills="device_kills hostile kills"
+kills="device_kills hostile kills server_kills"
 network="network review_web_app"
 kills() { only $kills; }
 network() { only $network; }
@@ -30,14 +30,18 @@ seeds() { cargo run --release --locked -p sim -- --seconds 60; }
 crates() { cargo test --workspace --exclude server --exclude sim --locked; }
 # What works on macOS too. All of it is also in `crates`. The Git of Apple, because Homebrew's is too new.
 mac() { PATH=/usr/bin:$PATH cargo test --locked -p engine -p protocol -p storage; }
-# The app and the website, in the installed Google Chrome.
+# The app and the website, in the installed Google Chrome. What browsers do with files, in the others too.
 web() {
-  [ -e web/node_modules ] || npm --prefix web ci --ignore-scripts
+  browsers
   npm --prefix web test
+}
+browsers() {
+  [ -e web/node_modules ] || npm --prefix web ci --ignore-scripts
+  (cd web && npx playwright-core install firefox webkit)
 }
 # The app with the server itself. `web` has one that is only for the tests.
 real() {
-  [ -e web/node_modules ] || npm --prefix web ci --ignore-scripts
+  browsers
   cargo build --release --locked -p server
   folder=$(mktemp -d)
   password=$(sed -n 's/^export const PASSWORD = "\(.*\)";$/\1/p' web/tests/server.ts)

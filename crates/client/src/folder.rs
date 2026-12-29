@@ -604,7 +604,7 @@ impl Folder {
     /// at them, and reads all others itself.
     fn read_ahead(&mut self, synced: &Synced) {
         // Whatever changes a file from now on also changes its stamp then.
-        let Some(start) = self.time() else {
+        let Some(start) = system::time(&self.root) else {
             return;
         };
         let folders: Vec<_> = self.found.unsettled.iter().copied().collect();

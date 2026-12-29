@@ -782,7 +782,7 @@ fn count_files(tree: &Tree, folder: FileId, left: &mut usize) -> Option<usize> {
 
 /// In bytes, in a list. Folders can be in each other without an end, but no program on Linux can open a
 /// longer path.
-const LONGEST_PATH: usize = 4096;
+pub const LONGEST_PATH: usize = 4096;
 
 /// With the place where it is, for a list of files from everywhere.
 #[derive(Serialize)]
@@ -810,7 +810,7 @@ impl Found {
 }
 
 /// For [`history::path`].
-fn whole_or_cut((path, is_whole): (String, bool)) -> String {
+pub fn whole_or_cut((path, is_whole): (String, bool)) -> String {
     if is_whole {
         path
     } else {

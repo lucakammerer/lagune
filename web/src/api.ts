@@ -127,8 +127,8 @@ export interface Browser {
 /** For people without an account, to a file or a folder. Its address is only known when it is made. */
 export interface Link {
   id: string;
-  /** Nothing if the file or folder was deleted. */
-  name: string | null;
+  /** Where the file or folder is now. Nothing if it was deleted. */
+  path: string | null;
   hasPassword: boolean;
   /** In seconds since 1970. */
   ends: number;
@@ -368,9 +368,9 @@ export async function changePassword(old: string, fresh: string, devices: boolea
 /** Those that still work, the one that ends first before the others. */
 export async function links(signal?: AbortSignal): Promise<Link[]> {
   return list(Object(await read("web/shares", signal)).links).map((value) => {
-    const { id, name, password, ends } = Object(value);
+    const { id, path, password, ends } = Object(value);
     if (typeof id !== "string" || typeof password !== "boolean" || typeof ends !== "number") throw unknown();
-    return { id, name: text(name), hasPassword: password, ends };
+    return { id, path: text(path), hasPassword: password, ends };
   });
 }
 

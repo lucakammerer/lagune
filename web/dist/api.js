@@ -141,10 +141,10 @@ export async function changePassword(old, fresh, devices) {
 /** Those that still work, the one that ends first before the others. */
 export async function links(signal) {
     return list(Object(await read("web/shares", signal)).links).map((value) => {
-        const { id, name, password, ends } = Object(value);
+        const { id, path, password, ends } = Object(value);
         if (typeof id !== "string" || typeof password !== "boolean" || typeof ends !== "number")
             throw unknown();
-        return { id, name: text(name), hasPassword: password, ends };
+        return { id, path: text(path), hasPassword: password, ends };
     });
 }
 /** The server keeps no copy of the token, so nobody can see it again. */

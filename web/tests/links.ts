@@ -142,7 +142,7 @@ export async function useLink(
   await heading(owner, top).waitFor();
 
   await openSettings(owner);
-  await dialogs(owner).getByRole("button", { name: /^Link zu .?Reise.? beenden$/ }).click();
+  await dialogs(owner).getByRole("button", { name: new RegExp(`^Link zu .?${top}/Reise.? beenden$`) }).click();
   await dialogs(owner).last().getByRole("button", { name: "Beenden", exact: true }).click();
   await said(owner, "Der Link ist beendet.");
   await file(guest, "Karten").click();

@@ -183,8 +183,8 @@ async function showLinks(place, signal) {
     const why = await failure(async () => (found = await api.links(signal))).catch(() => { });
     if (signal.aborted)
         return;
-    const lines = found.map(({ id, name, hasPassword, ends }) => {
-        const label = name === null ? words.goneItem : shown(name);
+    const lines = found.map(({ id, path, hasPassword, ends }) => {
+        const label = path === null ? words.goneItem : shown(path);
         const act = button("link", words.endLink, () => {
             endLink(id, label, async () => {
                 await showLinks(place, signal);

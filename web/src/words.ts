@@ -250,7 +250,7 @@ const de = {
   link: "Link",
   makeLink: "Link erstellen",
   makeLinkTitle: (text: string) => `Link zu ${name(text)}`,
-  linkText: "Wer den Link hat, kann die Datei ohne Konto ansehen und herunterladen.",
+  linkText: "Wer den Link hat, kann die Datei ohne Konto ansehen und herunterladen, immer in der neuesten Version.",
   folderLinkText:
     "Wer den Link hat, kann ohne Konto alles in diesem Ordner ansehen und herunterladen, auch was später dazukommt.",
   linkLasts: "Gültig",
@@ -547,7 +547,7 @@ const en: Words = {
   link: "Link",
   makeLink: "Create a link",
   makeLinkTitle: (text) => `Link to ${name(text)}`,
-  linkText: "Whoever has the link can view and download the file without an account.",
+  linkText: "Whoever has the link can view and download the file without an account, always its latest version.",
   folderLinkText:
     "Whoever has the link can view and download everything in this folder without an account, also what is added later.",
   linkLasts: "Works for",

@@ -17,10 +17,10 @@ use std::{
     time::{Duration, SystemTime},
 };
 
-use client::Remote;
+use client::{Device, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
 use cursor::cursor_after;
-use engine::Op;
+use engine::{FileId, Kind, Op};
 use protocol::{Batch, Cursor};
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -31,6 +31,10 @@ const JSON: (&str, &str) = ("content-type", "application/json");
 
 /// For [`Guest::from`].
 const HERE: &str = "203.0.113.7";
+
+/// Until something surely waits, and until it surely has come.
+const SOON: Duration = Duration::from_secs(1);
+const LATER: Duration = Duration::from_secs(20);
 
 struct Answer {
     status: u16,
@@ -276,12 +280,16 @@ impl Guest<'_> {
 
     /// A download of which nothing is read yet.
     fn begin(&self, what: u128) -> TcpStream {
+        self.begin_with(&format!("file/{}", id(what)))
+    }
+
+    /// The same for any answer.
+    fn begin_with(&self, path: &str) -> TcpStream {
         let mut stream = TcpStream::connect(&self.process.address).unwrap();
         let request = format!(
-            "GET /share/{}/file/{} HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\n\
+            "GET /share/{}/{path} HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\n\
              X-Forwarded-For: {}\r\nCookie: {}\r\nConnection: close\r\n\r\n",
             self.link,
-            id(what),
             self.from,
             self.cookie
         );
@@ -297,6 +305,26 @@ fn begins(stream: &mut TcpStream, within: Duration) -> bool {
     let has_begun = stream.read_exact(&mut start).is_ok();
     assert!(!has_begun || start.starts_with(b"HTTP/1.1 200"));
     has_begun
+}
+
+/// The same for an answer of any length.
+fn waits_no_more(stream: &mut TcpStream, within: Duration) -> bool {
+    stream.set_read_timeout(Some(within)).unwrap();
+    stream.peek(&mut [0]).is_ok_and(|len| len > 0)
+}
+
+/// A download that has begun and of which nobody reads the rest.
+fn stuck(guest: &Guest, what: u128) -> TcpStream {
+    let mut stream = guest.begin(what);
+    assert!(begins(&mut stream, LATER));
+    stream
+}
+
+/// Much more than the system keeps for a connection.
+fn upload_large(ada: &Owner, new: u128, parent: u128) -> usize {
+    let whole = vec![7; 32 * 1024 * 1024];
+    ada.upload(new, parent, "large", &whole);
+    whole.len()
 }
 
 /// As it is behind a proxy, with the limits. For ada and bob.
@@ -435,8 +463,9 @@ fn what_is_moved_out_is_gone_and_what_is_moved_in_is_there() {
         assert!(guest.gets_nothing(outside), "{outside}");
     }
 
-    // The link is for the folder, wherever it is, and says nothing of where that is.
+    // The link is for the folder, wherever it is, and says only its owner where that is.
     ada.relocate(1, 6, "Renamed");
+    assert_eq!(ada.links()[0]["path"], "Private/Renamed");
     assert_eq!(guest.names(1), [vec!["Renamed"], vec!["inside.txt"]]);
     assert!(guest.gets_nothing(6) && guest.gets_nothing(7));
 
@@ -455,7 +484,7 @@ fn what_is_moved_out_is_gone_and_what_is_moved_in_is_there() {
             && guest.get(&format!("file/{back}")).status == 401
     };
     assert!(is_over());
-    assert_eq!(ada.links()[0]["name"], Value::Null);
+    assert_eq!(ada.links()[0]["path"], Value::Null);
     assert_eq!(ada.post("undelete", &deletion).status, 200);
     assert!(is_over());
 }
@@ -840,7 +869,7 @@ fn who_guesses_at_links_can_still_sign_in() {
     assert_eq!(sign_in(guesser, PASSWORD), 429);
     assert_eq!(locked.unlock(&process, guesser, PASSWORD).status, 200);
 
-    // Links that are none count, and those that are right do not, however many people have one address.
+    // What is wrong counts, and what is right does not, however many people have one address.
     let (guesser, office) = ("198.51.100.3", "198.51.100.4");
     let wrong = Link {
         id: open.id.clone(),
@@ -850,9 +879,32 @@ fn who_guesses_at_links_can_still_sign_in() {
         assert_eq!(wrong.open_as(&process, guesser, &[]).status, 401);
         assert_eq!(open.open_as(&process, office, &[]).status, 200);
     }
+    for _ in 0..11 {
+        assert_eq!(locked.unlock(&process, office, PASSWORD).status, 200);
+    }
     assert_eq!(wrong.open_as(&process, guesser, &[]).status, 429);
     assert_eq!(open.open_as(&process, office, &[]).status, 200);
     assert_eq!(sign_in(guesser, PASSWORD), 200);
+}
+
+#[test]
+fn who_guesses_at_one_link_holds_up_no_other_one() {
+    let (process, _) = start("shares-line");
+    let ada = Owner::new(&process, "ada");
+    fill(&ada);
+    let wish = json!({ "id": id(1), "days": 7, "password": PASSWORD });
+    let [guessed, other] = [&wish, &wish].map(|wish| ada.share_with(wish.clone()));
+    thread::scope(|scope| {
+        for _ in 0..10 {
+            scope.spawn(|| {
+                let guess = guessed.unlock(&process, "198.51.100.1", "a wrong password");
+                assert_eq!(guess.status, 403);
+            });
+        }
+        for _ in 0..5 {
+            scope.spawn(|| assert_eq!(other.unlock(&process, HERE, PASSWORD).status, 200));
+        }
+    });
 }
 
 /// Whoever has a link and reads slowly takes places only from other visitors.
@@ -861,31 +913,22 @@ fn visitors_hold_up_no_account_and_an_end_is_an_end() {
     let (process, _) = start("shares-downloads");
     let ada = Owner::new(&process, "ada");
     fill(&ada);
-    // Much more than the system keeps for a connection.
-    let (chunk, count) = (vec![7; 4 * 1024 * 1024], 8);
-    let whole = chunk.repeat(count);
-    ada.upload(9, 1, "large", &whole);
+    let whole = upload_large(&ada, 9, 1);
     let link = ada.share(1);
     let [one, two, three] = ["203.0.113.1", "203.0.113.2", "203.0.113.3"].map(|from| Guest {
         from,
         ..link.visit(&process)
     });
-    let (soon, later) = (Duration::from_secs(1), Duration::from_secs(20));
-    let begin = |guest: &Guest| {
-        let mut stream = guest.begin(9);
-        assert!(begins(&mut stream, later));
-        stream
-    };
 
     // So many for each address, and so many for the link.
-    let mut of_one: Vec<_> = (0..4).map(|_| begin(&one)).collect();
+    let mut of_one: Vec<_> = (0..4).map(|_| stuck(&one, 9)).collect();
     let mut fifth = one.begin(9);
-    assert!(!begins(&mut fifth, soon));
-    let _of_two: Vec<_> = (0..4).map(|_| begin(&two)).collect();
+    assert!(!begins(&mut fifth, SOON));
+    let _of_two = stuck(&two, 9);
     of_one.pop();
-    assert!(begins(&mut fifth, later));
+    assert!(begins(&mut fifth, LATER));
     let mut waiting = three.begin(9);
-    assert!(!begins(&mut waiting, soon));
+    assert!(!begins(&mut waiting, SOON));
 
     assert_eq!(three.names(1)[1].len(), 3);
     assert_eq!(ada.get(&format!("file/{}", id(5))).body, b"secret");
@@ -896,9 +939,145 @@ fn visitors_hold_up_no_account_and_an_end_is_an_end() {
     ada.end(&link);
     let mut rest = Vec::new();
     let _ = fifth.read_to_end(&mut rest);
-    assert!(rest.len() < whole.len(), "they got everything");
+    assert!(rest.len() < whole, "they got everything");
     assert!(!rest.ends_with(b"\r\n0\r\n\r\n"), "it looks whole");
     assert_eq!(three.folder(1).status, 401);
+}
+
+/// Otherwise whoever reads nothing would keep them for ever.
+#[test]
+fn a_link_that_is_over_keeps_no_place() {
+    let (process, folder) = start("shares-places");
+    let ada = Owner::new(&process, "ada");
+    fill(&ada);
+    upload_large(&ada, 9, 1);
+    let [ended, expired, last] = [1, 1, 1].map(|item| ada.share(item));
+    let guest = |link: &Link, from| Guest {
+        from,
+        ..link.visit(&process)
+    };
+    let (one, two) = ("203.0.113.1", "203.0.113.2");
+    let mut of_two_links = Vec::new();
+    for (link, from) in [(&ended, one), (&expired, two)] {
+        of_two_links.extend((0..4).map(|_| stuck(&guest(link, from), 9)));
+        of_two_links.push(stuck(&guest(link, "203.0.113.3"), 9));
+    }
+    // Two links with all that they can have leave as much for a third one.
+    let others = ["203.0.113.4", "203.0.113.5"].map(|from| guest(&last, from));
+    let mut of_last: Vec<_> = (0..4).map(|_| stuck(&others[0], 9)).collect();
+    of_last.push(stuck(&others[1], 9));
+    drop(of_last);
+
+    // Four are under way from this address.
+    let mut waiting = guest(&last, one).begin(2);
+    assert!(!waits_no_more(&mut waiting, SOON));
+    ada.end(&ended);
+    assert!(waits_no_more(&mut waiting, LATER));
+    let number = u64::from_str_radix(&expired.id, 16).unwrap().cast_signed();
+    let sql = "UPDATE shares SET ends = 5 WHERE share = ?1";
+    assert_eq!(database(&folder).execute(sql, [number]).unwrap(), 1);
+    assert_eq!(guest(&last, two).file(2).body, b"inside");
+}
+
+/// They do not even need a link for that, only many connections.
+#[test]
+fn strangers_end_no_download() {
+    let (process, folder) = start("shares-strangers");
+    drop(process);
+    // As many connections as half of its files.
+    let limited = "ulimit -n 100 && exec \"$@\"";
+    let mut command = Command::new("sh");
+    command.args(["-c", limited, "sh", env!("CARGO_BIN_EXE_lagune-server")]);
+    command.arg("start").arg(&folder).arg("127.0.0.1:0");
+    let process = Process::spawn(command);
+    let ada = Owner::new(&process, "ada");
+    fill(&ada);
+    let whole = upload_large(&ada, 9, 1);
+    let mut download = stuck(&ada.share(1).visit(&process), 9);
+    let strangers = (0..100).map(|_| TcpStream::connect(&process.address).unwrap());
+    let strangers: Vec<_> = strangers.collect();
+    let page = ask(&process, "GET /share/0123456789abcdef/", &[], b"");
+    assert_eq!(page.status, 200);
+    let mut rest = Vec::new();
+    download.read_to_end(&mut rest).unwrap();
+    assert!(rest.len() > whole - 1000 && rest.ends_with(b"\r\n0\r\n\r\n"));
+    drop(strangers);
+}
+
+/// A long list needs memory until its last byte is read, and that can be never.
+#[test]
+fn long_lists_wait_for_each_other_and_hold_up_nobody_else() {
+    let (process, _) = start("shares-lists");
+    let ada = Owner::new(&process, "ada");
+    fill(&ada);
+    let (_, token) = client::login(&process.url(), "ada", PASSWORD, "laptop").unwrap();
+    let laptop = Remote::new(&process.url(), &token);
+    // About 13 MB as a list, and three times as much to make it.
+    let mut cursor = Cursor::START;
+    let mut number = 0;
+    let mut sync = |batch: &Batch| {
+        number += 1;
+        let entries = laptop.sync(number, cursor, batch).unwrap();
+        cursor = cursor_after(cursor, &entries);
+        !entries.is_empty()
+    };
+    while sync(&Batch::new()) {}
+    for part in 0..8_u128 {
+        let create = |at: u128| {
+            let name = format!("{at}{}", "n".repeat(200));
+            let (id, parent, kind) = (FileId(at), FileId(3), Kind::Folder);
+            let op = Op::Create {
+                id,
+                parent,
+                name,
+                kind,
+            };
+            (op, Vec::new())
+        };
+        let first = 1000 + part * 5000;
+        sync(&(first..first + 5000).map(create).collect());
+        while sync(&Batch::new()) {}
+    }
+    let links = [ada.share(1), ada.share(1)];
+    let guests = links.each_ref().map(|link| link.visit(&process));
+    let long = format!("folder/{}", id(3));
+    let mut first = guests[0].begin_with(&long);
+    assert!(begins(&mut first, LATER));
+    let mut second = guests[0].begin_with(&long);
+    assert!(!begins(&mut second, Duration::from_secs(5)));
+    assert_eq!(guests[0].names(1)[1], ["Below", "inside.txt"]);
+    let mut other = guests[1].begin_with(&long);
+    assert!(begins(&mut other, LATER));
+    drop(first);
+    assert!(begins(&mut second, LATER));
+}
+
+/// Nobody has decided to share that, even if it is the same for the device.
+#[test]
+fn a_link_stays_over_if_a_device_brings_back_what_was_deleted() {
+    let (process, folder) = start("shares-again");
+    let ada = Owner::new(&process, "ada");
+    fill(&ada);
+    let (number, token) = client::login(&process.url(), "ada", PASSWORD, "laptop").unwrap();
+    let [state, synced] = ["state", "synced"].map(|name| folder.join(name));
+    fs::create_dir(&synced).unwrap();
+    let remote = Remote::new(&process.url(), &token);
+    let mut laptop = Device::open(&state, &synced, remote, number).unwrap();
+    laptop.sync().unwrap();
+    assert!(synced.join("Shared/inside.txt").exists());
+    let old = ada.share(1).visit(&process);
+    ada.delete(1);
+    assert_eq!(old.folder(1).status, 401);
+    // Meanwhile somebody goes on writing on the laptop.
+    fs::write(synced.join("Shared/inside.txt"), "a private thought").unwrap();
+    for _ in 0..2 {
+        laptop.sync().unwrap();
+    }
+    assert_eq!(old.folder(1).status, 401);
+    assert_eq!(old.file(2).status, 401);
+    assert_eq!(ada.links()[0]["path"], Value::Null);
+    // The folder is really there again, with the same id.
+    assert_eq!(ada.share(1).visit(&process).names(1)[1], ["inside.txt"]);
 }
 
 #[test]
@@ -926,7 +1105,7 @@ fn links_belong_to_their_account() {
         panic!("{links}");
     };
     assert_eq!(
-        (&only["id"], &only["name"]),
+        (&only["id"], &only["path"]),
         (&json!(link.id), &json!("Shared"))
     );
     let left = only["ends"].as_i64().unwrap() - now();

@@ -626,7 +626,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
   const linksOf = ({ name: owner, files }: Session) =>
     [...links]
       .filter(([, link]) => link.owner === owner)
-      .map(([id, { item, password, ends }]) => ({ id, name: files.tree.get(item)?.name ?? null, password: !!password, ends }))
+      .map(([id, { item, password, ends }]) => ({ id, path: files.tree.has(item) ? files.path(item) : null, password: !!password, ends }))
       .sort((a, b) => a.ends - b.ends);
 
   /** For whoever has a link, and maybe the cookie for it. */

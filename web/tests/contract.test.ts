@@ -444,7 +444,8 @@ test("a link shows its folder and what is in it, and nothing else", async () => 
   assert.match(`${id} ${token}`, /^[0-9a-f]{16} [0-9a-f]{64}$/);
   const [mine] = (await linked()).filter((one) => one.id === id);
   const { ends = 0 } = Object(mine);
-  assert.partialDeepStrictEqual(mine, { name: "shared", password: false });
+  assert.partialDeepStrictEqual(mine, { password: false });
+  assert.match(String(Object(mine).path), /^[^/]+\/shared$/);
   assert.ok(Math.abs(Date.now() / 1000 + 30 * 86_400 - ends) < 60, String(ends));
 
   const visit = visitor(id);

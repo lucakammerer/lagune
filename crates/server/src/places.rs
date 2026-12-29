@@ -10,7 +10,7 @@ use tokio::{
 };
 
 /// What one permit is, in bytes.
-const UNIT: usize = 1024;
+pub const UNIT: usize = 1024;
 
 /// So much memory, for [`Place::memory`].
 pub fn memory(bytes: usize) -> Arc<Semaphore> {
@@ -55,6 +55,12 @@ impl Place {
     pub fn take_now(from: impl IntoIterator<Item = Arc<Semaphore>>) -> Option<Self> {
         let permits = from.into_iter().map(|it| it.try_acquire_owned().ok());
         permits.collect::<Option<_>>().map(Self)
+    }
+
+    /// Both as one.
+    pub fn and(mut self, other: Self) -> Self {
+        self.0.extend(other.0);
+        self
     }
 
     /// Gives back what is more than `bytes`.

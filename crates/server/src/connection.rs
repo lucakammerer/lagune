@@ -112,6 +112,16 @@ pub fn know(account: String, device: i64) {
     asks(Some((account, device)));
 }
 
+/// Ends every connection whose last request came with a key of this account, whatever is still on its way.
+/// Whoever reads nothing would keep it otherwise.
+pub fn end(account: &str) {
+    let is_other = |entry: &Entry| entry.holder.as_ref().is_none_or(|it| it.0 != account);
+    let _ = GUEST.try_with(|guest| {
+        let mut open = lock(&guest.all.open);
+        open.guests.retain(|_, entry| is_other(entry));
+    });
+}
+
 fn asks(holder: Option<Holder>) {
     let _ = GUEST.try_with(|guest| guest.asks(holder));
 }

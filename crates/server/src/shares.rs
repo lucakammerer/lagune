@@ -33,10 +33,11 @@ use tokio::sync::Semaphore;
 use crate::{
     Accounts, Error, SHORTEST_PASSWORD, Server,
     accounts::{self, key},
-    history::seconds,
+    connection,
+    history::{self, seconds},
     lock,
     network::{PATIENCE, SMALL, Shared, aside, read_login, turn_to_hash, with_files},
-    places::{Place, within},
+    places::{Place, UNIT, within},
     random,
     sign_ins::{self, Network, Tried, WHILE, networks, too_often},
     web::{self, Ask, Entry, Failure, Session, not_found, why},
@@ -50,10 +51,19 @@ const MOST: i64 = 100;
 
 /// How many requests are answered at once to one address, for one link and to all visitors together. Lists
 /// and files count apart. Each keeps its place until its last byte is sent. None of them needs a place that
-/// an account has.
+/// an account has. If two links have all that they can, there is as much left for a third one.
 const OF_ADDRESS: u32 = 4;
-const OF_LINK: usize = 8;
+const OF_LINK: usize = 5;
 const OF_ALL: usize = 16;
+
+/// How much memory the lists that are longer than [`SMALL`] have for one link and for all together, in
+/// bytes. One that needs more than a link has gets all of that.
+const LISTS_OF_LINK: usize = 32 * 1024 * 1024;
+const LISTS: usize = 3 * LISTS_OF_LINK;
+
+/// How many passwords of links are in the line for [`turn_to_hash`] at once, so that there is always room
+/// for whoever signs in.
+const IN_LINE: usize = 5;
 
 /// How many wrong passwords there can be for one link in [`WHILE`], from wherever they come.
 const GUESSES: u32 = 100;
@@ -69,6 +79,8 @@ pub const TABLE: &str = "
         pass BLOB NOT NULL,
         -- The id of the file or folder, wherever it is.
         item BLOB NOT NULL,
+        -- How many entries the journal had when somebody asked for the link.
+        seen INTEGER NOT NULL,
         password TEXT,
         -- In seconds since 1970.
         ends INTEGER NOT NULL
@@ -124,8 +136,11 @@ pub async fn limit(request: Request, next: Next) -> Response {
     }
     let response = next.run(request).await;
     let counts = match is_password {
-        // For the same reason as there.
-        true => response.status() != StatusCode::SERVICE_UNAVAILABLE,
+        // Those that are right do not count either, for the same reason as links that work.
+        true => !matches!(
+            response.status(),
+            StatusCode::OK | StatusCode::SERVICE_UNAVAILABLE
+        ),
         false => response.status() == StatusCode::UNAUTHORIZED,
     };
     if !counts {
@@ -147,21 +162,32 @@ fn guess(link: i64, was_wrong: bool) -> bool {
     wrong.get(&link).is_some_and(|(_, count)| *count >= GUESSES)
 }
 
-/// How many passwords of links are in the line for [`turn_to_hash`] at once, so that there is always room
-/// for whoever signs in.
-static IN_LINE: Semaphore = Semaphore::const_new(5);
-
 /// What of the server is for visitors.
-#[derive(Default)]
 pub struct Places {
     lists: Few,
     files: Few,
+    /// See [`LISTS`].
+    memory: Few,
+    /// See [`IN_LINE`]. One for each link, so whoever guesses at one keeps nobody from the others.
+    passwords: Few,
 }
 
-/// See [`OF_ALL`].
+impl Default for Places {
+    fn default() -> Self {
+        Self {
+            lists: Few::new(OF_LINK, OF_ALL),
+            files: Few::new(OF_LINK, OF_ALL),
+            memory: Few::new(LISTS_OF_LINK / UNIT, LISTS / UNIT),
+            passwords: Few::new(1, IN_LINE),
+        }
+    }
+}
+
+/// What there is of something for each link, and for all together.
 struct Few {
     /// Only for those who are here now.
     own: Mutex<HashMap<Key, Arc<Semaphore>>>,
+    of_link: usize,
     all: Arc<Semaphore>,
 }
 
@@ -171,42 +197,72 @@ enum Key {
     Network(Network),
 }
 
-impl Default for Few {
-    fn default() -> Self {
+impl Few {
+    fn new(of_link: usize, all: usize) -> Self {
         Self {
             own: Mutex::default(),
-            all: Arc::new(Semaphore::new(OF_ALL)),
+            of_link,
+            all: Arc::new(Semaphore::new(all)),
         }
     }
-}
 
-impl Few {
     /// Only for whoever has a link, or strangers could make visitors wait.
     async fn place(&self, accounts: &Arc<Accounts>, visitor: Visitor) -> Result<Place, Error> {
-        let accounts = accounts.clone();
-        aside(move || accounts.visit(&visitor)).await?;
-        let place = Place::take(self.of(visitor), 1, PATIENCE).await;
-        place.ok_or(Error::Busy)
+        let same = accounts.clone();
+        aside(move || same.visit(&visitor)).await?;
+        connection::know(holder(visitor.link), 0);
+        let networks = networks(visitor.address).into_iter();
+        let places = self.of(
+            networks.map(|(network, times)| (network, (OF_ADDRESS * times) as usize)),
+            visitor.link,
+        );
+        if let Some(place) = Place::take_now(places.clone()) {
+            return Ok(place);
+        }
+        // Whoever reads nothing never hears that a link is over by now, and would keep the place.
+        let (links, accounts) = (self.links(), accounts.clone());
+        for link in aside(move || accounts.over(links)).await? {
+            connection::end(&holder(link));
+        }
+        Place::take(places, 1, PATIENCE).await.ok_or(Error::Busy)
     }
 
-    /// In this order for the same reason as in `wait_for_place`.
-    fn of(&self, visitor: Visitor) -> Vec<Arc<Semaphore>> {
+    /// What `link` and these networks have, each with how much that is. In this order for the same reason as
+    /// in `wait_for_place`.
+    fn of(
+        &self,
+        networks: impl IntoIterator<Item = (Network, usize)>,
+        link: i64,
+    ) -> Vec<Arc<Semaphore>> {
         let mut own = lock(&self.own);
         // Whoever has a place or waits for one has a copy.
         own.retain(|_, places| Arc::strong_count(places) > 1);
+        let networks = networks.into_iter();
+        let networks = networks.map(|(network, most)| (Key::Network(network), most));
         let mut places = Vec::new();
-        let mut add = |key, most| {
+        for (key, most) in networks.chain([(Key::Link(link), self.of_link)]) {
             let own = own.entry(key);
             let own = own.or_insert_with(|| Arc::new(Semaphore::new(most)));
             places.push(own.clone());
-        };
-        for (network, times) in networks(visitor.address) {
-            add(Key::Network(network), (OF_ADDRESS * times) as usize);
         }
-        add(Key::Link(visitor.link), OF_LINK);
         places.push(self.all.clone());
         places
     }
+
+    /// Those that have a place or wait for one.
+    fn links(&self) -> Vec<i64> {
+        let own = lock(&self.own);
+        let links = own.keys().filter_map(|key| match key {
+            Key::Link(link) => Some(*link),
+            Key::Network(_) => None,
+        });
+        links.collect()
+    }
+}
+
+/// All visitors of a link count as one account for the limit of connections.
+fn holder(link: i64) -> String {
+    format!("link {}", write_link(link))
 }
 
 /// Somebody with a cookie for a link. Nobody has looked at it yet.
@@ -302,7 +358,8 @@ async fn unlock(
     let link = parse_link(&link)?;
     let (stored, pass) = find(&accounts, link, token).await?;
     if let Some(stored) = stored {
-        let in_line = IN_LINE.try_acquire().map_err(|_| Error::Busy)?;
+        let line = accounts.visits.passwords.of([], link);
+        let in_line = Place::take(line, 1, PATIENCE).await.ok_or(Error::Busy)?;
         if guess(link, false) {
             return Ok(too_often());
         }
@@ -385,12 +442,13 @@ async fn look<T: Send + 'static>(
     work: impl FnOnce(&View) -> Result<T, Error> + Send + 'static,
 ) -> Result<T, Error> {
     aside(move || {
-        let (account, item) = accounts.visit(&visitor)?;
+        let (account, item, since) = accounts.visit(&visitor)?;
         let server = accounts.server(account)?;
         let (tree, end) = server.look()?;
-        // It was deleted, so the link is worth as much as one that has ended. If it comes back, it is another
-        // one.
-        tree.get(item).ok_or(Refusal::Denied)?;
+        // Then the link is worth as much as one that has ended.
+        if is_gone(&server, &tree, end.seen, item, since)? {
+            return Err(Refusal::Denied.into());
+        }
         let view = View {
             server: &server,
             tree: &tree,
@@ -403,6 +461,25 @@ async fn look<T: Send + 'static>(
         result
     })
     .await
+}
+
+/// Whether `item` was deleted at any time after the journal had `since` entries. It can be there all the
+/// same: a device that was away and has changed it brings it back with its id. Nobody wanted to share that.
+fn is_gone(
+    server: &Server,
+    tree: &Tree,
+    seen: i64,
+    item: FileId,
+    since: i64,
+) -> Result<bool, Error> {
+    if tree.get(item).is_none() {
+        return Ok(true);
+    }
+    let details = lock(&server.details);
+    let mut deletion = details.prepare_cached(
+        "SELECT 1 FROM journal WHERE id = ?1 AND op = 'delete' AND entry > ?2 AND entry <= ?3",
+    )?;
+    Ok(deletion.exists((item.0.to_be_bytes(), since, seen))?)
 }
 
 /// From `id` up to `item`, with both. `None` if `id` is not there, or not `item` and not below it.
@@ -427,14 +504,34 @@ struct Folder {
     entries: Vec<Entry>,
 }
 
+/// About what it takes to make the list, in bytes. Each name is there twice for a moment.
+fn size_of_list(view: &View) -> usize {
+    let inside = view.tree.children(view.way[0]).map(|(_, node)| node);
+    let above = view.way.iter().filter_map(|id| view.tree.get(*id));
+    let nodes = inside.chain(above);
+    nodes.map(|node| 2 * node.name.len() + 500).sum()
+}
+
 async fn folder(
     State(accounts): Shared,
     Path((link, id)): Path<(String, String)>,
     headers: HeaderMap,
 ) -> Result<Response, Failure> {
     let visitor = Visitor::new(&link, &headers)?;
-    let place = accounts.visits.lists.place(&accounts, visitor).await?;
-    let list = look(accounts.clone(), visitor, Some(web::parse(&id)?), |it| {
+    let mut place = accounts.visits.lists.place(&accounts, visitor).await?;
+    let id = web::parse(&id)?;
+    let size = look(accounts.clone(), visitor, Some(id), |it| {
+        Ok(size_of_list(it))
+    });
+    let size = size.await?;
+    let mut memory = None;
+    if size > SMALL {
+        // Before there is a list, or everybody who waits would have one.
+        let of_link = accounts.visits.memory.of([], visitor.link);
+        let taken = Place::memory(of_link, size.min(LISTS_OF_LINK), PATIENCE).await;
+        memory = Some(taken.ok_or(Error::Busy)?);
+    }
+    let list = look(accounts.clone(), visitor, Some(id), |it| {
         let id = it.way[0];
         if it.tree.get(id).is_none_or(|node| node.kind != Kind::Folder) {
             return Err(not_found());
@@ -447,6 +544,10 @@ async fn folder(
         web::write_json(&folder, false)
     });
     let list = list.await?;
+    if let Some(mut memory) = memory {
+        memory.shrink(list.len());
+        place = place.and(memory);
+    }
     let kind = [(header::CONTENT_TYPE, "application/json")];
     Ok((kind, within(&Arc::new(place), list)).into_response())
 }
@@ -507,14 +608,17 @@ async fn make(State(accounts): Shared, Ask(who, ask): Ask<Make>) -> Result<Respo
     }
     let item = web::parse(&ask.id)?;
     // The root is not in the tree, so nobody can share everything.
-    let is_there = move |_, server: &Server| Ok(server.look()?.0.get(item).is_some());
-    if !with_files(accounts.clone(), who.token, None, is_there).await? {
-        return Err(not_found().into());
-    }
+    let seen = move |_, server: &Server| {
+        let (tree, end) = server.look()?;
+        Ok(tree.get(item).map(|_| end.seen))
+    };
+    let seen = with_files(accounts.clone(), who.token, None, seen).await?;
+    let seen = seen.ok_or_else(not_found)?;
     let password = match password {
         None => None,
         Some(password) => {
-            let in_line = IN_LINE.try_acquire().map_err(|_| Error::Busy)?;
+            let line = [accounts.visits.passwords.all.clone()];
+            let in_line = Place::take(line, 1, PATIENCE).await.ok_or(Error::Busy)?;
             let turn = turn_to_hash().await?;
             let hashed = aside(move || {
                 let _turn = (turn, in_line);
@@ -523,7 +627,7 @@ async fn make(State(accounts): Shared, Ask(who, ask): Ask<Make>) -> Result<Respo
             Some(hashed.await?)
         }
     };
-    let made = aside(move || accounts.make_link(&who.token, item, ask.days, password));
+    let made = aside(move || accounts.make_link(&who.token, item, seen, ask.days, password));
     Ok(match made.await? {
         Some((link, token)) => {
             let (id, token) = (write_link(link), Hash::from_bytes(token).to_string());
@@ -541,8 +645,8 @@ struct Links {
 #[derive(Serialize)]
 struct Link {
     id: String,
-    /// `None` if it was deleted. Then nobody sees anything there any more.
-    name: Option<String>,
+    /// Where it is now. `None` if it was deleted. Then nobody sees anything there any more.
+    path: Option<String>,
     password: bool,
     ends: i64,
 }
@@ -550,17 +654,20 @@ struct Link {
 async fn list(State(accounts): Shared, Session(who): Session) -> Result<Json<Links>, Failure> {
     let same = accounts.clone();
     let work = move |_, server: &Server| {
-        let (tree, _) = server.look()?;
+        let (tree, end) = server.look()?;
         let links = same.links(&who.token)?.into_iter();
-        let links = links.map(|(link, item, password, ends)| Link {
-            id: write_link(link),
-            name: tree.get(item).map(|node| node.name.clone()),
-            password,
-            ends,
+        let links = links.map(|(link, item, since, password, ends)| {
+            let path = || web::whole_or_cut(history::path(&tree, item, web::LONGEST_PATH));
+            let is_gone = is_gone(server, &tree, end.seen, item, since)?;
+            Ok(Link {
+                id: write_link(link),
+                path: (!is_gone).then(path),
+                password,
+                ends,
+            })
         });
-        Ok(Links {
-            links: links.collect(),
-        })
+        let links = links.collect::<Result<_, Error>>()?;
+        Ok(Links { links })
     };
     Ok(Json(with_files(accounts, who.token, None, work).await?))
 }
@@ -573,8 +680,10 @@ struct End {
 /// Without the password of the account, because nobody loses anything.
 async fn end(State(accounts): Shared, Ask(who, End { id }): Ask<End>) -> Result<(), Failure> {
     // What is no link is over already.
-    if let Ok(link) = parse_link(&id) {
-        aside(move || accounts.end_link(&who.token, link)).await?;
+    if let Ok(link) = parse_link(&id)
+        && aside(move || accounts.end_link(&who.token, link)).await?
+    {
+        connection::end(&holder(link));
     }
     Ok(())
 }
@@ -597,6 +706,7 @@ impl Accounts {
         &self,
         by: &Token,
         item: FileId,
+        seen: i64,
         days: i64,
         password: Option<String>,
     ) -> Result<Option<(i64, Token)>, Error> {
@@ -616,14 +726,15 @@ impl Accounts {
                 return Ok(None);
             }
             change.execute(
-                "INSERT INTO shares (share, account, token, pass, item, password, ends)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO shares (share, account, token, pass, item, seen, password, ends)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 (
                     link,
                     account,
                     key(&token),
                     key(pass.as_bytes()),
                     item.0.to_be_bytes(),
+                    seen,
                     password,
                     seconds() + days * 86_400,
                 ),
@@ -634,23 +745,31 @@ impl Accounts {
         Ok(Some((link, token)))
     }
 
-    /// Each with what it is for, whether it has a password and when it ends, which is also the order.
-    fn links(&self, by: &Token) -> Result<Vec<(i64, FileId, bool, i64)>, Error> {
+    /// Each with what it is for, what the journal had then, whether it has a password and when it ends, which
+    /// is also the order.
+    fn links(&self, by: &Token) -> Result<Vec<(i64, FileId, i64, bool, i64)>, Error> {
         let database = lock(&self.database);
         let (_, account) = accounts::find(&database, by)?;
         let mut links = database.prepare_cached(
-            "SELECT share, item, password IS NOT NULL, ends FROM shares
+            "SELECT share, item, seen, password IS NOT NULL, ends FROM shares
              WHERE account = ?1 AND ends > ?2 ORDER BY ends, share",
         )?;
         let links = links.query_map((account, seconds()), |row| {
             let item = FileId(u128::from_be_bytes(row.get(1)?));
-            Ok((row.get(0)?, item, row.get(2)?, row.get(3)?))
+            Ok((
+                row.get(0)?,
+                item,
+                row.get(2)?,
+                row.get(3)?,
+                row.get(4)?,
+            ))
         })?;
         Ok(links.collect::<Result<_, _>>()?)
     }
 
-    /// When this returns, the link is worth nothing, also for what is under way.
-    fn end_link(&self, by: &Token, link: i64) -> Result<(), Error> {
+    /// When this returns, the link is worth nothing, also for what is under way. False if it was nothing of
+    /// this account.
+    fn end_link(&self, by: &Token, link: i64) -> Result<bool, Error> {
         let name = self.name(by)?;
         let ended = {
             let database = lock(&self.database);
@@ -661,7 +780,21 @@ impl Accounts {
         if ended > 0 {
             note("ended", &name, link);
         }
-        Ok(())
+        Ok(ended > 0)
+    }
+
+    /// Which of these are worth nothing any more, for whatever reason.
+    fn over(&self, links: Vec<i64>) -> Result<Vec<i64>, Error> {
+        let database = lock(&self.database);
+        let sql = "SELECT 1 FROM shares WHERE share = ?1 AND ends > ?2";
+        let mut lasts = database.prepare_cached(sql)?;
+        let mut over = Vec::new();
+        for link in links {
+            if !lasts.exists((link, seconds()))? {
+                over.push(link);
+            }
+        }
+        Ok(over)
     }
 
     /// What is stored of it, if the link has one.
@@ -675,13 +808,17 @@ impl Accounts {
             .ok_or(Refusal::Denied.into())
     }
 
-    /// The id of the account, and what the link is for.
-    fn visit(&self, visitor: &Visitor) -> Result<(String, FileId), Error> {
+    /// The id of the account, what the link is for, and what the journal had when it was made.
+    fn visit(&self, visitor: &Visitor) -> Result<(String, FileId, i64), Error> {
         let pass = key(visitor.pass.as_bytes());
-        let row = |row: &Row| Ok((row.get(0)?, FileId(u128::from_be_bytes(row.get(1)?))));
+        let row = |row: &Row| {
+            let item = FileId(u128::from_be_bytes(row.get(1)?));
+            Ok((row.get(0)?, item, row.get(2)?))
+        };
         lock(&self.database)
             .prepare_cached(
-                "SELECT account, item FROM shares WHERE share = ?1 AND pass = ?2 AND ends > ?3",
+                "SELECT account, item, seen FROM shares
+                 WHERE share = ?1 AND pass = ?2 AND ends > ?3",
             )?
             .query_row((visitor.link, pass, seconds()), row)
             .optional()?

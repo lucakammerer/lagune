@@ -815,8 +815,9 @@ fn damaged_requests_do_no_harm() {
     // A request that nobody waited for may still be under way.
     entries.extend(remote.sync(number + 1, cursor, &Vec::new()).unwrap());
     let said = std::fs::read_to_string(&log).unwrap();
-    let is_sign_in =
-        |line: &&str| line.starts_with("signed in: ") || line.starts_with("wrong password: ");
+    // The damage can be in the name too.
+    let sign_ins = ["signed in: ", "wrong password: ", "no such account with "];
+    let is_sign_in = |line: &&str| sign_ins.iter().any(|start| line.starts_with(start));
     let errors: Vec<_> = said.lines().filter(|line| !is_sign_in(line)).collect();
     assert_eq!(errors, [""; 0]);
     drop(process);

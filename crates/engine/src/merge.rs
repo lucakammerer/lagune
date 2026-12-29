@@ -284,9 +284,6 @@ impl Synced {
 
     /// Whether `id` in this place is ignored, if the rules do not decide that.
     pub(crate) fn exception(&self, id: FileId, parent: FileId, name: &str) -> Option<bool> {
-        if crate::makes(21) && self.exceptions.get(&id).is_some_and(|it| it.is_ignored) {
-            return Some(true);
-        }
         // On a detour, it still has the place from before.
         let old_name = self.names.get(&id).filter(|_| is_detour(id, name));
         let mut exceptions = [&self.asides, &self.exceptions].into_iter();
@@ -387,12 +384,7 @@ impl Synced {
     /// in it.
     pub fn separate(&mut self, old: FileId, new: FileId) {
         self.move_exceptions(old, new);
-        if crate::makes(24)
-            && let Some(node) = self.nodes.get(&old)
-        {
-            let exception = Exception::new(node.parent, &node.name, true);
-            self.exceptions.insert(new, exception);
-        }
+        // As for what is still on the detour: its name is only noted if a `merge` has seen it there.
         let left = self.get(old).filter(|_| self.left.contains(&old));
         let name = self.names.get(&old).or(left.map(|node| &node.name));
         if let Some(name) = name.cloned() {
@@ -403,7 +395,6 @@ impl Synced {
             // The others are about what comes back or is about to be created.
             if exceptions.get(&old).is_some_and(|it| it.is_ignored)
                 && let Some(exception) = exceptions.remove(&old)
-                && !crate::makes(64)
             {
                 exceptions.insert(new, exception);
             }
@@ -431,9 +422,7 @@ impl Synced {
             let is_kept = self.exception(id, node.parent, &node.name) == Some(false);
             is_kept || other == node
         });
-        let is_kept = node
-            .is_some_and(|node| self.exception(id, node.parent, &node.name) == Some(false));
-        !self.is_shared(id) && !is_same && !(crate::makes(32) && is_kept)
+        !self.is_shared(id) && !is_same
     }
 
     /// What [`merge`] has forgotten since `old` and is not to be seen here. If its user has only taken it out of
@@ -510,6 +499,13 @@ impl Synced {
         // ones can be forgotten.
         let different = remote.differences(local);
         let local = &Local::new(self, local, ignored, &different);
+        // The same for what its user has moved from there to where nobody looks.
+        for id in self.left.iter().filter(|id| local.tree.get(**id).is_none()) {
+            if let Some(node) = self.nodes.get(id) {
+                let name = || node.name.clone();
+                self.names.entry(*id).or_insert_with(name);
+            }
+        }
         let place = |id| self.place(id, remote);
         let is_shared = |id| self.is_shared(id);
         let places = self.nodes.iter().filter_map(|(&id, _)| {
@@ -589,7 +585,7 @@ impl Synced {
                 // Unless the deletion did not arrive here, it is new. A folder may have stayed after that
                 // because of what is ignored in it.
                 let has_stayed = known.is_none() && is_folder(node);
-                if !crate::makes(61) && !has_stayed && (!keeps_place || !keeps_content) {
+                if !has_stayed && (!keeps_place || !keeps_content) {
                     self.forget(id);
                 }
                 continue;
@@ -778,11 +774,6 @@ impl Synced {
         self.asides = done.extract_if(.., is_unsure).collect();
         self.exceptions.append(&mut done);
         self.exceptions.retain(|&id, exception| match node(id) {
-            Some(node) if crate::makes(21) && exception.is_ignored => {
-                exception.parent = node.parent;
-                exception.name.clone_from(&node.name);
-                true
-            }
             Some(node) => is_in(node, exception),
             None => exception.is_ignored && (!is_place(id) || is_hidden(exception)),
         });
@@ -1004,9 +995,6 @@ impl<'a> Local<'a> {
             .collect();
         // What its user has moved to where nobody looks still has the name of its detour when it comes back.
         synced.names.retain(|id, _| tree.get(*id).is_none());
-        if crate::makes(27) {
-            synced.names.clear();
-        }
         let names = on_detour.iter().map(|(&id, node)| (id, node.name.clone()));
         synced.names.extend(names);
         Self {
@@ -1173,22 +1161,10 @@ pub fn merge(
             synced.exceptions.insert(new, exception);
         }
         synced.agree(id, remote.get(id), local.get(id));
-        let has_moved = |id: FileId| {
-            let nodes = synced.get(id).zip(local.get(id));
-            nodes.is_some_and(|(old, new)| is_folder(new) && old.parent != new.parent)
-        };
-        let loses_move = crate::makes(10)
-            && has_moved(id)
-            && local.get(id).is_some_and(|node| has_moved(node.parent))
-            || crate::makes(44) && local.get(id).is_some_and(|node| !is_folder(node))
-            || crate::makes(67) && local.get(id).is_some_and(is_folder);
         let node = match (synced.get(id), remote.get(id), local.get(id)) {
             (_, None, None) => continue,
             (Some(base), Some(remote), Some(local)) => {
-                let (mut node, is_conflict) = merge_node(base, remote, local);
-                if loses_move {
-                    (node.parent, node.name) = (remote.parent, remote.name.clone());
-                }
+                let (node, is_conflict) = merge_node(base, remote, local);
                 if is_conflict {
                     conflicts.push((id, local));
                 }
@@ -1196,8 +1172,7 @@ pub fn merge(
             }
             (None, Some(node), _) | (None, _, Some(node)) => node.clone(),
             (_, Some(node), _) | (_, _, Some(node)) => {
-                let is_kept = crate::makes(68) && is_folder(node) && id.0 % 8 == 0;
-                if crate::makes(62) || !is_kept && !outlives_deletion(synced, remote, local, id) {
+                if !outlives_deletion(synced, remote, local, id) {
                     continue;
                 }
                 overruled.push(id);
@@ -1220,7 +1195,7 @@ pub fn merge(
     let mut taken = BTreeSet::new();
     let copies: Vec<Aside> = conflicts
         .into_iter()
-        .filter(|(id, _)| !held.copies.contains(id) && !crate::makes(42) && !crate::makes(63))
+        .filter(|(id, _)| !held.copies.contains(id))
         .filter_map(|(id, node)| copy(synced, &nodes, remote, local, &mut taken, id, node))
         .collect();
     let is_possible = |aside: &Aside| !held.names.contains(&aside.id);
@@ -1440,9 +1415,7 @@ fn outlives_deletion(synced: &Synced, remote: &Tree, local: &Local, id: FileId) 
         let (old, new) = (synced.get(above), get(is_remote, above));
         old.zip(new).is_some_and(|(old, new)| is_changed(old, new))
     };
-    let is_copy = |is_remote| get(is_remote, id).is_some_and(|it| it.name.contains("(conflict"));
-    crate::makes(50) && (is_copy(true) || is_copy(false))
-        || !crate::makes(43) && changed(id, |old, new| old.kind != new.kind)
+    changed(id, |old, new| old.kind != new.kind)
         || iter::successors(Some(id), |&above| Some(get(is_remote, above)?.parent))
             .take_while(|&above| get(!is_remote, above).is_none())
             .any(|above| {
@@ -1463,7 +1436,6 @@ fn connect(
     local: &Local,
 ) -> Vec<FileId> {
     let mut restored = Vec::new();
-    let all = ids;
     let mut connected = BTreeSet::from([FileId::ROOT]);
     let ids = ids.iter().filter(|id| nodes.contains_key(id));
     for id in ids.copied().collect::<Vec<_>>() {
@@ -1489,34 +1461,17 @@ fn connect(
                     !above.any(|above| above == id)
                 };
                 let first = moved.clone().next();
-                let in_circle: Vec<_> = moved.clone().collect();
-                let moved = moved.find(is_open).filter(|_| !crate::makes(11)).or(first);
+                let moved = moved.find(is_open).or(first);
                 let (moved, old) = moved.expect("one side alone has no circle");
-                let mut undone = vec![(moved, old)];
-                if crate::makes(12) {
-                    let mut others = in_circle.into_iter();
-                    undone.extend(others.find(|(id, _)| *id != moved));
-                }
-                if crate::makes(13) {
-                    let mut others = all.iter().filter_map(|&id| {
-                        let (old, node) = (remote.get(id)?, nodes.get(&id)?);
-                        let is_other = !way.contains(&id) && !connected.contains(&id);
-                        let has_moved = old.parent != node.parent && is_folder(node);
-                        (is_other && has_moved).then_some((id, old))
-                    });
-                    undone.extend(others.next());
-                }
-                for (moved, old) in undone {
-                    if let (Some(node), Some(base)) =
-                        (nodes.get_mut(&moved), synced.nodes.get_mut(&moved))
-                    {
-                        // From now on the local place is the old one. Otherwise the move would count
-                        // again as soon as another one that was undone too no longer closes a circle.
-                        let old_name = core::mem::replace(&mut base.name, node.name.clone());
-                        let old_parent = core::mem::replace(&mut base.parent, node.parent);
-                        synced.undone.insert(moved, Some((old_parent, old_name)));
-                        (node.parent, node.name) = (old.parent, old.name.clone());
-                    }
+                if let (Some(node), Some(base)) =
+                    (nodes.get_mut(&moved), synced.nodes.get_mut(&moved))
+                {
+                    // From now on the local place is the old one. Otherwise the move would count
+                    // again as soon as another one that was undone too no longer closes a circle.
+                    let old_name = core::mem::replace(&mut base.name, node.name.clone());
+                    let old_parent = core::mem::replace(&mut base.parent, node.parent);
+                    synced.undone.insert(moved, Some((old_parent, old_name)));
+                    (node.parent, node.name) = (old.parent, old.name.clone());
                 }
                 way.clear();
                 above = id;

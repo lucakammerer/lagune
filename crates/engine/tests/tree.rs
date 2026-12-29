@@ -594,9 +594,11 @@ proptest! {
         check_conflict(&old, &one, &other, &nodes(&merged));
         check_conflict(&old, &other, &one, &nodes(&merged));
         // Only if there is something new called like the detour of file 1, and that goes on it, see
-        // `what_is_called_like_a_detour_gets_the_name_of_the_file`. No other file has such a name here.
+        // `what_is_called_like_a_detour_gets_the_name_of_the_file`. No other file has such a name here. What
+        // others have deleted is as new as that.
         let is_like_detour = |(id, node): (FileId, &Node)| {
-            id != FileId(1) && !old.contains_key(&id) && node.name == format!(".cloud-{:032x}", 1)
+            let is_new = !old.contains_key(&id) || remote.get(id).is_none();
+            id != FileId(1) && is_new && node.name == format!(".cloud-{:032x}", 1)
         };
         let is_unclear = local.iter().any(is_like_detour)
             && plan(&local, &merged).iter().any(|op| takes_detour(op, FileId(1)));

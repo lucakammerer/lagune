@@ -641,6 +641,8 @@ impl Device {
         forgotten.retain(|id| self.engine.gives_new_ids && on_disk.contains(id));
         if !forgotten.is_empty() {
             self.synced = before;
+            self.synced
+                .note_local(&self.remote, &self.local, &self.ignored);
             for id in forgotten {
                 self.give_new_id(id, disk);
             }
@@ -1087,7 +1089,10 @@ impl Device {
         rng: &mut Rand64,
         fault: Option<Fault>,
     ) -> Result<bool, String> {
-        Ok(!self.start(disk, server, kept, fault)? || self.go_on(disk, server, kept, rng, fault)?)
+        Ok(
+            !self.start(disk, server, kept, fault)?
+                || self.go_on(disk, server, kept, rng, fault)?,
+        )
     }
 
     /// The first half of a step, which only plans. False if a restored server needs something else before.

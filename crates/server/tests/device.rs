@@ -2946,6 +2946,39 @@ fn a_new_id_leaves_out_nothing_else() {
     assert_eq!(fs::read(first.path("c/b")).unwrap(), b"mine");
 }
 
+/// A folder is only there because of its `.env`, and its user puts it where nobody looks, so it gets a new id. In
+/// its place is another one with another `.env`, which stays ignored as the old one did.
+#[test]
+fn what_has_the_place_of_something_ignored_stays_so_despite_a_new_id() {
+    let (process, folder) = start("new-id-ignored");
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(&process, &folder, name));
+    for name in ["web", "other"] {
+        fs::create_dir(first.path(name)).unwrap();
+    }
+    first.write("web/.gitignore", ".env");
+    first.write("other/x", "0");
+    first.sync();
+    second.sync();
+    second.write("web/.env", "old secret");
+    second.sync_after_restart().unwrap();
+    fs::remove_dir_all(first.path("web")).unwrap();
+    fs::rename(first.path("other"), first.path("web")).unwrap();
+    first.sync_after_restart().unwrap();
+    second.sync_after_restart().unwrap();
+
+    fs::create_dir(second.path(".git")).unwrap();
+    fs::rename(second.path("web (conflict)"), second.path(".git/web")).unwrap();
+    fs::create_dir(second.path("web (conflict)")).unwrap();
+    second.write("web (conflict)/.env", "new secret");
+    for _ in 0..2 {
+        second.sync_after_restart().unwrap();
+    }
+    let observer = Observer::new(&process);
+    assert!(!observer.has("old secret"));
+    assert!(!observer.has("new secret"));
+}
+
 /// The user had deleted the rules after the backup and writes new ones. The device sends both at once, so
 /// it must not wait until it has the old ones again. No other device is there to delete those.
 #[test]

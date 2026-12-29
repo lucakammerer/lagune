@@ -427,6 +427,21 @@ impl Synced {
         ids
     }
 
+    /// Notes where everything is now, as [`merge`] does, but plans nothing. This is for a [`merge`] that does not
+    /// count because of [`Synced::forgotten_since`]: with the new ids, nobody can tell any more what has the place
+    /// of something that stays ignored.
+    pub fn note_local(&mut self, remote: &Tree, local: &Tree, ignored: &BTreeSet<FileId>) {
+        let different = remote.differences(local);
+        let local = Local::new(self, local, ignored, &different);
+        self.note_places(&local);
+    }
+
+    fn note_places(&mut self, local: &Local) {
+        self.note_new_names(local);
+        self.restore_old_places(local);
+        self.update_exceptions(local);
+    }
+
     /// The device was killed, and `local` is what the first scan after that found. If another device
     /// moved or deleted something and it has left its old place here too, this device may have done
     /// that without recording it. So what has the old place now is no new version of it, and a new scan
@@ -961,9 +976,7 @@ pub fn merge(
     // Before anything about their places changes.
     let replacements = replacements(synced, remote, local, ignored, &different);
     let local = &Local::new(synced, local, ignored, &different);
-    synced.note_new_names(local);
-    synced.restore_old_places(local);
-    synced.update_exceptions(local);
+    synced.note_places(local);
     // Everything else is alike on both sides and was so at the last sync, so it stays as it is. Nor is
     // the folder missing in which it is, because both sides have that too.
     let mut ids: BTreeSet<FileId> = different.into_iter().collect();

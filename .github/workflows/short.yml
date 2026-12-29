@@ -90,10 +90,14 @@ jobs:
           fails -p sim --lib what_a_computer_that_went_back_sends_again
           without '/self.stays_before.extend(before.map(|stay| (id, stay)));/{x;s/^/x/;/^x$/{x;b};x;d}' crates/sim/src/device.rs
           fails -p sim --lib what_takes_a_place_in_a_hidden_folder
-          without '/^            self.synced = before;$/d' crates/sim/src/device.rs
+          without '/^            self.synced = before;$/,/note_local/d' crates/sim/src/device.rs
           fails -p sim --lib nothing_stays_ignored_because
-          without '/^            self.synced = before;$/d' crates/client/src/device.rs
+          without '/^            self.synced = before;$/,/note_local/d' crates/client/src/device.rs
           fails -p server --test device a_new_id_leaves_out
+          without '/note_local(&self.remote, local, ignored);/d' crates/client/src/device.rs
+          fails -p server --test device what_has_the_place_of_something_ignored
+          without '/^        self.note_places(&local);$/d' crates/engine/src/merge.rs
+          fails -p sim --lib what_takes_the_place_of_a_hidden_folder
           without '/says about a folder is about its new id/{n;d}' crates/sim/src/lib.rs
           fails -p sim --lib what_is_in_a_folder_with_a_new_id
           without 's/ || was_on_detour)/)/' crates/sim/src/lib.rs
@@ -143,6 +147,6 @@ jobs:
           sed -i 's/let is_open = |&(id, old): &(FileId, &Node)| {/let is_open = |\&(id, old): \&(FileId, \&Node)| { if true { return true; }/' $merge
           seeds 17350226354865291933
           echo "with what was noted before a new id"
-          sed -i '/^            self.synced = before;$/d' crates/sim/src/device.rs
+          sed -i '/^            self.synced = before;$/,/note_local/d' crates/sim/src/device.rs
           seeds 72000000091 73000134574 70000113671 82000250090
           test -z "$bad"

@@ -891,7 +891,8 @@ impl World {
                 let may_make_room = self.users.collided.contains(id) || taken.contains(&item.place);
                 let made_room = now.place.0 == item.place.0 && now.place.1.contains("(conflict");
                 // If its user moved it while it was on a detour, the engine may give it its own name back.
-                let was_on_detour = now.place.0 == item.place.0 && disk::is_on_detour(&item.place.1);
+                let was_on_detour =
+                    now.place.0 == item.place.0 && disk::is_on_detour(&item.place.1);
                 (now.place == item.place || may_make_room && made_room || was_on_detour)
                     && now.bytes == item.bytes
             })

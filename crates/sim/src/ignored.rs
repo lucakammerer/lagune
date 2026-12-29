@@ -2542,7 +2542,9 @@ fn what_was_on_a_detour_when_it_left_the_sync_may_have_its_own_name_back() {
         world.devices[1].scan(&world.disks[1]).unwrap();
         world.pull(1, None).unwrap();
         world.sync_one(1).unwrap();
-        let detour = on_disk(&world, 1).into_iter().find(|path| path.starts_with(DETOUR));
+        let detour = on_disk(&world, 1)
+            .into_iter()
+            .find(|path| path.starts_with(DETOUR));
         let detour = detour.unwrap().trim_end_matches('/').to_string();
         act(&mut world, 1, |disk, rng| {
             disk.create(".git".into(), None, rng);

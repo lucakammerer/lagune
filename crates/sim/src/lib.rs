@@ -1079,6 +1079,8 @@ mod tests {
         world.take_snapshot(1);
         change_on(&mut world, 1, |disk, _| disk.relocate("b", "a"));
         world.settle().unwrap();
+        // Then it has heard of both changes.
+        world.catch_up(0).unwrap();
         world.take_snapshot(0);
         world.go_back(1).unwrap();
         world.settle().unwrap();

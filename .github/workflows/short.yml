@@ -106,7 +106,7 @@ jobs:
             cargo build --release --locked -q -p sim || bad=1
             for seed in "$@"; do
               timeout 60 target/release/sim --seed $seed > out 2>&1 && { echo "::error::$seed passes"; bad=1; }
-              echo "$seed: $(tail -1 out | cut -c1-300)"
+              echo "$seed: $(head -1 out | cut -c1-300)"
             done
             git checkout -q HEAD -- crates
           }
@@ -116,6 +116,7 @@ jobs:
           seeds 36000534150 40000150562
           echo "without the names of detours"
           sed -i 's/synced.names.retain(.*/synced.names.clear();/; /self.names.insert(id, node.name.clone());/d; /self.names.insert(new, name);/d; /self.left.insert(new);/d' $merge
+          sed -i 's/gives_new_ids: true,/gives_new_ids: false,/' crates/sim/src/lib.rs
           seeds 33000310554 34000056822 58000189450
           echo "with names that were only planned"
           sed -i 's/!is_there(\*id, exception);/!is_there(*id, exception) \&\& self.exceptions.contains_key(id);/' $merge

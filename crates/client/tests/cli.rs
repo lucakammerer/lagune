@@ -671,7 +671,8 @@ fn check_promises_what_the_sync_does() {
     };
     let (short, text) = (check(&[]), check(&["--all"]));
     assert!(looks_of(&laptop.folder.join("synced")) == before);
-    let left_out = format!("Left out for another reason: {}", if is_mac { 3 } else { 4 });
+    let left_out = if is_mac { 3 } else { 4 };
+    let left_out = format!("Left out for another reason: {left_out}");
     let alike = match pairs {
         0 => String::new(),
         _ => format!("The same name for a Mac or Windows: {pairs}."),

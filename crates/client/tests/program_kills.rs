@@ -602,10 +602,24 @@ impl History {
         assert!(lost.is_empty(), "lost {lost:?}, which was confirmed");
 
         for computer in &self.computers {
-            let unfinished = fs::read_dir(computer.path(UNFINISHED)).unwrap();
-            let mut left = unfinished.map(|entry| entry.unwrap().path());
-            // An empty folder.
-            assert!(left.all(|path| path.ends_with("complete") && fs::remove_dir(path).is_ok()));
+            let start = Instant::now();
+            loop {
+                let unfinished = fs::read_dir(computer.path(UNFINISHED)).unwrap();
+                let mut left: Vec<_> = unfinished.map(|entry| entry.unwrap().path()).collect();
+                // An empty folder.
+                left.retain(|path| !path.ends_with("complete") || fs::remove_dir(path).is_err());
+                if left.is_empty() {
+                    break;
+                }
+                // On macOS the program, which still runs, creates such a file for a moment now and then.
+                let is_marker = |path: &PathBuf| {
+                    let name = path.file_name().unwrap();
+                    IS_MAC && name.to_string_lossy().starts_with("flush-")
+                };
+                let is_soon = start.elapsed() < Duration::from_secs(10);
+                assert!(is_soon && left.iter().all(is_marker), "{left:?}");
+                thread::sleep(Duration::from_millis(5));
+            }
         }
     }
 }

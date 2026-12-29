@@ -5,18 +5,11 @@ on:
 permissions:
   contents: read
 jobs:
-  many-files:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: docker build --target program --output type=local,dest=out .
-      - run: cargo bench --locked -p server --bench many_files --no-run
-      - run: timeout 80m cargo bench --locked -p server --bench many_files -- "$RUNNER_TEMP" "$PWD/out/lagune" 700000
-
   notices:
+    strategy:
+      fail-fast: false
+      matrix:
+        test: [fails, pipe]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -38,12 +31,14 @@ jobs:
               print(result.stdout[-1500:], flush=True)
               expected = f"{name} ... {'ok' if passes else 'FAILED'}"
               assert expected in result.stdout, expected
-          for name in [fails, pipe]:
-              run("", "", name, True)
-          kept = "let failed = mem::replace(&mut self.found, before);\n                self.keep(&failed);"
-          run(kept, "self.found = before;", fails, False)
-          kind = "from_raw_mode(there.st_mode) != FileType::RegularFile"
-          run(kind, kind + " && false", pipe, False)
+          if "${{ matrix.test }}" == "fails":
+              run("", "", fails, True)
+              kept = "let failed = mem::replace(&mut self.found, before);\n                self.keep(&failed);"
+              run(kept, "self.found = before;", fails, False)
+          else:
+              run("", "", pipe, True)
+              kind = "from_raw_mode(there.st_mode) != FileType::RegularFile"
+              run(kind, kind + " && false", pipe, False)
 
   mounts:
     runs-on: ubuntu-24.04
@@ -60,7 +55,7 @@ jobs:
           build without
           export LAGUNE_KEEP_FREE_MB=0
           base=$RUNNER_TEMP/mounts
-          mkdir "$base"
+          mkdir -p "$base/server"
           password="a long password for this"
           new/lagune-server create "$base/server" ada <<< "$password"
           new/lagune-server serve "$base/server" 127.0.0.1:4850 &

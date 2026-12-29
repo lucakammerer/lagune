@@ -88,22 +88,6 @@ export function sorted(entries, by, direction, language) {
     };
     return entries.toSorted(order);
 }
-/**
- * To make a format takes longer than everything else about a row. It keeps its time zone, so after a journey there
- * is another one.
- */
-function kept(make) {
-    const formats = new Map();
-    return (language, options, offset = 0) => {
-        const key = `${language} ${offset} ${JSON.stringify(options)}`;
-        const format = formats.get(key) ?? make(language, options);
-        formats.set(key, format);
-        return format;
-    };
-}
-const ofNumbers = kept((language, options) => new Intl.NumberFormat(language, options));
-const ofDates = kept((language, options) => new Intl.DateTimeFormat(language, options));
-const ofDays = kept((language, options) => new Intl.RelativeTimeFormat(language, options));
 /** As the Finder counts, with 1,000 bytes in a kilobyte. */
 export function size(bytes, language) {
     const units = ["byte", "kilobyte", "megabyte", "gigabyte", "terabyte", "petabyte"];
@@ -114,7 +98,7 @@ export function size(bytes, language) {
         value /= 1000;
         unit += 1;
     }
-    const format = ofNumbers(language, {
+    const format = new Intl.NumberFormat(language, {
         style: "unit",
         unit: units[unit],
         unitDisplay: unit === 0 ? "long" : "short",
@@ -128,10 +112,10 @@ export function date(seconds, language, always = false, now = new Date()) {
     const date = new Date(seconds * 1000);
     const day = (date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate());
     const days = (day(date) - day(now)) / 86_400_000;
-    const format = (options) => ofDates(language, options, date.getTimezoneOffset()).format(date);
+    const format = (options) => new Intl.DateTimeFormat(language, options).format(date);
     const time = format({ timeStyle: "short" });
     const isNear = days === 0 || days === -1;
-    const words = ofDays(language, { numeric: "auto" }).format(days, "day");
+    const words = new Intl.RelativeTimeFormat(language, { numeric: "auto" }).format(days, "day");
     const isThisYear = date.getFullYear() === now.getFullYear();
     const text = isNear
         ? words.charAt(0).toUpperCase() + words.slice(1)

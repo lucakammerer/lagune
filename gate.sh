@@ -36,7 +36,7 @@ mac() {
 }
 # The same for what depends on the disk with the files of the tests.
 mac_client() { cargo test --locked -p client --test measure -- --nocapture; }
-mac_device() { LOAD=streams mac_client; }
+mac_device() { mac_client; }
 # The app and the website, in the installed Google Chrome.
 web() {
   [ -e web/node_modules ] || npm --prefix web ci --ignore-scripts

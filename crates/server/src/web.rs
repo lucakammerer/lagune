@@ -51,6 +51,9 @@ const SESSION: &[&str; 2] = &["lagune-token", "__Host-token"];
 /// The browser sends it with everything, but not if a page of somebody else has begun the request.
 const SESSION_SITE: &str = "SameSite=Strict";
 
+/// 180 days, after which the session is over in any case.
+const LIFE: &str = "; Max-Age=15552000";
+
 /// The same for a visitor of the demo. Whoever follows a link to it from elsewhere finds their files
 /// again. Only the page itself can be reached like this, see [`only_for_the_app`].
 const VISIT: &[&str; 2] = &["lagune-demo", "__Host-lagune-demo"];
@@ -569,6 +572,9 @@ struct Login {
     password: String,
     /// What its user sees in the list of devices.
     device: String,
+    /// Whether the browser keeps the cookie when it is closed.
+    #[serde(default)]
+    stays: bool,
 }
 
 /// The body of a request, unless it takes too long. A form cannot send this: it has another type.
@@ -594,6 +600,7 @@ async fn login(State(accounts): Shared, request: Request) -> Result<Response, Fa
         Ok(login) => login,
         Err(wrong) => return Ok(wrong),
     };
+    let life = if login.stays { LIFE } else { "" };
     let turn = turn_to_hash().await?;
     let token = aside(move || {
         let _turn = turn;
@@ -603,7 +610,7 @@ async fn login(State(accounts): Shared, request: Request) -> Result<Response, Fa
     })
     .await?;
     let token = Hash::from_bytes(token);
-    let cookie = format!("{name}={token}; Path=/; {rules}; {SESSION_SITE}");
+    let cookie = format!("{name}={token}; Path=/; {rules}; {SESSION_SITE}{life}");
     Ok([(header::SET_COOKIE, cookie)].into_response())
 }
 

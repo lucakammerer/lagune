@@ -245,7 +245,9 @@ export async function login(name: string, password: string): Promise<void> {
   const now = new Date();
   const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString();
   const device = ["Web browser", browserName(navigator.userAgent), local.slice(0, 16).replace("T", " ")];
-  await send("web/login", { name, password, device: device.filter((part) => part).join(", ") });
+  // On the home screen of an iPhone, the app is closed again and again, and with it goes what is only for a session.
+  const stays = matchMedia("(display-mode: standalone)").matches;
+  await send("web/login", { name, password, stays, device: device.filter((part) => part).join(", ") });
   workAs(name);
 }
 

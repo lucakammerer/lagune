@@ -2986,6 +2986,26 @@ fn a_browser_on_this_computer_needs_no_tls() {
     }
 }
 
+/// The app on the home screen of a phone is closed all the time.
+#[test]
+fn a_browser_keeps_the_cookie_only_if_it_asks_for_that() {
+    let folder = empty_folder("stays");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let headers = [APP, ("content-type", "application/json")];
+    for (stays, end) in [
+        (false, "; SameSite=Strict"),
+        (true, "; SameSite=Strict; Max-Age=15552000"),
+    ] {
+        let login =
+            json!({ "name": "ada", "password": PASSWORD, "device": BROWSER, "stays": stays });
+        let login = login.to_string();
+        let answer = ask(&process, "POST /web/login", &headers, login.as_bytes());
+        let cookie = &answer.headers["set-cookie"];
+        assert!(cookie.ends_with(end), "{cookie}");
+    }
+}
+
 /// From another browser, because somebody may have this one now.
 #[test]
 fn a_browser_that_is_signed_out_does_nothing_more() {

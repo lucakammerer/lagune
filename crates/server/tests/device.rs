@@ -1113,18 +1113,25 @@ fn a_first_scan_that_fails_again_does_not_read_everything_again() {
     first.sync();
 }
 
-/// The same on macOS, where nobody says who opens a file. But to read this one takes longer than all else.
+/// The same on macOS, where nobody says who opens a file. But to read these takes longer than all else.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_first_scan_that_fails_again_does_not_read_everything_again() {
     let (process, folder) = start("unreadable-at-start");
     let mut first = Computer::new(&process, &folder, "first");
     first.write("closed", "1");
-    first.write("open", &"2".repeat(50 << 20));
+    first.write("open", &"2".repeat(1 << 20));
+    for number in 0..200 {
+        let folder = first.path(&number.to_string());
+        fs::create_dir(&folder).unwrap();
+        // This needs no space.
+        fs::copy(first.path("open"), folder.join("open")).unwrap();
+    }
     first.sync();
     fs::set_permissions(first.path("closed"), Permissions::from_mode(0)).unwrap();
     first.start();
     let device = first.device.as_mut().unwrap();
+    // Several threads read them, and this one is among those.
     let now = || Duration::try_from(clock_gettime(ClockId::ThreadCPUTime)).unwrap();
     let times = [(); 2].map(|()| {
         let start = now();
@@ -1186,6 +1193,9 @@ fn a_journal_can_be_larger_than_what_a_device_takes_at_once() {
         let files = computer.files();
         assert!(files.keys().eq(["after them", "mine"]), "{files:?}");
     }
+    // The disk for the files of the tests is small in the gate.
+    drop((first, second, process));
+    fs::remove_dir_all(folder).unwrap();
 }
 
 /// No other platform can have all of these beside each other. On Linux they are names like any other.

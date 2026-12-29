@@ -5,7 +5,7 @@
 use std::{
     collections::HashMap,
     io::{self, Read},
-    mem,
+    iter, mem,
     sync::{Arc, Mutex, MutexGuard, TryLockError},
     time::{Duration, Instant},
 };
@@ -165,12 +165,35 @@ impl Server {
         self.forget_uploads_if(|_, upload| upload.is_idle(LIFE));
     }
 
-    fn forget_uploads_if(&self, is_over: impl Fn(&Key, &Upload) -> bool) {
+    /// Whether there were any.
+    fn forget_uploads_if(&self, is_over: impl Fn(&Key, &Upload) -> bool) -> bool {
         let over: Vec<_> = lock(&self.unfinished.0)
             .extract_if(|key, upload| is_over(key, upload))
             .collect();
-        for (_, upload) in over {
+        for (_, upload) in &over {
             self.give_up_upload(&upload.file);
+        }
+        !over.is_empty()
+    }
+
+    /// Does `work` once more if the disk is full and something could go: what was left behind of a file, in any
+    /// account. It must not keep out what somebody sends now.
+    pub(crate) fn with_room<T>(
+        &self,
+        mut work: impl FnMut() -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let result = work();
+        if !result.as_ref().is_err_and(space::is_full) {
+            return result;
+        }
+        let others = self.space.servers();
+        let mut is_less = false;
+        for server in iter::once(self).chain(others.iter().map(|other| &**other)) {
+            is_less |= server.forget_uploads_if(|_, upload| upload.is_idle(ROOM));
+        }
+        match is_less {
+            true => work(),
+            false => result,
         }
     }
 
@@ -180,16 +203,6 @@ impl Server {
         partial: &mut Partial,
         size: Option<u64>,
     ) -> Result<(), Error> {
-        let result = self.reserve_rest(partial, size);
-        if !result.as_ref().is_err_and(space::is_full) {
-            return result;
-        }
-        // What was only left behind must not keep out what somebody sends now.
-        self.forget_uploads_if(|_, upload| upload.is_idle(ROOM));
-        self.reserve_rest(partial, size)
-    }
-
-    fn reserve_rest(&self, partial: &mut Partial, size: Option<u64>) -> Result<(), Error> {
         let sending = &mut partial.sending;
         if sending.held.is_none() {
             *sending = self.begin(size)?;
@@ -197,7 +210,7 @@ impl Server {
             let rest = size.saturating_sub(partial.arrived);
             if sending.reserved.as_ref().is_none_or(|it| !it.has(rest)) {
                 sending.reserved = None;
-                sending.reserved = Some(self.space.reserve_file(rest)?);
+                sending.reserved = Some(self.with_room(|| self.space.reserve_file(rest))?);
             }
         }
         if let Some(reserved) = &sending.reserved {

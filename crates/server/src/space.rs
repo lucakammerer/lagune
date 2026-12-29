@@ -5,14 +5,14 @@ use std::{
     collections::HashMap,
     io::{self, ErrorKind},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::{Duration, Instant},
 };
 
 use protocol::Refusal;
 use rusqlite::ErrorCode;
 
-use crate::{Error, lock};
+use crate::{Error, Server, lock};
 
 /// What a file needs at least, and its name in a folder too.
 pub(crate) const BLOCK: u64 = 4096;
@@ -21,6 +21,8 @@ pub struct Space {
     keep: u64,
     free: Box<dyn Fn() -> io::Result<u64> + Send + Sync>,
     reserved: Mutex<Reservations>,
+    /// Everybody who uses it, see [`Server::with_room`].
+    servers: Mutex<Vec<Weak<Server>>>,
 }
 
 /// For what is being written or still on its way. `free` does not know of it yet.
@@ -55,7 +57,18 @@ impl Space {
             keep,
             free: Box::new(free),
             reserved: Mutex::default(),
+            servers: Mutex::default(),
         }
+    }
+
+    /// From now on, what was left behind there makes room for others too.
+    pub(crate) fn share(&self, server: &Arc<Server>) {
+        lock(&self.servers).push(Arc::downgrade(server));
+    }
+
+    pub(crate) fn servers(&self) -> Vec<Arc<Server>> {
+        let servers = lock(&self.servers);
+        servers.iter().filter_map(Weak::upgrade).collect()
     }
 
     /// Fails if there is not enough space for `bytes` more. As long as somebody has the result, nobody else

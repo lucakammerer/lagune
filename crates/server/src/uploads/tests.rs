@@ -113,19 +113,38 @@ fn a_part_on_its_way_cannot_save_what_was_stopped() {
     fs::remove_dir_all(folder).unwrap();
 }
 
+/// Neither another file or a device, nor another account on the same disk.
 #[test]
 fn what_was_left_behind_keeps_nobody_out() {
     let folder = empty_folder("room-for-uploads");
+    let [ours, theirs] = ["ours", "theirs"].map(|name| folder.join(name));
     let chunk = first_chunk(1).to_string();
-    let chunk = folder.join(&chunk[..2]).join(&chunk);
-    let space = Space::measured(1, move || Ok(if chunk.exists() { 0 } else { u64::MAX }));
-    let server = Server::open_with(&folder, space.into(), None).unwrap();
-    begin(&server, 1, 1).unwrap();
-    let full = begin(&server, 1, 2).unwrap_err();
-    assert!(matches!(full, Error::Refused(Refusal::Full)), "{full:?}");
-    assert!(is_there(&server, 1));
-    pass(&server, ROOM);
-    begin(&server, 1, 2).unwrap();
-    assert!(!is_there(&server, 1));
+    let chunk = ours.join(&chunk[..2]).join(&chunk);
+    let free = move || Ok(if chunk.exists() { 0 } else { u64::MAX });
+    let space = Arc::new(Space::measured(1, free));
+    let [ours, theirs] = [ours, theirs].map(|folder| {
+        fs::create_dir(&folder).unwrap();
+        let server = Server::open_with(&folder, space.clone(), None);
+        let server = Arc::new(server.unwrap());
+        space.share(&server);
+        server
+    });
+    type Way = fn(&Server) -> Result<(), Error>;
+    let ways: [(&Server, Way); 5] = [
+        (&ours, |server| begin(server, 1, 2)),
+        (&theirs, |server| begin(server, 1, 2)),
+        (&theirs, |server| server.begin(Some(5)).map(drop)),
+        (&ours, |server| server.make_room(2, 5)),
+        (&theirs, |server| server.put_one(2, b"bytes").map(drop)),
+    ];
+    for (server, send) in ways {
+        begin(&ours, 1, 1).unwrap();
+        let full = send(server).unwrap_err();
+        assert!(matches!(full, Error::Refused(Refusal::Full)), "{full:?}");
+        assert!(is_there(&ours, 1));
+        pass(&ours, ROOM);
+        send(server).unwrap();
+        assert!(!is_there(&ours, 1));
+    }
     fs::remove_dir_all(folder).unwrap();
 }

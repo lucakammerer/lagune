@@ -245,7 +245,9 @@ impl Server {
         }
         Ok(Sending {
             held: Some(self.hold(&Batch::new())),
-            reserved: len.map(|len| self.space.reserve_file(len)).transpose()?,
+            reserved: len
+                .map(|len| self.with_room(|| self.space.reserve_file(len)))
+                .transpose()?,
             new: Vec::new(),
         })
     }
@@ -253,6 +255,10 @@ impl Server {
     /// Keeps a chunk like [`Store::put`], but not if too little space would be left for others. One that is
     /// there already needs none.
     fn put(&self, bytes: &[u8], sending: &mut Sending) -> Result<Hash, Error> {
+        self.with_room(|| self.try_to_put(bytes, sending))
+    }
+
+    fn try_to_put(&self, bytes: &[u8], sending: &mut Sending) -> Result<Hash, Error> {
         let hash = blake3::hash(bytes);
         if let Some(held) = &sending.held {
             self.hold_too(held, iter::once(&hash));
@@ -306,7 +312,8 @@ impl Server {
             let mut sent = lock(&sent);
             // What it has asked for before.
             sent.reserved = None;
-            self.space.reserve_file(len).map(|reserved| {
+            let reserved = self.with_room(|| self.space.reserve_file(len));
+            reserved.map(|reserved| {
                 reserved.end_after(ROOM);
                 sent.reserved = Some(reserved);
             })
@@ -350,7 +357,9 @@ impl Server {
             .map(|(_, chunks)| 1024 + chunks.len() * blake3::OUT_LEN)
             .sum();
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        (bytes > 0).then(|| self.space.reserve(bytes)).transpose()
+        (bytes > 0)
+            .then(|| self.with_room(|| self.space.reserve(bytes)))
+            .transpose()
     }
 
     /// Everything that happened after the cursor of the request, and which device did it.

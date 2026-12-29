@@ -507,8 +507,9 @@ impl Accounts {
             Entry::Occupied(entry) => entry.get().clone(),
             Entry::Vacant(entry) => {
                 let folder = self.folder.join(entry.key());
-                let server = Server::open_with(&folder, self.space.clone(), None)?;
-                entry.insert(server.into()).clone()
+                let server = Arc::new(Server::open_with(&folder, self.space.clone(), None)?);
+                self.space.share(&server);
+                entry.insert(server).clone()
             }
         };
         Ok((device, server))

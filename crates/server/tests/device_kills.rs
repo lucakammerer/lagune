@@ -397,9 +397,8 @@ impl Meanwhile {
                 let (this, puts, gets) = (this.clone(), puts.clone(), gets.clone());
                 thread::spawn(move || {
                     pass(device, server, |request| {
-                        let is_second = |count: &AtomicUsize| {
-                            count.fetch_add(1, Ordering::Relaxed) == 1
-                        };
+                        let is_second =
+                            |count: &AtomicUsize| count.fetch_add(1, Ordering::Relaxed) == 1;
                         if request.starts_with(b"POST /put ") && is_second(&puts) {
                             this.change_what_is_sent();
                         }

@@ -637,6 +637,8 @@ impl Device {
         let pending = mem::take(&mut self.pending);
         if !pending.is_empty() {
             self.state.set_pending(&self.pending);
+        }
+        if pending.iter().any(|op| matches!(op, Op::Delete { .. })) {
             let before = self.synced.clone();
             for op in &pending {
                 if let Op::Delete { id } = op {

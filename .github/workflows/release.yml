@@ -34,7 +34,7 @@ jobs:
         with:
           name: notes
           path: notes.md
-          retention-days: 1
+          retention-days: 5
 
   program:
     if: github.event.repository.private == false
@@ -107,8 +107,11 @@ jobs:
         run: |
           cat lagune-linux-*.sha256 > SHA256SUMS
           sha256sum -c SHA256SUMS
+          # README.md installs the latest one, which never goes back.
+          releases=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
+          [ "$(sort -V <<< "$releases"$'\n'"$GITHUB_REF_NAME" | tail -1)" = "$GITHUB_REF_NAME" ] && latest=true || latest=false
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
-            --notes-file notes.md lagune-linux-*.tar.gz SHA256SUMS
+            --latest=$latest --notes-file notes.md lagune-linux-*.tar.gz SHA256SUMS
 
   # As somebody who has only read the README.
   try:

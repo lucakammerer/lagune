@@ -32,7 +32,7 @@ jobs:
           curl -fsSL -o archive "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv$VERSION/$name.tgz"
           echo "$HASH  archive" | sha256sum -c --quiet
           sudo tar xzf archive -C /usr/local/bin --strip-components 1 "$name/cargo-audit"
-      - run: cargo-audit audit
+      - run: cargo-audit audit --deny unsound --deny yanked
 
   web:
     if: github.event.repository.private == false

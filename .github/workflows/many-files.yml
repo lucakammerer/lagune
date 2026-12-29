@@ -29,5 +29,5 @@ jobs:
       - name: Measure
         shell: bash
         run: |
-          cargo bench --locked -p server --bench many_files -- "$RUNNER_TEMP" "$PWD/out/lagune" "$FILES" \
+          timeout 160m cargo bench --locked -p server --bench many_files -- "$RUNNER_TEMP" "$PWD/out/lagune" "$FILES" \
             | tee >(sed 's/^/    /' >> "$GITHUB_STEP_SUMMARY")

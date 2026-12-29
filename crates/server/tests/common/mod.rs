@@ -16,7 +16,7 @@ pub fn empty_folder(test: &str) -> PathBuf {
     folder
 }
 
-pub const PASSWORD: &str = "Ä password";
+pub const PASSWORD: &str = "Ä long password";
 
 /// How many MB no upload may take.
 pub const KEEP_FREE: &str = "LAGUNE_KEEP_FREE_MB";

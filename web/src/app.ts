@@ -194,7 +194,7 @@ async function loadDevices(): Promise<void> {
 function openDevices(at: HTMLElement): void {
   if (isDemo) return;
   void loadDevices();
-  const lines = deviceLines(devices).map(([name, state]) =>
+  const lines = deviceLines(devices).map(({ name, state }) =>
     create(
       "div",
       { className: "dv", role: "listitem" },
@@ -215,7 +215,11 @@ function openDevices(at: HTMLElement): void {
 }
 
 function openSettings(): void {
-  settings({ isDemo, isFramed, devices, signOut: wantSignOut });
+  const reload = async () => {
+    await loadDevices();
+    return devices;
+  };
+  settings({ isDemo, isFramed, devices, reload, signOut: wantSignOut });
 }
 
 function openSearch(): void {

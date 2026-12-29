@@ -30,26 +30,13 @@ seeds() { cargo run --release --locked -p sim -- --seconds 60; }
 crates() { cargo test --workspace --exclude server --exclude sim --locked; }
 # What works on macOS too. All of it is also in `lint` and `crates`, except `fsevents`, which is empty on Linux,
 # and what the client does only there. The Git of Apple, because Homebrew's is too new.
-mac() { :; }
-# The same for what depends on the disk with the files of the tests.
-mac_client() {
-  file=crates/client/src/folder/macos.rs
-  try() {
-    echo "variant $1"
-    cargo test --locked -p client --test folder --no-run
-    for _ in 1 2 3 4 5 6; do
-      perl -e 'alarm 60; exec @ARGV' cargo test --locked -p client --test folder a_file_that_never_stays -- --nocapture 2>&1 | grep "left:\|test result\|panicked\|Alarm" || true
-    done
-  }
-  cp $file /tmp/macos.rs
-  sed -i '' 's/if !is_lost && stream.flush().is_err() {/if !is_lost \&\& false {/' $file
-  try "without a flush"
-  cp /tmp/macos.rs $file
-  sed -i '' 's/^        self.is_behind.set(true);$//' $file
-  try "without waiting for news"
-  git diff --stat
+mac() {
+  cargo clippy -p client -p fsevents --all-targets --locked -- -D warnings
+  PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p engine -p fsevents -p protocol -p storage
 }
-mac_device() { :; }
+# The same for what depends on the disk with the files of the tests.
+mac_client() { PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p client -p sim; }
+mac_device() { PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p server --test device --test device_kills; }
 # The app and the website, in the installed Google Chrome.
 web() {
   [ -e web/node_modules ] || npm --prefix web ci --ignore-scripts

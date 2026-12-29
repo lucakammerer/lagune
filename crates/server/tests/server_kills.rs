@@ -50,26 +50,28 @@ fn some_bytes(name: &str, len: usize) -> Vec<u8> {
     bytes
 }
 
-/// The server with these arguments for strace, which removes versions after 30 days. `None` if it is
-/// killed before it listens.
+/// The server in the hands of strace from the start, with these arguments. `None` if it is killed before it listens.
 fn start(folder: &Path, args: &[&str]) -> Option<Process> {
-    let calls = format!("trace={},?clock_nanosleep", strace::WRITES);
+    let calls = format!("trace={}", strace::WRITES);
     let mut command = Command::new("strace");
     command.args(["-D", "-f", "-qq", "-o"]);
     command.arg(folder.with_extension("trace"));
     command.args(["-e", "signal=none", "-e", &calls]).args(args);
     command.args([env!("CARGO_BIN_EXE_lagune-server"), "serve"]);
-    command.arg(folder).args(["127.0.0.1:0", "30"]);
+    command.arg(folder).arg("127.0.0.1:0");
     Process::try_spawn(command)
 }
 
+/// The second one is the rest of a pause that began before strace came.
+const PAUSES: &str = "clock_nanosleep,restart_syscall";
+
 /// Starts the server, and strace for it when there is a line to read. Only a parent may do that.
 const LATE_STRACE: &str = r#"
-    trace=$1 calls=$2 fault=$3
+    trace=$1 calls=$2 args=$3
     shift 3
     "$@" &
     read -r _
-    exec strace -f -o "$trace" -e signal=none -e "$calls" -e "$fault" -p $! 2>"$trace.said"
+    exec strace -f -o "$trace" -e signal=none -e "$calls" $args -p $! 2>"$trace.said"
 "#;
 
 /// A server that has started and opened the account before strace begins to count. So no kill is spent on
@@ -80,15 +82,14 @@ struct Traced {
 }
 
 impl Traced {
-    fn start(folder: &Path, token: &Token, fault: Option<&str>) -> Self {
+    fn start(folder: &Path, token: &Token, args: &[&str], options: &[&str]) -> Self {
         let [trace, said] = ["trace", "trace.said"].map(|it| folder.with_extension(it));
         let _ = fs::remove_file(&said);
-        let calls = format!("trace={}", strace::WRITES);
+        let calls = format!("trace={},{PAUSES}", strace::WRITES);
         let mut command = Command::new("sh");
         command.args(["-c", LATE_STRACE, "sh"]).arg(trace);
-        command.args([&calls, fault.unwrap_or(&calls)]);
-        command.stdin(Stdio::piped());
-        let mut process = Process::start_with(command, folder, "127.0.0.1:0", &[]);
+        command.args([calls, args.join(" ")]).stdin(Stdio::piped());
+        let mut process = Process::start_with(command, folder, "127.0.0.1:0", options);
         let remote = Remote::new(&process.url(), token);
         remote.sync(0, Cursor::START, &Batch::new()).unwrap();
 
@@ -137,9 +138,7 @@ fn kills(trace: &str) -> Vec<String> {
         let most = most.entry(call).or_insert(0);
         *most = count.max(*most);
     }
-    most.remove("clock_nanosleep");
-    // The 256 folders of an account. `tests/kills.rs` kills the server at each of them.
-    most.remove("mkdir");
+    most.retain(|call, _| !PAUSES.contains(call));
     let steps = most
         .into_iter()
         .flat_map(|(call, most)| (1..=most).map(move |step| (call, step)));
@@ -231,6 +230,12 @@ impl User {
             both,
             Files::from([device]),
         ]
+    }
+
+    /// What there is now.
+    fn look(&self, process: &Process) -> Files {
+        let remote = Remote::new(&process.url(), &self.token);
+        files(&whole_journal(&remote, &[]))
     }
 
     /// Does the next one. An error if there is no answer.
@@ -332,29 +337,25 @@ fn read(answer: Result<Answer, ureq::Error>) -> Result<Value, String> {
     Ok(serde_json::from_slice(&bytes).unwrap())
 }
 
-/// Does one step after those before it, with this fault from strace. Then the server is gone, and when it
+/// Does one step after those before it, with these arguments for strace. Then the server is gone, and when it
 /// starts again, the step must be there if there was an answer, and otherwise whole or not at all. The user
 /// goes on from there. Returns whether there was no answer.
-fn go_on(folder: &Path, user: &User, step: usize, fault: Option<&str>) -> bool {
+fn go_on(folder: &Path, user: &User, step: usize, args: &[&str]) -> bool {
     copy(&folder.with_file_name(format!("template-{step}")), folder);
     let states = user.states();
-    let look = |process: &Process| {
-        let remote = Remote::new(&process.url(), &user.token);
-        files(&whole_journal(&remote, &[]))
-    };
-    let traced = Traced::start(folder, &user.token, fault);
+    let traced = Traced::start(folder, &user.token, args, &[]);
     let result = user.step(&traced.process, step, 1);
     drop(traced);
     let is_told = result.is_ok();
 
     let process = Process::start(folder);
-    let there = look(&process);
+    let there = user.look(&process);
     let done = step + usize::from(is_told || there == states[step + 1]);
     assert_eq!(there, states[done], "step {step}: {result:?}");
     for step in done..STEPS {
         user.step(&process, step, 2).unwrap();
     }
-    assert_eq!(look(&process), states[STEPS]);
+    assert_eq!(user.look(&process), states[STEPS]);
     !is_told
 }
 
@@ -371,9 +372,11 @@ fn what_the_server_confirmed_survives_a_kill_at_any_step() {
         user.step(&Process::start(&after), step, 1).unwrap();
     }
 
-    for step in 0..STEPS {
+    // The least number of kills between the first request of a step and its last answer.
+    let least = [30, 30, 14, 14, 14];
+    for (step, least) in least.into_iter().enumerate() {
         let first = folder.join("0");
-        assert!(!go_on(&first, &user, step, None));
+        assert!(!go_on(&first, &user, step, &[]));
         let faults = kills(&fs::read_to_string(folder.join("0.trace")).unwrap());
         for call in ["pwrite64", "fsync", "writev"] {
             let is_it = |fault: &String| fault.starts_with(&format!("inject={call}:"));
@@ -382,14 +385,32 @@ fn what_the_server_confirmed_survives_a_kill_at_any_step() {
         let killed = AtomicUsize::new(0);
         strace::try_all(&faults, |thread, fault| {
             let folder = folder.join(format!("{}", thread + 1));
-            let is_killed = go_on(&folder, &user, step, Some(fault));
+            let is_killed = go_on(&folder, &user, step, &["-e", fault]);
             killed.fetch_add(is_killed.into(), Ordering::Relaxed);
         });
         // The threads do not share the work in the same way every time, and some of it is after the answer.
         let (killed, faults) = (killed.into_inner(), faults.len());
         println!("step {step}: no answer {killed} of {faults} times");
-        assert!(killed * 2 > faults, "step {step}: {killed} of {faults}");
+        assert!(killed >= least, "step {step}: {killed} of {faults}");
     }
+
+    // And while it starts.
+    let [first, last] = ["0".into(), format!("template-{STEPS}")].map(|it| folder.join(it));
+    let check = |folder: &Path| {
+        let there = user.look(&Process::start(folder));
+        assert_eq!(there, user.states()[STEPS]);
+    };
+    copy(&last, &first);
+    drop(start(&first, &[]).unwrap());
+    check(&first);
+    let faults = kills(&fs::read_to_string(folder.join("0.trace")).unwrap());
+    assert!(faults.len() > 10, "{faults:?}");
+    strace::try_all(&faults, |thread, fault| {
+        let folder = folder.join(format!("{}", thread + 1));
+        copy(&last, &folder);
+        assert!(start(&folder, &["-e", fault]).is_none());
+        check(&folder);
+    });
 }
 
 /// The server removes versions that are old enough, and what an upload left behind. Wherever it is killed,
@@ -451,27 +472,24 @@ fn a_kill_while_old_versions_go_takes_nothing_else() {
     drop(journal);
 
     // Every pause between two collections ends at once.
-    let now = "inject=clock_nanosleep:retval=0";
-    // Returns whether the server was killed after it listened, and nothing if that was before.
+    let now = format!("inject={PAUSES}:retval=0");
     let collect = |folder: &Path, args: &[&str]| {
         copy_of_template(folder);
-        let args = [&["-e", now], args].concat();
+        let args = [&["-e", &now], args].concat();
         let is_there = |hash: &Hash| {
             let name = hash.to_string();
             account(folder).join(&name[..2]).join(&name).exists()
         };
-        let mut process = start(folder, &args)?;
-        // It collects only for accounts that somebody uses. There is no answer if this kills it.
-        let _ = Remote::new(&process.url(), &token).sync(0, Cursor::START, &Batch::new());
+        let mut traced = Traced::start(folder, &token, &args, &["30"]);
         let start = Instant::now();
         while old.iter().any(is_there) {
-            if process.child.try_wait().unwrap().is_some() {
-                return Some(true);
+            if traced.process.child.try_wait().unwrap().is_some() {
+                return true;
             }
             assert!(start.elapsed() < Duration::from_secs(60), "still there");
             thread::sleep(Duration::from_millis(5));
         }
-        Some(false)
+        false
     };
     let check = |folder: &Path| {
         let process = Process::start(folder);
@@ -485,7 +503,7 @@ fn a_kill_while_old_versions_go_takes_nothing_else() {
         }
     };
     let first = folder.join("0");
-    assert_eq!(collect(&first, &[]), Some(false));
+    assert!(!collect(&first, &[]));
     let trace = fs::read_to_string(folder.join("0.trace")).unwrap();
     // After that it only looks for more.
     let (trace, _) = trace.rsplit_once("unlink").unwrap();
@@ -494,7 +512,7 @@ fn a_kill_while_old_versions_go_takes_nothing_else() {
     let killed = AtomicUsize::new(0);
     strace::try_all(&faults, |thread, fault| {
         let folder = folder.join(format!("{}", thread + 1));
-        let is_killed = collect(&folder, &["-e", fault]) == Some(true);
+        let is_killed = collect(&folder, &["-e", fault]);
         killed.fetch_add(is_killed.into(), Ordering::Relaxed);
         let another = folder.with_extension("copy");
         copy(&folder, &another);
@@ -509,5 +527,5 @@ fn a_kill_while_old_versions_go_takes_nothing_else() {
     });
     let (killed, faults) = (killed.into_inner(), faults.len());
     println!("killed {killed} of {faults} times");
-    assert!(killed * 2 > faults, "killed {killed} of {faults} times");
+    assert!(killed >= 14, "killed {killed} of {faults} times");
 }

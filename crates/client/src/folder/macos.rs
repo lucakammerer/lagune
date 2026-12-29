@@ -139,7 +139,7 @@ fn key(stat: &Stat) -> Key {
     let key = [
         stat.st_ino.to_le_bytes(),
         stat.st_birthtime.to_le_bytes(),
-        stat.st_birthtime_nsec.to_le_bytes(),
+        if super::breaks("nanoseconds") { 0_i64 } else { stat.st_birthtime_nsec }.to_le_bytes(),
     ];
     key.concat().into()
 }

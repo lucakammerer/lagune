@@ -290,6 +290,7 @@ pub(super) fn set_acl(file: &File, acl: &[u8]) -> Result<(), Errno> {
 
 /// Extended attributes are not kept here.
 #[derive(PartialEq, Eq)]
+#[derive(Clone)]
 pub(super) struct Attributes;
 
 pub(super) fn attributes(_: &File) -> io::Result<Attributes> {

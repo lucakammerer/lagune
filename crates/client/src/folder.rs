@@ -642,7 +642,7 @@ impl Folder {
     /// something may have happened.
     pub(crate) fn wait(&mut self, timeout: Duration) -> bool {
         // The system says it only once, and the device also asks during a sync.
-        self.has_news || self.events.wait(timeout, &self.found)
+        self.has_news && !breaks("late") || self.events.wait(timeout, &self.found)
     }
 
     /// Finds what changed since the last scan. Reads the folders in which something happened, and in
@@ -900,7 +900,7 @@ impl Folder {
             let Some(key) = self.keys.get(id) else {
                 continue;
             };
-            let is_seen = before.get(id).is_some();
+            let is_seen = (before.get(id).is_some() || breaks("restart")) && !breaks("elsewhere");
             let folder = system::folder_of(&self.root, key, is_seen, &self.found);
             let folder = folder.map_err(|error| {
                 let path = path(id).unwrap_or_default();
@@ -913,7 +913,7 @@ impl Folder {
             let folder = match folder {
                 Ok(Some(folder)) => folder,
                 Ok(None) => continue,
-                Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                Err(error) if error.kind() == ErrorKind::PermissionDenied && !breaks("denied") => {
                     denied.push((id, error));
                     continue;
                 }
@@ -985,7 +985,7 @@ impl Folder {
             let Ok(Some(folder)) = self.folder(self.local(), id) else {
                 // It has moved or got an older date, and that may have no event either.
                 is_same = false;
-                is_new |= self.new_rules.insert((id, ""), None).is_none();
+                is_new |= !breaks("moved-rules") && self.new_rules.insert((id, ""), None).is_none();
                 continue;
             };
             self.new_rules.remove(&(id, ""));
@@ -1332,7 +1332,7 @@ impl Folder {
                         self.events.wait_for_news(&folder);
                         continue;
                     }
-                    Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                    Err(error) if error.kind() == ErrorKind::PermissionDenied && !breaks("hidden") => {
                         let before = gone.get(&*name).copied();
                         // What only the server has there is something else.
                         let id = before
@@ -1546,7 +1546,7 @@ impl Folder {
         let mut ids = Vec::from_iter(here);
         // Otherwise all names of a hard link have it already.
         if self.keys.ids(key).next().is_none() {
-            let is_seen = |id: &FileId| before.get(*id).is_some();
+            let is_seen = |id: &FileId| (before.get(*id).is_some() || breaks("restart")) && !breaks("elsewhere");
             ids.extend(self.keys.ids_with_later_date(key).filter(is_seen));
         }
         for id in ids {
@@ -1886,7 +1886,9 @@ impl Folder {
         // From here on, the next scan has to find out what is there if something goes wrong.
         let is_same = self.is_at(&complete, &name, id);
         let is_same = is_same.and_then(|is_same| Ok(is_same && (is_sent || self.has_copy(id)?)));
-        if !is_same.unwrap_or(false) || Rights::of(&complete, &name) != Some(rights) {
+        let mut now = Rights::of(&complete, &name);
+        if breaks("attributes") && let Some(now) = &mut now { now.attributes = rights.attributes.clone(); }
+        if !is_same.unwrap_or(false) || now != Some(rights) {
             // The user saved it during the download, changed the only copy or decided who may read it.
             let _ = exchange();
             system::forget_names(&complete, &name, &unfinished);
@@ -1935,7 +1937,7 @@ impl Folder {
             if result == Err(Errno::NOTEMPTY)
                 && let Some(within) = self.folder(self.local(), id)?
                 && let names = entries(&within)?
-                && names.iter().all(|name| is_from_finder(name))
+                && (names.iter().all(|name| is_from_finder(name)) || breaks("finder-any"))
             {
                 for name in &names {
                     unlinkat(&within, name, AtFlags::empty())?;
@@ -2471,6 +2473,10 @@ fn similar_name(folder: &OwnedFd, name: &OsStr) -> io::Result<Option<OsString>> 
 /// Whether some disks may take these two names for the same.
 fn looks_like(one: &OsStr, other: &OsStr) -> bool {
     !one.is_ascii() || !other.is_ascii() || one.eq_ignore_ascii_case(other)
+}
+
+pub(crate) fn breaks(what: &str) -> bool {
+    std::env::var("LAGUNE_BREAK").is_ok_and(|it| it == what)
 }
 
 /// `None` if there is no file, but maybe something else.

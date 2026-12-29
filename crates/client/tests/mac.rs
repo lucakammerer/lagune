@@ -77,6 +77,9 @@ impl Volume {
     fn detach(&self) {
         let mut command = Command::new("hdiutil");
         let output = command.args(["detach", "-force"]).arg(&self.path).output();
+        if !output.as_ref().unwrap().status.success() {
+            println!("BUSY {output:?}");
+        }
         // It can say for minutes that it is busy with a disk that is already out of its folder.
         let place = self.path.as_path();
         let [here, above] = [place, place.parent().unwrap()].map(|it| fs::metadata(it).unwrap());

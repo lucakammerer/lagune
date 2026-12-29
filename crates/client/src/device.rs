@@ -499,7 +499,7 @@ impl Device {
                 let mut on_disk = engine::with_ignored(&self.synced, &merged, local, ignored);
                 // What others gave such a name leaves this folder, because every Mac has its own.
                 for id in on_disk.differences(local) {
-                    if on_disk.get(id).is_some_and(is_file_of_finder) {
+                    if on_disk.get(id).is_some_and(is_file_of_finder) && !crate::folder::breaks("finder-name") {
                         on_disk.take(id);
                     }
                 }
@@ -526,7 +526,7 @@ impl Device {
         let ignored = ignored.filter(|&id| self.remote.get(id).is_some());
         let local = self.folder.local();
         let of_finder = self.folder.of_finder_elsewhere(&self.remote).into_iter();
-        let of_finder = of_finder.filter(|&id| local.get(id) != self.synced.get(id));
+        let of_finder = of_finder.filter(|&id| !crate::folder::breaks("finder-edited") && local.get(id) != self.synced.get(id));
         ignored.chain(of_finder).collect()
     }
 

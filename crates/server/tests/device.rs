@@ -556,7 +556,15 @@ fn mount(what: &Path, place: &Path) {
 fn unmount(place: &Path) {
     if cfg!(target_os = "macos") {
         let mut command = Command::new("hdiutil");
-        let output = command.args(["detach", "-force"]).arg(place).output();
+        command.args(["detach", "-force"]).arg(place);
+        let output = if env::var_os("LAGUNE_KEEP").is_none() {
+            command.output()
+        } else {
+            Command::new("umount").arg("-f").arg(place).output()
+        };
+        if !output.as_ref().unwrap().status.success() {
+            println!("BUSY {output:?}");
+        }
         // It can say for minutes that it is busy with a disk that is already out of its folder.
         let [here, above] = [place, place.parent().unwrap()].map(|it| fs::metadata(it).unwrap());
         assert_eq!(here.dev(), above.dev(), "{output:?}");

@@ -75,6 +75,7 @@ fn describe(device: &Device, result: Option<&Result<(), Error>>) -> String {
     let mut left_out: Vec<_> = device.folder().not_synced().collect();
     left_out.sort_unstable();
     let mut text = match result {
+        None if std::env::var("LAGUNE_BREAK").is_ok_and(|it| it == "status") => format!("Everything is synced. Changes left: {}\n", device.changes_left()),
         None | Some(Err(Error::Paused)) => format!(
             "Not everything is synced yet. Changes left: {}\n",
             device.changes_left()

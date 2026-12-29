@@ -13,6 +13,7 @@ use std::{
     env,
     fs::{self, File},
     io::{BufRead, BufReader, ErrorKind, Write},
+    os::unix::process::ExitStatusExt,
     panic,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -76,7 +77,7 @@ impl Random {
     }
 }
 
-/// Ends with `kill -9`, unless it is dead already.
+/// Ends with `kill -9`, unless it is dead already. If it ended in any other way, that is an error.
 struct Process(Child);
 
 impl Process {
@@ -88,7 +89,10 @@ impl Process {
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();
-        self.0.wait().unwrap();
+        let status = self.0.wait().unwrap();
+        if !thread::panicking() {
+            assert_eq!(status.signal(), Some(9), "it was not killed: {status}");
+        }
     }
 }
 
@@ -634,5 +638,7 @@ fn main() {
     let count = next.into_inner() - first - THREADS;
     let [kills, together] = [&KILLS, &TOGETHER].map(|count| count.load(Ordering::Relaxed) as u64);
     println!("{count} histories, {kills} kills at a write, {together} times server and computer");
-    assert!(count < HISTORIES || kills > count && together > 0);
+    // One alone may be a quiet one.
+    let is_one = seed.is_some() && seconds.is_none();
+    assert!(is_one || kills >= 3 * count && together > 0);
 }

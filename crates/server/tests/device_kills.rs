@@ -64,6 +64,9 @@ static LARGE: LazyLock<BTreeMap<&str, String>> = LazyLock::new(|| {
     names.map(|name| (name, large(name))).into()
 });
 
+/// How often a killed device left behind the only copy of what its user saved while it got that file.
+static LEFT: AtomicUsize = AtomicUsize::new(0);
+
 type Login = (i64, [u8; 32]);
 
 /// Every path with its bytes, or none if it is a folder.
@@ -380,12 +383,15 @@ impl Meanwhile {
         });
     }
 
-    /// Another address of the server. The user is busy whenever the device waits for the second chunk.
+    /// Another address of the server. The user is busy while the device sends its second chunk, and while it
+    /// waits for the first one of the very file that the user then saves.
     fn on_the_way_to(self: &Arc<Self>, server: &str) -> String {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let (this, address) = (self.clone(), server.to_owned());
-        let [puts, gets] = [const { AtomicUsize::new(0) }; 2].map(Arc::new);
+        let puts = Arc::new(AtomicUsize::new(0));
+        let chunk = storage::chunks(LARGE["saved there 2"].as_bytes()).next();
+        let awaited = blake3::hash(&chunk.unwrap().unwrap());
         thread::spawn(move || {
             for device in listener.incoming().map(Result::unwrap) {
                 let server = TcpStream::connect(&address).unwrap();
@@ -394,15 +400,16 @@ impl Meanwhile {
                     let _ = io::copy(&mut back.0, &mut back.1);
                     let _ = back.1.shutdown(Shutdown::Both);
                 });
-                let (this, puts, gets) = (this.clone(), puts.clone(), gets.clone());
+                let (this, puts) = (this.clone(), puts.clone());
                 thread::spawn(move || {
                     pass(device, server, |request| {
-                        let is_second =
-                            |count: &AtomicUsize| count.fetch_add(1, Ordering::Relaxed) == 1;
-                        if request.starts_with(b"POST /put ") && is_second(&puts) {
+                        if request.starts_with(b"POST /put ")
+                            && puts.fetch_add(1, Ordering::Relaxed) == 1
+                        {
                             this.change_what_is_sent();
                         }
-                        if request.starts_with(b"POST /get ") && is_second(&gets) {
+                        // The device never sends it, so this is the question for it.
+                        if request.windows(32).any(|it| it == awaited.as_bytes()) {
                             this.change_what_is_received();
                         }
                     });
@@ -482,6 +489,11 @@ fn large_history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> bool {
     if args.is_empty() {
         assert!(user.sent.is_completed() && user.received.is_completed());
     }
+    let complete = first.join("synced/.cloud-unfinished/complete");
+    let mut left = fs::read_dir(complete).into_iter().flatten();
+    let is_it = |bytes: Vec<u8>| bytes == LARGE["saved meanwhile"].as_bytes();
+    let is_left = left.any(|entry| is_it(fs::read(entry.unwrap().path()).unwrap()));
+    LEFT.fetch_add(is_left.into(), Ordering::Relaxed);
     // If it was killed before that.
     user.change_what_is_sent();
     user.change_what_is_received();
@@ -724,4 +736,14 @@ fn main() {
     let (kills, survived) = (faults.len(), survived.into_inner());
     println!("{kills} kills with large files, {survived} came too late");
     assert!(survived * 10 < kills, "{survived} of {kills} survived");
+
+    // Only a kill between two renamings does that, and the files come in another order every time.
+    let mut steps = (1..=10).cycle().take(100);
+    while LEFT.load(Ordering::Relaxed) == 0 {
+        let step = steps.next().expect("a kill between the two renamings");
+        let fault = format!("inject=renameat2:signal=KILL:when={step}");
+        large_history(&folder.join("0"), &logins, &["-e", &fault]);
+    }
+    let left = LEFT.load(Ordering::Relaxed);
+    println!("{left} times only the device still had what the user saved");
 }

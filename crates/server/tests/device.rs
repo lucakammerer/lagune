@@ -14,12 +14,8 @@ use std::{
     fs::{self, File, Permissions},
     io::{self, ErrorKind, Read, Write},
     iter,
-    mem::MaybeUninit,
     net::{Shutdown, TcpListener, TcpStream},
-    os::{
-        fd::OwnedFd,
-        unix::{ffi::OsStrExt, fs::PermissionsExt},
-    },
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -31,6 +27,8 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
+#[cfg(target_os = "linux")]
+use std::{mem::MaybeUninit, os::fd::OwnedFd};
 
 use blake3::Hash;
 use client::{Device, Error, Pace, Remote};
@@ -41,7 +39,13 @@ use lock::wait_for_lock;
 use oorandom::Rand64;
 use protocol::{Batch, Cursor, Refusal, encode};
 use rusqlite::Connection;
+#[cfg(target_os = "linux")]
 use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
+#[cfg(target_os = "macos")]
+use rustix::{
+    fs::{Mode, OFlags, open},
+    time::{ClockId, clock_gettime},
+};
 use server::{Accounts, Server, Space};
 
 /// Nothing takes this long, unless it never happens.
@@ -1038,8 +1042,10 @@ fn a_device_that_starts_again_recognises_its_files() {
 }
 
 /// Tells when somebody opens the file.
+#[cfg(target_os = "linux")]
 struct Opened(OwnedFd);
 
+#[cfg(target_os = "linux")]
 impl Opened {
     fn new(path: &Path) -> Self {
         let events = inotify::init(CreateFlags::NONBLOCK).unwrap();
@@ -1053,8 +1059,39 @@ impl Opened {
     }
 }
 
+/// The same on macOS, but only for a pipe: whoever writes to it can open it as soon as somebody reads it.
+#[cfg(target_os = "macos")]
+struct Opened(PathBuf, Receiver<()>);
+
+#[cfg(target_os = "macos")]
+impl Opened {
+    fn new(path: &Path) -> Self {
+        let (sender, opened) = mpsc::channel();
+        let pipe = path.to_owned();
+        thread::spawn(move || {
+            File::options().write(true).open(pipe).unwrap();
+            sender.send(()).unwrap();
+        });
+        // Nobody can see when it waits.
+        thread::sleep(Duration::from_millis(500));
+        Self(path.into(), opened)
+    }
+
+    fn has_come(&self) -> bool {
+        let has_come = self.1.try_recv().is_ok();
+        if !has_come {
+            // This would have shown it.
+            let flags = OFlags::RDONLY | OFlags::NONBLOCK;
+            drop(open(&self.0, flags, Mode::empty()).unwrap());
+            self.1.recv_timeout(LONG).unwrap();
+        }
+        has_come
+    }
+}
+
 /// Nothing is synced until the user does something about a file that nobody can read, and the device tries
 /// it again every few seconds until then.
+#[cfg(target_os = "linux")]
 #[test]
 fn a_first_scan_that_fails_again_does_not_read_everything_again() {
     let (process, folder) = start("unreadable-at-start");
@@ -1074,6 +1111,27 @@ fn a_first_scan_that_fails_again_does_not_read_everything_again() {
     assert!(!opened.has_come());
     set_mode(0o600);
     first.sync();
+}
+
+/// The same on macOS, where nobody says who opens a file. But to read this one takes longer than all else.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_first_scan_that_fails_again_does_not_read_everything_again() {
+    let (process, folder) = start("unreadable-at-start");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("closed", "1");
+    first.write("open", &"2".repeat(50 << 20));
+    first.sync();
+    fs::set_permissions(first.path("closed"), Permissions::from_mode(0)).unwrap();
+    first.start();
+    let device = first.device.as_mut().unwrap();
+    let now = || Duration::try_from(clock_gettime(ClockId::ThreadCPUTime)).unwrap();
+    let times = [(); 2].map(|()| {
+        let start = now();
+        device.sync().unwrap_err();
+        now() - start
+    });
+    assert!(times[1] * 4 < times[0], "{times:?}");
 }
 
 /// Whoever writes to a pipe waits until somebody opens it, and what they write is lost if that is the

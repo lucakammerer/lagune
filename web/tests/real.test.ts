@@ -86,7 +86,8 @@ test("a file that no proxy lets through at once arrives in parts", { skip: !url 
   t.after(() => rm(folder, { recursive: true }));
   const film = randomBytes(150_000_000);
   await writeFile(join(folder, "film.bin"), film);
-  const proxy = await startProxy(url ?? "", { largest: 100_000_000 });
+  // The window comes only after a second, and without a slow line there may be nothing left to say by then.
+  const proxy = await startProxy(url ?? "", { largest: 100_000_000, speed: 20_000 });
   t.after(() => proxy.close());
   const { page } = await visit(t);
   await page.goto(`${proxy.url}/`);
@@ -104,7 +105,7 @@ test("a file that no proxy lets through at once arrives in parts", { skip: !url 
   const isFar = () => (document.querySelector<HTMLProgressElement>("#uploads progress")?.value ?? 0) > 30_000_000;
   await page.waitForFunction(isFar, undefined, { timeout: 40_000 });
   proxy.cuts = 1;
-  await file(page, "film.bin").waitFor({ timeout: 90_000 });
+  await said(page, "1 Datei hochgeladen.", 60_000);
   assert.deepEqual([proxy.broken, proxy.refused], [2, 0]);
 
   const ask = await browse(url ?? "", "ada", "MacBook Pro");

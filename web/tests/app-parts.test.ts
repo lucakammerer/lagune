@@ -7,7 +7,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { file, signIn, visit } from "./chrome.ts";
+import { file, said, signIn, visit } from "./chrome.ts";
 import { startProxy } from "./proxy.ts";
 import { start } from "./server.ts";
 
@@ -31,9 +31,10 @@ test("a large file arrives over a slow line that breaks off again and again", as
     page.getByRole("button", { name: "Hochladen", exact: true }).click(),
   ]);
   await chooser.setFiles(["groß.bin", "klein.txt"].map((name) => join(folder, name)));
-  // Never a file before all of it is there.
-  await file(page, "groß.bin").waitFor({ timeout: 40_000 });
-  await file(page, "klein.txt").waitFor();
+  // The row is there at once, the file only when all of it is.
+  await file(page, "groß.bin").waitFor();
+  assert.equal(server.ada.tree.size, 0);
+  await said(page, "2 Dateien hochgeladen.", 40_000);
   const [first, second] = [...server.ada.tree.values()];
   assert.ok(first?.bytes?.equals(large));
   assert.equal(second?.bytes?.toString(), "klein");

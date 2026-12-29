@@ -179,10 +179,11 @@ export const still = (page: Page) =>
   page.waitForFunction(() => document.getAnimations().every(({ playState }) => playState !== "running"));
 
 /** Names are isolated from the text around them by characters that nobody sees. */
-export const said = (page: Page, text: string) =>
+export const said = (page: Page, text: string, timeout = 5000) =>
   page.waitForFunction(
     (text) => document.getElementById("said")?.textContent?.replace(/[\u2068\u2069]/g, "").includes(text),
     text,
+    { timeout },
   );
 
 /** All that is said now, to those who see it and to those who hear it. */

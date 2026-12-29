@@ -6,7 +6,7 @@ import { randomBytes } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { chromium, type Page, webkit } from "playwright-core";
 import {
-  dialogs, file, fill, heading, look, menuOf, PHONE, row, said, SHOTS, signIn, still, text, visit,
+  dialogs, file, fill, heading, look, menuOf, PHONE, pick as choose, row, said, SHOTS, signIn, still, text, visit,
 } from "./chrome.ts";
 import { startProxy } from "./proxy.ts";
 import { newId, ROOT, type Server, start } from "./server.ts";
@@ -224,7 +224,7 @@ for (const [how, { size, insets }] of Object.entries(SCREENS)) {
             const { width, height, left, right, top, bottom } = one.getBoundingClientRect();
             if (width === 0) return false;
             // Everything else can be scrolled.
-            const isAbove = one.closest("#bar, .ql header, .pal label") && top < insets.top;
+            const isAbove = one.closest("#bar, .ql header, .pal label, #uploads") && top < insets.top;
             const isBelow = one.closest("#tabs, #uploads, .toast") && bottom > size.height - insets.bottom;
             const isBeside = left < insets.left || right > size.width - insets.right;
             return height < 44 || width < 44 || isAbove || isBelow || isBeside;
@@ -233,5 +233,50 @@ for (const [how, { size, insets }] of Object.entries(SCREENS)) {
       }, { size, insets });
       assert.deepEqual(wrong, [], what);
     });
+  });
+}
+
+// The second one is with the bar of a browser above it.
+for (const height of [390, 340]) {
+  test(`sideways, many uploads and a question leave their buttons on the screen: ${height}`, async (t) => {
+    const server = await start();
+    t.after(() => server.close());
+    fill(server);
+    const { page } = await visit(t, { ...PHONE, viewport: { width: 844, height } });
+    const chrome = await page.context().newCDPSession(page);
+    await chrome.send("Emulation.setSafeAreaInsetsOverride", { insets: SCREENS.sideways.insets });
+    await page.goto(server.url);
+    await signIn(page);
+    await row(page, "Studium").tap();
+    await heading(page, "Studium").waitFor();
+    /** Whether a finger gets all of them without scrolling. */
+    const areThere = (selector: string) =>
+      page.locator(selector).filter({ visible: true }).evaluateAll((all) =>
+        all.length > 0 && all.every((one) => {
+          const { left, right, top, bottom } = one.getBoundingClientRect();
+          const isOnTop = (y: number) => one.contains(document.elementFromPoint((left + right) / 2, y));
+          return isOnTop(top + 2) && isOnTop(bottom - 2);
+        }));
+
+    await choose(page, ["Noten.csv", "x"], ["Zusammenfassung.pdf", "x"]);
+    await dialogs(page).locator("button:enabled", { hasText: "Neue Version" }).waitFor();
+    await still(page);
+    await page.screenshot({ path: `${SHOTS}home-sideways-${height}-question.png` });
+    assert.ok(await areThere("dialog[open] .acts button"), "an answer is hidden");
+    await dialogs(page).getByRole("checkbox").tap();
+    await dialogs(page).getByRole("button", { name: "Weglassen" }).tap();
+    await dialogs(page).waitFor({ state: "detached" });
+
+    await page.route("**/web/upload", () => {});
+    await choose(page, ...Array.from({ length: 12 }, (_, index): [string, string] => [`IMG_${index}.jpg`, "x"]));
+    const uploads = page.locator("#uploads");
+    await uploads.getByRole("button", { name: "Alle stoppen" }).waitFor();
+    await still(page);
+    await page.screenshot({ path: `${SHOTS}home-sideways-${height}-uploads.png` });
+    assert.ok(await areThere("#uploads .uh button, #bar button, #tabs > *"), "a button is hidden");
+    await uploads.getByRole("button", { name: /^Stoppen: .*IMG_11\.jpg/ }).tap();
+    await uploads.getByText("Gestoppt").waitFor();
+    await uploads.getByRole("button", { name: "Alle stoppen" }).tap();
+    await uploads.getByRole("button", { name: "Schließen" }).waitFor();
   });
 }

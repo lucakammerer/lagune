@@ -273,6 +273,23 @@ pub(super) fn set_acl(file: &File, acl: &[u8]) -> Result<(), Errno> {
     }
 }
 
+/// Extended attributes are not kept here.
+#[derive(PartialEq, Eq)]
+pub(super) struct Attributes;
+
+pub(super) fn attributes(_: &File) -> io::Result<Attributes> {
+    Ok(Attributes)
+}
+
+pub(super) fn set_attributes(_: &File, _: &Attributes) -> io::Result<()> {
+    Ok(())
+}
+
+/// Only macOS has them.
+pub(super) fn has_resource_fork(_: &Stat) -> bool {
+    false
+}
+
 /// Only for disks with [`TAKES_SIMILAR_NAMES`].
 pub(super) fn composed(text: &str) -> String {
     text.into()

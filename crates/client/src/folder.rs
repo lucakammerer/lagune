@@ -142,7 +142,7 @@ impl Stamp {
     }
 }
 
-/// Who may read and write a file.
+/// Who may read and write a file, and what else a new version of it keeps.
 #[derive(PartialEq, Eq)]
 struct Rights {
     group: Gid,
@@ -150,6 +150,7 @@ struct Rights {
     mode: Mode,
     /// Empty if there is none.
     acl: system::Acl,
+    attributes: system::Attributes,
 }
 
 impl Rights {
@@ -161,10 +162,13 @@ impl Rights {
             group: Gid::from_raw(stat.st_gid),
             mode: Mode::from_raw_mode(stat.st_mode),
             acl: system::acl(&file).ok()?,
+            attributes: system::attributes(&file).ok()?,
         })
     }
 
     fn give(&self, file: &File) -> io::Result<()> {
+        // The access control list may forbid that.
+        system::set_attributes(file, &self.attributes)?;
         // Nobody runs these bytes with the rights of somebody else. The system takes that away too when
         // a file is written to.
         let mode = self.mode - (Mode::SUID | Mode::SGID);
@@ -241,6 +245,8 @@ struct Found {
     left_out: BTreeMap<FileId, Reason>,
     /// What is ignored although no rule matches it any more.
     without_rule: BTreeSet<FileId>,
+    /// The files that have a resource fork.
+    with_fork: BTreeSet<FileId>,
     /// The files that need not be read again as long as they look like this.
     stamps: Map<FileId, Stamp>,
     /// The folders that have to be read again. All others need not be as long as there is no event.
@@ -549,9 +555,13 @@ impl Folder {
         key.is_some_and(|key| key.starts_with(MOUNTED))
     }
 
-    /// The path of everything that is not synced, and why.
+    /// The path of everything that is not synced, and why. Also of files of which a part is not.
     pub fn not_synced(&self) -> impl Iterator<Item = (String, String)> {
-        self.ignored().iter().map(|&id| {
+        let with_fork = self.found.with_fork.iter().map(|&id| {
+            let reason = "its resource fork, a second content that only macOS has, is not synced";
+            (self.local().names(id).join("/"), reason.into())
+        });
+        let ignored = self.ignored().iter().map(|&id| {
             let names = self.local().names(id);
             let reason = match self.left_out().get(&id) {
                 Some(reason) => reason.to_string(),
@@ -567,7 +577,8 @@ impl Folder {
                 None => "a rule leaves it out".into(),
             };
             (names.join("/"), reason)
-        })
+        });
+        ignored.chain(with_fork)
     }
 
     /// Records that something has the id `new` now, see [`engine::merge`]. A new scan is needed if
@@ -1247,6 +1258,9 @@ impl Folder {
                     _ => Kind::File(Content([0; 32])),
                 };
                 now.put(id, parent, &mut shown, kind, new_stamp, &mut look_alikes);
+                if matches!(content, Ok(Some(_))) && system::has_resource_fork(&stat) {
+                    now.with_fork.insert(id);
+                }
                 if is_ignored {
                     now.ignore(&rules, id, &shown, is_folder);
                     continue;
@@ -1872,6 +1886,7 @@ impl Found {
             ignored: BTreeSet::new(),
             left_out: BTreeMap::new(),
             without_rule: BTreeSet::new(),
+            with_fork: BTreeSet::new(),
             stamps: Map::default(),
             unsettled: BTreeSet::from([FileId::ROOT]),
             unread: BTreeSet::new(),
@@ -1928,11 +1943,12 @@ impl Found {
         }
     }
 
-    /// Forgets whether and why `id` is not synced.
+    /// Forgets whether and why `id` is not synced, or not all of it.
     fn decide_again(&mut self, id: FileId) {
         self.ignored.remove(&id);
         self.left_out.remove(&id);
         self.without_rule.remove(&id);
+        self.with_fork.remove(&id);
     }
 
     /// Whether a scan knows already that the folder `id` is in its place.
@@ -1985,7 +2001,7 @@ impl Found {
     fn ignore(&mut self, rules: &FolderRules, id: FileId, name: &str, is_folder: bool) {
         self.close(id);
         self.stamps.remove(&id);
-        self.left_out.remove(&id);
+        self.decide_again(id);
         self.ignored.insert(id);
         match rules.is_ignored(name, is_folder) {
             true => self.without_rule.remove(&id),

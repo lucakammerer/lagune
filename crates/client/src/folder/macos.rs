@@ -3,7 +3,7 @@
 
 use std::{
     cell::Cell,
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{self, File},
     io::{self, ErrorKind},
@@ -24,8 +24,9 @@ use exacl::AclEntry;
 use fsevents::Stream;
 use rustix::{
     fs::{
-        AtFlags, Dir, Mode, OFlags, Stat, fcntl_fullfsync, fstat, fstatfs, fsync, getpath,
-        getxattr, linkat, openat, stat, statat, unlinkat,
+        AtFlags, Dir, Mode, OFlags, Stat, XattrFlags, fcntl_fullfsync, fgetxattr, fgetxattr_query,
+        flistxattr, flistxattr_query, fsetxattr, fstat, fstatfs, fsync, getpath, getxattr,
+        getxattr_query, linkat, openat, stat, statat, unlinkat,
     },
     io::Errno,
     time::{ClockId, clock_gettime},
@@ -45,6 +46,12 @@ pub(super) const HAS_FINDER: bool = true;
 /// Set for a file or folder whose content is elsewhere (`SF_DATALESS`). Whoever reads it waits until the
 /// program that has it has brought it back.
 const DATALESS: u32 = 0x4000_0000;
+
+/// Where a file has its resource fork, which some old programs use for content.
+const RESOURCE_FORK: &str = "com.apple.ResourceFork";
+
+/// What only the system may write, whenever it likes: which program made a file, and which may open it.
+const SYSTEM_ATTRIBUTES: [&[u8]; 2] = [b"com.apple.provenance", b"com.apple.macl"];
 
 /// The files that a flush of the events creates in [`UNFINISHED`], with a number behind this.
 const MARKER: &str = "flush-";
@@ -479,6 +486,40 @@ pub(super) fn acl(file: &File) -> io::Result<Acl> {
 
 pub(super) fn set_acl(file: impl AsFd, acl: &[AclEntry]) -> io::Result<()> {
     exacl::setfacl(&[place(file)?], acl, None)
+}
+
+/// The extended attributes of a file, such as its tags in the Finder and its resource fork.
+pub(super) type Attributes = BTreeMap<Vec<u8>, Vec<u8>>;
+
+pub(super) fn attributes(file: &File) -> Result<Attributes, Errno> {
+    let mut names = vec![0; flistxattr_query(file)?];
+    let len = flistxattr(file, &mut names[..])?;
+    let names = names[..len].split(|&byte| byte == 0);
+    let names = names.filter(|name| !name.is_empty() && !SYSTEM_ATTRIBUTES.contains(name));
+    let attributes = names.map(|name| {
+        let mut value = vec![0; fgetxattr_query(file, name)?];
+        let len = fgetxattr(file, name, &mut value[..])?;
+        value.truncate(len);
+        Ok((name.to_vec(), value))
+    });
+    attributes.collect()
+}
+
+pub(super) fn set_attributes(file: &File, attributes: &Attributes) -> Result<(), Errno> {
+    for (name, value) in attributes {
+        match fsetxattr(file, &**name, value, XattrFlags::empty()) {
+            // There are more that only the system may write.
+            Err(Errno::PERM) => {}
+            result => result?,
+        }
+    }
+    Ok(())
+}
+
+/// Whether a file, which looks like `stat`, has content beside its bytes.
+pub(super) fn has_resource_fork(stat: &Stat) -> bool {
+    let place = format!("/.vol/{}/{}", stat.st_dev, stat.st_ino);
+    getxattr_query(place, RESOURCE_FORK).is_ok_and(|len| len > 0)
 }
 
 /// `text` with one sign for every `ä`, and not an `a` with dots.

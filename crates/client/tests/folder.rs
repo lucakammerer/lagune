@@ -3042,6 +3042,39 @@ fn a_file_with_an_older_date_is_the_same_file() {
     }
 }
 
+/// Such as the tags in the Finder. The resource fork can even be all that a file has.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_new_version_keeps_the_extended_attributes() {
+    const TAGS: &str = "com.apple.metadata:_kMDItemUserTags";
+    const FORK: &str = "com.apple.ResourceFork";
+    let mut device = Device::new("attributes");
+    device.write("a", "old");
+    device.write("b", "old");
+    let path = device.path.join("a");
+    let set = |name: &str, value: &[u8]| {
+        setxattr(&path, name, value, XattrFlags::empty()).unwrap();
+    };
+    let get = |name: &str| {
+        let mut value = [0; 100];
+        let len = getxattr(&path, name, &mut value[..]).unwrap();
+        value[..len].to_vec()
+    };
+    set(TAGS, b"red");
+    set(FORK, b"fork");
+    device.sync();
+    let (id, content) = (device.id("a"), content("new"));
+    let op = Op::Edit { id, content };
+    assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+    assert_eq!(device.read("a"), "new");
+    assert_eq!([get(TAGS), get(FORK)], [b"red".to_vec(), b"fork".to_vec()]);
+    device.scan();
+    let not_synced: Vec<_> = device.folder.not_synced().collect();
+    assert_eq!(not_synced.len(), 1, "{not_synced:?}");
+    let (name, reason) = &not_synced[0];
+    assert!(name == "a" && reason.contains("resource fork"), "{reason}");
+}
+
 /// To read it would download it. Only the system can set the flag for that, so here another one has its
 /// meaning, `UF_NODUMP`.
 #[cfg(target_os = "macos")]

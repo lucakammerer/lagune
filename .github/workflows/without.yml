@@ -1,0 +1,62 @@
+# Only while two branches are combined.
+name: without
+on:
+  push:
+    branches: [work/engine-measure]
+permissions:
+  contents: read
+concurrency:
+  group: without
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: 0
+jobs:
+  without:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [nothing, exception, counts, order]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - shell: bash
+        run: |
+          case $PART in
+            exception) python3 - <<'P'
+          p = "crates/engine/src/merge.rs"; t = open(p).read()
+          a = "                exceptions.insert(new, exception);\n"
+          assert t.count(a) == 1; open(p, "w").write(t.replace(a, "                let _ = exception;\n"))
+          P
+            ;;
+            counts) python3 - <<'P'
+          p = "crates/engine/src/merge.rs"; t = open(p).read()
+          a = "                && let Some(exception) = exceptions.remove(&old)\n"
+          b = "                && let Some(mut exception) = exceptions.remove(&old)\n"
+          assert t.count(a) == 1; t = t.replace(a, b)
+          a = "                exceptions.insert(new, exception);\n"
+          assert t.count(a) == 1
+          t = t.replace(a, "                exception.said.clear();\n                exception.changed.clear();\n" + a)
+          open(p, "w").write(t)
+          P
+            ;;
+            order) python3 - <<'P'
+          p = "crates/client/src/device.rs"; t = open(p).read()
+          a = "        if !self.asides.iter().any(Aside::gives_new_id) {\n"
+          assert t.count(a) == 1
+          open(p, "w").write(t.replace(a, "        if forgotten.is_empty() && !self.asides.iter().any(Aside::gives_new_id) {\n"))
+          p = "crates/sim/src/device.rs"; t = open(p).read()
+          a = "        if !gives_new_id {\n            (self.engine.keep_ignored)"
+          assert t.count(a) == 1
+          open(p, "w").write(t.replace(a, a.replace("!gives_new_id", "!gives_new_id && forgotten.is_empty()")))
+          P
+            ;;
+          esac
+          git diff --stat
+      - run: cargo test --release --locked --no-fail-fast -p sim
+      - if: always()
+        run: cargo test --release --locked --no-fail-fast -p server --test device

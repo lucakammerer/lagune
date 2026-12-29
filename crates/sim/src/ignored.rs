@@ -1314,6 +1314,34 @@ fn what_was_out_of_the_sync_follows_the_rules_of_others_when_its_id_comes_back()
     }
 }
 
+/// The second user moves a synced file to where it is ignored and writes something else into it.
+/// Meanwhile the first one takes the rule for that away, and may delete the file too. It gets a new id,
+/// and still only the second user can have it sent.
+#[test]
+fn what_is_ignored_stays_so_with_a_new_id_when_others_change_the_rules() {
+    for (is_deleted, seed) in with_seeds([false, true]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env", "a=0"]);
+        sync(&mut world);
+        let id = world.disks[1].get("a").unwrap().id;
+        world.disks[1].relocate("a", ".env");
+        add(&mut world, 1, &[".env=secret"]);
+        if is_deleted {
+            world.disks[0].remove("a");
+        }
+        add(&mut world, 0, &[".gitignore=other"]);
+        sync(&mut world);
+        assert_eq!(on_server(&world), paths(&[".gitignore=other"]));
+        let ignored = world.disks[1].get(".env").unwrap();
+        assert_ne!(ignored.id, id);
+        assert_eq!(ignored.bytes.as_deref(), Some(&b"secret"[..]));
+
+        add(&mut world, 1, &[".gitignore=other\n!.env"]);
+        sync(&mut world);
+        assert!(on_server(&world).contains(".env=secret"));
+    }
+}
+
 /// Two devices make the same conflict copy. Before the second one sends it, its user moves it to
 /// `.env`, and then the other one is sent.
 #[test]

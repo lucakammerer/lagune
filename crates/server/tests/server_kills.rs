@@ -128,9 +128,10 @@ fn kills(trace: &str) -> Vec<String> {
     let mut counts = BTreeMap::<_, usize>::new();
     for line in trace.lines() {
         let (thread, call) = line.trim_start().split_once(' ').unwrap();
-        // Not the end of one during which another thread did something.
+        // Not the end of one during which another thread did something, and not `???`: there the end of the
+        // process was faster than strace.
         if let Some((call, _)) = call.trim_start().split_once('(')
-            && !call.starts_with('<')
+            && !call.starts_with(['<', '?'])
         {
             *counts.entry((call, thread)).or_default() += 1;
         }

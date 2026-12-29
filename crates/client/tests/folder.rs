@@ -2872,6 +2872,50 @@ fn a_file_that_moves_after_many_folders_left_does_not_look_deleted() {
     assert!(device.paths().contains("b/x"), "{:?}", device.paths());
 }
 
+/// On macOS nobody has to be root for that.
+#[cfg(target_os = "macos")]
+#[test]
+fn what_is_below_a_mounted_disk_is_not_deleted() {
+    let mut device = Device::with_three_folders("mounted");
+    let image = device.path.join("../outside/image.dmg");
+    let hdiutil = |args: &[&str], path: &Path| {
+        // The system may still be busy with the disk.
+        for _ in 0..20 {
+            let status = Command::new("hdiutil").args(args).arg(path).status();
+            if status.unwrap().success() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(500));
+        }
+        panic!("{args:?}");
+    };
+    hdiutil(&["create", "-size", "30m", "-fs", "APFS"], &image);
+    let ids: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
+    let are_there = |device: &Device| {
+        let local = device.folder.local();
+        ids.iter().all(|id| local.get(*id).is_some())
+    };
+    let place = device.path.join("e");
+    let mount = [
+        "attach",
+        "-nobrowse",
+        "-mountpoint",
+        place.to_str().unwrap(),
+    ];
+    hdiutil(&mount, &image);
+    // The event about the disk may come later.
+    let _ = device.try_scan();
+    let was_there = are_there(&device);
+    device.folder.verify();
+    let mounted = device.try_scan();
+    let is_there = are_there(&device);
+    hdiutil(&["detach", "-force"], &place);
+    assert!(was_there && is_there && mounted.is_err(), "{mounted:?}");
+    let _ = device.try_scan();
+    device.scan();
+    assert!(are_there(&device));
+}
+
 /// To read it would download it. Only the system can set the flag for that, so here another one has its
 /// meaning, `UF_NODUMP`.
 #[cfg(target_os = "macos")]

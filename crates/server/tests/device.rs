@@ -471,15 +471,15 @@ fn a_device_with_a_damaged_state_deletes_nothing() {
 /// which nobody else sees. If not, runs it in such a process.
 fn may_mount(name: &str) -> bool {
     const INNER: &str = "DEVICE_TEST_INNER";
-    if env::var_os(INNER).is_some() {
+    // On macOS everybody may do that, and everybody sees it.
+    if cfg!(target_os = "macos") || env::var_os(INNER).is_some() {
         return true;
     }
     // Only root needs no user namespace for that, and not every system allows one.
     let is_possible = |flags: &&str| {
         let mut command = Command::new("unshare");
         command.args([*flags, "true"]).stderr(Stdio::null());
-        // macOS has no such program.
-        command.status().is_ok_and(|status| status.success())
+        command.spawn().unwrap().wait().unwrap().success()
     };
     let Some(flags) = ["-m", "-Urm"].into_iter().find(is_possible) else {
         println!("{name} is skipped, because this user may not mount anything");
@@ -494,6 +494,50 @@ fn may_mount(name: &str) -> bool {
     false
 }
 
+/// Something in `folder` that can be mounted: on Linux another folder, on macOS the image of a disk.
+fn mountable(folder: &Path) -> PathBuf {
+    if cfg!(target_os = "macos") {
+        let image = folder.join("elsewhere.dmg");
+        hdiutil(&["create", "-size", "30m", "-fs", "APFS"], &image);
+        return image;
+    }
+    let elsewhere = folder.join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap();
+    elsewhere
+}
+
+fn mount(what: &Path, place: &Path) {
+    let path = place.to_str().unwrap();
+    if cfg!(target_os = "macos") {
+        hdiutil(&["attach", "-nobrowse", "-mountpoint", path], what);
+    } else {
+        run("mount", &["--bind", what.to_str().unwrap(), path]);
+    }
+}
+
+fn unmount(place: &Path) {
+    if cfg!(target_os = "macos") {
+        hdiutil(&["detach", "-force"], place);
+    } else {
+        run("umount", &[place.to_str().unwrap()]);
+    }
+}
+
+/// Tries again as long as the system still uses the disk.
+fn hdiutil(args: &[&str], path: &Path) {
+    for _ in 0..20 {
+        let mut command = Command::new("hdiutil");
+        let output = command.args(args).arg(path).output().unwrap();
+        if output.status.success() {
+            return;
+        }
+        let told = String::from_utf8_lossy(&output.stderr);
+        assert!(told.contains("busy"), "{args:?}: {told}");
+        thread::sleep(Duration::from_millis(500));
+    }
+    panic!("{args:?}: the disk stays busy");
+}
+
 /// Links are not synced, so its user mounted a folder here that is elsewhere on the same disk. After a
 /// restart of the computer the device can be faster than that, and then there is only the empty folder
 /// below. Nobody deleted anything.
@@ -504,16 +548,14 @@ fn a_mounted_folder_that_is_missing_after_a_restart_is_not_deleted() {
     }
     let (process, folder) = start("mounted-folder");
     let mut first = Computer::new(&process, &folder, "first");
-    let [photos, elsewhere] = [first.path("photos"), folder.join("elsewhere")];
+    let photos = first.path("photos");
     fs::create_dir(&photos).unwrap();
-    fs::create_dir(&elsewhere).unwrap();
-    fs::write(elsewhere.join("x"), "x").unwrap();
-    let [photos, elsewhere] = [&photos, &elsewhere].map(|path| path.to_str().unwrap());
-    run("mount", &["--bind", elsewhere, photos]);
+    mount(&mountable(&folder), &photos);
+    first.write("photos/x", "x");
     first.sync();
 
     first.device = None;
-    run("umount", &[photos]);
+    unmount(&photos);
     // It may also refuse to go on. What counts is what the others have.
     first.device = first.open().ok();
     if let Some(device) = &mut first.device {
@@ -533,24 +575,22 @@ fn what_is_below_a_mounted_folder_is_not_deleted() {
     }
     let (process, folder) = start("mounted-over");
     let mut first = Computer::new(&process, &folder, "first");
-    let [photos, elsewhere] = [first.path("photos"), folder.join("elsewhere")];
+    let photos = first.path("photos");
     fs::create_dir(&photos).unwrap();
-    fs::create_dir(&elsewhere).unwrap();
     first.write("photos/x", "x");
-    fs::write(elsewhere.join("y"), "y").unwrap();
     first.sync();
     let observer = Observer::new(&process);
     let journal = observer.journal();
 
     first.device = None;
-    let [photos, elsewhere] = [&photos, &elsewhere].map(|path| path.to_str().unwrap());
-    run("mount", &["--bind", elsewhere, photos]);
+    mount(&mountable(&folder), &photos);
+    first.write("photos/y", "y");
     for _ in 0..2 {
         first.start();
         sync_all_but("photos", &mut first);
     }
     assert_eq!(observer.journal(), journal);
-    run("umount", &[photos]);
+    unmount(&photos);
     first.sync();
     assert_eq!(observer.journal(), journal);
 }
@@ -558,6 +598,10 @@ fn what_is_below_a_mounted_folder_is_not_deleted() {
 /// The same folder is mounted in two places, for example for two containers, and only one of these was
 /// synced before. The scan sees the other one first.
 #[test]
+#[cfg_attr(
+    target_os = "macos",
+    ignore = "macOS mounts nothing in two places at once"
+)]
 fn a_folder_that_is_mounted_twice_hides_nothing_silently() {
     if !may_mount("a_folder_that_is_mounted_twice_hides_nothing_silently") {
         return;
@@ -2493,12 +2537,11 @@ fn a_mounted_folder_holds_up_only_its_own_place() {
     let (process, folder) = start("mounted-in-the-way");
     let mut first = Computer::new(&process, &folder, "first");
     let mut second = Computer::new(&process, &folder, "second");
-    let [photos, elsewhere] = [first.path("photos"), folder.join("elsewhere")];
-    for path in [&photos, &elsewhere, &second.path("photos")] {
+    let photos = first.path("photos");
+    for path in [&photos, &second.path("photos")] {
         fs::create_dir(path).unwrap();
     }
-    let photos = photos.to_str().unwrap();
-    run("mount", &["--bind", elsewhere.to_str().unwrap(), photos]);
+    mount(&mountable(&folder), &photos);
     first.sync();
     second.write("photos/x", "x");
     second.write("other", "2");
@@ -2510,8 +2553,11 @@ fn a_mounted_folder_holds_up_only_its_own_place() {
     second.sync();
     assert!(first.path("other").exists());
     assert!(second.path("mine").exists());
-    assert_eq!(fs::read_dir(&elsewhere).unwrap().count(), 0);
-    run("umount", &[photos]);
+    // macOS keeps its events on the disk, in `.fseventsd`.
+    let names = fs::read_dir(&photos).unwrap();
+    let mut names = names.map(|entry| entry.unwrap().file_name());
+    assert_eq!(names.find(|name| name != ".fseventsd"), None);
+    unmount(&photos);
     first.start();
     first.sync();
     assert_eq!(first.files()["photos/x"].as_deref(), Some("x"));
@@ -2529,12 +2575,15 @@ fn a_disk_over_a_synced_folder_stops_the_sync_even_if_that_is_empty() {
     let mut first = Computer::new(&process, &folder, "first");
     let disk = first.path("disk");
     fs::create_dir(&disk).unwrap();
-    let path = disk.to_str().unwrap();
-    let mount = || run("mount", &["-t", "tmpfs", "none", path]);
+    let image = mountable(&folder);
+    let mount = || match cfg!(target_os = "macos") {
+        true => mount(&image, &disk),
+        false => run("mount", &["-t", "tmpfs", "none", disk.to_str().unwrap()]),
+    };
     mount();
     first.write("moved", "1");
     first.sync();
-    run("umount", &[path]);
+    unmount(&disk);
     first.sync();
     let observer = Observer::new(&process);
     let journal = observer.journal();
@@ -2546,7 +2595,7 @@ fn a_disk_over_a_synced_folder_stops_the_sync_even_if_that_is_empty() {
         first.start();
     }
     assert_eq!(observer.journal(), journal);
-    run("umount", &[path]);
+    unmount(&disk);
     first.sync();
     let is_deletion = |op: &Op| matches!(op, Op::Delete { .. });
     assert!(!observer.journal().iter().any(is_deletion));

@@ -395,7 +395,9 @@ impl Folder {
     /// records it. Otherwise a new file that the disk does not have yet would look deleted after that.
     pub(crate) fn secure(&mut self) -> io::Result<()> {
         if self.is_unsafe {
+            let start = Instant::now();
             system::sync_disk(&self.root)?;
+            eprintln!("MEASURE disk {:?}", start.elapsed());
             self.is_unsafe = false;
         }
         Ok(())
@@ -703,7 +705,9 @@ impl Folder {
     pub(crate) fn has_new_rules(&mut self) -> io::Result<bool> {
         // One about rules can be among the lost ones. Those lost in the last look of a scan do not count:
         // if a program writes all the time, that can happen in every scan, and nothing would be sent.
+        let start = Instant::now();
         let (_, is_dropped) = self.receive(&BTreeSet::new())?;
+        eprintln!("MEASURE rules {:?}", start.elapsed());
         Ok(self.has_new_rules || is_dropped)
     }
 

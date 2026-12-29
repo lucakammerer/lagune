@@ -35,8 +35,20 @@ mac() {
   PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p engine -p fsevents -p protocol -p storage
 }
 # The same for what depends on the disk with the files of the tests.
-mac_client() { PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p client -p sim; }
-mac_device() { PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p server --test device --test device_kills; }
+mac_client() {
+  sysctl hw.ncpu
+  disk=$(hdiutil attach -nomount ram://2097152 | tr -d ' \t')
+  diskutil apfs create "$disk" direct || true
+  mount | grep -i apfs
+  PLACES="$PWD/target/tmp:/Volumes/direct:/private/tmp/measure"
+  export PLACES
+  cargo test --locked -p client --test measure -- --nocapture
+  sed -i '' 's/LATENCY: f64 = 0.1/LATENCY: f64 = 0.0/' crates/fsevents/src/lib.rs
+  cargo test --locked -p client --test measure -- --nocapture
+}
+mac_device() {
+  time PATH=/usr/bin:$PATH cargo test --locked -p server --test device a_running_device_notices_what_happens_during_a_sync -- --nocapture
+}
 # The app and the website, in the installed Google Chrome.
 web() {
   [ -e web/node_modules ] || npm --prefix web ci --ignore-scripts

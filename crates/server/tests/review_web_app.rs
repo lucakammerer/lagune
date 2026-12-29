@@ -938,7 +938,7 @@ fn fill(remote: &Remote, files: u128) -> Cursor {
     cursor
 }
 
-/// So many changes with long names that the whole journal needs all the memory of an account.
+/// So many changes with long names that not much of the journal is on its way to a device that does not read.
 fn fill_with_names(remote: &Remote) {
     let mut cursor = Cursor::START;
     remote
@@ -957,7 +957,7 @@ fn fill_with_names(remote: &Remote) {
     remote.sync(9, cursor, &vec![delete(7)]).unwrap();
 }
 
-/// It keeps the whole journal in memory, and nobody knows for how long.
+/// Its answer is the whole journal, and nobody knows when it reads that.
 #[test]
 fn a_device_that_does_not_read_holds_up_no_other_one() {
     let place = empty_folder("review-asleep");
@@ -965,36 +965,36 @@ fn a_device_that_does_not_read_holds_up_no_other_one() {
     let process = quiet(&place);
     let (_, token, first) = log_in(&process, "first");
     let chunk = first.put(&random_bytes(1, 1024 * 1024)).unwrap();
-    // More than a device may have of the memory. It counts as half of it.
-    fill(&first, 700_000);
-    let one = asleep(&process, &token);
+    let mut cursor = fill(&first, 700_000);
+    let [before, _] = memory(&process);
+    let asleep = [(); 3].map(|()| asleep(&process, &token));
     thread::sleep(Duration::from_secs(5));
     let (_, _, new) = log_in(&process, "new");
     let start = Instant::now();
-    let entries = new.sync(1, Cursor::START, &Batch::new()).unwrap();
-    println!(
-        "new device: {:?}, {:?} MB",
-        start.elapsed(),
-        memory(&process)
-    );
-    assert_eq!(entries.len(), 700_000);
-    drop(entries);
-    let another = asleep(&process, &token);
-    thread::sleep(Duration::from_secs(5));
-    // There is no place for this one, but it is in no line for the chunks.
-    let third = asleep(&process, &token);
-    thread::sleep(Duration::from_millis(500));
+    let all = thread::spawn(move || new.sync(1, Cursor::START, &Batch::new()));
+    // What happens meanwhile does not come into the middle of it.
+    for number in 700_000u32.. {
+        if all.is_finished() {
+            break;
+        }
+        let one = folder(id_of(number.into()), 0, &format!("new {number}"));
+        let entries = first.sync(number.into(), cursor, &vec![one]).unwrap();
+        cursor = cursor_after(cursor, &entries);
+    }
+    println!("new device: {:?}", start.elapsed());
+    assert!(all.join().unwrap().unwrap().len() >= 700_000);
     let start = Instant::now();
     assert_eq!(first.get(&chunk).unwrap().len(), 1024 * 1024);
     let waited = start.elapsed();
     assert!(waited < Duration::from_secs(5), "{waited:?}");
-    let [_, most] = memory(&process);
-    println!("at most {most} MB");
-    assert!(most < LIMIT, "{most} MB");
-    drop([one, another, third]);
+    // The whole journal is 75 MB.
+    let [now, most] = memory(&process);
+    println!("{before} MB before, {now} now, at most {most}");
+    assert!(now < before + 64, "{before} MB, then {now}");
+    drop(asleep);
 }
 
-/// Whatever makes these lists before there is a place for them needs far more.
+/// The first syncs of new devices that do not read them.
 #[test]
 fn syncs_that_nobody_reads_do_not_take_all_memory() {
     let place = empty_folder("review-unread");
@@ -1130,7 +1130,7 @@ fn a_change_without_an_answer_is_no_conflict() {
         fs::rename(at(number), at(number + 1)).unwrap();
     }
     fs::rename(&aside, at(0)).unwrap();
-    let streams = [(); 2].map(|()| asleep(&process, &token));
+    let streams = [(); 32].map(|()| asleep(&process, &token));
     thread::sleep(Duration::from_secs(6));
     let start = Instant::now();
     let first_try = device.sync();
@@ -1159,7 +1159,7 @@ fn whoever_signs_out_while_waiting_gets_nothing() {
     let (_, token, first) = log_in(&process, "first");
     fill_with_names(&first);
     let (number, _, thief) = log_in(&process, "thief");
-    let streams = [(); 2].map(|()| asleep(&process, &token));
+    let streams = [(); 32].map(|()| asleep(&process, &token));
     thread::sleep(Duration::from_secs(6));
     let same = thief.clone();
     let waits = thread::spawn(move || same.sync(1, Cursor::START, &Batch::new()));

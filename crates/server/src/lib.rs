@@ -20,6 +20,7 @@ use std::{
     collections::HashMap,
     io::{self, ErrorKind},
     iter, mem,
+    ops::Range,
     path::Path,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
     time::Duration,
@@ -112,11 +113,11 @@ pub struct Server {
     /// See [`web`].
     uploads: Arc<Semaphore>,
     downloads: Arc<Semaphore>,
-    /// Memory for lists for devices, for those for browsers and for chunks, so that none of them waits for
-    /// the others. See [`network::ANSWERS_OF_ONE`].
+    /// Memory for lists for devices, for those for browsers and for what a sync needs, so that none of them
+    /// waits for the others. See [`network::ANSWERS_OF_ONE`].
     answers: Arc<Semaphore>,
     lists: Arc<Semaphore>,
-    chunks_on_their_way: Arc<Semaphore>,
+    transfers: Arc<Semaphore>,
     /// One, for making a list of which nobody knows before how long it is. It ends before the list is sent.
     turn: Arc<Semaphore>,
     /// What each device is sending.
@@ -228,7 +229,7 @@ impl Server {
             downloads: Arc::new(Semaphore::new(web::DOWNLOADS_OF_ONE)),
             answers: places::memory(network::ANSWERS_OF_ONE),
             lists: places::memory(network::ANSWERS_OF_ONE),
-            chunks_on_their_way: places::memory(network::CHUNKS_OF_ONE),
+            transfers: places::memory(network::TRANSFERS_OF_ONE),
             turn: Arc::new(Semaphore::new(1)),
             sent: Mutex::default(),
             unfinished: Uploads::default(),
@@ -419,31 +420,27 @@ impl Server {
         result
     }
 
-    /// The second half, as a device gets it. For a new one that is the whole journal, so it is never there in
-    /// another form too.
-    fn tell_after(&self, cursor: Cursor) -> Result<Vec<u8>, Error> {
-        let journal = lock(&self.journal);
-        let database = &journal.database;
-        let sql = "SELECT count(*) FROM journal WHERE entry > ?1";
-        let count: i64 = database.query_row(sql, [cursor.seen], |row| row.get(0))?;
-        // A list begins with its length.
-        let mut answer = encode(&Ok::<_, Refusal>(count.unsigned_abs()));
-        let mut entries = database.prepare_cached(AFTER)?;
-        for entry in entries.query_map([cursor.seen], read)? {
-            answer.extend(encode(&entry?));
-        }
-        Ok(answer)
+    /// Which entries of the journal come after the cursor of a request, from the last one before them to the
+    /// last one now.
+    fn entries_after(&self, cursor: Cursor) -> Result<Range<i64>, Error> {
+        Ok(cursor.seen..lock(&self.journal).now()?.end().seen)
     }
 
-    /// How long [`Server::tell_after`] is at most, in bytes. All of an entry but its name needs up to 84.
-    fn size_after(&self, cursor: Cursor) -> Result<usize, Error> {
-        let size: i64 = lock(&self.details)
-            .prepare_cached(
-                "SELECT 90 * count(*) + coalesce(sum(octet_length(name)), 0) FROM journal
-                 WHERE entry > ?1",
-            )?
-            .query_row([cursor.seen], |row| row.get(0))?;
-        Ok(usize::try_from(size).unwrap_or(usize::MAX))
+    /// The first of these entries as a device gets them, until they are `len` bytes or a little more, and
+    /// which are left. So the whole journal, which is what a new device gets, is never in memory.
+    fn part(&self, mut left: Range<i64>, len: usize) -> Result<(Vec<u8>, Range<i64>), Error> {
+        let database = lock(&self.details);
+        let mut entries = database.prepare_cached(AFTER)?;
+        let mut entries = entries.query_map([left.start], read)?;
+        let mut part = Vec::new();
+        while part.len() < len && !left.is_empty() {
+            let entry = entries.next();
+            let entry = entry.ok_or(rusqlite::Error::QueryReturnedNoRows)??;
+            part.extend(encode(&entry));
+            // Their numbers have no gaps, see `check_number`.
+            left.start += 1;
+        }
+        Ok((part, left))
     }
 
     /// The journal stays as it is for `read`, but not for anybody else.

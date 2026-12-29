@@ -15,7 +15,7 @@ use axum::{
     routing::{get as when_get, post},
 };
 use blake3::Hash;
-use futures_util::StreamExt;
+use futures_util::{StreamExt, stream};
 use protocol::{LIMIT, Refusal, SignedIn, Token, decode, encode};
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 use serde::{Serialize, de::DeserializeOwned};
@@ -59,9 +59,16 @@ pub const PLACES: usize = 32;
 /// as much again for those for its devices, and for all accounts together. A list can be as long as it wants,
 /// but one that needs more than this is alone, and nothing is made before there is a place for it.
 pub const ANSWERS_OF_ONE: usize = 64 * 1024 * 1024;
-/// For chunks on their way to the devices of one account, so that no list holds up a download.
-pub const CHUNKS_OF_ONE: usize = 32 * 1024 * 1024;
 pub const ANSWERS: usize = 256 * 1024 * 1024;
+
+/// The same for chunks and for the journal on their way to the devices of one account, so that no list holds
+/// up a sync.
+pub const TRANSFERS_OF_ONE: usize = 32 * 1024 * 1024;
+
+/// The journal goes to a device in parts of so many bytes. For each device, up to so many are in memory
+/// at once: one that is being read, and the others before the system takes them. A device can be asleep.
+const PART: usize = 256 * 1024;
+const PARTS: usize = 4;
 
 /// What it takes to make a list is never more than so many times its length. So if a guess says more than
 /// this for [`SMALL`], the list is not small, and may wait.
@@ -279,15 +286,13 @@ async fn wait_for_place(
     Ok((own, shared))
 }
 
+/// The answer goes out in parts, which are read from the journal when there is space for them. If one fails,
+/// it breaks off, and then it has fewer entries than its beginning says.
 async fn sync(State(accounts): Shared, question: Question) -> Answer {
     if !protocol::is_plausible(&question.1) {
         return Err(Error::NotUnderstood);
     }
     let Question(token, body) = question;
-    let cursor = protocol::cursor_of(&body);
-    let cursor = cursor.map_err(|_| Error::NotUnderstood)?;
-    let size = move |_, server: &Server| server.size_after(cursor);
-    let size = with_files(accounts.clone(), token, None, size).await?;
     let same = accounts.clone();
     let work = move |device, server: &Server| {
         let (number, cursor, batch) = decode(&body).map_err(|_| Error::NotUnderstood)?;
@@ -301,12 +306,45 @@ async fn sync(State(accounts): Shared, question: Question) -> Answer {
             cursor,
             batch,
         })?;
-        server.tell_after(cursor)
+        let entries = server.entries_after(cursor)?;
+        let (part, _) = server.part(entries.clone(), PART)?;
+        Ok((entries, part, server.transfers.clone()))
     };
-    let address = None;
-    let who = Who { token, address };
-    let answer = tell(accounts, who, Some(&HALF), for_lists, Some(size), work);
-    Ok(answer.await?.into_response())
+    let result = with_files(accounts.clone(), token, Some(&HALF), work).await?;
+    let (entries, part, transfers) = result;
+    // A list begins with its length.
+    let len = (entries.end - entries.start).unsigned_abs();
+    let len = encode(&Ok::<_, Refusal>(len));
+    if part.len() <= SMALL {
+        return Ok([len, part].concat().into_response());
+    }
+    // Nobody keeps one while they wait.
+    drop(part);
+    let from = [transfers, accounts.answers.clone()];
+    let place = Place::memory(from, PARTS * PART, PATIENCE).await;
+    let place = Arc::new(place.ok_or(Error::Busy)?);
+    // This also notices if somebody has revoked the device since the last one.
+    let read = move |entries| {
+        let read = move |_, server: &Server| server.part(entries, PART);
+        with_files(accounts.clone(), token, None, read)
+    };
+    let (part, left) = read(entries).await?;
+    let first = [Bytes::from(len), within(&place, part)];
+    let rest = stream::try_unfold(left, move |left| {
+        let part = (!left.is_empty()).then(|| read(left));
+        let place = place.clone();
+        async move {
+            let Some(part) = part else {
+                return Ok(None);
+            };
+            match part.await {
+                Ok((part, left)) => Ok(Some((within(&place, part), left))),
+                Err(error) => Err(io::Error::other(format!("{error:?}"))),
+            }
+        }
+    });
+    let parts = stream::iter(first.map(Ok)).chain(rest);
+    Ok(Body::from_stream(parts).into_response())
 }
 
 /// Before a device sends many chunks, it says how many bytes they are together. Then none of them travels
@@ -391,14 +429,12 @@ async fn sign_out(State(accounts): Shared, Question(token, body): Question) -> A
     .await
 }
 
-/// Two devices can have the whole journal at once, however long it is. One of them may be asleep, and nobody
-/// knows when it reads the rest.
 fn for_lists(server: &Server) -> (Arc<Semaphore>, usize) {
-    (server.answers.clone(), ANSWERS_OF_ONE / 2)
+    (server.answers.clone(), ANSWERS_OF_ONE)
 }
 
-fn for_chunks(server: &Server) -> (Arc<Semaphore>, usize) {
-    (server.chunks_on_their_way.clone(), CHUNKS_OF_ONE)
+fn for_transfers(server: &Server) -> (Arc<Semaphore>, usize) {
+    (server.transfers.clone(), TRANSFERS_OF_ONE)
 }
 
 /// What a device asks about the files of its account. Without a `size` it is a list, and otherwise what a
@@ -420,7 +456,7 @@ where
     };
     let of = match size {
         None => for_lists,
-        Some(_) => for_chunks,
+        Some(_) => for_transfers,
     };
     let answer = tell(accounts, who, places, of, size, move |device, server| {
         let question = decode(&body).map_err(|_| Error::NotUnderstood)?;
@@ -434,7 +470,7 @@ where
 /// never too little, or `None` if nobody knows before.
 ///
 /// If there is no place for an answer of more than [`SMALL`], `work` runs a second time. So it may only read,
-/// or needs a number like that of a `sync`, which makes the second time do nothing.
+/// unless its answer is always small.
 pub async fn tell(
     accounts: Arc<Accounts>,
     who: Who,

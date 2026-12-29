@@ -533,6 +533,9 @@ fn save_as(new: &Path, path: &Path) {
     while let Err(error) = fs::rename(new, path) {
         let is_known = cfg!(target_os = "macos") && error.kind() == io::ErrorKind::NotFound;
         assert!(is_known, "{error}");
+        let there = [new, path].map(fs::read_to_string);
+        println!("NOTFOUND new and path: {there:?}");
+        assert!(there[0].is_ok(), "the source is gone: {there:?}");
     }
 }
 
@@ -540,7 +543,20 @@ fn save_as(new: &Path, path: &Path) {
 /// round, because whoever saves again and again has the last version anyway.
 #[test]
 fn a_new_version_does_not_replace_what_is_saved_at_that_moment() {
-    let mut device = Device::new("moment-of-edit");
+    thread::scope(|scope| {
+        for number in 0..8 {
+            scope.spawn(move || {
+                for round in 0..8 {
+                    save_at_that_moment(number);
+                    println!("ROUND {number} {round}");
+                }
+            });
+        }
+    });
+}
+
+fn save_at_that_moment(number: usize) {
+    let mut device = Device::new(&format!("moment-of-edit-{number}"));
     let new = device.path.join("../outside/new");
     let path = device.path.join("a");
     let mut time = Duration::ZERO;

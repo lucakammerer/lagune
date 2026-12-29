@@ -15,7 +15,10 @@ use std::{
     io::{self, ErrorKind, Read, Write},
     iter,
     net::{Shutdown, TcpListener, TcpStream},
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt},
+    },
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -552,18 +555,25 @@ fn mount(what: &Path, place: &Path) {
 
 fn unmount(place: &Path) {
     if cfg!(target_os = "macos") {
-        hdiutil(&["detach", "-force"], place);
+        // Otherwise the disk with all the tests would be taken out.
+        let [here, above] = [place, place.parent().unwrap()].map(|it| fs::metadata(it).unwrap());
+        assert_ne!(here.dev(), above.dev(), "nothing is mounted at {place:?}");
+        let output = Command::new("df").arg(place).output().unwrap();
+        let told = String::from_utf8(output.stdout).unwrap();
+        let disk = told.split_whitespace().find(|it| it.starts_with("/dev/"));
+        hdiutil(&["detach", "-force"], Path::new(disk.unwrap()));
     } else {
         run("umount", &[place.to_str().unwrap()]);
     }
 }
 
-/// Tries again as long as the system still uses the disk.
+/// Tries again as long as the system still uses the disk. The first try can already have taken it out of its
+/// folder, so `path` is the disk itself then, and that is gone as soon as nothing is left to do.
 fn hdiutil(args: &[&str], path: &Path) {
     for _ in 0..20 {
         let mut command = Command::new("hdiutil");
         let output = command.args(args).arg(path).output().unwrap();
-        if output.status.success() {
+        if output.status.success() || args[0] == "detach" && !path.exists() {
             return;
         }
         let told = String::from_utf8_lossy(&output.stderr);

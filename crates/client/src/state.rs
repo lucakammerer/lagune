@@ -368,7 +368,7 @@ fn failed(error: rusqlite::Error) -> io::Error {
 mod tests {
     use std::{env, fs, process, sync::Barrier};
 
-    use engine::{Content, Held, IgnoreFiles, Rules, Scan};
+    use engine::{Content, Held, IgnoreFiles, Kind, Rules, Scan};
 
     use super::*;
 

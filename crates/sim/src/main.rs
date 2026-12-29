@@ -28,10 +28,6 @@ fn main() -> ExitCode {
             }
         }
     }
-    if env::var_os("SHRINK").is_some() {
-        sim::trace::shrink(seed);
-        return ExitCode::SUCCESS;
-    }
     let start = Instant::now();
     let mut histories = 0u64;
     loop {

@@ -149,10 +149,10 @@ fn a_deleted_copy_may_be_made_again() {
     assert_eq!(check(4797799956056016941, Engine::default()), Ok(()));
 }
 
-/// These were rare enough for many hours. Two lost a file after a restore of the server, two gave a file or
-/// folder the name of a detour, one undid two folder moves instead of one, one left out something new, and in
-/// the others the simulator was wrong. The tests that say how are in `restored.rs`,
-/// `lib.rs`, and `tree.rs` of the engine.
+/// These were rare enough for many hours. Two lost a file after a restore of the server, three kept the name of
+/// a detour, one undid two folder moves instead of one, one left out something new, and in the others the
+/// simulator was wrong. The tests that say how are in `restored.rs`, `ignored.rs` and `lib.rs`, and in
+/// `tree.rs` of the engine.
 #[test]
 fn histories_that_only_long_runs_found_pass() {
     for seed in [

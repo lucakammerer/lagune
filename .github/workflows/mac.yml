@@ -3,7 +3,7 @@ name: mac
 
 on:
   push:
-    branches: [main]
+    branches: [main, "work/**"]
   workflow_dispatch:
 
 permissions:

@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use engine::{
-    Aside, Content, FileId, Held, IgnoreFiles, Kind, Node, Op, Record, Rules, Scan, Synced, Tree,
-    batch_len, merge, plan, with_ignored,
+    Aside, Content, FileId, Held, IgnoreFiles, Kind, Map, Node, Op, Record, Rules, Scan, Synced,
+    Tree, batch_len, merge, plan, with_ignored,
 };
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
@@ -479,8 +479,15 @@ proptest! {
         let mut model = Model::new();
         for op in ops {
             let result = tree.apply(&op);
-            let next = apply_blindly(&model, &op).filter(is_tree);
+            let next = apply_blindly(&model, &op);
+            let built = next.as_ref().and_then(|model| {
+                let mut nodes = Map::default();
+                model.iter().for_each(|(id, node)| nodes.insert(*id, node.clone()));
+                Tree::new(nodes)
+            });
+            let next = next.filter(is_tree);
             prop_assert_eq!(result.is_ok(), next.is_some(), "{:?} gave {:?}", op, result);
+            prop_assert_eq!(built.as_ref(), next.as_ref().map(|_| &tree), "after {:?}", op);
             model = next.unwrap_or(model);
             prop_assert_eq!(&nodes(&tree), &model, "after {:?}", op);
         }

@@ -18,10 +18,15 @@ use protocol::{RESTORED, Refusal, SignedIn};
 use status::Status;
 
 const USAGE: &str = "\
-usage: lagune login <url> <account> <device>
+usage: lagune check <folder> [--all]
+           Says before the first sync what in the folder would stay behind, and what would be different
+           on the server or on another computer. Names the largest of each kind, or all. Changes nothing,
+           and needs neither a server nor an account. Reads all files, which can take long.
+       lagune login <url> <account> <device>
            Reads the password from the standard input. The device is a name by which you recognise
            this computer, for example laptop. Unless the server is on this computer, the address
-           has to begin with https.
+           has to begin with https. If the account has a second factor, it asks for the code and
+           reads it from the next line.
        lagune sync <folder>
            Keeps the folder the same as the server until it is stopped, which is safe at any time.
            It has to be the same folder every time, but it may have been moved.
@@ -64,6 +69,8 @@ fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let texts: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
     let result = match texts[..] {
+        ["check", _] => check(args[1].as_ref(), false),
+        ["check", _, "--all"] => check(args[1].as_ref(), true),
         ["login", url, account, device] => login(url, account, device),
         ["sync", _] => sync(args[1].as_ref()),
         ["plan", _] => plan(args[1].as_ref()),
@@ -97,6 +104,15 @@ fn say(message: impl Display) {
     let _ = writeln!(io::stderr(), "{message}");
 }
 
+fn check(folder: &Path, all: bool) -> Result<(), Error> {
+    let text = client::check(folder, all).map_err(|error| {
+        let message = format!("cannot check {folder:?}: {error}");
+        Error::Disk(io::Error::new(error.kind(), message))
+    })?;
+    let written = io::stdout().write_all(text.as_bytes());
+    written.map_err(Error::Disk)
+}
+
 fn login(url: &str, account: &str, device: &str) -> Result<(), Error> {
     let folder = state_folder().map_err(Error::Disk)?;
     let path = folder.join("login");
@@ -111,19 +127,26 @@ fn login(url: &str, account: &str, device: &str) -> Result<(), Error> {
             message,
         )));
     }
-    let password = read_password().map_err(Error::Disk)?;
+    let password = read_line().map_err(Error::Disk)?;
     let url = url.trim_end_matches('/');
-    let answer = client::login(url, account, &password, device);
+    let mut answer = client::login(url, account, &password, device);
+    if let Err(Error::CodeNeeded) = answer {
+        say("code from the app on your phone, or one for an emergency:");
+        let code = read_line().map_err(Error::Disk)?;
+        if !code.trim().is_empty() {
+            answer = client::login_with_code(url, account, &password, device, &code);
+        }
+    }
     let explain = |error| if_denied(error, "the account or the password is wrong");
     let (number, token) = answer.map_err(explain)?;
     let login = format!("{url}\n{number}\n{}\n", Hash::from_bytes(token));
     store(&folder, &path, &login).map_err(Error::Disk)
 }
 
-fn read_password() -> io::Result<String> {
-    let mut password = String::new();
-    io::stdin().read_line(&mut password)?;
-    Ok(password.trim_end_matches(['\r', '\n']).into())
+fn read_line() -> io::Result<String> {
+    let mut line = String::new();
+    io::stdin().read_line(&mut line)?;
+    Ok(line.trim_end_matches(['\r', '\n']).into())
 }
 
 /// Says `reason` if the server denies something because of a password, and not because this computer is
@@ -331,7 +354,7 @@ fn sign_out_others(device: Option<i64>) -> Result<(), Error> {
         let message = format!("there is no device {device}, see `lagune devices`");
         return Err(Error::Disk(io::Error::new(ErrorKind::NotFound, message)));
     }
-    let password = read_password().map_err(Error::Disk)?;
+    let password = read_line().map_err(Error::Disk)?;
     let explain = |error| if_denied(error, "the password is wrong");
     server.sign_out(&password, device).map_err(explain)
 }

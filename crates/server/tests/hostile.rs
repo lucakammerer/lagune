@@ -42,8 +42,13 @@ fn send(address: &str, what: &str, token: &Token, body: &[u8]) -> TcpStream {
 
 /// A server with one device each of ada and bob.
 fn start(test: &str) -> (Process, Token, Remote) {
+    start_with(Command::new("env"), test)
+}
+
+/// `command` is for [`Process::start_with`].
+fn start_with(command: Command, test: &str) -> (Process, Token, Remote) {
     let folder = empty_folder(test);
-    let process = Process::start(&folder);
+    let process = Process::start_with(command, &folder, "127.0.0.1:0", &[]);
     let [ada, bob] = ["ada", "bob"].map(|name| {
         create_account(&folder, name);
         let login = client::login(&process.url(), name, PASSWORD, "laptop");
@@ -235,9 +240,11 @@ fn the_largest_batch_needs_little_more_memory_than_its_bytes() {
 }
 
 #[test]
-#[ignore = "every answer has the whole rest of the journal, see Network in DECISIONS.md"]
 fn answers_that_nobody_reads_do_not_fill_the_memory() {
-    let (process, ada, _) = start("unread");
+    // Otherwise glibc keeps what each thread has given back. The image has musl, which does not.
+    let mut command = Command::new("env");
+    command.env("MALLOC_ARENA_MAX", "1");
+    let (process, ada, _) = start_with(command, "unread");
     let batch = (1..=20_000).map(|id| folder(id, format!("{id:0100}")));
     let remote = Remote::new(&process.url(), &ada);
     remote.sync(1, Cursor::START, &batch.collect()).unwrap();
@@ -648,8 +655,32 @@ fn answer(stream: &mut TcpStream) -> Option<(u16, Vec<u8>)> {
         assert_eq!(error.kind(), ErrorKind::ConnectionReset);
     }
     let status = std::str::from_utf8(answer.get(9..12)?).unwrap();
+    let status = status.parse().unwrap();
     let end = answer.windows(4).position(|bytes| bytes == b"\r\n\r\n")? + 4;
-    Some((status.parse().unwrap(), answer.split_off(end)))
+    let body = answer.split_off(end);
+    let head = answer.to_ascii_lowercase();
+    let head = String::from_utf8(head).unwrap();
+    let body = match head.contains("\r\ntransfer-encoding: chunked\r\n") {
+        true => joined(&body)?,
+        false => body,
+    };
+    Some((status, body))
+}
+
+/// What is in a body that came in parts. `None` if the end is missing.
+fn joined(mut body: &[u8]) -> Option<Vec<u8>> {
+    let mut parts = Vec::new();
+    loop {
+        let end = body.windows(2).position(|bytes| bytes == b"\r\n")?;
+        let len = std::str::from_utf8(&body[..end]).unwrap();
+        let len = usize::from_str_radix(len, 16).unwrap();
+        if len == 0 {
+            return Some(parts);
+        }
+        body = &body[end + 2..];
+        parts.extend(body.get(..len)?);
+        body = body.get(len + 2..)?;
+    }
 }
 
 fn understood<T: serde::de::DeserializeOwned>(body: &[u8]) -> bool {

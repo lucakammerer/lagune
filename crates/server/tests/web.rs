@@ -308,6 +308,13 @@ fn only_the_app_gets_an_answer_with_the_cookie() {
         "POST /web/browsers/out",
         "POST /web/devices/out",
         "POST /web/password",
+        "GET /web/shares",
+        "POST /web/share",
+        "POST /web/share/end",
+        "POST /web/second-factor",
+        "POST /web/second-factor/on",
+        "POST /web/second-factor/codes",
+        "POST /web/second-factor/off",
         "POST /web/logout",
         // Or a page of somebody else could sign in as them, and get what is uploaded then.
         "POST /web/login",
@@ -1005,6 +1012,73 @@ impl<'a> Browser<'a> {
         outcome(ask(self.process, "POST /web/upload", &headers, bytes))
     }
 }
+
+/// A file that a browser sends in parts.
+struct Parts<'a> {
+    browser: &'a Browser<'a>,
+    upload: u128,
+    place: Value,
+    size: usize,
+}
+
+impl Parts<'_> {
+    fn head(&self, start: usize) -> String {
+        let upload = format!("{:032x}", self.upload);
+        json!({ "upload": upload, "start": start, "size": self.size }).to_string()
+    }
+
+    /// Where the next one begins, or why there is none.
+    fn send(&self, start: usize, bytes: &[u8]) -> Result<usize, (u16, String)> {
+        let (place, part) = (self.place.to_string(), self.head(start));
+        let headers = [
+            APP,
+            ("cookie", &*self.browser.cookie),
+            ("lagune-account", &*self.browser.account),
+            ("lagune-file", &*place),
+            ("lagune-part", &*part),
+        ];
+        let answer = ask(self.browser.process, "POST /web/part", &headers, bytes);
+        if answer.status != 200 {
+            return Err(outcome(answer));
+        }
+        let answer: Value = serde_json::from_slice(&answer.body.unwrap()).unwrap();
+        Ok(answer["arrived"].as_u64().unwrap().try_into().unwrap())
+    }
+
+    /// Everything from `start` on.
+    fn send_rest(&self, mut start: usize, bytes: &[u8]) {
+        while start < bytes.len() {
+            let end = bytes.len().min(start + PART);
+            let next = self.send(start, &bytes[start..end]).unwrap();
+            assert!(next > start);
+            start = next;
+        }
+    }
+
+    /// Only the head of a part, and the beginning of it, of which something is stored when this returns.
+    fn begin(&self, account: &Path, start: usize, len: usize, bytes: &[u8]) -> TcpStream {
+        let before = count_chunks(account);
+        let mut stream = TcpStream::connect(&self.browser.process.address).unwrap();
+        let head = format!(
+            "POST /web/part HTTP/1.1\r\nHost: cloud\r\nSec-Fetch-Site: same-origin\r\n\
+             Cookie: {}\r\nLagune-Account: {}\r\nLagune-File: {}\r\nLagune-Part: {}\r\n\
+             Connection: close\r\nContent-Length: {len}\r\n\r\n",
+            self.browser.cookie,
+            self.browser.account,
+            self.place,
+            self.head(start),
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        stream.write_all(bytes).unwrap();
+        while count_chunks(account) == before {
+            thread::sleep(Duration::from_millis(1));
+        }
+        stream
+    }
+}
+
+/// In bytes. More than two of the largest chunks.
+const PART: usize = 9_000_000;
 
 fn outcome(answer: Answer) -> (u16, String) {
     let body: Value = serde_json::from_slice(&answer.body.unwrap()).unwrap_or_default();
@@ -2286,6 +2360,7 @@ fn nobody_reaches_the_files_of_others() {
             ("move", move_to(seen, 2, 0, "new")),
             ("delete", after(seen, 2)),
             ("restore", restore.clone()),
+            ("part/end", json!({ "upload": "1" })),
             ("browsers/out", others.clone()),
             ("devices/out", others),
             (
@@ -2296,6 +2371,13 @@ fn nobody_reaches_the_files_of_others() {
             assert_eq!(stranger.post(path, &body).0, 401, "{path}");
         }
         assert_eq!(stranger.upload(&after(seen, 2), b"").0, 401);
+        let parts = Parts {
+            browser: stranger,
+            upload: 1,
+            place: at(5, 0, "new"),
+            size: 5,
+        };
+        assert_eq!(parts.send(0, b"bytes").unwrap_err().0, 401);
     }
     assert_eq!(laptop.journal(), journal);
 }
@@ -2329,6 +2411,7 @@ fn a_window_of_another_account_changes_nothing() {
         // More than fits into the connection, and the browser still has to get the answer.
         ("upload", at(5, 0, "new"), Some(some_bytes(5, 20_000_000))),
         ("upload", after(seen, 1), Some(b"other bytes".to_vec())),
+        ("part/end", json!({ "upload": "1" }), None),
         ("browsers/out", others.clone(), None),
         ("devices/out", others, None),
         (
@@ -2910,6 +2993,26 @@ fn a_browser_on_this_computer_needs_no_tls() {
     }
 }
 
+/// The app on the home screen of a phone is closed all the time.
+#[test]
+fn a_browser_keeps_the_cookie_only_if_it_asks_for_that() {
+    let folder = empty_folder("stays");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let headers = [APP, ("content-type", "application/json")];
+    for (stays, end) in [
+        (false, "; SameSite=Strict"),
+        (true, "; SameSite=Strict; Max-Age=15552000"),
+    ] {
+        let login =
+            json!({ "name": "ada", "password": PASSWORD, "device": BROWSER, "stays": stays });
+        let login = login.to_string();
+        let answer = ask(&process, "POST /web/login", &headers, login.as_bytes());
+        let cookie = &answer.headers["set-cookie"];
+        assert!(cookie.ends_with(end), "{cookie}");
+    }
+}
+
 /// From another browser, because somebody may have this one now.
 #[test]
 fn a_browser_that_is_signed_out_does_nothing_more() {
@@ -3257,6 +3360,7 @@ fn a_password_may_be_tried_ten_times() {
     let cookie = login(&process, "ada");
     let change = json!({ "old": "wrong", "new": "a new password" });
     let others = json!({ "password": "wrong", "others": true });
+    let factor = json!({ "password": "wrong", "key": "", "code": "" });
     let try_it = |path: &str, body: &Value, from: &str| {
         let headers = [
             APP,
@@ -3272,6 +3376,10 @@ fn a_password_may_be_tried_ten_times() {
         ("password", &change, "203.0.113.7"),
         ("browsers/out", &others, "203.0.113.8"),
         ("devices/out", &others, "203.0.113.9"),
+        ("second-factor", &factor, "203.0.113.10"),
+        ("second-factor/on", &factor, "203.0.113.11"),
+        ("second-factor/codes", &factor, "203.0.113.12"),
+        ("second-factor/off", &factor, "203.0.113.13"),
     ] {
         for _ in 0..10 {
             assert_eq!(try_it(path, body, from).status, 403, "{path}");
@@ -3319,6 +3427,14 @@ fn uploads_leave_some_of_the_disk_free() {
     assert_eq!(browser.upload(&at(2, 0, "new"), b"other"), full);
     let version = after(&browser.seen(), 1);
     assert_eq!(browser.upload(&version, b"other"), full);
+    let bytes = some_bytes(3, PART);
+    let parts = Parts {
+        browser: &browser,
+        upload: 3,
+        place: at(3, 0, "in parts"),
+        size: 2 * PART,
+    };
+    assert_eq!(parts.send(0, &bytes), Err(full));
     let refused = laptop.remote.put(b"other");
     assert!(matches!(
         refused,
@@ -3559,4 +3675,219 @@ fn what_a_computer_deleted_hours_before_is_not_a_part() {
     let browser = Browser::new(&process, "ada");
     let whole = json!(["folder", 1, 5, "laptop"]);
     assert_eq!(deleted_folders(&browser), [whole]);
+}
+
+/// Wherever the connection breaks, whatever comes twice, late or too early, and also if a second window
+/// sends the same one.
+#[test]
+fn a_file_in_parts_is_that_of_a_device() {
+    let folder = empty_folder("parts");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let account = account(&folder);
+    let bytes = some_bytes(20, 24_000_000);
+    let [first, second] = [20, 21].map(|id| Parts {
+        browser: &browser,
+        upload: id,
+        place: at(id, 0, &format!("file {id}")),
+        size: bytes.len(),
+    });
+    let part = |start: usize| &bytes[start..bytes.len().min(start + PART)];
+    let (mut next, mut behind) = (0, 0);
+    while next < bytes.len() {
+        let broken = part(next);
+        if broken.len() > 5_000_000 {
+            let (_, some) = broken.split_last().unwrap();
+            drop(first.begin(&account, next, broken.len(), some));
+            // What was stored of it counts.
+            let arrived = first.send(next, b"").unwrap();
+            assert!(arrived > next);
+            next = arrived;
+            assert_eq!(first.send(0, part(0)), Ok(next));
+            assert_eq!(first.send(next + 1, part(next + 1)), Ok(next));
+        }
+        assert_eq!(browser.folder(0)["entries"], json!([]));
+        let arrived = first.send(next, part(next)).unwrap();
+        assert!(arrived > next);
+        next = arrived;
+        behind = second.send(behind, part(behind)).unwrap();
+    }
+    second.send_rest(behind, &bytes);
+
+    for id in [20, 21] {
+        assert!(browser.bytes(&format!("file/{id:032x}")) == bytes);
+    }
+    let chunks: Vec<_> = storage::chunks(&*bytes)
+        .map(|chunk| blake3::hash(&chunk.unwrap()))
+        .collect();
+    let content = Content(blake3::hash(&bytes).into());
+    let mut laptop = Laptop::new(&process, "ada");
+    let there = laptop.remote.chunks(content).unwrap();
+    assert_eq!(there, Some(chunks.clone()));
+    assert_eq!(count_chunks(&account), chunks.len());
+    assert_eq!(laptop.journal().len(), 2);
+}
+
+/// Its user gives it another name, or sees what came in between, and no byte has to come again.
+#[test]
+fn what_has_arrived_waits_for_its_place() {
+    let folder = empty_folder("parts-elsewhere");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    let account = account(&folder);
+    let size = 20_000_000;
+    // All of it in one part, during which something happens.
+    let send = |parts: &Parts, bytes: &[u8], change: &mut dyn FnMut()| {
+        let (first, second) = bytes.split_at(PART);
+        let mut stream = parts.begin(&account, 0, size, first);
+        change();
+        stream.write_all(second).unwrap();
+        let mut answer = String::new();
+        stream.read_to_string(&mut answer).unwrap();
+        answer
+    };
+
+    let bytes = some_bytes(20, size);
+    let mut parts = Parts {
+        browser: &browser,
+        upload: 1,
+        place: at(20, 0, "name"),
+        size,
+    };
+    let answer = send(&parts, &bytes, &mut || {
+        assert_eq!(browser.post("create", &at(1, 0, "name")), done());
+    });
+    assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
+    assert_eq!(parts.send(size, b""), Err(refused(409, "taken")));
+    parts.place = at(20, 0, "other name");
+    let chunks = count_chunks(&account);
+    // The answer can be lost.
+    for _ in 0..2 {
+        assert_eq!(parts.send(0, b""), Ok(size));
+    }
+    assert!(browser.bytes(&format!("file/{:032x}", 20)) == bytes);
+    assert_eq!(count_chunks(&account), chunks);
+    assert_eq!(laptop.journal().len(), 2);
+
+    let bytes = some_bytes(21, size);
+    parts.upload = 2;
+    parts.place = after(&browser.seen(), 20);
+    let answer = send(&parts, &bytes, &mut || {
+        laptop.put(b"theirs");
+        laptop.change(&vec![edit(20, b"theirs")]);
+    });
+    assert!(answer.starts_with("HTTP/1.1 409"), "{answer}");
+    assert_eq!(parts.send(size, b""), Err(refused(409, "changed")));
+    parts.place = after(&browser.seen(), 20);
+    for _ in 0..2 {
+        assert_eq!(parts.send(0, b""), Ok(size));
+    }
+    assert!(browser.bytes(&format!("file/{:032x}", 20)) == bytes);
+    assert_eq!(laptop.journal().len(), 4);
+}
+
+#[test]
+fn an_upload_in_parts_begins_anew_after_a_kill() {
+    let folder = empty_folder("parts-kill");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let account = account(&folder);
+    let bytes = some_bytes(20, 20_000_000);
+    let parts = Parts {
+        browser: &browser,
+        upload: 1,
+        place: at(20, 0, "large"),
+        size: bytes.len(),
+    };
+    let next = parts.send(0, &bytes[..PART]).unwrap();
+    let rest = bytes.len() - next;
+    let _stream = parts.begin(&account, next, rest, &bytes[next..next + 5_000_000]);
+    let (place, cookie) = (parts.place.clone(), browser.cookie.clone());
+    drop(process);
+
+    let process = Process::start(&folder);
+    let browser = Browser {
+        process: &process,
+        cookie,
+        account: "ada".into(),
+    };
+    assert_eq!(browser.folder(0)["entries"], json!([]));
+    let parts = Parts {
+        browser: &browser,
+        upload: 1,
+        place,
+        size: bytes.len(),
+    };
+    assert_eq!(parts.send(next, &bytes[next..]), Ok(0));
+    parts.send_rest(0, &bytes);
+    assert!(browser.bytes(&format!("file/{:032x}", 20)) == bytes);
+    // What was there already is a part of it now.
+    assert_eq!(count_chunks(&account), storage::chunks(&*bytes).count());
+}
+
+#[test]
+fn only_the_browser_itself_goes_on_and_nothing_stays_after_it() {
+    const SIZE: usize = 20_000_000;
+    fn of<'a>(browser: &'a Browser<'a>) -> Parts<'a> {
+        Parts {
+            browser,
+            upload: 1,
+            place: at(20, 0, "large"),
+            size: SIZE,
+        }
+    }
+    let folder = empty_folder("parts-end");
+    create_account(&folder, "ada");
+    create_account(&folder, "bob");
+    let process = Process::start(&folder);
+    let ada = Browser::new(&process, "ada");
+    let bytes = some_bytes(20, SIZE);
+    let next = of(&ada).send(0, &bytes[..PART]).unwrap();
+    assert!(next > 0);
+    let end = json!({ "upload": format!("{:032x}", 1) });
+    for name in ["bob", "ada"] {
+        let other = Browser::new(&process, name);
+        assert_eq!(of(&other).send(next, &bytes[next..]), Ok(0));
+        assert_eq!(other.post("part/end", &end), done());
+    }
+    assert_eq!(of(&ada).send(next, b""), Ok(next));
+
+    assert_eq!(ada.post("part/end", &end), done());
+    assert_eq!(count_all_chunks(&folder), 0);
+    assert_eq!(of(&ada).send(next, &bytes[next..]), Ok(0));
+    of(&ada).send(0, &bytes[..PART]).unwrap();
+    assert!(count_all_chunks(&folder) > 0);
+    assert_eq!(ada.post("logout", &Value::Null), done());
+    assert_eq!(count_all_chunks(&folder), 0);
+    assert_eq!(of(&ada).send(next, &bytes[next..]).unwrap_err().0, 401);
+}
+
+#[test]
+fn a_part_that_cannot_be_stored_leaves_nothing() {
+    let folder = empty_folder("parts-no-space");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let browser = Browser::new(&process, "ada");
+    let account = account(&folder);
+    let bytes = some_bytes(20, 20_000_000);
+    let parts = Parts {
+        browser: &browser,
+        upload: 1,
+        place: at(20, 0, "large"),
+        size: bytes.len(),
+    };
+    let next = parts.send(0, &bytes[..PART]).unwrap();
+    let unfinished = account.join("unfinished");
+    fs::remove_dir_all(&unfinished).unwrap();
+    assert_eq!(parts.send(next, &bytes[next..]).unwrap_err().0, 500);
+    assert_eq!(count_chunks(&account), 0);
+
+    fs::create_dir(&unfinished).unwrap();
+    assert_eq!(parts.send(next, &bytes[next..]), Ok(0));
+    parts.send_rest(0, &bytes);
+    assert!(browser.bytes(&format!("file/{:032x}", 20)) == bytes);
 }

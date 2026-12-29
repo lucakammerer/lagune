@@ -545,7 +545,10 @@ impl Device {
         let matched = |disk| self.ignored_on(disk, |_, _| false, |_, _| false);
         let lost = &matched(before)? - &matched(now)?;
         for id in lost.intersection(&self.ignored) {
-            if let Some(stay) = self.stays.get_mut(id) {
+            // If its user has just moved a folder above, the device never saw it ignored there.
+            let entry = now.get(&path(&self.local, *id));
+            let is_known = entry.is_some_and(|entry| entry.id == *id);
+            if let Some(stay) = self.stays.get_mut(id).filter(|_| is_known) {
                 stay.must_stay |= stay.rules.is_some();
             }
         }

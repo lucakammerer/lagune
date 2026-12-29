@@ -16,7 +16,7 @@ use std::{
     panic,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -38,8 +38,13 @@ const FOLDER: &str = "KILLED_SERVER";
 const ADDRESS: &str = "KILLED_SERVER_ADDRESS";
 
 /// How many histories there are without either of them, and how many at the same time.
-const HISTORIES: u64 = 16;
+const HISTORIES: u64 = 40;
 const THREADS: u64 = 4;
+
+/// How often a program was killed at one of its writes, and how often the server and a computer were in the
+/// same round.
+static KILLS: AtomicUsize = AtomicUsize::new(0);
+static TOGETHER: AtomicUsize = AtomicUsize::new(0);
 
 const UNFINISHED: &str = ".cloud-unfinished";
 
@@ -74,6 +79,12 @@ impl Random {
 /// Ends with `kill -9`, unless it is dead already.
 struct Process(Child);
 
+impl Process {
+    fn is_dead(&mut self) -> bool {
+        self.0.try_wait().unwrap().is_some()
+    }
+}
+
 impl Drop for Process {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -95,7 +106,11 @@ fn traced(kill: Option<&str>) -> Command {
 
 /// What it says goes there, so that it never waits for somebody who reads it.
 fn log(path: &Path) -> File {
-    File::options().create(true).append(true).open(path).unwrap()
+    File::options()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap()
 }
 
 /// `None` if it is killed before it listens.
@@ -169,7 +184,9 @@ impl Computer {
         let mut files = fs::read_dir(state.join("lagune")).unwrap();
         let file = files.find_map(|entry| {
             let path = entry.unwrap().path();
-            path.extension().is_some_and(|it| it == "status").then_some(path)
+            path.extension()
+                .is_some_and(|it| it == "status")
+                .then_some(path)
         })?;
         // The program does not say it that exactly. Asked before, or it could be about a later sync.
         let since = fs::metadata(file).unwrap().modified().unwrap();
@@ -361,7 +378,10 @@ impl History {
         });
         let Upload { id, bytes, next } = &mut upload;
         let end = bytes.len().min(*next + 1_500_000);
-        let place = format!(r#"{{"id":"{id:032x}","parent":"{:032x}","name":"upload {id}"}}"#, 0);
+        let place = format!(
+            r#"{{"id":"{id:032x}","parent":"{:032x}","name":"upload {id}"}}"#,
+            0
+        );
         let size = bytes.len();
         let part = format!(r#"{{"upload":"{id:032x}","start":{next},"size":{size}}}"#);
         let answer = ureq::post(format!("http://{}/web/part", self.address))
@@ -442,7 +462,7 @@ impl History {
                 self.computers[who].start(kill.as_deref());
             }
         }
-        let calls = ["write", "pwrite64", "fsync", "rename", "unlink", "sendto"];
+        let calls = ["write", "pwrite64", "fsync", "rename", "unlink", "writev"];
         let kill = is_killed(2).then(|| self.random.kill(&calls));
         if kill.is_some() || self.server.is_none() {
             self.start_server(kill.as_deref());
@@ -452,12 +472,24 @@ impl History {
             let pause = self.random.below(150);
             thread::sleep(Duration::from_millis(pause as u64));
         }
-        for who in (0..2).filter(|who| is_killed(*who)) {
-            self.computers[who].program = None;
-        }
+        // Without a server, it was killed before it listened.
+        let is_server_dead = self.server.as_mut().is_none_or(Process::is_dead);
+        assert!(is_killed(2) || !is_server_dead, "the server just ended");
         if is_killed(2) {
             self.server = None;
         }
+        let mut dead = 0;
+        for who in 0..2 {
+            let program = &mut self.computers[who].program;
+            let is_dead = program.as_mut().is_none_or(Process::is_dead);
+            assert!(is_killed(who) || !is_dead, "computer {who} just stopped");
+            if is_killed(who) {
+                *program = None;
+                dead += usize::from(is_dead);
+            }
+        }
+        KILLS.fetch_add(dead + usize::from(is_server_dead), Ordering::Relaxed);
+        TOGETHER.fetch_add((is_server_dead && dead > 0).into(), Ordering::Relaxed);
         for computer in &self.computers {
             for (path, hash) in computer.files() {
                 assert!(self.saved.contains(&hash), "{path:?} is half a file");
@@ -562,7 +594,11 @@ fn main() {
         let accounts = Accounts::open(folder.as_ref()).unwrap();
         return server::serve(accounts, &env::var(ADDRESS).unwrap(), None).unwrap();
     }
-    let get = |name| env::var(name).ok().map(|value| value.parse::<u64>().unwrap());
+    let get = |name| {
+        env::var(name)
+            .ok()
+            .map(|value| value.parse::<u64>().unwrap())
+    };
     let (seed, seconds) = (get("KILL_SEED"), get("KILL_SECONDS"));
     let first = seed.unwrap_or(1);
     let start = Instant::now();
@@ -596,5 +632,7 @@ fn main() {
         }
     });
     let count = next.into_inner() - first - THREADS;
-    println!("{count} histories in {} s", start.elapsed().as_secs());
+    let [kills, together] = [&KILLS, &TOGETHER].map(|count| count.load(Ordering::Relaxed) as u64);
+    println!("{count} histories, {kills} kills at a write, {together} times server and computer");
+    assert!(count < HISTORIES || kills > count && together > 0);
 }

@@ -307,7 +307,7 @@ fn what_the_server_confirmed_survives_every_kill() {
     assert!(!go_on(&folder.join("0"), &user, &[]));
     let trace = fs::read_to_string(folder.join("0.trace")).unwrap();
     let faults = kills(&trace);
-    for call in ["pwrite64", "fsync", "rename", "sendto"] {
+    for call in ["pwrite64", "fsync", "rename", "writev"] {
         let is_it = |fault: &String| fault.starts_with(&format!("inject={call}:"));
         assert!(faults.iter().any(is_it), "no {call} in {faults:?}");
     }
@@ -393,6 +393,8 @@ fn a_kill_while_old_versions_go_takes_nothing_else() {
         let Some(mut process) = start(folder, &args, &["30"]) else {
             return true;
         };
+        // It collects only for accounts that somebody uses. There is no answer if this kills it.
+        let _ = Remote::new(&process.url(), &token).sync(0, Cursor::START, &Batch::new());
         let start = Instant::now();
         while old.iter().any(is_there) {
             if process.child.try_wait().unwrap().is_some() {

@@ -1958,6 +1958,32 @@ fn what_takes_the_place_of_a_hidden_folder_may_stay_ignored() {
     }
 }
 
+/// The old `.env` is not in the hidden folder any more, and rules come and go where it is now. The new one
+/// still has its old place.
+#[test]
+fn what_takes_a_place_in_a_hidden_folder_may_stay_ignored() {
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env", ".cloudignore=old", "web/x=0"]);
+        sync(&mut world);
+        add(&mut world, 1, &["web/.env=1", "out/.git/"]);
+        world.catch_up(1).unwrap();
+        world.disks[0].remove(".gitignore");
+        sync(&mut world);
+        world.disks[1].relocate("web", "out/.git/web");
+        world.disks[1].relocate("out/.git/web/.env", "old");
+        add(&mut world, 1, &["out/.git/web/.env=2"]);
+        sync(&mut world);
+        world.disks[0].remove(".cloudignore");
+        sync(&mut world);
+        world.disks[1].relocate("out/.git/web", "web");
+        sync(&mut world);
+        assert!(!on_server(&world).contains("web/.env=2"), "seed {seed}");
+        world.users.contradicted = true;
+        assert_eq!(world.settle(), Ok(()), "seed {seed}");
+    }
+}
+
 /// The same with a folder that others have deleted and that is only left because of its `.env`. Another one
 /// has its name since, so it is `web (conflict)` now. Nothing but that place says where it was last.
 #[test]

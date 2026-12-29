@@ -80,6 +80,8 @@ jobs:
           fails -p sim --lib what_is_in_a_folder_that_was_sent
           without 's/self.log_as_new(device, id, item);$/let _ = (device, id, item);/' crates/sim/src/users.rs
           fails -p sim --lib what_a_computer_that_went_back_sends_again
+          without '/self.stays_before.extend(before.map(|stay| (id, stay)));/{x;s/^/x/;/^x$/{x;b};x;d}' crates/sim/src/device.rs
+          fails -p sim --lib what_takes_a_place_in_a_hidden_folder
           test -z "$bad"
   # The exceptions of the simulator must not hide the mistakes that it found.
   noticed:

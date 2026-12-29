@@ -478,7 +478,9 @@ impl Device {
                     rules: is_within.then(|| rules.clone()),
                     must_stay: false,
                 };
-                self.stays.insert(id, stay);
+                // Its old place can be in a folder where nobody looks.
+                let before = self.stays.insert(id, stay);
+                self.stays_before.extend(before.map(|stay| (id, stay)));
             }
         }
     }

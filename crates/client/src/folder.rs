@@ -596,7 +596,8 @@ impl Folder {
         let (now, is_complete) = match self.walk(synced, remote, new_id) {
             Ok(walked) => walked,
             Err(error) => {
-                self.found = before;
+                let failed = mem::replace(&mut self.found, before);
+                self.keep(&failed);
                 return Err(error);
             }
         };
@@ -685,6 +686,11 @@ impl Folder {
         let Kind::File(content) = node.kind else {
             return None;
         };
+        // To open a pipe would already wake up whoever writes to it.
+        let there = look(folder, node.name.as_ref()).ok()??;
+        if FileType::from_raw_mode(there.st_mode) != FileType::RegularFile {
+            return None;
+        }
         let file = open_file(folder, node.name.as_ref()).ok()??;
         let stat = fstat(&file).ok()?;
         let (key, mount) = name_to_handle_at(&file, Path::new(""), AT_EMPTY_PATH).ok()?;
@@ -1378,6 +1384,11 @@ impl Folder {
             return Ok(Some(folder));
         }
         for name in tree.names(id) {
+            // To open it would mount a disk that is only mounted when somebody needs it.
+            let there = look(&folder, name.as_ref())?;
+            if there.is_none_or(|stat| stat.st_dev != self.disk) {
+                return Ok(None);
+            }
             folder = match open_folder(&folder, name) {
                 Ok(folder) => folder,
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),

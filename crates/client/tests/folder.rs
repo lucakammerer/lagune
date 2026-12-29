@@ -564,22 +564,15 @@ fn a_new_version_does_not_replace_what_is_saved_at_that_moment() {
             let begin = Instant::now();
             device.folder.apply(&op, &mut &b"new"[..]).unwrap();
             time = begin.elapsed();
-            eprintln!("MEASURE apply {time:?}");
             is_over.store(true, Ordering::Relaxed);
             user.join().unwrap()
         });
         device.remote.apply(&op).unwrap();
-        let begin = Instant::now();
         device.scan();
-        eprintln!("MEASURE scan {:?}", begin.elapsed());
         assert!(device.contents().contains(&last), "{number}: {last}");
-        let begin = Instant::now();
         fs::remove_dir_all(&device.path).unwrap();
-        eprintln!("MEASURE remove {:?}", begin.elapsed());
         fs::create_dir(&device.path).unwrap();
-        let begin = Instant::now();
         device.folder = Folder::open(&device.path).unwrap();
-        eprintln!("MEASURE open {:?}", begin.elapsed());
     }
 }
 

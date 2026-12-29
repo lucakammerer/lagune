@@ -237,9 +237,7 @@ impl Events {
         // A flush creates a file.
         let is_possible = !only_looks && self.failed.is_none_or(|time| time.elapsed() >= DEAF);
         if id == FileId::ROOT && self.stream.is_none() && is_possible {
-            let begin = Instant::now();
             self.stream = start(folder).ok();
-            eprintln!("MEASURE start {:?}", begin.elapsed());
         }
         self.stream.is_some()
     }
@@ -253,12 +251,9 @@ impl Events {
             if self.is_behind.replace(false) {
                 is_lost = self.flushes == FLUSHES;
                 self.flushes += 1;
-                let start = Instant::now();
-                if !is_lost && let Err(error) = stream.flush() {
-                    eprintln!("MEASURE failed {error:?}");
+                if !is_lost && stream.flush().is_err() {
                     (is_lost, self.failed) = (true, Some(Instant::now()));
                 }
-                eprintln!("MEASURE flush {:?}", start.elapsed());
             }
             let heard = stream.wait(Duration::ZERO);
             self.note(&heard, found);
@@ -309,10 +304,7 @@ impl Events {
                         is_new: true,
                     });
                 }
-                _ => {
-                    eprintln!("MEASURE lost {event:?}");
-                    return self.lose();
-                }
+                _ => return self.lose(),
             }
         }
         self.waiting.extend(moved.into_iter().map(|id| Event::In {

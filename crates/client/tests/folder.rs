@@ -527,6 +527,16 @@ fn a_file_that_becomes_unreadable_during_a_download_stays() {
     assert_eq!(device.contents(), BTreeSet::from(["old".into()]));
 }
 
+/// Puts `new` in the place of `path`, as programs do. While two files swap places, macOS can say that there is
+/// no such file, but not for longer.
+fn save_as(new: &Path, path: &Path) {
+    let start = Instant::now();
+    while let Err(error) = fs::rename(new, path) {
+        let is_known = cfg!(target_os = "macos") && error.kind() == io::ErrorKind::NotFound;
+        assert!(is_known && start.elapsed().as_secs() < 10, "{error}");
+    }
+}
+
 /// The user saves at the very moment at which a new version replaces the file. Only once in every second
 /// round, because whoever saves again and again has the last version anyway.
 #[test]
@@ -553,7 +563,7 @@ fn a_new_version_does_not_replace_what_is_saved_at_that_moment() {
                 for save in 0.. {
                     let mine = format!("mine {number} {save}");
                     fs::write(&new, &mine).unwrap();
-                    fs::rename(&new, &path).unwrap();
+                    save_as(&new, &path);
                     if is_once || is_over.load(Ordering::Relaxed) {
                         return mine;
                     }

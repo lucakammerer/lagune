@@ -1,0 +1,39 @@
+# Only for a measurement.
+name: measure
+on:
+  push:
+    branches: [work/engine-measure]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: 0
+jobs:
+  survey:
+    strategy:
+      fail-fast: false
+      matrix:
+        mistakes:
+          - "61:1320000000000 62:1321000000000 63:1323000000000 0:1324000000000"
+          - "66:1325000000000 65:1326000000000 10:1327000000000 44:1328000000000"
+          - "67:1329000000000 12:1330000000000 13:1331000000000 43:1332000000000"
+          - "68:1333000000000 24:1334000000000 50:1335000000000 0:1336000000000"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked -p sim --example survey
+      - run: |
+          for it in ${{ matrix.mistakes }}; do
+            target/release/examples/survey 900 ${it#*:} ${it%:*} > out.${it#*:} 2> errors.${it#*:} &
+          done
+          wait
+          for it in out.*; do tail -n 2 $it; grep -c 'before, .* after$' $it || true; done
+          tail -n 3 errors.*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: out-${{ strategy.job-index }}
+          path: out.*
+          retention-days: 5

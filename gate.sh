@@ -43,7 +43,6 @@ mac_client() {
   PLACES="$PWD/target/tmp:/Volumes/direct:/private/tmp/measure"
   export PLACES
   cargo test --locked -p client --test measure -- --nocapture
-  cargo test --locked -p client --test folder a_synced_folder_that_was_deleted || true
   sed -i '' 's/LATENCY: f64 = 0.1/LATENCY: f64 = 0.0/' crates/fsevents/src/lib.rs
   cargo test --locked -p client --test measure -- --nocapture
 }

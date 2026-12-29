@@ -18,7 +18,11 @@ use protocol::{RESTORED, Refusal, SignedIn};
 use status::Status;
 
 const USAGE: &str = "\
-usage: lagune login <url> <account> <device>
+usage: lagune check <folder> [--all]
+           Says before the first sync what in the folder would stay behind, and what would be different
+           on the server or on another computer. Names the largest of each kind, or all. Changes nothing,
+           and needs neither a server nor an account. Reads all files, which can take long.
+       lagune login <url> <account> <device>
            Reads the password from the standard input. The device is a name by which you recognise
            this computer, for example laptop. Unless the server is on this computer, the address
            has to begin with https. If the account has a second factor, it asks for the code and
@@ -65,6 +69,8 @@ fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let texts: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
     let result = match texts[..] {
+        ["check", _] => check(args[1].as_ref(), false),
+        ["check", _, "--all"] => check(args[1].as_ref(), true),
         ["login", url, account, device] => login(url, account, device),
         ["sync", _] => sync(args[1].as_ref()),
         ["plan", _] => plan(args[1].as_ref()),
@@ -96,6 +102,15 @@ fn main() -> ExitCode {
 /// log is full.
 fn say(message: impl Display) {
     let _ = writeln!(io::stderr(), "{message}");
+}
+
+fn check(folder: &Path, all: bool) -> Result<(), Error> {
+    let text = client::check(folder, all).map_err(|error| {
+        let message = format!("cannot check {folder:?}: {error}");
+        Error::Disk(io::Error::new(error.kind(), message))
+    })?;
+    let written = io::stdout().write_all(text.as_bytes());
+    written.map_err(Error::Disk)
 }
 
 fn login(url: &str, account: &str, device: &str) -> Result<(), Error> {

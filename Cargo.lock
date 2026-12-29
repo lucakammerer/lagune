@@ -262,6 +262,7 @@ dependencies = [
  "server",
  "socket2",
  "storage",
+ "unicode-normalization",
  "ureq",
 ]
 

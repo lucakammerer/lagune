@@ -3,7 +3,8 @@
 import * as api from "./api.ts";
 import { failure } from "./folder.ts";
 import { ago } from "./names.ts";
-import { ask, button, create, newName, openDialog, say, segments, shown, shut, topOf, warn, windowOf } from "./page.ts";
+import { afterwards, ask, button, copyable, create, newName, openDialog, rowOf, say, segments, shown, shut, topOf, windowOf } from "./page.ts";
+import { codeField, secondFactor } from "./second-factor.ts";
 import { chosenTheme, chooseTheme, type Theme } from "./theme.ts";
 import { language, website, words } from "./words.ts";
 
@@ -29,10 +30,6 @@ export function deviceLines(devices: api.Device[]): { id: string; name: string; 
   });
 }
 
-function rowOf(label: Node | string, ...rest: (Node | string)[]): HTMLElement {
-  return create("div", { className: "sr-row" }, create("div", {}, label), ...rest);
-}
-
 /** As the README says it, with this server and this account in it. */
 function connecting(): HTMLElement {
   const { account = "" } = api;
@@ -46,15 +43,7 @@ function connecting(): HTMLElement {
     [words.connectSync, `mkdir -p ~/${folder}\nlagune sync ~/${folder}`],
   ];
   const items = steps.map(([title, command, text]) => {
-    const copy = button("link", words.copy, async () => {
-      // Without TLS the browser does not have it.
-      const isCopied = await (async () => navigator.clipboard.writeText(command))().then(() => true, () => false);
-      if (isCopied) say(words.copied);
-      else warn(words.notCopied);
-    });
-    copy.ariaLabel = words.copyThis(title);
-    const code = create("pre", { tabIndex: 0, textContent: command });
-    const parts = [create("div", { className: "sr-row" }, create("b", { textContent: title }), copy), code];
+    const parts = copyable(title, command, words.copyThis(title));
     if (text) parts.push(create("p", { className: "m s", textContent: text }));
     return create("li", {}, ...parts);
   });
@@ -117,6 +106,15 @@ export function settings(options: {
       void showBrowsers(browsers, closing.signal);
       void reload();
     };
+    const factor = button("link", words.manage, () => {
+      let next = () => {};
+      const look = async (password: string) => {
+        const found = await api.secondFactor(password);
+        next = () => secondFactor(password, found);
+      };
+      askPassword(words.secondFactor, words.factorText, words.goOn, look, (dialog) => afterwards(dialog, next));
+    });
+    factor.ariaLabel = words.manageFactor;
     parts.push(
       heading(words.account),
       create(
@@ -130,6 +128,7 @@ export function settings(options: {
           }),
         ),
         rowOf(words.password, button("link", words.changePassword, () => changePassword(lookAgain))),
+        rowOf(words.secondFactor, factor),
       ),
       heading(words.browsers),
       browsers,
@@ -229,12 +228,22 @@ const user = () => create("input", { type: "text", autocomplete: "username", val
 
 /** Asks for the password first. */
 function signOut(title: string, text: string | undefined, act: (password: string) => Promise<void>, done: () => void): void {
+  askPassword(title, text, words.signOut, act, done);
+}
+
+function askPassword(
+  title: string,
+  text: string | undefined,
+  action: string,
+  act: (password: string) => Promise<void>,
+  done: (dialog: HTMLDialogElement) => void,
+): void {
   const { input, label } = passwordField(words.password, "current-password");
-  const { wrong } = ask({
+  const { dialog, wrong } = ask({
     title,
     ...(text && { text }),
     content: [user(), label],
-    action: words.signOut,
+    action,
     act: async () => {
       const why = input.value ? await failure(() => act(input.value)) : "password";
       if (api.isOut(why)) return undefined;
@@ -245,7 +254,7 @@ function signOut(title: string, text: string | undefined, act: (password: string
         return words.passwordIsWrong;
       }
       if (why) return words.why[why];
-      done();
+      done(dialog);
       return undefined;
     },
   });
@@ -257,6 +266,9 @@ function signOut(title: string, text: string | undefined, act: (password: string
 function changePassword(done: () => void): void {
   const old = passwordField(words.oldPassword, "current-password");
   const fresh = passwordField(words.newPassword, "new-password");
+  // Until the server asks for one.
+  const code = codeField();
+  code.place.hidden = true;
   const rule = create("p", { className: "s", id: newName(), textContent: words.newPasswordRule });
   const isSeen = create("input", { type: "checkbox" });
   isSeen.addEventListener("change", () => {
@@ -273,12 +285,13 @@ function changePassword(done: () => void): void {
       old.label,
       fresh.label,
       rule,
+      code.place,
       create("label", { className: "check" }, isSeen, words.showPasswords),
       create("label", { className: "check" }, withDevices, words.devicesToo),
     ],
     action: words.changePassword,
     act: async () => {
-      const bad = (input: HTMLInputElement, why: "password" | "short") => {
+      const bad = (input: HTMLInputElement, why: "password" | "short" | "code" | "code needed") => {
         // What went wrong says it already.
         rule.hidden = why === "short";
         input.ariaInvalid = "true";
@@ -289,17 +302,24 @@ function changePassword(done: () => void): void {
       if (!old.input.value) return bad(old.input, "password");
       if ([...fresh.input.value].length < SHORTEST) return bad(fresh.input, "short");
       const devices = withDevices.checked;
-      const why = await failure(() => api.changePassword(old.input.value, fresh.input.value, devices));
+      const why = await failure(() => api.changePassword(old.input.value, fresh.input.value, devices, code.input.value));
       if (api.isOut(why)) return undefined;
       if (why === "password") return bad(old.input, why);
       if (why === "short") return bad(fresh.input, why);
+      if (why === "code needed" && code.place.hidden) {
+        code.place.hidden = false;
+        code.input.focus();
+        // Nothing is wrong yet.
+        return "";
+      }
+      if (why === "code" || why === "code needed") return bad(code.input, why);
       if (why) return words.why[why];
       say(words.passwordChanged(devices));
       done();
       return undefined;
     },
   });
-  for (const { input } of [old, fresh]) {
+  for (const { input } of [old, fresh, code]) {
     input.setAttribute("aria-errormessage", wrong.id);
     input.addEventListener("input", () => {
       input.ariaInvalid = null;

@@ -4,8 +4,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { Page } from "playwright-core";
-import { dialogs, file, heading, openIn, openSettings, said, signOut } from "./chrome.ts";
-import { browse, PASSWORD } from "./server.ts";
+import { dialogs, file, heading, openIn, openSettings, PHONE, said, signOut, VIEW } from "./chrome.ts";
+import { browse, codeOf, PASSWORD } from "./server.ts";
+import { turnOnIn } from "./visit.ts";
 
 const press = (page: Page, name: string) => dialogs(page).last().getByRole("button", { name, exact: true }).click();
 const close = async (page: Page) => {
@@ -165,6 +166,92 @@ test("a new password needs the old one, and signs out all others, computers only
   await page.keyboard.press("Enter");
   await heading(page, "Dateien").waitFor();
 });
+
+for (const [language, options] of [["de", {}], ["en", PHONE]] as const) {
+  test(`a second factor, from the picture to turning it off again: ${language}`, async (t) => {
+    const { page } = await openIn(t, "", options);
+    const is = (german: string, english: string) => (language === "de" ? german : english);
+    await page.context().grantPermissions(["clipboard-read", "clipboard-write"]);
+    await page.evaluate((language) => localStorage.setItem("language", language), language);
+    await page.reload();
+    const window = (german: string, english: string) => page.getByRole("dialog", { name: is(german, english), exact: true });
+    const pressIn = (name: string) => dialogs(page).last().getByRole("button", { name, exact: true }).click();
+    const toSettings = () => page.getByRole("button", { name: is("Einstellungen", "Settings") }).filter({ visible: true }).click();
+    const code = page.getByLabel(is("Code aus der App", "Code from the app")).filter({ visible: true });
+    const isWrong = () => page.getByRole("alert").getByText(is("Der Code ist falsch", "The code is wrong")).waitFor();
+    const copied = () => page.evaluate(() => navigator.clipboard.readText());
+    const manage = async (password: string) => {
+      await pressIn(is("Zweiten Faktor verwalten", "Manage the second factor"));
+      await window("Zweiter Faktor", "Second factor").getByLabel(is("Passwort", "Password")).fill(password);
+      await page.keyboard.press("Enter");
+    };
+    const signInAgain = async (password: string) => {
+      await pressIn(is("Abmelden", "Sign out"));
+      await page.getByLabel("Name").fill("ada");
+      await page.getByLabel(is("Passwort", "Password")).fill(password);
+      await page.keyboard.press("Enter");
+    };
+
+    await toSettings();
+    await manage(PASSWORD);
+    const { key, codes } = await turnOnIn(page, async () => {
+      await pressIn(is("Schlüssel kopieren", "Copy the key"));
+      assert.match(await copied(), /^([A-Z2-7]{4} ){7}[A-Z2-7]{4}$/);
+      await code.fill("12345");
+      await page.keyboard.press("Enter");
+      await isWrong();
+      assert.equal(await code.evaluate((input) => input === document.activeElement), true);
+    });
+    // A press beside the only sight of them must not close it.
+    await page.mouse.click(4, 4);
+    await pressIn(is("Codes kopieren", "Copy the codes"));
+    assert.deepEqual([codes.length, await copied()], [10, codes.join("\n")]);
+    await pressIn(is("Fertig", "Done"));
+
+    await window("Einstellungen", "Settings").waitFor();
+    await signInAgain("wrong");
+    await page.getByRole("alert").getByText(is("Name oder Passwort", "name or the password")).waitFor();
+    assert.equal(await code.count(), 0, "a stranger learns nothing");
+    await page.getByLabel(is("Passwort", "Password")).fill(PASSWORD);
+    await page.keyboard.press("Enter");
+    await code.waitFor();
+    assert.equal(await code.evaluate((input) => input === document.activeElement), true);
+    assert.equal(await page.getByRole("alert").innerText(), "", "nothing is wrong yet");
+    await code.fill(codeOf(key, 5));
+    await page.keyboard.press("Enter");
+    await isWrong();
+    await code.fill(codeOf(key, 1));
+    await page.keyboard.press("Enter");
+    await page.locator(`${VIEW} h1`).waitFor();
+
+    const fresh = "lang genug für alle";
+    await toSettings();
+    await pressIn(is("Passwort ändern", "Change password"));
+    await page.getByLabel(is("Bisheriges Passwort", "Current password")).fill(PASSWORD);
+    await page.getByLabel(is("Neues Passwort", "New password")).fill(fresh);
+    await page.keyboard.press("Enter");
+    await code.fill(codes[0] ?? "");
+    await page.keyboard.press("Enter");
+    await said(page, is("Das Passwort ist geändert.", "The password is changed."));
+
+    await manage(fresh);
+    await dialogs(page).last().getByText(is("noch 9 übrig", "9 left")).waitFor();
+    await pressIn(is("Neue erzeugen", "Make new ones"));
+    await code.fill(codes[1] ?? "");
+    await page.keyboard.press("Enter");
+    const others = await window("Codes für den Notfall", "Codes for an emergency").locator("pre").innerText();
+    assert.ok(codes.every((code) => !others.includes(code)));
+    await pressIn(is("Fertig", "Done"));
+    await manage(fresh);
+    await pressIn(is("Ausschalten", "Turn off"));
+    await code.fill(others.split("\n")[0] ?? "");
+    await page.keyboard.press("Enter");
+    await said(page, is("Der zweite Faktor ist ausgeschaltet.", "The second factor is off."));
+    await window("Einstellungen", "Settings").waitFor();
+    await signInAgain(fresh);
+    await page.locator(`${VIEW} h1`).waitFor();
+  });
+}
 
 test("without a device the settings say how a computer gets the folder, with this server in the commands", async (t) => {
   const { page, server } = await openIn(t);

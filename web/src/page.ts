@@ -574,6 +574,30 @@ export interface Action {
   isOn?: boolean;
 }
 
+/** Something to do as soon as `dialog` is gone, because the next window has the focus only then. */
+export function afterwards(dialog: HTMLDialogElement, act: () => void): void {
+  if (dialog.open) dialog.addEventListener("close", act, { once: true });
+  else act();
+}
+
+/** One line in a window. */
+export function rowOf(label: Node | string, ...rest: (Node | string)[]): HTMLElement {
+  return create("div", { className: "sr-row" }, create("div", {}, label), ...rest);
+}
+
+/** A text to take elsewhere, below a line with a button for that. `label` is what a screen reader says of it. */
+export function copyable(title: string, text: string, label: string): HTMLElement[] {
+  const copy = button("link", words.copy, async () => {
+    // Without TLS the browser does not have it.
+    const isCopied = await (async () => navigator.clipboard.writeText(text))().then(() => true, () => false);
+    if (isCopied) say(words.copied);
+    else warn(words.notCopied);
+  });
+  copy.ariaLabel = label;
+  const row = create("div", { className: "sr-row" }, create("b", { textContent: title }), copy);
+  return [row, create("pre", { tabIndex: 0, textContent: text })];
+}
+
 /** Where a menu belongs: a button, or the place that was pressed. */
 export type Place = Element | MouseEvent;
 

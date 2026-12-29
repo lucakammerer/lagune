@@ -6,6 +6,7 @@ import type { Page } from "playwright-core";
 import {
   choose, dialogs, field, file, heading, item, look, menuOf, names, openSettings, pick, row, said, signOut, VIEW,
 } from "./chrome.ts";
+import { codeOf, PASSWORD } from "./server.ts";
 
 /** Roles, names, contrast and whatever else can be found by looking at the page. */
 export async function check(page: Page, what: string): Promise<void> {
@@ -17,6 +18,45 @@ export async function check(page: Page, what: string): Promise<void> {
     return violations.map(({ id, nodes }) => `${id}: ${nodes.map(({ html }) => html).join(" ")}`);
   });
   assert.deepEqual(found, [], what);
+}
+
+/** From the settings and back there. */
+async function visitSecondFactor(page: Page, see: (what: string) => Promise<void>): Promise<void> {
+  const inside = (name: string) => page.getByRole("dialog", { name, exact: true });
+  const manage = async () => {
+    await inside("Einstellungen").getByRole("button", { name: "Zweiten Faktor verwalten" }).click();
+    await inside("Zweiter Faktor").getByLabel("Passwort").fill(PASSWORD);
+    await page.keyboard.press("Enter");
+  };
+  await manage();
+  const { key } = await turnOnIn(page, async () => {
+    await page.keyboard.press("Enter");
+    await page.getByText("Gib auch den Code aus der App").waitFor();
+    await see("second-factor-new");
+  });
+  await see("second-factor-codes");
+  await inside("Codes für den Notfall").getByRole("button", { name: "Fertig" }).click();
+  await manage();
+  await inside("Zweiter Faktor").getByText("noch 10 übrig").waitFor();
+  await see("second-factor");
+  await inside("Zweiter Faktor").getByRole("button", { name: "Ausschalten" }).click();
+  const off = inside("Zweiten Faktor ausschalten");
+  await off.getByLabel("Code aus der App").fill(codeOf(key, 1));
+  await see("second-factor-off");
+  await page.keyboard.press("Enter");
+  await said(page, "Der zweite Faktor ist ausgeschaltet.");
+  await page.waitForFunction(() => document.querySelectorAll("dialog[open]").length === 1);
+}
+
+/** Does what somebody with a phone does, in the window with the picture. `before` is what else they do there. */
+export async function turnOnIn(page: Page, before = async () => {}): Promise<{ key: string; codes: string[] }> {
+  const start = page.getByRole("dialog", { name: /^(Zweiten Faktor einschalten|Turn on the second factor)$/ });
+  const key = (await start.locator("pre").innerText()).replaceAll(" ", "");
+  await before();
+  await start.getByLabel(/^Code/).fill(codeOf(key));
+  await page.keyboard.press("Enter");
+  const codes = page.getByRole("dialog", { name: /^Codes (für den Notfall|for an emergency)$/ }).locator("pre");
+  return { key, codes: (await codes.innerText()).split("\n") };
 }
 
 /** All views and windows, one after the other. `see` looks at each of them. */
@@ -59,6 +99,7 @@ export async function visitAll(page: Page, see: (what: string) => Promise<void>)
   await see("password");
   await page.keyboard.press("Escape");
   await page.waitForFunction(() => document.querySelectorAll("dialog[open]").length === 1);
+  await visitSecondFactor(page, see);
   await close();
   await pick(page, ["Noten.csv", "x"], ["Zusammenfassung.pdf", "x"]);
   await dialogs(page).locator("button:enabled", { hasText: "Neue Version" }).waitFor();

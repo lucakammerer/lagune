@@ -154,6 +154,8 @@ export type Target = Place | { id: string; seen: string };
  * - `over`: the copy of the demo is gone, and the page has to make a new one.
  * - `password`: the one that the account has now is wrong.
  * - `short`: the new password is.
+ * - `code needed`: the password is right, but the account has a second factor.
+ * - `code`: the one of the second factor is wrong, or somebody has used it before.
  * - `too often`: the server does not try any more passwords from here for ten minutes, or the demo has
  *   got too many requests.
  * - `busy`: so many files are being loaded, or so many sign in, that the server begins with no other one.
@@ -175,6 +177,8 @@ export type Why =
   | "over"
   | "password"
   | "short"
+  | "code needed"
+  | "code"
   | "too often"
   | "too many here"
   | "busy"
@@ -231,12 +235,12 @@ export function onSignedOut(callback: (why: Why) => void): void {
 }
 
 /** The cookie with the token comes with the answer. No script can read it, this one included. */
-export async function login(name: string, password: string): Promise<void> {
+export async function login(name: string, password: string, code: string): Promise<void> {
   // Every login is a device of its own. With the time, its user knows which one to lock out.
   const now = new Date();
   const local = new Date(now.getTime() - now.getTimezoneOffset() * 60_000).toISOString();
   const device = ["Web browser", browserName(navigator.userAgent), local.slice(0, 16).replace("T", " ")];
-  await send("web/login", { name, password, device: device.filter((part) => part).join(", ") });
+  await send("web/login", { name, password, code, device: device.filter((part) => part).join(", ") });
   workAs(name);
 }
 
@@ -325,8 +329,44 @@ export async function signOutDevice(which: Which, password: string): Promise<voi
 }
 
 /** All other browsers are signed out by that, and with `devices` also all devices that sync. */
-export async function changePassword(old: string, fresh: string, devices: boolean): Promise<void> {
-  await send("web/password", { old, new: fresh, devices });
+export async function changePassword(old: string, fresh: string, devices: boolean, code: string): Promise<void> {
+  await send("web/password", { old, new: fresh, devices, code });
+}
+
+/** Nothing of it counts before `turnOnSecondFactor`. */
+export interface NewFactor {
+  key: string;
+  /** Of the picture for the camera of a phone: how many squares it is wide, and the path of the dark ones. */
+  size: number;
+  path: string;
+}
+
+/** If it is on, only how many codes for an emergency are left. */
+export type Factor = NewFactor | { codes: number };
+
+export async function secondFactor(password: string): Promise<Factor> {
+  const { codes, key, size, path } = Object(await jsonOf(await send("web/second-factor", { password })));
+  if (typeof codes === "number") return { codes };
+  if (typeof key !== "string" || typeof size !== "number" || typeof path !== "string") throw unknown();
+  return { key, size, path };
+}
+
+/** The answer has the codes for an emergency, which the server never says again. */
+export async function turnOnSecondFactor(password: string, key: string, code: string): Promise<string[]> {
+  return codesOf(await send("web/second-factor/on", { password, key, code }));
+}
+
+/** Those from before are worth nothing then. */
+export async function renewCodes(password: string, code: string): Promise<string[]> {
+  return codesOf(await send("web/second-factor/codes", { password, code }));
+}
+
+export async function turnOffSecondFactor(password: string, code: string): Promise<void> {
+  await send("web/second-factor/off", { password, code });
+}
+
+async function codesOf(answer: Response): Promise<string[]> {
+  return list(Object(await jsonOf(answer)).codes).map(String);
 }
 
 export async function createFolder(place: Place): Promise<void> {
@@ -643,13 +683,14 @@ export function whyOf(status: number, body: string, isDemo = false): Why {
     case 401:
       return /"demo_over"/.test(body) ? "over" : "signed out";
     case 403:
+      if (/"code"/.test(body)) return "code";
       return /"password"/.test(body) ? "password" : "server";
     case 404:
       return "gone";
     case 409:
       return /"changed"/.test(body) ? "changed" : "taken";
     case 422:
-      return "outdated";
+      return /"code_needed"/.test(body) ? "code needed" : "outdated";
     case 429:
       return isDemo ? "too many here" : "too often";
     case 503:

@@ -729,21 +729,26 @@ fn the_token_is_in_the_keychain() {
     assert_eq!(devices.lines().count(), 1, "{devices}");
     assert!(command(&["sign-out"]).status().unwrap().success());
 
-    let mut child = command(&["login", &url, "ada", "a computer"]);
-    let mut child = child.stdin(Stdio::piped()).spawn().unwrap();
-    writeln!(child.stdin.take().unwrap(), "{PASSWORD}").unwrap();
-    assert!(child.wait().unwrap().success());
-    let now = token(&fs::read_to_string(&login).unwrap());
-    let name = now.strip_prefix("keychain ").unwrap();
-    assert!(command(&["devices"]).status().unwrap().success());
-    let is_there = || {
-        let mut security = Command::new("security");
-        security.args(["find-generic-password", "-s", "Lagune", "-a", name]);
-        security.output().unwrap().status.success()
-    };
-    assert!(is_there());
-    assert!(command(&["sign-out"]).status().unwrap().success());
-    assert!(!is_there());
+    for is_damaged in [false, true] {
+        let mut child = command(&["login", &url, "ada", "a computer"]);
+        let mut child = child.stdin(Stdio::piped()).spawn().unwrap();
+        writeln!(child.stdin.take().unwrap(), "{PASSWORD}").unwrap();
+        assert!(child.wait().unwrap().success());
+        let now = token(&fs::read_to_string(&login).unwrap());
+        let name = now.strip_prefix("keychain ").unwrap();
+        assert!(command(&["devices"]).status().unwrap().success());
+        let is_there = || {
+            let mut security = Command::new("security");
+            security.args(["find-generic-password", "-s", "Lagune", "-a", name]);
+            security.output().unwrap().status.success()
+        };
+        assert!(is_there());
+        if is_damaged {
+            fs::write(&login, format!("?\n{now}\n")).unwrap();
+        }
+        assert!(command(&["sign-out"]).status().unwrap().success());
+        assert!(!is_there(), "{is_damaged}");
+    }
 }
 
 /// The paths at the start of these lines, as they are written there.
@@ -1745,6 +1750,33 @@ fn a_computer_signs_out_another_one_and_itself() {
         log_in(computer);
     }
     assert_eq!(devices().len(), 2);
+}
+
+/// Otherwise nobody could ever go to another one.
+#[test]
+fn a_server_that_is_gone_for_ever_keeps_no_computer() {
+    let (process, _, laptop) = start_one("cli-gone");
+    let (_folder, _process, address) = start("cli-gone-new");
+    laptop.write("a", "1");
+    let running = laptop.sync();
+    laptop.wait_for_status(&["Everything is synced."]);
+    drop(process);
+    let sign_out = |args: &[&str]| laptop.with_password(args, "");
+    assert!(!sign_out(&["sign-out"]).status.success());
+    // That would go on if the server came back.
+    let output = sign_out(&["sign-out", "--offline"]);
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(said.contains("still running"), "{said}");
+    drop(running);
+    let output = sign_out(&["sign-out", "--offline"]);
+    assert!(output.status.success(), "{output:?}");
+    let said = String::from_utf8(output.stderr).unwrap();
+    assert!(said.contains("still lists this computer"), "{said}");
+
+    let url = format!("http://{address}");
+    assert!(laptop.login(&url, PASSWORD).status.success());
+    let _running = laptop.sync();
+    wait_for_upload(&url, "1");
 }
 
 /// The user only knows that something is missing, not what it was called or in which folder it was.

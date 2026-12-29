@@ -60,8 +60,9 @@ usage: lagune check <folder> [--all]
            Ends the pause.
        lagune devices
            Lists the computers and browsers that are signed in to the account, each with its number.
-       lagune sign-out
-           Signs this computer out. Its files stay, but nothing is synced any more.
+       lagune sign-out [--offline]
+           Signs this computer out. Its files stay, but nothing is synced any more. With `--offline`
+           it does not ask the server, for example because that is gone for ever.
        lagune sign-out <number>
        lagune sign-out others
            Signs out another one, or all others. Reads the password of the account from the standard
@@ -97,7 +98,8 @@ fn main() -> ExitCode {
         ["pause"] => pause().map_err(Error::Disk),
         ["resume"] => resume().map_err(Error::Disk),
         ["devices"] => devices(),
-        ["sign-out"] => sign_out(),
+        ["sign-out"] => sign_out(false),
+        ["sign-out", "--offline"] => sign_out(true),
         ["sign-out", "others"] => sign_out_others(None),
         ["sign-out", device] if let Ok(device) = device.parse() => sign_out_others(Some(device)),
         _ => {
@@ -140,11 +142,9 @@ fn login(url: &str, account: &str, device: &str) -> Result<(), Error> {
     let folder = state_folder().map_err(Error::Disk)?;
     let path = folder.join("login");
     if path.exists() {
-        let message = format!(
-            "this computer is logged in already. To log in as a new device, run `lagune sign-out` \
-             first, or delete {path:?} if its server is gone. Then every file that is both here \
-             and on the server is there twice"
-        );
+        let message = "this computer is logged in already. To log in as a new device, run `lagune \
+                       sign-out` first, with `--offline` if its server is gone. Then every file that is \
+                       both here and on the server is there twice";
         return Err(Error::Disk(io::Error::new(
             ErrorKind::AlreadyExists,
             message,
@@ -374,30 +374,43 @@ fn devices() -> Result<(), Error> {
     written.map_err(Error::Disk)
 }
 
-fn sign_out() -> Result<(), Error> {
+fn sign_out(is_offline: bool) -> Result<(), Error> {
     let state = state_folder().map_err(Error::Disk)?;
+    let path = state.join("login");
+    // The server would not stop it.
+    if is_offline && client::running(&state).map_err(Error::Disk)?.is_some() {
+        let message = "`lagune sync` is still running. End it first";
+        return Err(Error::Disk(io::Error::new(ErrorKind::WouldBlock, message)));
+    }
     let login = match Login::read(&state) {
         // Nobody can do anything else with it.
         Err(error) if error.kind() == ErrorKind::InvalidData => {
             say(format!("{error}. {STILL_LISTED}"));
-            fs::remove_file(state.join("login")).map_err(Error::Disk)?;
+            let rest = fs::read(&path).map_err(Error::Disk)?;
+            let rest = String::from_utf8_lossy(&rest);
+            for token in rest.lines().filter_map(Token::parse) {
+                token.forget();
+            }
+            fs::remove_file(path).map_err(Error::Disk)?;
             return storage::sync_folder(&state).map_err(Error::Disk);
         }
         login => login.map_err(Error::Disk)?,
     };
-    match login
-        .server()
-        .and_then(|server| server.impatient().revoke(login.number))
-    {
-        // Somebody else did it before.
-        Ok(()) | Err(Error::Refused(Refusal::Denied)) => {}
-        // Nobody can bring back the token, for example on a new Mac with the files of the old one.
-        Err(Error::Keychain(error)) if error.kind() == ErrorKind::NotFound => say(format!(
-            "the token is not in the keychain any more. {STILL_LISTED}"
-        )),
-        Err(error) => return Err(error),
+    if is_offline {
+        say(STILL_LISTED);
+    } else {
+        let server = login.server().map(Remote::impatient);
+        match server.and_then(|server| server.revoke(login.number)) {
+            // Somebody else did it before.
+            Ok(()) | Err(Error::Refused(Refusal::Denied)) => {}
+            // Nobody can bring back the token, for example on a new Mac with the files of the old one.
+            Err(Error::Keychain(error)) if error.kind() == ErrorKind::NotFound => say(format!(
+                "the token is not in the keychain any more. {STILL_LISTED}"
+            )),
+            Err(error) => return Err(error),
+        }
     }
-    fs::remove_file(state.join("login")).map_err(Error::Disk)?;
+    fs::remove_file(path).map_err(Error::Disk)?;
     login.token.forget();
     storage::sync_folder(&state).map_err(Error::Disk)
 }
@@ -407,7 +420,7 @@ fn sign_out_others(device: Option<i64>) -> Result<(), Error> {
     let state = state_folder().map_err(Error::Disk)?;
     let login = Login::read(&state).map_err(Error::Disk)?;
     if device == Some(login.number) {
-        return sign_out();
+        return sign_out(false);
     }
     let server = login.server()?.impatient();
     // Before the password, so that whatever is denied after this is about the password.

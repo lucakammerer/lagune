@@ -161,7 +161,7 @@ say "A server with an account that has a second factor"
 mkdir "$work/server"
 echo "$password" | "$server" create "$work/server" ada
 sqlite3 "$work/server/accounts.sqlite" "INSERT INTO second_factors SELECT id, zeroblob(20), 0 FROM accounts"
-trap 'kill $(jobs -p)' EXIT
+trap 'kill $(jobs -p) || true' EXIT
 serve
 code() {
   python3 -c '
@@ -358,6 +358,7 @@ wait_for "nobody says that it takes a moment" says "One moment"
 picture stopping-en
 wait_for "it waits for ever" shows "This Mac is still signed in"
 picture still-signed-in-en
+# That cancels.
 key 36
 kill -CONT "$server_process"
 wait_for "it does not go on" says "Up to date"
@@ -401,7 +402,7 @@ wait_for "nobody asks for the code" shows "Enter the code"
 new_code
 wait_for "nobody asks for the folder" shows "What is in it already is uploaded"
 
-say "A folder that does not work, and a login that is damaged"
+say "A folder that does not work, a server that is gone for ever, and a login that is damaged"
 osascript -e 'tell application "Lagune" to quit'
 wait_for "the app does not end" eval '! pgrep -x Lagune'
 defaults write de.lucakammerer.lagune folder "$HOME"
@@ -410,6 +411,16 @@ wait_for "nobody sees that it does not work" says "braucht dich"
 open "$app"
 wait_for "it does not say why" shows "was sich Lagune selbst merkt"
 picture unfit-de
+kill "$server_process"
+name=$(sed -n 's/^keychain //p' ~/.local/state/lagune/login)
+choose "Diesen Mac abmelden …"
+wait_for "it does not ask" ui "get button \"Abmelden\" of sheet 1 of window \"Lagune\""
+key 36
+wait_for "it does not offer to sign out anyway" ui "get button \"Trotzdem abmelden\" of sheet 1 of window \"Lagune\""
+picture still-signed-in-de
+ui "click button \"Trotzdem abmelden\" of sheet 1 of window \"Lagune\""
+wait_for "it does not sign out anyway" is_state signed_out
+! security find-generic-password -s Lagune -a "$name" > /dev/null 2>&1 || fail "the token is still in the keychain"
 echo "?" > ~/.local/state/lagune/login
 wait_for "nobody sees that the login is damaged" shows "ist beschädigt"
 picture damaged-de

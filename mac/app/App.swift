@@ -173,23 +173,37 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 words(
                     "Deine Dateien bleiben hier und auf dem Server, werden aber nicht mehr synchronisiert. Meldest du dich später mit demselben Ordner wieder an, liegt danach jede Datei doppelt darin.",
                     "Your files stay here and on the server, but are not synced any more. If you sign in again later with the same folder, every file is there twice after that."),
-                words("Abmelden", "Sign out"), words("Abbrechen", "Cancel"))
+                words("Abmelden", "Sign out"), words("Abbrechen", "Cancel")) == .alertFirstButtonReturn,
+                let why = await sync.signOut()
             else { return }
-            if let why = await sync.signOut() {
-                await ask(words("Dieser Mac ist noch angemeldet", "This Mac is still signed in"), sentence(why))
+            let title = words("Dieser Mac ist noch angemeldet", "This Mac is still signed in")
+            guard ["no_answer", "no_lagune", "wrong_certificate"].contains(why.code) else {
+                await ask(title, sentence(why))
+                return
             }
+            guard await ask(
+                title,
+                sentence(why) + "\n\n" + words(
+                    "Du kannst ihn trotzdem abmelden. Der Server führt ihn dann weiter in seiner Liste, und abmelden kannst du ihn dort in der Web-App. Deine Dateien bleiben auf diesem Mac.",
+                    "You can sign it out anyway. The server then still lists it, and you can sign it out there in the web app. Your files stay on this Mac."),
+                words("Abbrechen", "Cancel"), words("Trotzdem abmelden", "Sign out anyway")) == .alertSecondButtonReturn,
+                let why = await sync.signOut(isOffline: true)
+            else { return }
+            await ask(title, sentence(why))
         }
     }
 
-    /// In the window. On its own, a question would not get the keys. True for the first button.
+    /// In the window. On its own, a question would not get the keys. Return is for the first button.
     @discardableResult
-    private func ask(_ title: String, _ text: String, _ buttons: String...) async -> Bool {
+    private func ask(_ title: String, _ text: String, _ buttons: String...) async -> NSApplication.ModalResponse {
         openWindow()
-        guard let window else { return false }
+        guard let window else { return .abort }
         let alert = NSAlert()
         (alert.messageText, alert.informativeText) = (title, text)
         for button in buttons { alert.addButton(withTitle: button) }
-        return await alert.beginSheetModal(for: window) == .alertFirstButtonReturn
+        // Not if it is called "Cancel", without this.
+        alert.buttons.first?.keyEquivalent = "\r"
+        return await alert.beginSheetModal(for: window)
     }
 
     /// Nobody sees it, but without it no text can be copied or pasted, and no window closed.

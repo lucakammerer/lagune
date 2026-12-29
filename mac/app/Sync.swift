@@ -230,8 +230,8 @@ final class Sync: ObservableObject {
 
     /// The password goes through the standard input, where no other program can see it.
     func signIn(address: String, account: String, password: String, code: String, name: String) async -> Why? {
-        // This one may be signed out by the server, and only its login is still here.
-        if status?.state != "signed_out", let why = await signOut() { return why }
+        // This one is signed out by the server, and only its login is still here.
+        if status?.state != "signed_out", let why = await signOut(isOffline: true) { return why }
         // One with the login from before may still run.
         await stop()
         let input = code.isEmpty ? "\(password)\n" : "\(password)\n\(code)\n"
@@ -245,9 +245,10 @@ final class Sync: ObservableObject {
         return why
     }
 
-    func signOut() async -> Why? {
+    /// Without the server if `isOffline`, which then still lists this Mac.
+    func signOut(isOffline: Bool = false) async -> Why? {
         await stop()
-        let why = await failure(["sign-out"])
+        let why = await failure(["sign-out"] + (isOffline ? ["--offline"] : []))
         // First, or the window would ask for a folder in between.
         await refresh()
         if why == nil { forgetFolder() }

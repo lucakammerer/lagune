@@ -533,9 +533,6 @@ impl Device {
     /// This device changed the disk `before` for others. Whatever was ignored because some rule matched
     /// it there, and none matches now, must stay ignored.
     fn note_lost_rules(&mut self, before: &Disk, now: &Disk) -> Result<(), String> {
-        if self.stays.is_empty() {
-            return Ok(());
-        }
         let matched = |disk| self.ignored_on(disk, |_, _| false, |_, _| false);
         let lost = &matched(before)? - &matched(now)?;
         for id in lost.intersection(&self.ignored) {
@@ -1210,10 +1207,12 @@ impl Device {
                 self.note_stays_within(aside, true);
             }
             self.note_rules(disk, true);
-            let before = disk.clone();
+            let before = (!self.stays.is_empty()).then(|| disk.clone());
             disk.relocate(&old_path, &new_path);
             self.moved.insert(id);
-            self.note_lost_rules(&before, disk)?;
+            if let Some(before) = before {
+                self.note_lost_rules(&before, disk)?;
+            }
             self.scanned.relocate(&old_path, &new_path);
         } else {
             self.find_private()?;
@@ -1374,7 +1373,8 @@ impl Device {
             return self.scan(disk).map(|()| true);
         }
         self.note_rules(disk, true);
-        let before = disk.clone();
+        // A large disk takes too long to copy before every step.
+        let before = (!self.stays.is_empty()).then(|| disk.clone());
         let real_bytes = bytes.clone();
         let replaced = match op {
             Op::Create { parent, name, .. } => {
@@ -1404,7 +1404,9 @@ impl Device {
         } else if let Op::Create { .. } = op {
             self.not_recorded = Some(id);
         }
-        self.note_lost_rules(&before, disk)?;
+        if let Some(before) = before {
+            self.note_lost_rules(&before, disk)?;
+        }
         if had_rules || self.local.get(id).is_some_and(has_rules) {
             self.scan(disk)?;
         } else if let Op::Move { .. } = op {

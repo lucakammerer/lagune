@@ -21,7 +21,8 @@ use name_to_handle_at::{AT_EMPTY_PATH, MountId, name_to_handle_at};
 use rustix::{
     event::{PollFd, PollFlags, Timespec, poll},
     fs::{
-        Dir, Mode, OFlags, Stat, XattrFlags, fgetxattr, fremovexattr, fsetxattr, fstat,
+        Dir, FsWord, Mode, OFlags, Stat, XattrFlags, fgetxattr, fremovexattr, fsetxattr, fstat,
+        fstatfs,
         inotify::{self, CreateFlags, ReadFlags, WatchFlags},
         openat, syncfs,
     },
@@ -49,6 +50,15 @@ pub(super) const HAS_LATE_EVENTS: bool = false;
 
 /// No program can change what a handle has.
 pub(super) const KEYS_HAVE_DATES: bool = false;
+
+/// Disks that can swap two files: ext4, XFS, Btrfs, F2FS and the memory.
+const CAN_SWAP: [FsWord; 5] = [0xef53, 0x5846_5342, 0x9123_683e, 0xf2f5_2010, 0x0102_1994];
+
+/// Whether a sync may refuse the disk of `root`, although it was possible to look at it. Only trying it would
+/// say that for sure.
+pub(crate) fn may_refuse(root: &OwnedFd) -> io::Result<bool> {
+    Ok(!CAN_SWAP.contains(&fstatfs(root)?.f_type))
+}
 
 /// The file system that the synced folder is on, and where that is mounted.
 pub(super) struct Disk {

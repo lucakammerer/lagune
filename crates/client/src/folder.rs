@@ -45,6 +45,7 @@ use crate::{
 use linux as system;
 #[cfg(target_os = "macos")]
 use macos as system;
+pub(crate) use system::may_refuse;
 use system::{Disk, Events, key_of, mark_of};
 
 /// What this program is still making, in [`UNFINISHED`]. Its user has never seen it.
@@ -563,6 +564,11 @@ impl Folder {
         key.is_some_and(|key| key.starts_with(MOUNTED))
     }
 
+    /// Whether the file `id` has a resource fork, which is not synced.
+    pub(crate) fn has_fork(&self, id: FileId) -> bool {
+        self.found.with_fork.contains(&id)
+    }
+
     /// The path of everything that is not synced, and why. Also of files of which a part is not.
     pub fn not_synced(&self) -> impl Iterator<Item = (String, String)> {
         let with_fork = self.found.with_fork.iter().map(|&id| {
@@ -761,9 +767,14 @@ impl Folder {
         let file = open_file(folder, node.name.as_ref()).ok()??;
         let stat = fstat(&file).ok()?;
         let key = self.disk.key(folder, node.name.as_ref(), &stat).ok()??;
+        // The scan only notes a resource fork if it reads the file itself.
         let is_same = stat.st_size <= SMALL
             && self.keys.get(id) == Some(&key)
+            && !system::has_resource_fork(&stat)
             && hash(&file).ok()? == content;
+        if is_same && !self.only_looks {
+            system::sync_read(&file).ok()?;
+        }
         is_same.then(|| Stamp::of(&stat))
     }
 

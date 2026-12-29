@@ -13,14 +13,12 @@ use std::{
 };
 
 use engine::{FileId, Kind, Node, Synced, Tree, is_never_synced};
-use rustix::fs::{
-    Access, AtFlags, CWD, FileType, FsWord, Stat, accessat, fstatfs, readlinkat, statat,
-};
+use rustix::fs::{Access, AtFlags, CWD, FileType, Stat, accessat, readlinkat, statat};
 use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     Folder, Reason,
-    folder::{entries, open_folder},
+    folder::{entries, may_refuse, open_folder},
     keys::Keys,
 };
 
@@ -29,9 +27,6 @@ const LINES: usize = 10;
 
 /// In characters. Windows allows 260 for the whole path, and the synced folder is somewhere too.
 const LONG: usize = 200;
-
-/// Disks that can swap two files: ext4, XFS, Btrfs, F2FS and the memory.
-const CAN_SWAP: [FsWord; 5] = [0xef53, 0x5846_5342, 0x9123_683e, 0xf2f5_2010, 0x0102_1994];
 
 /// How much there is of something.
 #[derive(Clone, Copy, Default)]
@@ -139,6 +134,7 @@ struct Found {
     forbidden: Section,
     long: Section,
     linked: Section,
+    forks: Section,
 }
 
 /// Says what in the folder a sync would not take, or not as it is there, before the first one. With `all`,
@@ -206,6 +202,9 @@ impl Found {
                 self.synced.add(size);
                 if stat.is_ok_and(|stat| stat.st_nlink > 1) {
                     self.linked.add(self.limit, size, format!("{path:?}"));
+                }
+                if folder.has_fork(child) {
+                    self.forks.add(self.limit, size, format!("{path:?}"));
                 }
             }
         }
@@ -318,6 +317,12 @@ impl Found {
         );
         self.linked.describe(limit, &title, &mut text);
         let title = format!(
+            "Files with a resource fork, a second content that only macOS has: {}. That part stays \
+             only here:",
+            self.forks.count
+        );
+        self.forks.describe(limit, &title, &mut text);
+        let title = format!(
             "The same name for a Mac or Windows: {}. Only one of them can be in a folder there:",
             self.alike.count
         );
@@ -343,7 +348,7 @@ fn doubts(root: &OwnedFd) -> io::Result<String> {
     if accessat(root, ".", Access::WRITE_OK, AtFlags::EACCESS).is_err() {
         text += "You may not write to this folder, so no sync can start here.\n";
     }
-    if !CAN_SWAP.contains(&fstatfs(root)?.f_type) {
+    if may_refuse(root)? {
         text += "The sync may refuse this disk: it has to be able to swap two files, and NTFS, exFAT and \
                  network drives cannot.\n";
     }

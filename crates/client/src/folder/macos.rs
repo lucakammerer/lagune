@@ -2,7 +2,6 @@
 //! may read a file.
 
 use std::{
-    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{self, File},
@@ -13,6 +12,10 @@ use std::{
         unix::ffi::OsStrExt,
     },
     path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -79,6 +82,12 @@ pub(super) const KEYS_HAVE_DATES: bool = true;
 
 /// How long the clock for the times of files may stand still.
 const TICK: Time = 20_000_000;
+
+/// Whether a sync may refuse the disk of `root`, although it was possible to look at it. [`Disk::of`] takes only
+/// APFS, which can do everything.
+pub(crate) fn may_refuse(_: &OwnedFd) -> io::Result<bool> {
+    Ok(false)
+}
 
 /// The file system that the synced folder is on.
 pub(super) struct Disk {
@@ -230,12 +239,12 @@ fn check_is_here(stat: &Stat) -> io::Result<()> {
 
 /// Where the system says what happens in the folders.
 pub(super) struct Events {
-    /// `None` if it does not.
-    stream: Option<Stream>,
+    /// `None` if it does not. Several threads look at the folder at once, but only one of them ever uses this.
+    stream: Option<Mutex<Stream>>,
     /// What it said, but nobody has read yet.
     waiting: Vec<Event>,
     /// Something may have happened that the stream does not have yet.
-    is_behind: Cell<bool>,
+    is_behind: AtomicBool,
     /// How often the stream was flushed since there was nothing to read.
     flushes: usize,
     /// When a flush failed for the last time.
@@ -247,7 +256,7 @@ impl Events {
         Self {
             stream: None,
             waiting: Vec::new(),
-            is_behind: Cell::new(true),
+            is_behind: AtomicBool::new(true),
             flushes: 0,
             failed: None,
         }
@@ -259,11 +268,11 @@ impl Events {
         let start = Instant::now();
         while self.waiting.is_empty() {
             let left = timeout.saturating_sub(start.elapsed());
-            let Some(stream) = &self.stream else {
+            let Some(stream) = &mut self.stream else {
                 thread::sleep(left);
                 return false;
             };
-            let heard = stream.wait(left);
+            let heard = stream.get_mut().expect("nobody locks it").wait(left);
             self.note(&heard, found);
             if left.is_zero() {
                 break;
@@ -278,7 +287,7 @@ impl Events {
         // A flush creates a file.
         let is_possible = !only_looks && self.failed.is_none_or(|time| time.elapsed() >= DEAF);
         if id == FileId::ROOT && self.stream.is_none() && is_possible {
-            self.stream = start(folder).ok();
+            self.stream = start(folder).ok().map(Mutex::new);
         }
         self.stream.is_some()
     }
@@ -287,9 +296,10 @@ impl Events {
 
     /// What happened until now, or nothing.
     pub fn read(&mut self, found: &Found) -> io::Result<Vec<Event>> {
-        if let Some(stream) = &self.stream {
+        if let Some(stream) = &mut self.stream {
+            let stream = stream.get_mut().expect("nobody locks it");
             let mut is_lost = false;
-            if self.is_behind.replace(false) {
+            if mem::take(self.is_behind.get_mut()) {
                 is_lost = self.flushes == FLUSHES;
                 self.flushes += 1;
                 if !is_lost && stream.flush().is_err() {
@@ -306,14 +316,14 @@ impl Events {
         }
         let read = mem::take(&mut self.waiting);
         if read.is_empty() {
-            (self.is_behind, self.flushes) = (Cell::new(true), 0);
+            (*self.is_behind.get_mut(), self.flushes) = (true, 0);
         }
         Ok(read)
     }
 
     /// Something in the folder is gone, but maybe the system does not say so yet.
     pub fn wait_for_news(&self, _: &OwnedFd) {
-        self.is_behind.set(true);
+        self.is_behind.store(true, Ordering::Relaxed);
     }
 
     /// Everything has to be read, and usually the stream starts again with that.

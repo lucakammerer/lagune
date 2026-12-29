@@ -1,0 +1,91 @@
+# Only while two branches are combined.
+name: combined
+on:
+  push:
+    branches: [work/engine-measure]
+permissions:
+  contents: read
+concurrency:
+  group: combined
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: 0
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [lint, engine, client, server]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target
+          key: combined-${{ matrix.part }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.lock') }}
+      - if: matrix.part == 'lint'
+        run: |
+          cargo fmt --all && git diff > fmt.patch; cat fmt.patch
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+      - if: matrix.part == 'engine'
+        run: cargo test --release --locked --no-fail-fast -p engine -p sim
+      - if: matrix.part == 'client'
+        run: cargo test --release --locked --no-fail-fast -p client
+      - if: matrix.part == 'server'
+        run: cargo test --release --locked --no-fail-fast -p server --test device --test threats
+  seeds:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked -p sim
+      - shell: bash
+        run: |
+          for seed in 706000139023 617000284434 813000189762 1031000160462 1004000047562 1009000287997 1003000181967 1013000181736 1016000159353 917000227475 906000102406 929000058510 928000200926 909000069146 606000073843 622000105231 901000028912 909000157601 561000018329 910000020599 917000067807 928000251110 900000235687 903000054784 923000042248 925000128702 928000314224 929000000081 930000150062; do
+            timeout 120 target/release/sim --seed $seed > out 2>&1 && echo "$seed passes" || { echo "RED $(head -1 out | cut -c1-420)"; bad=1; }
+          done
+          test -z "$bad"
+  hunt:
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      PART: ${{ matrix.part }}
+      LENGTH: 900
+      FIRST: 1300000000000
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked -p sim
+      - shell: bash
+        run: |
+          one() {
+            seed=$1 count=0 end=$((SECONDS + LENGTH))
+            while left=$((end - SECONDS)); ((left > 0)); do
+              if target/release/sim --seed $seed --seconds $left > out.$1 2>&1; then
+                count=$((count + $(cut -d' ' -f1 out.$1)))
+                break
+              fi
+              failed=$(grep -oE -- '--seed [0-9]+' out.$1 | tail -1 | cut -d' ' -f2)
+              head -1 out.$1 | tee -a violations
+              count=$((count + failed - seed + 1)) seed=$((failed + 1))
+            done
+            echo "$count histories from $1"
+          }
+          touch violations
+          for process in 0 1 2 3; do one $((FIRST + (PART * 4 + process) * 1000000000)) & done
+          wait
+          cat violations
+          ! test -s violations

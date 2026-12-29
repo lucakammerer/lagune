@@ -368,6 +368,8 @@ fn failed(error: rusqlite::Error) -> io::Error {
 mod tests {
     use std::{env, fs, process, sync::Barrier};
 
+    use engine::{Content, Held, IgnoreFiles, Kind, Rules, Scan};
+
     use super::*;
 
     /// As if the user asked for a plan just when the first sync begins.
@@ -389,5 +391,41 @@ mod tests {
             assert!(results.iter().all(Result::is_ok), "{round}: {results:?}");
         }
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The exceptions of versions 0.1.0 and 0.1.1 have the files with rules that went away, and those that
+    /// came instead. Their ids are no counts, so what this is about stays ignored until its user changes the
+    /// rules here.
+    #[test]
+    fn what_was_ignored_in_versions_0_1_0_and_0_1_1_stays_so() {
+        type RuleFile = (FileId, FileId, &'static str);
+        type Exception = (FileId, &'static str, bool, Vec<RuleFile>, Vec<RuleFile>);
+        const NONE: Option<()> = None;
+        let rules = |id| vec![(FileId(id), FileId::ROOT, ".gitignore")];
+        let exception: Exception = (FileId::ROOT, ".env", true, rules(1), rules(u128::MAX));
+        let record = (NONE, NONE, NONE, false, NONE, Some(exception), NONE, false);
+        let (id, remote) = (FileId(3), Tree::default());
+        let mut synced = Synced::default();
+        synced.load(id, decode(&encode(&record)).unwrap());
+        let rules = Rules::new(IgnoreFiles::default());
+        let is_ignored = |synced: &Synced| {
+            Scan::new(synced, &remote).is_ignored(&rules, id, FileId::ROOT, ".env", false)
+        };
+        assert!(is_ignored(&synced));
+        let mut local = Tree::default();
+        let create = Op::Create {
+            id,
+            parent: FileId::ROOT,
+            name: ".env".into(),
+            kind: Kind::File(Content([0; 32])),
+        };
+        local.apply(&create).unwrap();
+        let by_rules = BTreeMap::from([(id, rules.said(".env", false))]);
+        synced.keep_ignored(&remote, &local, &by_rules, &Held::default());
+        let mut stored = Synced::default();
+        let record = synced.record(id).unwrap();
+        stored.load(id, decode(&encode(&record)).unwrap());
+        assert_eq!(stored, synced);
+        assert!(is_ignored(&stored));
     }
 }

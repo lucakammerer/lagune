@@ -177,7 +177,10 @@ wait_for "it does not sync" is_state synced
 is_same() { diff -r -x .cloud-unfinished -x link ~/Lagune "$work/there"; }
 wait_for "the files do not arrive" is_same
 wait_for "the menu bar does not say so" says "Alles synchronisiert"
-sfltool dumpbtm 2> /dev/null | grep -i lagune || true
+menu
+ui "get value of attribute \"AXMenuItemMarkChar\" of menu item \"Bei der Anmeldung am Mac starten\" of menu 1 of $item" | grep -q ✓
+key 53
+closed
 
 say "Pause"
 choose Pause

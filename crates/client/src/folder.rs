@@ -45,8 +45,8 @@ use crate::{
 use linux as system;
 #[cfg(target_os = "macos")]
 use macos as system;
-pub(crate) use system::{has_older_date, lasting, may_refuse};
 use system::{Disk, Events, key_of, mark_of};
+pub(crate) use system::{has_older_date, lasting, may_refuse};
 
 /// What this program is still making, in [`UNFINISHED`]. Its user has never seen it.
 const PARTIAL: &str = "partial";

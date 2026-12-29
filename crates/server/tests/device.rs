@@ -4221,11 +4221,7 @@ fn what_others_name_like_a_file_of_the_finder_makes_room() {
     first.sync();
     first.write("edited", "mine");
     observer.create(5, 0, "e", None);
-    let moves = [
-        (1, 0, ".DS_Store"),
-        (2, 5, ".DS_Store"),
-        (3, 0, "Icon\r"),
-    ];
+    let moves = [(1, 0, ".DS_Store"), (2, 5, ".DS_Store"), (3, 0, "Icon\r")];
     let moves = moves.map(|(id, parent, name)| Op::Move {
         id: FileId(id),
         parent: FileId(parent),

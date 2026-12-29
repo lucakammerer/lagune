@@ -237,6 +237,11 @@ fn path_of(tree: &Tree, id: FileId) -> String {
 
 /// False if something in the database of a backup has changed since. That of a server has no checksum.
 fn is_as_written(database: &Connection) -> Result<bool, Error> {
+    // Only a server makes a WAL, and those until 0.1.1 leave the checksum there.
+    let mode: String = database.query_row("PRAGMA journal_mode", (), |row| row.get(0))?;
+    if mode == "wal" {
+        return Ok(true);
+    }
     // A server can start with it meanwhile.
     let unchanged = database.unchecked_transaction()?;
     let Ok(mut stored) = unchanged.prepare("SELECT hash FROM checksum") else {

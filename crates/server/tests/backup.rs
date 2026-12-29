@@ -758,6 +758,27 @@ fn verify_notices_every_change_in_the_databases_of_a_backup() {
         fs::write(&database, good).unwrap();
     }
 
+    // The bytes 18 and 19 say whether there is a WAL. No wrong bit in them hides that a name has changed.
+    let place = account(&copy).join("journal.sqlite");
+    let journal = Connection::open(&place).unwrap();
+    let rename = "UPDATE journal SET name = 'other' WHERE entry = 1";
+    assert_eq!(journal.execute(rename, ()).unwrap(), 1);
+    drop(journal);
+    let renamed = fs::read(&place).unwrap();
+    assert_eq!(renamed[18..20], [1, 1]);
+    for bit in 0..16 {
+        let mut bytes = renamed.clone();
+        bytes[18 + bit / 8] ^= 1 << (bit % 8);
+        fs::write(&place, bytes).unwrap();
+        assert!(is_noticed(), "bit {bit}");
+    }
+    fs::write(&place, renamed).unwrap();
+    // But if a server from before the checksum has used it, that is no damage.
+    let journal = Connection::open(&place).unwrap();
+    journal.pragma_update(None, "journal_mode", "WAL").unwrap();
+    drop(journal);
+    assert!(!is_noticed());
+
     // A server has no checksum, but its contents still know of the entries that are gone.
     let journal = Connection::open(account(&folder).join("journal.sqlite")).unwrap();
     let last = journal.execute("DELETE FROM journal WHERE entry > 30", ());

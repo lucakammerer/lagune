@@ -660,10 +660,11 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     let status = 200;
     let answer: object | Buffer = {};
     try {
-      // Safari says nothing about that without TLS, and takes no cookie that needs TLS.
       const { host, origin, "sec-fetch-site": from } = request.headers;
-      const isSafari = from === undefined && (origin === `http://${host}` || "lagune-account" in request.headers);
-      if (from !== "same-origin" && !isSafari) throw new Refusal(403);
+      // Without TLS, some Safaris say only this, and none takes a cookie that needs TLS.
+      const isPlain = origin === `http://${host}`;
+      const isOurs = from === undefined && (isPlain || "lagune-account" in request.headers);
+      if (from !== "same-origin" && !isOurs) throw new Refusal(403);
       const [what = "", id = ""] = url.pathname.slice(`${base}web/`.length).split("/");
       if (isDemo && server.isOver) throw new Refusal(401, "demo_over");
       if (isDemo && ["login", "logout", "devices", "browsers", "password"].includes(what)) throw new Refusal(404);
@@ -700,7 +701,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
         const { files } = account;
         sessions.set(token, { id: String(signedIn), name: String(name), files, device: String(device), seen });
         const rules = "Path=/; HttpOnly; SameSite=Strict";
-        const own = isSafari ? `lagune-token=${token}` : `__Host-token=${token}; Secure`;
+        const own = isPlain ? `lagune-token=${token}` : `__Host-token=${token}; Secure`;
         response.setHeader("set-cookie", `${own}; ${rules}`);
       } else if (session) {
         const { files, device } = session;

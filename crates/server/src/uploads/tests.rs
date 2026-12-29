@@ -6,6 +6,9 @@ use crate::Space;
 /// Longer than the first part of it.
 const SIZE: u64 = 100_000_000;
 
+/// In seconds. Then the collection removes everything that nobody needs or holds.
+const LATER: i64 = 100 * 24 * 60 * 60;
+
 fn empty_folder(test: &str) -> PathBuf {
     let folder = env::temp_dir().join(format!("cloud-{test}-{}", process::id()));
     let _ = fs::remove_dir_all(&folder);
@@ -55,7 +58,7 @@ fn what_nobody_goes_on_with_is_gone_after_a_day() {
     assert!(is_there(&server, 1) && is_there(&server, 2));
     let slow_part = server.upload(1, Some(2), |file| {
         pass(&server, LIFE);
-        server.collect(0, None)?;
+        server.collect(LATER, None)?;
         Ok(file.arrived)
     });
     assert!(slow_part.unwrap() > 0);

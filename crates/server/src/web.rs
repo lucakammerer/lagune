@@ -1147,10 +1147,14 @@ async fn receive(
                 read_the_rest(body);
                 return Err(error);
             } else {
-                let body = Upload::new(body, end);
+                let mut body = Upload::new(body, end);
                 // Otherwise a browser that was locked out could go on until the disk is full.
                 let check = || accounts.find(&token).map(drop);
-                let received = server.receive(file, body, size, check)?;
+                let received = server.receive(file, &mut body, size, check);
+                if received.is_err() {
+                    read_the_rest(Body::from_stream(body.body));
+                }
+                let received = received?;
                 if !is_part {
                     // Nobody goes on with this one.
                     received?;

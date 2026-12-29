@@ -527,6 +527,15 @@ fn a_file_that_becomes_unreadable_during_a_download_stays() {
     assert_eq!(device.contents(), BTreeSet::from(["old".into()]));
 }
 
+/// Puts `new` in the place of `path`, as programs do.
+fn save_as(new: &Path, path: &Path) {
+    // If something else happens to `path` at that moment, APFS can say that there is no such file.
+    while let Err(error) = fs::rename(new, path) {
+        let is_known = cfg!(target_os = "macos") && error.kind() == io::ErrorKind::NotFound;
+        assert!(is_known, "{error}");
+    }
+}
+
 /// The user saves at the very moment at which a new version replaces the file. Only once in every second
 /// round, because whoever saves again and again has the last version anyway.
 #[test]
@@ -553,7 +562,7 @@ fn a_new_version_does_not_replace_what_is_saved_at_that_moment() {
                 for save in 0.. {
                     let mine = format!("mine {number} {save}");
                     fs::write(&new, &mine).unwrap();
-                    fs::rename(&new, &path).unwrap();
+                    save_as(&new, &path);
                     if is_once || is_over.load(Ordering::Relaxed) {
                         return mine;
                     }
@@ -649,7 +658,7 @@ fn a_deletion_or_move_does_not_lose_what_is_saved_at_that_moment() {
         thread::scope(|scope| {
             scope.spawn(|| {
                 start.wait();
-                fs::rename(&new, path).unwrap();
+                save_as(&new, &path);
             });
             start.wait();
             device.folder.apply(&op, &mut io::empty()).unwrap();
@@ -1786,12 +1795,19 @@ fn a_file_that_moves_during_a_scan_never_looks_deleted() {
         fs::rename(path.join(third).join("x"), path.join(first).join("moved")).unwrap();
         fs::rename(path.join(first), path.join(second).join(first)).unwrap();
     };
+    let into_folder_that_comes_back: Change = |path, [first, second, third]| {
+        let (here, away) = (path.join(first), path.join(second).join(first));
+        fs::rename(&here, &away).unwrap();
+        fs::rename(path.join(third).join("x"), away.join("moved")).unwrap();
+        fs::rename(away, here).unwrap();
+    };
     for change in [
         into_read_folder,
         into_new_folder,
         with_its_folder,
         as_a_link,
         into_folder_that_moves,
+        into_folder_that_comes_back,
     ] {
         let mut device = Device::with_three_folders("moves-during-scan");
         let synced: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();

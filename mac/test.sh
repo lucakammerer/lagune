@@ -3,7 +3,7 @@
 # server on this computer, and the real keychain and home folder. Only for a runner, because it replaces
 # ~/Lagune and the login of whoever runs it. The pictures are in target/mac/shots.
 # usage: mac/test.sh <lagune-server>
-set -euo pipefail
+set -Eeuo pipefail
 [ -n "${CI:-}" ] || { echo "only for a runner" >&2; exit 1; }
 server=$(realpath "$1")
 cd "$(dirname "$0")/../target/mac"
@@ -24,6 +24,7 @@ fail() {
   head -c 6000 ~/Library/Logs/DiagnosticReports/*agune* || true
   exit 1
 }
+trap 'fail "line $LINENO"' ERR
 # Until a command succeeds.
 wait_for() {
   local problem=$1 end=$((SECONDS + 60))
@@ -42,6 +43,18 @@ syncs() { pgrep -f "Helpers/lagune sync $HOME"; }
 no_syncs() { ! syncs; }
 is_state() { [ "$("$lagune" status --json | plutil -extract state raw -)" = "$1" ]; }
 has_window() { ui "get name of window 1"; }
+# What the window says to VoiceOver.
+shows() {
+  osascript -e 'tell application "System Events" to tell process "Lagune"
+    set texts to ""
+    repeat with part in (get entire contents of window 1)
+      try
+        set texts to texts & (value of part as text) & linefeed
+      end try
+    end repeat
+    return texts
+  end tell' | grep -qF "$1"
+}
 # What the status item says to VoiceOver.
 item="menu bar item 1 of menu bar 2"
 says() { ui "get description of $item" | grep -qF "$1"; }
@@ -95,6 +108,7 @@ cp -R "$volume/Lagune.app" /Applications
 hdiutil detach "$volume"
 
 say "A server with an account that has a second factor"
+mkdir "$work/server"
 echo "$password" | "$server" create "$work/server" ada
 sqlite3 "$work/server/accounts.sqlite" "INSERT INTO second_factors SELECT id, zeroblob(20), 0 FROM accounts"
 "$server" serve "$work/server" 127.0.0.1:4850 > "$work/server.log" 2>&1 &
@@ -137,11 +151,11 @@ type ada
 key 48
 type "a wrong one"
 key 36
-wait_for "a wrong password is not named" eval 'ui "get value of static texts of group 1 of window 1" | grep -q "Passwort ist falsch"'
+wait_for "a wrong password is not named" shows "Passwort ist falsch"
 picture sign-in-wrong-password
 type "$password"
 key 36
-wait_for "nobody asks for the code" eval 'ui "get value of static texts of group 1 of window 1" | grep -q "auch den Code"'
+wait_for "nobody asks for the code" shows "auch den Code"
 picture sign-in-code
 # Each counts once, and the other computer has had this one.
 sleep $((31 - $(date +%s) % 30))

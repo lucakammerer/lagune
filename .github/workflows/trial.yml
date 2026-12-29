@@ -1,0 +1,70 @@
+name: trial
+on:
+  push:
+    branches: [work/gates]
+permissions:
+  contents: read
+jobs:
+  violation:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency: { group: trial-violation, cancel-in-progress: true }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo build --release --locked -p sim
+      - env: { LENGTH: 1500, HISTORIES: 1, PROCESSOR_TIME: 1, COMPUTER: 3 }
+        run: |
+          python3 -c 'import yaml; print(yaml.safe_load(open(".github/workflows/simulation.yml"))["jobs"]["simulation"]["steps"][-1]["run"])' > step
+          GITHUB_RUN_NUMBER=2 bash -e step
+  timer:
+    runs-on: ubuntu-24.04
+    steps:
+      - run: sleep 540
+  cancels:
+    needs: timer
+    runs-on: ubuntu-24.04
+    concurrency: { group: trial-violation, cancel-in-progress: true }
+    steps:
+      - run: echo
+  seen:
+    needs: cancels
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          sleep 60
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs" --jq '.jobs[] | select(.name == "violation") | .id')
+          gh api "repos/$GITHUB_REPOSITORY/actions/jobs/$id" --jq '.conclusion, (.steps[] | "\(.name): \(.conclusion)")'
+          gh api "repos/$GITHUB_REPOSITORY/check-runs/$id/annotations"
+          # The function as it is in gated.sh, for this run.
+          api=repos/$GITHUB_REPOSITORY commit=$GITHUB_SHA
+          eval "$(sed -n '/^stop_at_violation/,/^}/p' .github/gated.sh)"
+          ! (set -euo pipefail; stop_at_violation "$GITHUB_RUN_ID") || { echo "::error::not noticed"; exit 1; }
+  latest:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - env: { GH_TOKEN: "${{ github.token }}" }
+        run: |
+          mkdir bin
+          printf '#!/bin/bash\necho "{\\"Labels\\":{\\"org.opencontainers.image.revision\\":\\"$NOW\\"}}"\n' > bin/docker
+          chmod +x bin/docker
+          export PATH=$PWD/bin:$PATH
+          gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq length
+          main=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          [ "$(NOW=$main .github/latest.sh x "$GITHUB_SHA")" = latest ]
+          [ -z "$(NOW=$GITHUB_SHA .github/latest.sh x "$main")" ]
+          # A public repository that squashes.
+          export GITHUB_REPOSITORY=astral-sh/ruff
+          main=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          [ "$(NOW=3fb2a11cb35e7cd563a35225e8d6eb74401c01f0 .github/latest.sh x "$main")" = latest ]
+      - name: Order of the releases
+        run: |
+          line=$(sed -n 's/^ *\(newest=.*\)/\1/p' .github/workflows/release.yml)
+          is() { releases=$1 GITHUB_REF_NAME=$2; eval "$line"; echo "$2: $newest"; [ "$newest" = "$3" ]; }
+          is $'v1.0.0-rc1\nv0.1.0' v1.0.0 v1.0.0
+          is v0.1.0 v1.0.0-rc1 v0.1.0
+          is v1.0.0 v0.1.9 v1.0.0
+          is v0.9.0 v0.10.0 v0.10.0
+          is "" v1.0.0-rc1 ""

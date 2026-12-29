@@ -14,6 +14,8 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     static func main() {
         // `lagune` may have ended before it has read all that it gets.
         signal(SIGPIPE, SIG_IGN)
+        // What macOS suggests beside a password stays in the way when that field is gone, and takes the keys.
+        UserDefaults.standard.register(defaults: ["NSAutoFillHeuristicControllerEnabled": false])
         // Before anything in the menu bar.
         let app = NSApplication.shared
         let delegate = App()

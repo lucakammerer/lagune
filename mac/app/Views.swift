@@ -253,6 +253,7 @@ private struct Overview: View {
         Button(now == .paused ? words("Weiter", "Resume") : words("Pause", "Pause")) {
             Task { await sync.setPaused(now != .paused) }
         }
+        .disabled(now == .stopping)
     }
 
     /// What helps against that.
@@ -336,8 +337,8 @@ private func askForFolder() -> URL? {
 /// `lagune` would refuse that too, but only when the dialog is gone.
 private final class FolderCheck: NSObject, NSOpenSavePanelDelegate {
     func panel(_: Any, validate url: URL) throws {
-        let state = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/state/lagune/")
-        guard state.path.hasPrefix(url.appending(path: "/").path) else { return }
+        let state = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/state/lagune")
+        guard state.pathComponents.starts(with: url.pathComponents) else { return }
         let text = sentence(Why(code: "holds_state", text: ""))
         throw NSError(domain: "Lagune", code: 1, userInfo: [NSLocalizedDescriptionKey: text])
     }

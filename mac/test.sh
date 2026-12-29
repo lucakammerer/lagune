@@ -251,8 +251,10 @@ wait_for "lagune outlives the app" no_syncs
 start en
 wait_for "it does not start again" says "Up to date"
 choose "Last changes"
-is_in_front() { [ "$(ui "get frontmost")" = true ]; }
-wait_for "the window stays behind the others" is_in_front
+wait_for "no window" has_window
+sleep 1
+events 'keystroke "w" using command down'
+wait_for "the window does not get the keys" eval '! has_window'
 
 say "Quit as at the end of a session"
 osascript -e 'tell application "Lagune" to quit'

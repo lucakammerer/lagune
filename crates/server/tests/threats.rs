@@ -223,6 +223,28 @@ fn rules_that_make_room_do_not_send_what_was_ignored() {
     assert_eq!(read(&folder, ".env").as_deref(), Some("secret"));
 }
 
+/// The same, but the file was synced with another name before. So nothing new is sent that would be a reason to
+/// look at the rules again.
+#[test]
+fn synced_rules_that_make_room_do_not_send_what_was_ignored() {
+    let (process, stolen, folder) = start("foreign-room-synced");
+    let synced = folder.join("synced");
+    fs::write(synced.join("rules"), ".env\n").unwrap();
+    sync(&process, &folder).unwrap();
+    let (_, cursor) = look(&stolen, 1);
+    let change = create(&stolen, 1, FileId::ROOT, ".gitignore", None);
+    stolen.sync(2, cursor, &vec![change]).unwrap();
+    fs::rename(synced.join("rules"), synced.join(".gitignore")).unwrap();
+    fs::write(synced.join(".env"), "secret").unwrap();
+    for _ in 0..3 {
+        sync(&process, &folder).unwrap();
+    }
+    let (tree, _) = look(&stolen, 3);
+    assert!(tree.at(FileId::ROOT, ".gitignore (conflict)").is_some());
+    assert!(tree.at(FileId::ROOT, ".env").is_none());
+    assert_eq!(read(&folder, ".env").as_deref(), Some("secret"));
+}
+
 /// Git needs no `.git` for a repository, only a few names in a folder. The `config` in there names a
 /// command that `git status` runs.
 #[test]

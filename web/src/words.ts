@@ -274,6 +274,7 @@ const de = {
     server: "Der Server hat ein Problem.",
   } satisfies Record<Why, string>,
   unreadable: "Das ist ein Ordner oder eine Datei, die sich nicht lesen lässt.",
+  edited: "Die Datei hat sich beim Hochladen geändert oder ist nicht mehr da.",
   problem: {
     empty: "Gib einen Namen ein.",
     sign: "Ein Name darf keinen Schrägstrich enthalten.",
@@ -535,6 +536,7 @@ const en: Words = {
     server: "The server has a problem.",
   },
   unreadable: "This is a folder, or a file that cannot be read.",
+  edited: "The file has changed during the upload or is not there any more.",
   problem: {
     empty: "Enter a name.",
     sign: "A name cannot have a slash in it.",

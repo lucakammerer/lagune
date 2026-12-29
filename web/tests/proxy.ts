@@ -47,9 +47,11 @@ export async function startProxy(to: string, { largest = 100_000_000, time = 60_
       response.writeHead(answer.statusCode ?? 502, answer.headers);
       answer.pipe(response);
     });
+    // `from` does not close it any more after the last byte of the request.
+    const { socket } = from;
     const hangUp = () => {
       onward.destroy();
-      from.destroy();
+      socket.destroy();
     };
     const timer = setTimeout(() => {
       proxy.broken += 1;

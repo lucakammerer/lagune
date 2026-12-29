@@ -385,6 +385,8 @@ export interface Server {
   policy: string;
   /** No upload is read to its end before that. */
   hold: Promise<void> | undefined;
+  /** No file that came in parts is there before that. The real server reads all of it again. */
+  end: Promise<void> | undefined;
   /** Changes are done at once, but nobody hears of it before that. */
   late: Promise<void> | undefined;
   revokeAll(): void;
@@ -429,15 +431,17 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
   };
 
   /** Of files that come in parts, by the cookie and what the browser calls the upload. */
-  const partials = new Map<string, { bytes: Buffer; isDone: boolean }>();
+  const partials = new Map<string, { bytes: Buffer; isDone: boolean; end?: Promise<void> | undefined }>();
 
-  const part = (session: Session, key: string, headers: IncomingMessage["headers"], bytes: Buffer) => {
+  const part = async (session: Session, key: string, headers: IncomingMessage["headers"], bytes: Buffer) => {
     const { files, device } = session;
     const { id, parent, name, seen } = json(String(headers["lagune-file"]));
     const { start, size } = json(String(headers["lagune-part"]));
     if (typeof start !== "number" || typeof size !== "number") throw new Refusal(400);
     const partial = partials.get(key) ?? { bytes: Buffer.of(), isDone: false };
     partials.set(key, partial);
+    // One after the other, whoever has hung up meanwhile.
+    await partial.end;
     if (partial.isDone) return { arrived: size };
     // Before anything of it counts. If it is as large as what is there, it may be the same.
     const there = [...files.tree.values()].find((node) => node.parent === parent && node.name === name);
@@ -449,6 +453,8 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       partial.bytes = all.subarray(0, all.length < size ? all.length - (all.length % MIB) : size);
     }
     if (partial.bytes.length === size) {
+      partial.end = server.end;
+      await server.end;
       upload(files, device, headers, partial.bytes);
       partial.isDone = true;
     }
@@ -706,7 +712,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
         else if (what === "part" && id === "end") partials.delete(`${cookie} ${json(bytes.toString())["upload"]}`);
         else if (what === "part") {
           const { upload } = json(String(request.headers["lagune-part"]));
-          answer = part(session, `${cookie} ${upload}`, request.headers, bytes);
+          answer = await part(session, `${cookie} ${upload}`, request.headers, bytes);
         }
         else if (request.method === "POST") answer = change(files, device, what, json(bytes.toString()));
         else answer = look(files, what, id, url.searchParams);
@@ -754,6 +760,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     devices: [],
     policy: PAGE_POLICY,
     hold: undefined,
+    end: undefined,
     late: undefined,
     revokeAll: () => sessions.clear(),
     close: () => {

@@ -86,6 +86,10 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
+      - name: Install what the browsers need
+        run: |
+          npm --prefix web ci --ignore-scripts
+          cd web && npx playwright-core install-deps firefox webkit
       - run: ./gate.sh web
       # What the tests saw, for people to look at.
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

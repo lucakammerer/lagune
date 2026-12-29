@@ -225,7 +225,9 @@ function fill(row: HTMLElement, item: Item): void {
     state === "failed"
       ? why === "unreadable" || why === undefined
         ? words.unreadable
-        : words.why[why]
+        : why === "edited"
+          ? words.edited
+          : words.why[why]
       : state === "stopped"
         ? why === "offline"
           ? words.maybeArrived

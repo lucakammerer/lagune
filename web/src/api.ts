@@ -191,13 +191,22 @@ export class Failed extends Error {
   readonly missing: number;
   /** What is in the way. */
   readonly path: string | undefined;
+  /** The number of the answer, if there was one. */
+  readonly status: number | undefined;
 
-  constructor(why: Why, cause?: unknown, { missing = 0, path }: { missing?: number; path?: string | undefined } = {}) {
+  constructor(why: Why, cause?: unknown, { missing = 0, path, status }: Details = {}) {
     super(why, { cause });
     this.why = why;
     this.missing = missing;
     this.path = path;
+    this.status = status;
   }
+}
+
+interface Details {
+  missing?: number;
+  path?: string | undefined;
+  status?: number;
 }
 
 /**
@@ -409,6 +418,13 @@ export interface Part {
 }
 
 /**
+ * In milliseconds. If no byte leaves for so long and no answer comes, the connection is gone, also if the
+ * browser has not noticed. The server may need longer for the end of a very large file, but then the app only
+ * asks again.
+ */
+const STILL = 5 * 60_000;
+
+/**
  * Sends a whole file, or a `part` of it. Says how much of the file has arrived, and there the next part
  * begins: the server may keep less than it got. When it has all of them, the file is where it should be.
  *
@@ -427,17 +443,23 @@ export function upload(
     const url = new URL(part ? "web/part" : "web/upload", location.href).href;
     const request = new XMLHttpRequest();
     const stop = () => request.abort();
+    const begin = performance.now();
     request.open("POST", url);
+    request.timeout = STILL;
     for (const [name, value] of Object.entries(sender())) request.setRequestHeader(name, value);
     request.setRequestHeader("lagune-file", ascii(target));
     if (part) request.setRequestHeader("lagune-part", JSON.stringify(part));
-    request.upload.onprogress = ({ loaded }) => progress?.(loaded);
+    request.upload.onprogress = ({ loaded }) => {
+      request.timeout = performance.now() - begin + STILL;
+      progress?.(loaded);
+    };
     request.onload = () => {
       // Behind a redirect, something else has answered, and the file is nowhere.
       if (request.responseURL !== url) reject(new Failed("offline"));
       else if (request.status !== 200) {
-        // The server has kept nothing of it. Whoever is signed out by this counts what is missing at once.
-        progress?.(0);
+        // The server has kept nothing of it, unless it is a proxy that says so. Whoever is signed out by this
+        // counts what is missing at once.
+        if (request.status < 500) progress?.(0);
         reject(refusal(request.status, request.responseText));
       } else if (!part) resolve(bytes.size);
       else {
@@ -448,7 +470,7 @@ export function upload(
         }
       }
     };
-    request.onerror = () => reject(new Failed("offline"));
+    request.onerror = request.ontimeout = () => reject(new Failed("offline"));
     request.onabort = () => reject(signal.reason);
     request.onloadend = () => signal.removeEventListener("abort", stop);
     signal.addEventListener("abort", stop);
@@ -659,10 +681,11 @@ function refusal(status: number, body: string): Failed {
   if (isOut(why) && account !== undefined) signedOut(why);
   try {
     const { missing, path } = Object(JSON.parse(body));
-    return new Failed(why, undefined, { missing: count(missing) ?? 0, path: typeof path === "string" ? path : undefined });
+    const inTheWay = typeof path === "string" ? path : undefined;
+    return new Failed(why, undefined, { missing: count(missing) ?? 0, path: inTheWay, status });
   } catch {
     // Most of them say no more than that.
-    return new Failed(why);
+    return new Failed(why, undefined, { status });
   }
 }
 
@@ -687,18 +710,15 @@ export function whyOf(status: number, body: string, isDemo = false): Why {
     case 503:
       if (/"demo_busy"/.test(body)) return "crowded";
       return /"busy"/.test(body) ? "busy" : "offline";
-    // A proxy says that it has got no answer, or that it took too long, with the one above too. Those from
-    // 520 on are what Cloudflare says.
+    // A proxy says that it has got no answer, or that it took too long, with the one above too.
     case 408:
     case 502:
     case 504:
-    case 520:
-    case 522:
-    case 524:
       return "offline";
     case 507:
       return /"demo_full"/.test(body) ? "demo full" : "full";
     default:
-      return "server";
+      // Cloudflare says all of these if it does not reach the server.
+      return status >= 520 && status <= 530 ? "offline" : "server";
   }
 }

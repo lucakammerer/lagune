@@ -4,6 +4,41 @@ import * as api from "./api.js";
 import { freeName, key, problem } from "./names.js";
 class Unreadable extends Error {
 }
+/** In bytes, at a time. */
+const STEP = 1024 * 1024;
+/** Of a file from its beginning. Only against accidents: whoever wants two files with the same one can make them. */
+class Sum {
+    /** So many bytes are in it. */
+    #length = 0;
+    #a = 0;
+    #b = 0;
+    /** Reads the file until `end`, or a little further, unless it has done that already. */
+    async add(file, end, signal) {
+        while (this.#length < end) {
+            signal.throwIfAborted();
+            const bytes = await read(file, this.#length, this.#length + STEP);
+            const words = new Uint8Array(Math.ceil(bytes.byteLength / 4) * 4);
+            words.set(new Uint8Array(bytes));
+            for (const word of new Uint32Array(words.buffer)) {
+                this.#a = Math.imul(this.#a ^ word, 0x9e3779b1);
+                this.#a ^= this.#a >>> 15;
+                this.#b = Math.imul(this.#b + word, 0x85ebca77);
+                this.#b ^= this.#b >>> 13;
+            }
+            this.#length += bytes.byteLength;
+        }
+    }
+    equals(other) {
+        return this.#length === other.#length && this.#a === other.#a && this.#b === other.#b;
+    }
+}
+/** Fails for a folder that was dropped here, and in some browsers for a file that has changed since. */
+async function read(file, start, end) {
+    const bytes = await file.slice(start, end).arrayBuffer().catch(() => undefined);
+    if (bytes?.byteLength !== Math.min(end, file.size) - start)
+        throw new Unreadable();
+    return bytes;
+}
 /**
  * In bytes. A larger file goes in parts, the first of which is so long. A proxy may give each of them only a
  * minute, and the server keeps something of every part that is longer than 4 MiB.
@@ -17,6 +52,8 @@ const DEFAULTS = {
     look: api.folder,
     /** In milliseconds, before a file whose connection broke is sent again. */
     pauses: [1000, 3000, 10_000],
+    /** After these, if the server has some of it already. It would have to come again. */
+    longer: [30_000, 60_000],
 };
 export class Queue {
     items = [];
@@ -95,7 +132,7 @@ export class Queue {
      */
     end() {
         const lost = this.items.filter(({ state }) => state !== "done" && state !== "left out");
-        const unsure = lost.filter(({ state, why, target, sent, file }) => target && (why === "offline" || (state === "sending" && sent >= file.size))).length;
+        const unsure = lost.filter((item) => item.target && (item.why === "offline" || (item.state === "sending" && mayBeThere(item)))).length;
         this.#session.abort();
         this.#session = new AbortController();
         this.#folders.clear();
@@ -123,6 +160,8 @@ export class Queue {
         if (item.upload !== undefined)
             this.#server.end(item.upload).catch(() => { });
         delete item.upload;
+        delete item.sum;
+        delete item.mayBeThere;
         item.arrived = 0;
     }
     #wait(item, state) {
@@ -177,6 +216,7 @@ export class Queue {
         item.state = "done";
         item.sent = item.file.size;
         delete item.upload;
+        delete item.sum;
         this.#folders.get(item.parent)?.entries.set(key(item.name), undefined);
     }
     /** False if its user has to decide first. */
@@ -234,30 +274,42 @@ export class Queue {
         return { id: api.newId(), parent, name: item.name };
     }
     async #send(item, target, signal) {
-        const { send, pauses } = this.#server;
+        const { send, pauses, longer } = this.#server;
         const { file } = item;
         let length = SMALL;
         /** Since the last part that arrived. */
         let tries = 0;
+        /** How often the server had less than before. */
+        let losses = 0;
         // Then the server says first where to go on, and sees whether it needs anything more at all.
         let isUnsure = item.upload !== undefined;
+        /** Read only once, so whatever is sent again is the same. */
+        let end;
         while (true) {
-            try {
-                // Also notices a folder that was dropped here, and a file that is written meanwhile.
-                await file.slice(0, 1).arrayBuffer();
-            }
-            catch {
-                throw new Unreadable();
-            }
-            signal.throwIfAborted();
             const start = item.arrived;
-            let bytes = file;
+            let bytes = new Blob();
             let part;
             if (file.size > SMALL) {
                 item.upload ??= api.newId();
                 part = { upload: item.upload, start, size: file.size };
-                bytes = file.slice(start, isUnsure ? start : start + length);
             }
+            if (!isUnsure && file.size - start > SMALL) {
+                // Never all of it, because the end is checked first.
+                const stop = Math.min(start + length, file.size - 1);
+                item.sum ??= new Sum();
+                await item.sum.add(file, stop, signal);
+                // Where a changed file cannot be read any more, the request would look as if the connection broke.
+                await read(file, start, start + 1);
+                bytes = file.slice(start, stop);
+                // It is to be checked with this part too, also if the server had more of the file before.
+                end = undefined;
+            }
+            else if (!isUnsure) {
+                if (!end || start < end.start)
+                    end = { start, bytes: await this.#readEnd(item, signal) };
+                bytes = end.bytes.slice(start - end.start);
+            }
+            signal.throwIfAborted();
             const begin = performance.now();
             try {
                 const progress = (sent) => {
@@ -270,11 +322,16 @@ export class Queue {
                 if (arrived >= file.size)
                     return;
                 item.arrived = arrived;
-                if (isUnsure)
+                if (isUnsure) {
                     item.sent = arrived;
-                if (arrived > start)
+                    delete item.mayBeThere;
+                }
+                if (arrived < start)
+                    losses += 1;
+                // One that loses everything again and again would never have all of it.
+                if (arrived > start && losses < 3)
                     tries = 0;
-                else if (!isUnsure)
+                else if (arrived <= start && !isUnsure)
                     throw new api.Failed("offline");
                 isUnsure = false;
                 // A line that gets slower must not need a minute for the next one.
@@ -285,14 +342,14 @@ export class Queue {
                     length = Math.min(2 * length, LARGE);
             }
             catch (error) {
-                if (!(error instanceof api.Failed))
+                if (!(error instanceof api.Failed) || !mayPass(error))
                     throw error;
-                if (!["offline", "busy", "server"].includes(error.why))
-                    throw error;
+                if (item.sent >= file.size)
+                    item.mayBeThere = true;
                 if (await this.#hasArrived(item, signal))
                     return;
-                const pause = pauses[tries];
-                if (error.why === "server" || pause === undefined)
+                const pause = (item.arrived > 0 ? [...pauses, ...longer] : pauses)[tries];
+                if (pause === undefined)
                     throw error;
                 await wait(pause, signal);
                 tries += 1;
@@ -301,6 +358,24 @@ export class Queue {
                 item.sent = item.arrived;
             }
         }
+    }
+    /**
+     * What is still missing. In parts, the server never gets it if the file has changed since the first one:
+     * all of it is read once before it is sent and once after that. If both are the same, so is what was sent
+     * in between.
+     */
+    async #readEnd(item, signal) {
+        const { file, arrived } = item;
+        if (file.size <= SMALL)
+            return new Blob([await read(file, 0, file.size)]);
+        item.sum ??= new Sum();
+        await item.sum.add(file, file.size, signal);
+        const bytes = await read(file, arrived, file.size);
+        const now = new Sum();
+        await now.add(file, file.size, signal);
+        if (!now.equals(item.sum))
+            throw new Unreadable();
+        return new Blob([bytes]);
     }
     /** A new file has a new id, so if that is there, it is this one. */
     async #hasArrived({ target, parent }, signal) {
@@ -317,7 +392,7 @@ export class Queue {
     }
     /** The last byte may have been on its way already. */
     async #stopped(item, session) {
-        const isUnsure = item.target !== undefined && item.sent >= item.file.size;
+        const isUnsure = item.target !== undefined && mayBeThere(item);
         item.state = "stopped";
         this.#drop(item);
         this.#changed();
@@ -333,11 +408,13 @@ export class Queue {
     /** What would happen to the others too does not have to be tried with each of them. */
     #fail(item, error) {
         item.state = "failed";
-        item.why =
-            error instanceof api.Failed ? error.why : error instanceof Unreadable ? "unreadable" : "server";
+        if (error instanceof Unreadable)
+            item.why = item.sum ? "edited" : "unreadable";
+        else
+            item.why = error instanceof api.Failed ? error.why : "server";
         const { why, parent, file } = item;
-        // Whoever tries it again goes on with it.
-        if (why !== "offline" && why !== "busy" && !api.isOut(why))
+        // Until its user tries it again, the file can be another one with the same name.
+        if (!api.isOut(why))
             this.#drop(item);
         for (const other of this.items) {
             const isSame = api.isOut(why) ||
@@ -354,6 +431,14 @@ export class Queue {
 }
 function isOpen({ state }) {
     return state === "waiting" || state === "sending" || state === "asking";
+}
+/** Without an answer, as far as anybody here knows. */
+function mayBeThere({ mayBeThere, sent, file }) {
+    return mayBeThere === true || sent >= file.size;
+}
+/** Whether it may work a moment later. The server or somebody in front of it has a problem, not the file. */
+function mayPass({ why, status }) {
+    return why === "offline" || why === "busy" || (why === "server" && status !== undefined && status >= 500);
 }
 function ask(item, there, seen) {
     item.state = "asking";

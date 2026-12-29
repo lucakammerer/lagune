@@ -263,7 +263,7 @@ say "Sign out"
 start en
 wait_for "it does not start again" says "Up to date"
 menu
-# With the keys, because macOS lets an app come to the front only after a real input.
+# With the keys, which the question has to get too.
 type Sign
 key 36
 wait_for "it does not ask" ui "get button \"Sign out\" of window 1"

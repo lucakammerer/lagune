@@ -46,6 +46,9 @@ pub(super) const EVENTS_NAME_PLACES: bool = false;
 /// They are there as soon as something has happened.
 pub(super) const HAS_LATE_EVENTS: bool = false;
 
+/// No program can change what a handle has.
+pub(super) const KEYS_HAVE_DATES: bool = false;
+
 /// The file system that the synced folder is on, and where that is mounted.
 pub(super) struct Disk {
     pub device: u64,
@@ -218,8 +221,13 @@ pub(super) fn time(root: &OwnedFd) -> Option<Time> {
 pub(super) fn forget_names(_: &OwnedFd, _: &str, _: &OwnedFd) {}
 
 /// In which folder a missing file is now. Nobody has to ask, see [`Events::wait_for_news`].
-pub(super) fn folder_of(_: &OwnedFd, _: &Key, _: &Found) -> Option<FileId> {
-    None
+pub(super) fn folder_of(_: &OwnedFd, _: &Key, _: &Found) -> io::Result<Option<FileId>> {
+    Ok(None)
+}
+
+/// See [`KEYS_HAVE_DATES`].
+pub(super) fn has_new_date(_: &Key, _: &Key) -> bool {
+    false
 }
 
 /// Whether the folder that is open here does not exist any more.

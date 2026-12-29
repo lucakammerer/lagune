@@ -31,7 +31,7 @@ use rustix::{
     time::{ClockId, clock_gettime},
 };
 
-use super::{Event, Found, PARTIAL, Reason, Time, entries, mounted_key, open_folder};
+use super::{Event, Found, MOUNTED, PARTIAL, Reason, Time, entries, mounted_key, open_folder};
 use crate::keys::Key;
 
 /// The disk takes `a` and `A` for the same name, or at least the two ways to write an `ä`.
@@ -64,6 +64,9 @@ pub(super) const EVENTS_NAME_PLACES: bool = true;
 
 /// To hear of the last ones takes about 20 milliseconds. That is too long to do it for every file.
 pub(super) const HAS_LATE_EVENTS: bool = true;
+
+/// See [`has_new_date`].
+pub(super) const KEYS_HAVE_DATES: bool = true;
 
 /// How long the clock for the times of files may stand still.
 const TICK: Time = 20_000_000;
@@ -112,9 +115,27 @@ impl Disk {
     }
 }
 
-/// APFS never uses a number again.
+/// APFS counts the numbers up and never uses one again, unless the whole disk goes back to an older state. Then
+/// a new file has another time of creation.
 fn key(stat: &Stat) -> Key {
-    stat.st_ino.to_le_bytes().into()
+    let key = [
+        stat.st_ino.to_le_bytes(),
+        stat.st_birthtime.to_le_bytes(),
+        stat.st_birthtime_nsec.to_le_bytes(),
+    ];
+    key.concat().into()
+}
+
+/// The number in a key. `None` for what is on another disk.
+fn number_in(key: &Key) -> Option<u64> {
+    let number = key.first_chunk().filter(|_| !key.starts_with(MOUNTED))?;
+    Some(u64::from_le_bytes(*number))
+}
+
+/// Whether two keys differ only in the time of creation. That goes back too if a program gives a file an
+/// older date.
+pub(super) fn has_new_date(old: &Key, new: &Key) -> bool {
+    old != new && number_in(old).is_some_and(|number| number_in(new) == Some(number))
 }
 
 /// Fails if somebody would have to bring back first what is in `folder`.
@@ -127,13 +148,7 @@ pub(super) fn key_of(folder: &OwnedFd) -> io::Result<Key> {
 /// The same for the folder by which the synced one is recognised. The first folders on two disks can have
 /// the same number, but not together with the time when they were created.
 pub(super) fn mark_of(folder: &OwnedFd) -> io::Result<Key> {
-    let stat = fstat(folder)?;
-    let mark = [
-        stat.st_ino.to_le_bytes(),
-        stat.st_birthtime.to_le_bytes(),
-        stat.st_birthtime_nsec.to_le_bytes(),
-    ];
-    Ok(mark.concat().into())
+    Ok(key(&fstat(folder)?))
 }
 
 /// The other program that syncs what is in `folder`, by what it leaves there.
@@ -404,18 +419,34 @@ pub(super) fn forget_names(folder: &OwnedFd, name: &str, unfinished: &OwnedFd) {
     }
 }
 
-/// In which folder the system has the file with this key now. `None` if it was deleted, is nowhere where it
-/// would be synced, or must not be opened. The event about a move can come any time after the move itself.
-pub(super) fn folder_of(root: &OwnedFd, key: &Key, found: &Found) -> Option<FileId> {
-    let number = u64::from_le_bytes(<[u8; 8]>::try_from(&**key).ok()?);
-    let file = PathBuf::from(format!("/.vol/{}/{number}", fstat(root).ok()?.st_dev));
-    check_before_opening(root, file.as_os_str()).ok()?;
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = openat(root, file.as_path(), flags, Mode::empty()).ok()?;
-    let (root, file) = (getpath(root).ok()?, getpath(&file).ok()?);
-    let [root, file] = [&root, &file].map(|path| Path::new(OsStr::from_bytes(path.as_bytes())));
-    let (folder, _) = place_of(file.strip_prefix(root).ok()?, found)?;
-    Some(folder)
+/// In which folder the system has the file with this key now. `None` if it was deleted, or is nowhere where it
+/// would be synced. The event about a move can come any time after the move itself.
+pub(super) fn folder_of(root: &OwnedFd, key: &Key, found: &Found) -> io::Result<Option<FileId>> {
+    let Some(number) = number_in(key) else {
+        return Ok(None);
+    };
+    let place = PathBuf::from(format!("/.vol/{}/{number}", fstat(root)?.st_dev));
+    let path = || {
+        let stat = statat(root, &place, AtFlags::SYMLINK_NOFOLLOW)?;
+        // Another program has taken it out of here if its content is elsewhere.
+        if self::key(&stat) != *key || is_placeholder(&stat) {
+            return Ok(None);
+        }
+        let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+        getpath(openat(root, &place, flags, Mode::empty())?).map(Some)
+    };
+    let path = match path() {
+        Ok(Some(path)) => path,
+        // The last one is for the trash, and for folders into which macOS does not let this program.
+        Ok(None) | Err(Errno::NOENT | Errno::PERM) => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let root = getpath(root)?;
+    let [root, path] = [&root, &path].map(|path| Path::new(OsStr::from_bytes(path.as_bytes())));
+    let place = path.strip_prefix(root).ok();
+    let place = place.and_then(|path| place_of(path, found));
+    let is_synced = |name: &OsStr| FINDER_FILES.iter().all(|file| name != *file);
+    Ok(place.and_then(|(folder, name)| name.is_none_or(is_synced).then_some(folder)))
 }
 
 /// Whether the folder that is open here does not exist any more. Its own number of links does not say that.

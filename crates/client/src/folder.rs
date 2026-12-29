@@ -55,7 +55,7 @@ const RECOVERED: &str = "recovered";
 const LOOKS: Duration = Duration::from_secs(10);
 
 /// So often in a row a scan reads the folders where the system has what is missing. Then it moves all the
-/// time, or it cannot be found there.
+/// time.
 const SEARCHES: usize = 10;
 
 /// How the key of everything starts that is mounted in the synced folder.
@@ -674,6 +674,12 @@ impl Folder {
         if before.iter().next().is_none() {
             known.extend(self.keys.iter());
         }
+        let path = |id| {
+            let mut trees = [before, remote].into_iter();
+            let tree = trees.find(|tree| tree.get(id).is_some());
+            let name = || synced.get(id).map(|node| node.name.clone());
+            tree.map(|tree| tree.names(id).join("/")).or_else(name)
+        };
         // What the look before did not find either.
         let mut missed = None;
         let mut searches = 0;
@@ -695,9 +701,19 @@ impl Folder {
                 let is_sure = !is_dropped && (missing.is_empty() || is_told);
                 let is_missed = |missed: &BTreeSet<_>| missing.is_subset(missed);
                 if !has_come && (is_sure || missed.as_ref().is_some_and(is_missed)) {
-                    searches += 1;
-                    if searches > SEARCHES || !self.search(&missing) {
+                    let found = self.search(&missing, &path);
+                    if found.is_err() {
+                        // If a folder hides it that nobody can read, this names the folder.
+                        self.check_missing(synced, remote, before)?;
+                    }
+                    let Some(id) = found? else {
                         return Ok(());
+                    };
+                    searches += 1;
+                    if searches > SEARCHES {
+                        let path = path(id).unwrap_or_default();
+                        let message = format!("{path:?} moves all the time");
+                        return Err(io::Error::new(ErrorKind::ResourceBusy, message));
                     }
                 }
             }
@@ -707,22 +723,38 @@ impl Folder {
         }
     }
 
-    /// Whether the system has something of `missing` in a folder that is synced. The next look reads that one.
-    fn search(&mut self, missing: &BTreeSet<FileId>) -> bool {
-        let keys = missing.iter().filter_map(|id| self.keys.get(*id));
-        let folders = keys.filter_map(|key| {
-            let folder = system::folder_of(&self.root, key, &self.found)?;
+    /// One of `missing` that the system has in a folder that is synced, if there is any. The next look reads
+    /// that folder. `path` is only for errors.
+    fn search(
+        &mut self,
+        missing: &BTreeSet<FileId>,
+        path: &dyn Fn(FileId) -> Option<String>,
+    ) -> io::Result<Option<FileId>> {
+        let mut first = None;
+        for &id in missing {
+            let Some(key) = self.keys.get(id) else {
+                continue;
+            };
+            let folder = system::folder_of(&self.root, key, &self.found).map_err(|error| {
+                let path = path(id).unwrap_or_default();
+                let message = format!("cannot say where {path:?} is now: {error}");
+                io::Error::new(error.kind(), message)
+            })?;
+            let Some(folder) = folder else {
+                continue;
+            };
             // Another name of a hard link was found there.
             let is_there = |id| {
                 self.local()
                     .get(id)
                     .is_some_and(|node| node.parent == folder)
             };
-            (!self.keys.ids(key).any(is_there)).then_some(folder)
-        });
-        let folders: Vec<_> = folders.collect();
-        self.found.unsettled.extend(&folders);
-        !folders.is_empty()
+            if !self.keys.ids(key).any(is_there) {
+                self.found.unsettled.insert(folder);
+                first.get_or_insert(id);
+            }
+        }
+        Ok(first)
     }
 
     /// Whether the rules for `ids` may be other ones than at the last scan. Without events nobody knows.
@@ -1247,6 +1279,16 @@ impl Folder {
         synced: &Synced,
         new_id: &mut dyn FnMut(&str) -> FileId,
     ) -> Option<FileId> {
+        // In the same place, it is still the same file.
+        if system::KEYS_HAVE_DATES
+            && let Some(id) = self.local().at(place.0, &place.1.to_string_lossy())
+            && let Some(old) = self.keys.get(id)
+            && system::has_new_date(old, &key)
+            && !now.is_used(id, place)
+        {
+            self.keys.know(id, key);
+            return Some(id);
+        }
         // There can be thousands of names, and what follows looks at all of them for each one.
         if may_be_twice
             && let Some(id) = self.local().at(place.0, &place.1.to_string_lossy())

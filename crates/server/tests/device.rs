@@ -3665,3 +3665,93 @@ fn a_file_that_is_too_large_leaves_space_for_small_ones() {
         "{taken} bytes are taken by a file that is not there: {problems:?}"
     );
 }
+
+/// The disk goes back to an older state, for example from the image of a backup, but what the device knows is
+/// on another disk. Its files get numbers that others had since.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_disk_that_went_back_sends_nothing_that_is_ignored() {
+    let (process, folder) = start("old-disk");
+    let synced = folder.join("first/synced");
+    fs::create_dir_all(&synced).unwrap();
+    let image = mountable(&folder);
+    let backup = folder.join("backup.dmg");
+    mount(&image, &synced);
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write(".gitignore", ".env\n");
+    first.sync();
+    first.device = None;
+    unmount(&synced);
+    fs::copy(&image, &backup).unwrap();
+    mount(&image, &synced);
+    first.start();
+    for number in 0..100 {
+        first.write(&format!("notes {number}"), "notes");
+    }
+    first.sync();
+    first.device = None;
+    unmount(&synced);
+    fs::copy(&backup, &image).unwrap();
+    mount(&image, &synced);
+    first.start();
+    for number in 0..20 {
+        fs::create_dir_all(first.path(&number.to_string())).unwrap();
+        first.write(&format!("{number}/.env"), &format!("secret {number}"));
+    }
+    first.sync();
+    first.device = None;
+    unmount(&synced);
+    let observer = Observer::new(&process);
+    let sent = (0..20).filter(|number| observer.has(&format!("secret {number}")));
+    assert_eq!(sent.count(), 0);
+}
+
+/// Programs do that when they unpack or copy something, and then the file was created earlier too.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_older_date_deletes_nothing_on_the_others() {
+    let (process, folder) = start("older-date");
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(&process, &folder, name));
+    fs::create_dir(first.path("d")).unwrap();
+    for name in ["d/x", "a", "b"] {
+        first.write(name, name);
+    }
+    first.sync();
+    second.sync();
+    let observer = Observer::new(&process);
+    let journal = observer.journal();
+    let touch = |computer: &Computer, year: u32| {
+        for name in ["d/x", "d", "a", "b"] {
+            let path = computer.path(name);
+            let date = format!("{year}01010000");
+            run("touch", &["-t", &date, path.to_str().unwrap()]);
+        }
+    };
+    touch(&first, 2010);
+    first.sync();
+    first.device = None;
+    touch(&first, 2009);
+    first.start();
+    first.sync();
+    assert_eq!(observer.journal(), journal);
+
+    // Older versions stay with a file only as long as it is the same one.
+    first.write("a", "new");
+    touch(&first, 2008);
+    first.sync();
+    let ops = observer.journal().split_off(journal.len());
+    assert!(matches!(&ops[..], [Op::Edit { .. }]), "{ops:?}");
+
+    // If it moves at the same time, it may be another one, but it is there.
+    touch(&first, 2007);
+    fs::rename(first.path("d"), first.path("e")).unwrap();
+    fs::rename(first.path("b"), first.path("e/c")).unwrap();
+    first.sync();
+    second.sync();
+    let files = [("a", "new"), ("e/c", "b"), ("e/x", "d/x")];
+    let files = files.map(|(path, bytes)| (path.to_string(), Some(bytes.to_string())));
+    let mut files = BTreeMap::from(files);
+    files.insert("e".into(), None);
+    assert_eq!([first.files(), second.files()], [files.clone(), files]);
+}

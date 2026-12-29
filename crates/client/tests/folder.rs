@@ -1858,6 +1858,57 @@ fn a_file_that_moves_during_a_scan_without_an_event_never_looks_deleted() {
     }
 }
 
+/// Nobody may open it, so the system does not say where it is. It may be anywhere in the folder.
+#[cfg(target_os = "macos")]
+#[test]
+fn an_unreadable_file_that_moves_without_an_event_does_not_look_deleted() {
+    const NAME: &str = "an_unreadable_file_that_moves_without_an_event_does_not_look_deleted";
+    if runs_with(NAME, "LAGUNE_SILENT", "x") {
+        return;
+    }
+    let mut device = Device::with_three_folders("unreadable-move");
+    let before = device.folder.local().clone();
+    let change = |path: &Path, [first, _, third]: [&str; 3]| {
+        let old = path.join(third).join("x");
+        fs::set_permissions(&old, fs::Permissions::from_mode(0o0)).unwrap();
+        fs::rename(old, path.join(first).join("x moved")).unwrap();
+    };
+    let error = device.scan_during(&change).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(error.to_string().contains("/x"), "{error}");
+    assert_eq!(*device.folder.local(), before);
+}
+
+/// The system has it in another folder after every look, and never tells about it.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_that_moves_in_every_look_does_not_look_deleted() {
+    const NAME: &str = "a_file_that_moves_in_every_look_does_not_look_deleted";
+    if runs_with(NAME, "LAGUNE_SILENT", "x") {
+        return;
+    }
+    let mut device = Device::with_three_folders("moves-in-every-look");
+    let id = device.folder.local().at(device.id("d"), "x").unwrap();
+    device.write("d/other", "");
+    device.sync();
+    // The folder in which the file is has to be read, and the one that is read first needs something new.
+    device.write("d/other", "new");
+    device.write("new 0", "");
+    let path = device.path.clone();
+    let mut number = 0;
+    let result = device
+        .folder
+        .scan(&device.synced, &device.remote, &mut |_| {
+            let places = ["d/x", "e/x moved"].map(|place| path.join(place));
+            fs::rename(&places[number % 2], &places[1 - number % 2]).unwrap();
+            number += 1;
+            fs::write(path.join(format!("new {number}")), "").unwrap();
+            FileId(1000 + number as u128)
+        });
+    let is_there = device.folder.local().get(id).is_some();
+    assert!(result.is_err() || is_there, "after {number} looks");
+}
+
 /// What it dropped can have been about any file.
 #[cfg(target_os = "macos")]
 #[test]
@@ -2872,6 +2923,49 @@ fn a_file_that_moves_after_many_folders_left_does_not_look_deleted() {
     assert!(device.paths().contains("b/x"), "{:?}", device.paths());
 }
 
+/// Only its other name is still where it was, and there is no event about the move.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_hard_link_that_moves_without_an_event_does_not_look_deleted() {
+    const NAME: &str = "a_hard_link_that_moves_without_an_event_does_not_look_deleted";
+    if runs_with(NAME, "LAGUNE_SILENT", "x") {
+        return;
+    }
+    let mut device = Device::with_three_folders("link-move");
+    for folder in FOLDERS {
+        let old = device.path.join(folder).join("x");
+        fs::hard_link(old, device.path.join("../outside").join(folder)).unwrap();
+    }
+    device.sync();
+    let synced: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
+    let result = device.scan_during(&|path, [first, _, third]| {
+        let old = path.join(third).join("x");
+        fs::rename(old, path.join(first).join("x moved")).unwrap();
+        // The system then knows the file by this name.
+        fs::read(path.join("../outside").join(third)).unwrap();
+    });
+    let local = device.folder.local();
+    let is_there = synced.iter().all(|id| local.get(*id).is_some());
+    assert!(result.is_err() || is_there);
+}
+
+/// The system still has the file, so it must not take the name that is gone for one that has only moved.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_deleted_name_of_a_hard_link_is_deleted() {
+    for other in ["../outside/x", "e/other"] {
+        for last_used in ["d/x", other] {
+            let mut device = Device::with_three_folders("link-deleted");
+            fs::hard_link(device.path.join("d/x"), device.path.join(other)).unwrap();
+            device.sync();
+            device.read(last_used);
+            fs::remove_file(device.path.join("d/x")).unwrap();
+            device.scan();
+            assert_eq!(device.paths(), device.paths_on_disk(), "{other}");
+        }
+    }
+}
+
 /// On macOS nobody has to be root for that.
 #[cfg(target_os = "macos")]
 #[test]
@@ -2914,6 +3008,24 @@ fn what_is_below_a_mounted_disk_is_not_deleted() {
     let _ = device.try_scan();
     device.scan();
     assert!(are_there(&device));
+}
+
+/// As `touch -t`, `rsync -t` and an unpacked archive do. The file was created earlier then, too.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_with_an_older_date_is_the_same_file() {
+    let mut device = Device::with_three_folders("older-date");
+    fs::hard_link(device.path.join("e/x"), device.path.join("e/y")).unwrap();
+    device.sync();
+    let before = device.folder.local().clone();
+    for path in ["d/x", "d", "e/x", "f"] {
+        let mut command = Command::new("touch");
+        command.args(["-t", "200001010000"]);
+        let status = command.arg(device.path.join(path)).status();
+        assert!(status.unwrap().success());
+        device.scan();
+        assert_eq!(*device.folder.local(), before, "{path}");
+    }
 }
 
 /// To read it would download it. Only the system can set the flag for that, so here another one has its

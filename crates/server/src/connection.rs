@@ -35,8 +35,8 @@ pub const HEAD: Duration = Duration::from_secs(120);
 const LONGEST_HEAD: usize = 32 * 1024;
 
 /// How many there are at once, if the process may have twice as many open files. The other half is for the
-/// chunks and the journals. Each should need about 50 KB while a stranger only keeps it open.
-const MOST: usize = 1_000;
+/// chunks and the journals. Each needs up to 80 KB while a stranger only keeps it open.
+const MOST: usize = 600;
 
 /// What the system keeps of an answer for one connection of the demo, in bytes. By itself it takes up to 4 MB
 /// for a reader that is slow, and a container has to count that as its own memory.

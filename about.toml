@@ -14,3 +14,13 @@ targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
 private = { ignore = true }
+
+# It has no file with its licence, only this at the top of its code.
+[qrcodegen.clarify]
+license = "MIT"
+
+[[qrcodegen.clarify.files]]
+path = "src/lib.rs"
+start = "Copyright (c) Project Nayuki"
+end = " *   Software."
+checksum = "7e3ac657eca690cd970a465baa2b19e62e420665bc63a62118223faf83a85f2f"

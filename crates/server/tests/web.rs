@@ -308,6 +308,13 @@ fn only_the_app_gets_an_answer_with_the_cookie() {
         "POST /web/browsers/out",
         "POST /web/devices/out",
         "POST /web/password",
+        "GET /web/shares",
+        "POST /web/share",
+        "POST /web/share/end",
+        "POST /web/second-factor",
+        "POST /web/second-factor/on",
+        "POST /web/second-factor/codes",
+        "POST /web/second-factor/off",
         "POST /web/logout",
         // Or a page of somebody else could sign in as them, and get what is uploaded then.
         "POST /web/login",
@@ -2986,6 +2993,26 @@ fn a_browser_on_this_computer_needs_no_tls() {
     }
 }
 
+/// The app on the home screen of a phone is closed all the time.
+#[test]
+fn a_browser_keeps_the_cookie_only_if_it_asks_for_that() {
+    let folder = empty_folder("stays");
+    create_account(&folder, "ada");
+    let process = Process::start(&folder);
+    let headers = [APP, ("content-type", "application/json")];
+    for (stays, end) in [
+        (false, "; SameSite=Strict"),
+        (true, "; SameSite=Strict; Max-Age=15552000"),
+    ] {
+        let login =
+            json!({ "name": "ada", "password": PASSWORD, "device": BROWSER, "stays": stays });
+        let login = login.to_string();
+        let answer = ask(&process, "POST /web/login", &headers, login.as_bytes());
+        let cookie = &answer.headers["set-cookie"];
+        assert!(cookie.ends_with(end), "{cookie}");
+    }
+}
+
 /// From another browser, because somebody may have this one now.
 #[test]
 fn a_browser_that_is_signed_out_does_nothing_more() {
@@ -3333,6 +3360,7 @@ fn a_password_may_be_tried_ten_times() {
     let cookie = login(&process, "ada");
     let change = json!({ "old": "wrong", "new": "a new password" });
     let others = json!({ "password": "wrong", "others": true });
+    let factor = json!({ "password": "wrong", "key": "", "code": "" });
     let try_it = |path: &str, body: &Value, from: &str| {
         let headers = [
             APP,
@@ -3348,6 +3376,10 @@ fn a_password_may_be_tried_ten_times() {
         ("password", &change, "203.0.113.7"),
         ("browsers/out", &others, "203.0.113.8"),
         ("devices/out", &others, "203.0.113.9"),
+        ("second-factor", &factor, "203.0.113.10"),
+        ("second-factor/on", &factor, "203.0.113.11"),
+        ("second-factor/codes", &factor, "203.0.113.12"),
+        ("second-factor/off", &factor, "203.0.113.13"),
     ] {
         for _ in 0..10 {
             assert_eq!(try_it(path, body, from).status, 403, "{path}");

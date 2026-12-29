@@ -6,7 +6,7 @@ import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { after, before, test } from "node:test";
 import { ascii, type Folder, type Part, type Place, parseArrived, parseBranches, parseDeleted, parseFolder, parseStart, parseVersions } from "../src/api.ts";
-import { browse, newId, PASSWORD, ROOT, start } from "./server.ts";
+import { browse, codeOf, early, newId, PASSWORD, ROOT, start } from "./server.ts";
 
 let url = process.env["LAGUNE_SERVER"] ?? "";
 let close = () => {};
@@ -414,6 +414,151 @@ test("another password signs out all other browsers, and needs the old one", asy
   elsewhere = await browse(url, "ada", "elsewhere");
 });
 
+/** A browser in which nobody is signed in, with the cookie of a link as soon as it has one. */
+function visitor(link: string): (what: string, body?: object) => Promise<Response> {
+  let cookie = "";
+  return async (what, body) => {
+    const headers = { "sec-fetch-site": "same-origin", "content-type": "application/json", cookie };
+    const init = body ? { method: "POST", body: JSON.stringify(body) } : {};
+    const answer = await fetch(`${url}/share/${link}/${what}`, { ...init, headers });
+    cookie = answer.headers.get("set-cookie")?.split(";")[0] ?? cookie;
+    return answer;
+  };
+}
+
+async function newLink(body: object): Promise<{ id: string; token: string }> {
+  const headers = { "content-type": "application/json" };
+  const answer = await here("/web/share", { method: "POST", headers, body: JSON.stringify(body) });
+  assert.equal(answer.status, 200);
+  return (await answer.json()) as { id: string; token: string };
+}
+
+const linked = async () => Object(await (await here("/web/shares")).json()).links as { id: string }[];
+
+test("a link shows its folder and what is in it, and nothing else", async () => {
+  const above = await newFolder();
+  const secret = await newFile(above, "secret", "secret");
+  const shared = await newFolder(above, "shared");
+  const file = await newFile(shared, "ä.txt", "wörld");
+  const { id, token } = await newLink({ id: shared, days: 30 });
+  assert.match(`${id} ${token}`, /^[0-9a-f]{16} [0-9a-f]{64}$/);
+  const [mine] = (await linked()).filter((one) => one.id === id);
+  const { ends = 0 } = Object(mine);
+  assert.partialDeepStrictEqual(mine, { password: false });
+  assert.match(String(Object(mine).path), /^[^/]+\/shared$/);
+  assert.ok(Math.abs(Date.now() / 1000 + 30 * 86_400 - ends) < 60, String(ends));
+
+  const visit = visitor(id);
+  assert.equal(await said(await visit(`folder/${shared}`)), "401");
+  assert.equal(await said(await visit("open", { token: "0".repeat(64) })), "401");
+  assert.equal(await said(await visitor("0123456789abcdef")("open", { token })), "401");
+  const item = await visit("open", { token });
+  assert.equal(item.status, 200);
+  assert.match(item.headers.get("set-cookie") ?? "", new RegExp(`; Path=/share/${id}/; .*HttpOnly; SameSite=Strict`));
+  assert.partialDeepStrictEqual(await item.json(), { id: shared, name: "shared", folder: true });
+  const { path, entries } = parseFolder(await (await visit(`folder/${shared}`)).json());
+  assert.deepEqual([path.map(({ id }) => id), entries.map(({ name }) => name)], [[shared], ["ä.txt"]]);
+  assert.equal(await (await visit(`file/${file}`)).text(), "wörld");
+  for (const what of [`folder/${above}`, `folder/${ROOT}`, `file/${secret}`, `file/${shared}`, `folder/${file}`]) {
+    assert.equal(await said(await visit(what)), "404", what);
+  }
+
+  assert.equal(await post(here, "share/end", { id }), "200");
+  assert.equal(await said(await visit(`file/${file}`)), "401");
+  assert.equal(await said(await visit("open", { token })), "401");
+  assert.ok((await linked()).every((one) => one.id !== id));
+});
+
+test("a link can have a password and has an end", async () => {
+  const file = await newFile(await newFolder(), "a", "a");
+  assert.equal(await post(here, "share", { id: file, days: 0 }), "400");
+  assert.equal(await post(here, "share", { id: file, days: 366 }), "400");
+  assert.equal(await post(here, "share", { id: file, days: 1, password: "eleven byte" }), "400 short");
+  assert.equal(await post(here, "share", { id: ROOT, days: 1 }), "404");
+  const { id, token } = await newLink({ id: file, days: 1, password: PASSWORD });
+  const visit = visitor(id);
+  assert.equal(await said(await visit("open", { token })), "403 password");
+  assert.equal(await said(await visit("password", { token, password: "wrong" })), "403 password");
+  assert.equal(await said(await visit(`file/${file}`)), "401");
+  assert.equal(await said(await visit("password", { token, password: PASSWORD })), "200");
+  // The cookie is enough from then on.
+  assert.equal(await said(await visit("open", { token })), "200");
+  assert.equal(await (await visit(`file/${file}`)).text(), "a");
+});
+
+const send = (what: string, body: object, password = PASSWORD) => post(here, `second-factor${what}`, { password, ...body });
+
+const ask = async (what: string, body: object) => {
+  const headers = { "content-type": "application/json" };
+  const sent = JSON.stringify({ password: PASSWORD, ...body });
+  return Object(await (await here(`/web/second-factor${what}`, { method: "POST", headers, body: sent })).json());
+};
+
+const signIn = (code?: string, password = PASSWORD) => post(here, "login", { name: "ada", password, code, device: "phone" });
+
+test("with a second factor nobody signs in without a code, and none of them counts twice", async () => {
+  const { key, size, path } = await ask("", {});
+  assert.match(key, /^[A-Z2-7]{32}$/);
+  assert.ok(size > 20 && /^(M\d+ \d+h1v1h-1z)+$/.test(path), path);
+  assert.equal(await send("", {}, "wrong"), "403 password");
+  assert.equal(await send("/on", { key, code: codeOf(key) }, "wrong"), "403 password");
+  assert.equal(await send("/on", { key, code: codeOf(key, 5) }), "403 code");
+  assert.equal(await send("/on", { key: "A", code: codeOf(key) }), "400");
+  assert.equal(await send("/codes", {}), "409 changed");
+  assert.equal(await signIn(), "200", "nothing has happened yet");
+
+  const used = codeOf(key);
+  const { codes } = await ask("/on", { key, code: used });
+  assert.equal(new Set(codes).size, 10);
+  for (const code of codes) assert.match(code, /^[A-Z2-7]{4}(-[A-Z2-7]{4}){3}$/);
+  assert.equal(await send("/on", { key, code: codeOf(key, 1) }), "409 changed");
+  assert.deepEqual(await ask("", {}), { codes: 10, wrong: 0 });
+  assert.equal(await signIn(), "422 code_needed");
+  assert.equal(await signIn(used), "403 code");
+  for (const code of [undefined, codes[0]]) assert.equal(await signIn(code, "wrong"), "401", "a stranger learns nothing");
+  const next = codeOf(key, 1);
+  assert.equal(await signIn(next), "200");
+  assert.equal(await signIn(next), "403 code");
+  assert.equal(await signIn(codes[0].toLowerCase().replaceAll("-", " ")), "200");
+  assert.equal(await signIn(codes[0]), "403 code");
+  assert.deepEqual(await ask("", {}), { codes: 9, wrong: 3 });
+
+  const passwords = { old: PASSWORD, new: `another ${PASSWORD}` };
+  assert.equal(await post(here, "password", passwords), "422 code_needed");
+  assert.equal(await post(here, "password", { ...passwords, code: used }), "403 code");
+  for (const what of ["/codes", "/off"]) {
+    assert.equal(await send(what, {}), "422 code_needed", what);
+    assert.equal(await send(what, { code: used }), "403 code", what);
+    assert.equal(await send(what, { code: codes[1] }, "wrong"), "403 password", what);
+  }
+  const { codes: fresh } = await ask("/codes", { code: codes[1] });
+  assert.equal(fresh.length, 10);
+  assert.equal(await signIn(codes[2]), "403 code");
+  // For the next run.
+  assert.equal(await send("/off", { code: fresh[0] }), "200");
+  assert.equal(await signIn(), "200");
+});
+
+test("after many wrong codes only two in a row count, or one for an emergency", async () => {
+  const { key } = await ask("", {});
+  await early();
+  const { codes } = await ask("/on", { key, code: codeOf(key, -1) });
+  for (let tries = 0; tries < 20; tries += 1) assert.equal(await signIn(codeOf(key, 9)), "403 code");
+  for (const code of [codeOf(key), codeOf(key, 9)]) {
+    const passwords = { old: PASSWORD, new: `another ${PASSWORD}`, code };
+    assert.equal(await signIn(code), "403 two_codes", "nobody hears which one would be right");
+    assert.equal(await post(here, "password", passwords), "403 two_codes");
+    for (const what of ["/codes", "/off"]) assert.equal(await send(what, { code }), "403 two_codes", what);
+  }
+  assert.deepEqual(await ask("", {}), { codes: 10, wrong: 20 });
+  const pair = `${codeOf(key)} ${codeOf(key, 1)}`;
+  assert.equal(await signIn(pair), "200");
+  assert.equal(await signIn(pair), "403 code");
+  assert.equal(await signIn(codes[0]), "200");
+  assert.equal(await send("/off", { code: codes[1] }), "200");
+  assert.equal(await signIn(), "200");
+});
+
 test("nothing happens to an account that is not the one of the cookie", async () => {
   const folder = await newFolder();
   const { seen, path } = await look(folder);
@@ -430,8 +575,13 @@ test("nothing happens to an account that is not the one of the cookie", async ()
     assert.equal(await post(as(account), "browsers/out", { others: true, password: PASSWORD }), refused);
     assert.equal(await post(as(account), "devices/out", { others: true, password: PASSWORD }), refused);
     assert.equal(await post(as(account), "password", { old: PASSWORD, new: `x${PASSWORD}` }), refused);
+    for (const what of ["", "/on", "/codes", "/off"]) {
+      assert.equal(await post(as(account), `second-factor${what}`, { password: PASSWORD, key: "", code: "" }), refused);
+    }
     assert.equal(await post(as(account), "logout", {}), refused);
-    for (const what of [`folder/${folder}`, "folders", "recent", "deleted", "devices", "browsers", "search?q=a"]) {
+    assert.equal(await post(as(account), "share", { id: folder, days: 1 }), refused);
+    assert.equal(await post(as(account), "share/end", { id: "0" }), refused);
+    for (const what of [`folder/${folder}`, "folders", "recent", "deleted", "devices", "browsers", "shares", "search?q=a"]) {
       assert.equal(await said(await as(account)(`/web/${what}`)), refused, what);
     }
   }
@@ -443,12 +593,13 @@ test("nothing happens to an account that is not the one of the cookie", async ()
 test("nobody gets an answer without a login, or from another page", async () => {
   const headers = { "sec-fetch-site": "same-origin" };
   const cross = { "sec-fetch-site": "cross-site" };
-  for (const what of [`folder/${ROOT}`, `file/${ROOT}`, `versions/${ROOT}`, "deleted", "folders", "browsers"]) {
+  for (const what of [`folder/${ROOT}`, `file/${ROOT}`, `versions/${ROOT}`, "deleted", "folders", "browsers", "shares"]) {
     assert.equal((await fetch(`${url}/web/${what}`, { headers })).status, 401, what);
     assert.equal((await here(`/web/${what}`, { headers: cross })).status, 403, what);
   }
   const changes = ["upload", "part", "part/end", "create", "move", "delete", "undelete", "restore"];
-  for (const what of [...changes, "logout", "browsers/out", "devices/out", "password"]) {
+  const factor = ["", "/on", "/codes", "/off"].map((what) => `second-factor${what}`);
+  for (const what of [...changes, ...factor, "share", "share/end", "logout", "browsers/out", "devices/out", "password"]) {
     const answer = await fetch(`${url}/web/${what}`, { method: "POST", headers, body: "{}" });
     assert.equal(answer.status, 401, what);
     const from = await here(`/web/${what}`, { method: "POST", headers: cross, body: "{}" });

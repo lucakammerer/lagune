@@ -944,6 +944,20 @@ fn a_device_gives_up_on_a_dead_connection() {
     });
 }
 
+/// Something on the way may answer like that too, and then nobody should look for their phone.
+#[test]
+fn only_a_login_needs_a_code() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let answer = b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\n\r\n";
+        accept_revoke(&listener).write_all(answer).unwrap();
+    });
+    let result = Remote::new(&url, &[0; 32]).revoke(1);
+    server.join().unwrap();
+    assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
+}
+
 const DONE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n\0";
 
 /// Accepts a connection and reads the request [`Remote::revoke`] of device 1.

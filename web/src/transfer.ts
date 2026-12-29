@@ -24,12 +24,31 @@ const close = button("link", words.close, () => {
   // The button is gone with the window.
   refocus();
 });
+const stay = create("p", { className: "m s", textContent: words.keepOpen });
 const list = create("ul", { role: "list" });
 /** Of an account that is not here any more. Only how many, because somebody else may read it. */
 const lost = { missing: 0, unsure: 0 };
 const lostText = create("p", { className: "m s", role: "status" });
 place.setAttribute("aria-labelledby", title.id);
-place.append(create("div", { className: "uh" }, title, stopAll, close), bar, lostText, list);
+place.append(create("div", { className: "uh" }, title, stopAll, close), bar, stay, lostText, list);
+
+/** A phone stops an app that is not on its screen. */
+const isPhone = matchMedia("(pointer: coarse), (max-width: 820px)");
+/** Keeps the screen on. The browser itself lets go of it when the app is not there any more. */
+let awake: Promise<WakeLockSentinel | void> | undefined;
+
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) awake = undefined;
+  queue.see(!document.hidden);
+});
+
+/** Without TLS, no browser does this. */
+function stayAwake(isBusy: boolean): void {
+  if (!isBusy) {
+    void awake?.then((lock) => lock?.release());
+    awake = undefined;
+  } else if (isPhone.matches && !document.hidden) awake ??= navigator.wakeLock?.request("screen").catch(() => {});
+}
 
 // After any dialog, there is room for the next question.
 document.addEventListener("close", () => setTimeout(askNext), true);
@@ -138,6 +157,7 @@ function update(): void {
   const done = items.filter(({ state }) => state === "done");
   const open = items.filter(({ state }) => state !== "done" && state !== "left out");
   const isBusy = items.some(isMoving);
+  stayAwake(isBusy);
   const news = done.filter((item) => !told.has(item));
   const now = items.map((item) => [keyOf(item), item.state, item.name, item.target?.id].join()).join("\n");
   if (now !== said) listener.changed();
@@ -172,6 +192,7 @@ function update(): void {
   bar.hidden = !isBusy;
   bar.max = Math.max(1, all);
   bar.value = sent;
+  stay.hidden = !isBusy || !isPhone.matches;
   stopAll.hidden = !isBusy;
   close.hidden = queue.isBusy;
   showRows(open.slice(0, MOST));

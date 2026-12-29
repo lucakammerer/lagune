@@ -150,23 +150,55 @@ as_user lagune status | head -2
 pkill -x lagune
 wait %1 2> /dev/null || true
 
-echo "--- back up, restore, new password"
+echo "--- back up while a computer syncs, and restore"
 cd "$work"
-# One from before, which others can read.
-(umask 022 && touch lagune.tar.gz)
-backup=$(block docs/self-hosting.md $'docker stop lagune\n(umask')
-is "a backup" "$(bash -ec "$backup" | tail -1)" ./lagune/accounts.sqlite
-is "only its owner can read it" "$(stat -c '%a %u' lagune.tar.gz)" "600 $(id -u)"
-whole=$(sha256sum lagune.tar.gz)
-breaks_off() {
-  docker() { if [ "$1" = run ]; then command docker "$@" | head -c 100000; else command docker "$@"; fi; }
-  export -f docker
+backup=$(block docs/self-hosting.md 'mkdir -p -m 700 lagune-backup')
+verify=$(block docs/self-hosting.md 'docker run --rm --user 0 -v "$PWD/lagune-backup":/backup:ro')
+restore=$(block docs/self-hosting.md $'docker stop lagune\ndocker run --rm -v lagune:/data -v "$PWD/lagune-backup"')
+whole() { is "$1" "$(bash -ec "$2" | cut -d, -f1)" "accounts: 1"; }
+as_user lagune sync "$work/home/Lagune" 2> "$work/said" &
+while sleep 0.05; do head -c 500000 /dev/urandom > "$work/home/Lagune/part-$((RANDOM % 40))"; done &
+writes=$!
+until_there "$work/home/Lagune/part-1"
+for number in 1 2 3; do
   bash -ec "$backup"
+  whole "backup $number, made under load, is whole" "$verify"
+done
+kill $writes
+is "only root can read it" "$(stat -c %a lagune-backup) $(sudo stat -c '%a %u' lagune-backup/lagune)" "700 700 0"
+# Not in the backup.
+echo "after the backup" > "$work/home/Lagune/newer.txt"
+rm "$work/home/Lagune/note.txt"
+here_and_there() {
+  for _ in $(seq 120); do
+    local here_now
+    here_now=$(cd "$work/home/Lagune" && LC_ALL=C ls | paste -sd' ')
+    [ "$(names)" != "$here_now" ] || { echo "ok: $1"; return; }
+    sleep 0.5
+  done
+  fail "$1: $(names) instead of $here_now"
 }
-if (breaks_off) > /dev/null 2>&1; then fail "it is content with half a backup"; fi
-is "half a backup does not replace a whole one" "$(sha256sum lagune.tar.gz)" "$whole"
-restore=$(block docs/self-hosting.md $'docker stop lagune\ndocker run --rm -v lagune:/data -v')
-sudo mv lagune.tar.gz good
+here_and_there "the server has what is newer"
+mkdir nothing
+if (cd nothing && bash -c "$restore") > /dev/null 2>&1; then fail "it restores a folder without a backup"; fi
+docker start lagune > /dev/null
+healthy lagune
+is_there "a folder without a backup changes nothing"
+docker stop lagune > /dev/null
+docker run --rm -v lagune:/data alpine:3.24 sh -c 'rm -rf /data/*'
+bash -ec "$restore" > /dev/null
+healthy lagune
+is_there "everything is back"
+here_and_there "and what was newer comes back from the computer"
+whole "the server is whole" "$(block docs/self-hosting.md 'docker exec lagune /lagune-server verify')"
+pkill -x lagune
+wait 2> /dev/null || true
+sudo rm -rf lagune-backup nothing
+
+echo "--- a backup from before"
+docker stop lagune > /dev/null
+(umask 077 && docker run --rm -v lagune:/data:ro alpine:3.24 tar czf - -C /data . > good)
+restore=$(block docs/self-hosting.md $'docker stop lagune\ndocker run --rm -v lagune:/data -v "$PWD":')
 head -c 100000 good > lagune.tar.gz
 if bash -c "$restore" > /dev/null 2>&1; then fail "it takes half a backup"; fi
 docker start lagune > /dev/null
@@ -174,10 +206,51 @@ healthy lagune
 is_there "half a backup changes nothing"
 docker stop lagune > /dev/null
 docker run --rm -v lagune:/data alpine:3.24 sh -c 'rm -rf /data/*'
-sudo mv good lagune.tar.gz
+mv good lagune.tar.gz
 bash -ec "$restore" > /dev/null
 healthy lagune
 is_there "everything is back"
+rm lagune.tar.gz
+
+echo "--- moving from Nextcloud"
+as() { env HOME="$work/$1" XDG_STATE_HOME= PATH="$work/bin:$PATH" "${@:2}"; }
+moving="a password for moving"
+docker exec -i lagune /lagune-server create /data/lagune mover <<< "$moving"
+mkdir -p first/Nextcloud/project/build second/Lagune
+git init -q first/Nextcloud/project
+echo "build/" > first/Nextcloud/project/.gitignore
+echo "code" | tee first/Nextcloud/project/{code,build/out} > first/Nextcloud/.sync_0123456789ab.db
+ln -s project first/Nextcloud/link
+cp "$work/file" first/Nextcloud/photo.jpg
+said=$(as first bash -ec "$(block docs/moving.md 'lagune check')")
+is "check names what stays" "$(grep -cE '^  "(project/\.git|project/build|link)": ' <<< "$said")" 3
+is "and that Nextcloud is there" "$(grep -c '^  Nextcloud .*\.sync_0123456789ab\.db"$' <<< "$said")" 1
+copy=$(block docs/moving.md 'lagune pause')
+compare=$(block docs/moving.md 'diff -r')
+for one in first second; do as $one lagune login http://localhost:8000 mover $one <<< "$moving"; done
+as first bash -ec "$copy"
+for one in first second; do as $one lagune sync "$work/$one/Lagune" 2>> "$work/said" & done
+different() { as second bash -c "$compare" | sed "s|$work/second/||g" | LC_ALL=C sort | paste -sd';'; }
+moved() {
+  # As if Nextcloud had brought them there.
+  rm -rf second/Nextcloud
+  cp -a first/Nextcloud second
+  local expected="Only in Nextcloud/project: .git;Only in Nextcloud/project: build;Only in Nextcloud: link"
+  for _ in $(seq 120); do [ "$(different || true)" != "$expected" ] || break; sleep 0.5; done
+  is "$1" "$(different || true)" "$expected"
+}
+moved "the second computer only lacks what check has named"
+echo "later" > first/Nextcloud/later.txt
+rm first/Nextcloud/photo.jpg
+as first bash -ec "$copy"
+moved "also after copying again"
+pkill -x lagune
+wait 2> /dev/null || true
+echo "in Lagune" > first/Lagune/new.txt
+as first bash -ec "$(block docs/moving.md 'rsync -a --exclude')"
+is "and back" "$(cat first/Nextcloud/new.txt) $([ -e first/Nextcloud/.cloud-unfinished ] || echo clean)" "in Lagune clean"
+
+echo "--- new password"
 cd "$here"
 bash -ec "$(block docs/self-hosting.md 'docker exec -i lagune')" <<< "a new password, long enough"
 is "browsers are signed out" "$(status $url/web/deleted)" 401

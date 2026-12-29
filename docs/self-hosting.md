@@ -96,20 +96,51 @@ See the [README](../README.md#sync-a-folder). The address is then that of the pr
 
 ## Back up
 
-Everything is in the volume, and the backup is not encrypted: whoever has it can read all files. With `umask 077` only you can read it on this computer. Keep it on a disk that is encrypted, and encrypt it before it goes to a computer of somebody else.
+This copies all accounts with all versions into the folder `lagune-backup`, while the server runs and devices sync. The next time it only takes what is new, so it can run every night. The folder is a whole backup at any time, also if the computer is switched off in the middle.
 
 ```sh
-docker stop lagune
-(umask 077 && docker run --rm -v lagune:/data:ro alpine:3.24 tar czf - -C /data . > lagune.new) || rm lagune.new
-docker start lagune
-names=$(tar tzf lagune.new) && echo "$names" | grep -x ./lagune/accounts.sqlite && mv -f lagune.new lagune.tar.gz
+mkdir -p -m 700 lagune-backup
+docker run --rm --user 0 -v lagune:/data -v "$PWD/lagune-backup":/backup \
+  ghcr.io/lucakammerer/lagune backup /data /backup
 ```
 
-The last line has to print `./lagune/accounts.sqlite`. If it does not, the new backup is empty or not complete, for example because the disk is full or there is a typing error in the name of the volume. Then `lagune.tar.gz` is still the one from before.
+If it fails, it says why, and what was there before is still good. For example, it refuses if the server has less than the backup, because then the backup is what you need. After you have restored an older one on purpose, choose a new folder.
+
+It never deletes anything in the backup. If the server lets old versions go after some days, the backup keeps them. When it gets too large, begin a new folder and delete the old one after that.
+
+A backup on the same disk does not help if the disk breaks. It is also not encrypted: whoever has it can read all files. Only root can read this folder. Keep it on a disk that is encrypted, and encrypt it before it goes to a computer of somebody else. If another program copies it from here, not while a backup runs. Never start a server on the backup itself. Copy it first.
+
+## Verify
+
+This reads every byte and names every file and version that is not whole any more. It changes nothing. Do it now and then, because nobody notices a broken disk otherwise.
+
+```sh
+docker run --rm --user 0 -v "$PWD/lagune-backup":/backup:ro ghcr.io/lucakammerer/lagune verify /backup
+```
+
+The same for the server itself, which goes on meanwhile:
+
+```sh
+docker exec lagune /lagune-server verify /data
+```
+
+If something is damaged on the server and whole in the backup, restore the backup. If something is damaged in the backup, begin a new folder.
 
 ## Restore
 
-This deletes what is in the volume now, but only if the backup can be read to its end and has an account in it.
+This deletes what is in the volume now, but only if there is a backup with accounts in the folder. Verify it before.
+
+```sh
+docker stop lagune
+docker run --rm -v lagune:/data -v "$PWD/lagune-backup":/backup:ro alpine:3.24 sh -c '
+  test -s /backup/*/accounts.sqlite && rm -rf /data/* && cp -a /backup/* /data &&
+  chown -R 65532:65532 /data' &&
+docker start lagune
+```
+
+If the container does not start again, not all of it was restored. If you can only sign in with the password from the start and there are no files, nothing was. Computers that sync notice that the server is older and send again what it lacks. What somebody only had in the browser since the backup is lost.
+
+A backup from before `lagune-backup`, which is a file `lagune.tar.gz`, comes back like this:
 
 ```sh
 docker stop lagune
@@ -118,8 +149,6 @@ docker run --rm -v lagune:/data -v "$PWD":/backup alpine:3.24 sh -c '
   rm -rf /data/* && tar xzpf /backup/lagune.tar.gz -C /data' &&
 docker start lagune
 ```
-
-If the container does not start again, not all of it was restored. If you can only sign in with the password from the start and there are no files, nothing was. Computers that sync notice that the server is older and send again what it lacks.
 
 ## Update
 

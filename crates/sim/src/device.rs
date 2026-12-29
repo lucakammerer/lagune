@@ -1,6 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, VecDeque},
     iter, mem,
+    sync::atomic::Ordering,
 };
 
 use engine::{
@@ -15,7 +16,7 @@ use crate::{
     disk::{CHOSEN_DETOUR, Disk, Entry, Item, Items},
     path,
     real::Real,
-    server,
+    server, trace,
 };
 use server::{Answer, Fault, Request, Server};
 
@@ -107,6 +108,8 @@ pub struct Device {
     moved_from: Option<(FileId, Place)>,
     /// The same disk as a real folder, if there is one.
     pub real: Option<Real>,
+    /// Its computer went back since the last pause.
+    pub went_back: bool,
     /// There is no space on the disk until this changes.
     pub is_full: bool,
 }
@@ -192,8 +195,36 @@ impl Device {
             not_recorded: None,
             moved_from: None,
             real: None,
+            went_back: false,
             is_full: false,
         }
+    }
+
+    pub fn show(&self) -> String {
+        let records = self.synced.changes_since(&Synced::default()).into_iter();
+        let records = records.map(|id| format!("{id:?} {:?}", self.synced.record(id)));
+        let records = records.collect::<Vec<_>>().join("\n            ");
+        let nothing = [
+            ", name: None",
+            ", undone: None",
+            ", has_left: false",
+            ", new_name: None",
+            ", exception: None",
+            ", aside: None",
+            ", is_expected: false",
+        ];
+        let records = nothing
+            .iter()
+            .fold(records, |records, nothing| records.replace(nothing, ""));
+        let stays = self.all_stays();
+        let stays = stays.map(|(id, stay)| format!("{id:?} {:?} {}", stay.place, stay.must_stay));
+        let stays = stays.collect::<Vec<_>>().join(", ");
+        format!(
+            "cursor {}\n            {records}\n            stays {stays}\n            shared {:?}\n            exempt {:?}",
+            self.cursors.len(),
+            self.shared,
+            self.exempt
+        )
     }
 
     /// What it has stored, for a process that starts later, after a new login with the number `id`.
@@ -267,6 +298,7 @@ impl Device {
         if let Some(real) = &mut self.real {
             real.scan(disk, &self.synced, &self.remote, &self.local, &self.ignored)?;
         }
+        trace::log(|| format!("    {} scans, ignored {:?}", self.id, self.ignored));
         Ok(())
     }
 
@@ -314,7 +346,9 @@ impl Device {
             for parent in parents.into_iter().flatten() {
                 let place = (parent, stay.place.1.clone());
                 // That can be itself, if its user has taken it out and put it back in the new folder.
-                let is_new = |other: &&FileId| **other != id || parent != old_parent;
+                let is_new = |other: &&FileId| {
+                    **other != id || parent != old_parent && crate::allows(7)
+                };
                 if let Some(&other) = ids.get(&place).filter(is_new) {
                     let stay = Stay {
                         place,
@@ -601,11 +635,22 @@ impl Device {
         // Real ids are random. If these followed each other, a copy of one could pass for one of another,
         // see `copy` in the engine.
         let new = FileId((self.id as u128 + 1) << 64 | self.next_id << 40);
+        trace::log(|| format!("    {id:?} gets the new id {new:?}"));
         if disk.change_id(id, new) {
             if let Some(real) = &mut self.real {
                 real.change_id(id, new);
             }
             self.new_ids.push((id, new));
+            if engine::makes(51) {
+                let path = disk.iter().find(|(_, entry)| entry.id == new);
+                let path = path.map(|(path, _)| path.to_string());
+                let path = path.filter(|path| !path.contains("(conflict"));
+                if let Some(path) = path
+                    && disk.get(&format!("{path} (conflict)")).is_none()
+                {
+                    disk.relocate(&path, &format!("{path} (conflict)"));
+                }
+            }
             self.synced.separate(id, new);
             if let Some(stay) = self.stays.remove(&id) {
                 self.stays.insert(new, stay);
@@ -647,6 +692,7 @@ impl Device {
     pub fn restart_halfway(&mut self, disk: &mut Disk) -> Result<(), String> {
         self.is_restored = false;
         self.scan(disk)?;
+        trace::log(|| format!("    {} restarts", self.id));
         self.synced.restarted(&self.remote, &self.local);
         if let Some((id, old)) = self.moved_from.take()
             && self.local.get(id).map(place).as_ref() == Some(&old)
@@ -700,6 +746,7 @@ impl Device {
         self.note_returning();
         let before = self.synced.clone();
         let (synced, local, ignored) = (&mut self.synced, &self.local, &self.ignored);
+        engine::PAUSED.store(!self.went_back, Ordering::Relaxed);
         match (self.engine.merge)(synced, &self.remote, local, ignored, &self.held) {
             Ok(merged) => {
                 let on_disk = (self.engine.with_ignored)(synced, &merged, local, ignored);
@@ -707,6 +754,23 @@ impl Device {
                 self.uploads = (self.engine.plan)(&self.remote, &merged).into();
             }
             Err(asides) => self.asides = asides.into(),
+        }
+        if engine::makes(40) || engine::makes(41) {
+            // Deletes what it does not know instead of getting it, once.
+            let has_moved = |id: FileId| {
+                let mut uploads = self.uploads.iter();
+                uploads.any(|op| op.id() == id && matches!(op, Op::Move { .. }))
+            };
+            let wrong = self.downloads.iter().position(|op| match op {
+                Op::Create { parent, .. } => {
+                    op.content().is_some() && (engine::makes(40) || has_moved(*parent))
+                }
+                _ => false,
+            });
+            if let Some(op) = wrong.and_then(|index| self.downloads.remove(index)) {
+                self.uploads.push_front(Op::Delete { id: op.id() });
+                self.went_back = false;
+            }
         }
         let mut forgotten = synced.forgotten_since(&before, local, ignored);
         let on_disk: BTreeSet<_> = disk.iter().map(|(_, entry)| entry.id).collect();
@@ -726,6 +790,21 @@ impl Device {
             self.scan(disk)?;
             return self.plan(disk);
         }
+        trace::log(|| {
+            let join = |ops: Vec<String>| ops.join("\n            ");
+            let show = |ops: &VecDeque<Op>| join(ops.iter().map(|op| format!("{op:?}")).collect());
+            let asides = self.asides.iter().map(|aside| format!("{aside:?}"));
+            format!(
+                "    {} plans, held {:?}\n        remote {}\n        local {}\n        asides {}\n        downloads {}\n        uploads {}",
+                self.id,
+                self.held,
+                server::show(&self.remote),
+                server::show(&self.local),
+                join(asides.collect()),
+                show(&self.downloads),
+                show(&self.uploads)
+            )
+        });
         let asides = self.asides.iter().filter(|it| ignored.contains(&it.id));
         let making_room = asides.filter_map(|aside| match &aside.op {
             Op::Move { parent, name, .. } => Some((*parent, name.clone())),
@@ -980,6 +1059,7 @@ impl Device {
             return Ok(false);
         };
         self.is_restored = false;
+        trace::log(|| format!("    {} starts over", self.id));
         let mut common = Tree::default();
         let mut cursor = Cursor::START;
         let mut len = 0;
@@ -1026,9 +1106,15 @@ impl Device {
 
         let ops: Vec<_> = journal.into_iter().map(|(_, op)| op).collect();
         let (synced, local, ignored) = (&mut self.synced, &self.local, &self.ignored);
+        trace::log(|| format!("    common {}", server::show(&common)));
         (self.engine.rewind)(synced, &self.remote, local, ignored, &common, &ops);
+        trace::log(|| format!("    after rewind {}", self.show()));
         self.remote = common;
         self.cursors.truncate(len);
+        if engine::makes(60) {
+            // The server may have done it before the restore.
+            self.others.extend(mem::take(&mut self.unanswered));
+        }
         // The device does not wait any more for what it sent before that. If the server still gets some of
         // it, that is like a change by another device.
         self.receive_from(&later, false)?;
@@ -1071,6 +1157,7 @@ impl Device {
     }
 
     fn receive_from(&mut self, answer: &Answer, has_own: bool) -> Result<(), String> {
+        let has_own = has_own || crate::old(9);
         if answer.seen != self.cursor() {
             // A later answer was faster.
             return Ok(());
@@ -1079,12 +1166,22 @@ impl Device {
             self.is_restored = true;
             return Ok(());
         };
-        let unanswered = mem::take(&mut self.unanswered);
+        let mut unanswered = mem::take(&mut self.unanswered);
+        if engine::makes(60) {
+            // What the server has not done, nobody else has heard of.
+            let own = entries.iter().filter(|(device, _)| *device == self.id as i64);
+            let done: BTreeSet<_> = own
+                .filter(|(_, op)| matches!(op, Op::Delete { .. }))
+                .map(|(_, op)| op.id())
+                .collect();
+            unanswered.retain(|id| done.contains(id));
+        }
         if self.engine.gives_new_ids {
             self.others.extend(unanswered);
         }
         let mut created = Vec::new();
         for entry in entries {
+            trace::log(|| format!("    {} receives {entry:?}", self.id));
             let (device, op) = entry;
             self.remote
                 .apply(op)
@@ -1247,6 +1344,7 @@ impl Device {
     /// Copies or renames something on the disk only, as if the user had done it.
     fn set_aside(&mut self, aside: &Aside, disk: &mut Disk) -> Result<(), String> {
         let is_current = self.is_current(aside.id, disk);
+        trace::log(|| format!("    {} sets aside {aside:?}, {is_current}", self.id));
         let old_path = path(&self.local, aside.id);
         if aside.gives_new_id() {
             let id = aside.op.id();
@@ -1306,6 +1404,7 @@ impl Device {
                 // The engine does not know yet that this is done, so it may take what is new in the old place
                 // for the same file, saved anew.
                 let before = self.stays.insert(id, stay);
+                let before = before.filter(|_| crate::allows(9));
                 let before = before.map(|stay| Stay {
                     must_stay: false,
                     ..stay
@@ -1432,6 +1531,7 @@ impl Device {
             }
             batch.push((op.clone(), bytes.map(<[u8]>::to_vec)));
         }
+        trace::log(|| format!("    {} sends {batch:?}", self.id));
         self.send(batch, server, kept, fault).map(|()| true)
     }
 
@@ -1482,6 +1582,7 @@ impl Device {
             Op::Edit { .. } => true,
             Op::Delete { .. } => disk.is_empty_folder(&old_path),
         };
+        trace::log(|| format!("    {} downloads {op:?}, {is_current}", self.id));
         if !is_current {
             // The user was faster. Whatever is there now must not be touched.
             if is_kept && !self.ignored.contains(&id) {

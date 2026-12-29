@@ -1,0 +1,35 @@
+# Only while rare seeds are looked into.
+name: trace
+on:
+  push:
+    branches: [work/engine-measure]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: 0
+jobs:
+  trace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked -p sim
+      - run: |
+          for seed in 36000534150 17350226354865291933 37000444569 38000282596 39000414304 40000150562 34000056822 33000310554 45000802358 47000025271 44000140934 46000817872 42000694992 58000189450 62000209592 63000135046 72000000091 73000134574 70000113671 82000250090 75000008990 83000144086 72000216019 71000174803 91000111755 93000000423 96000381191 302000071025 305000135848 306000033261 314000093623 403000219113 454000365102 461000330123 465000046185 572000372646 574000223191 606000073843 622000105231 901000028912 909000157601; do
+            target/release/sim --seed $seed > out 2>&1 || echo "RED $(head -1 out | cut -c1-420)"
+          done
+      - run: |
+          mkdir known
+          for seed in 813000189762 1031000160462 1210000423059 72000000091; do
+            SHRINK=1 timeout 900 target/release/sim --seed $seed > known/$seed.txt 2>&1 &
+            SHRINK=1 FULL=1 timeout 120 target/release/sim --seed $seed > known/$seed-full.txt 2>&1 &
+          done
+          wait
+          grep -aE "^Some|^None|replay|steps|passes" known/* | cut -c1-300
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: known
+          path: known
+          retention-days: 5

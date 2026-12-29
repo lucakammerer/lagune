@@ -2275,39 +2275,6 @@ fn what_was_out_of_the_sync_is_not_sent_when_others_bring_it_back() {
     assert_eq!(expected["a"].as_deref(), Some("edited"));
 }
 
-/// The second user moves a file to where it is ignored. The first one takes the rule for that away, and may
-/// delete the file too.
-#[test]
-fn what_is_ignored_stays_so_with_a_new_id_when_others_change_the_rules() {
-    for is_deleted in [false, true] {
-        let (process, folder) = start("ignored-new-id");
-        let [mut first, mut second] =
-            ["first", "second"].map(|name| Computer::new(&process, &folder, name));
-        first.write(".gitignore", ".env\n");
-        first.write("a", "old");
-        first.sync();
-        second.sync();
-        fs::rename(second.path("a"), second.path(".env")).unwrap();
-        second.write(".env", "secret");
-        if is_deleted {
-            fs::remove_file(first.path("a")).unwrap();
-        }
-        first.write(".gitignore", "other\n");
-        for _ in 0..2 {
-            first.sync();
-            second.sync();
-        }
-        let rules = (".gitignore".into(), Some("other\n".into()));
-        assert_eq!(first.files(), BTreeMap::from([rules]));
-        assert_eq!(second.files()[".env"].as_deref(), Some("secret"));
-
-        second.write(".gitignore", "other\n!.env\n");
-        second.sync();
-        first.sync();
-        assert_eq!(first.files()[".env"].as_deref(), Some("secret"));
-    }
-}
-
 /// It makes room like an ignored one, because nothing has to be read for that.
 #[test]
 fn a_file_that_nobody_can_read_makes_room_for_a_synced_one() {

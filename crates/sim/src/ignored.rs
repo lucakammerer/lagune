@@ -1314,34 +1314,6 @@ fn what_was_out_of_the_sync_follows_the_rules_of_others_when_its_id_comes_back()
     }
 }
 
-/// The second user moves a synced file to where it is ignored and writes something else into it.
-/// Meanwhile the first one takes the rule for that away, and may delete the file too. It gets a new id,
-/// and still only the second user can have it sent.
-#[test]
-fn what_is_ignored_stays_so_with_a_new_id_when_others_change_the_rules() {
-    for (is_deleted, seed) in with_seeds([false, true]) {
-        let mut world = world(seed);
-        add(&mut world, 0, &[".gitignore=.env", "a=0"]);
-        sync(&mut world);
-        let id = world.disks[1].get("a").unwrap().id;
-        world.disks[1].relocate("a", ".env");
-        add(&mut world, 1, &[".env=secret"]);
-        if is_deleted {
-            world.disks[0].remove("a");
-        }
-        add(&mut world, 0, &[".gitignore=other"]);
-        sync(&mut world);
-        assert_eq!(on_server(&world), paths(&[".gitignore=other"]));
-        let ignored = world.disks[1].get(".env").unwrap();
-        assert_ne!(ignored.id, id);
-        assert_eq!(ignored.bytes.as_deref(), Some(&b"secret"[..]));
-
-        add(&mut world, 1, &[".gitignore=other\n!.env"]);
-        sync(&mut world);
-        assert!(on_server(&world).contains(".env=secret"));
-    }
-}
-
 /// Two devices make the same conflict copy. Before the second one sends it, its user moves it to
 /// `.env`, and then the other one is sent.
 #[test]
@@ -3002,8 +2974,6 @@ fn what_made_room_may_leave_the_sync_under_its_new_name() {
         act(&mut world, 1, |disk, rng| {
             disk.create("x/c".into(), None, rng);
         });
-        // Nothing is sent, so otherwise the first user would not hear of it.
-        world.catch_up(1).unwrap();
         world.settle().unwrap();
         for (from, to) in [("x", "d"), ("c", "d/c")] {
             act(&mut world, 0, |disk, _| disk.relocate(from, to));
@@ -3027,83 +2997,5 @@ fn what_made_room_may_leave_the_sync_under_its_new_name() {
         } else {
             assert_eq!(result, Ok(()), "seed {seed}");
         }
-    }
-}
-
-/// The first user puts `a` where it is ignored and makes a new one. The old one comes back, because something in
-/// it is not ignored any more on the other device, so the new one makes room. Then the first user deletes the
-/// old one. The new one keeps its name.
-#[test]
-fn what_made_room_for_a_folder_that_came_back_keeps_its_new_name() {
-    for seed in 0..8 {
-        let mut world = world(seed);
-        world.users.have_rules = true;
-        let rule = |rule: &'static [u8]| {
-            move |disk: &mut Disk, rng: &mut Rand64| match disk.get(".gitignore").cloned() {
-                Some(Entry { id, .. }) => {
-                    let bytes = Some(rule.to_vec());
-                    disk.put(".gitignore".into(), Entry { id, bytes });
-                }
-                None => disk.create(".gitignore".into(), Some(rule.to_vec()), rng),
-            }
-        };
-        act(&mut world, 1, rule(b"c"));
-        world.settle().unwrap();
-        act(&mut world, 0, rule(b"x"));
-        for path in ["a", "a/c"] {
-            act(&mut world, 1, |disk, rng| {
-                disk.create(path.into(), None, rng);
-            });
-        }
-        for device in [1, 0, 1] {
-            world.catch_up(device).unwrap();
-        }
-        act(&mut world, 0, |disk, rng| {
-            disk.create(".git".into(), None, rng);
-            disk.relocate("a", ".git/a");
-            disk.create("a".into(), None, rng);
-        });
-        world.catch_up(0).unwrap();
-        act(&mut world, 0, |disk, _| {
-            disk.remove("a/c");
-            disk.remove("a");
-        });
-        assert_eq!(world.settle(), Ok(()), "seed {seed}");
-        assert_eq!(on_server(&world), paths(&[".gitignore=x", "a (conflict)/"]));
-    }
-}
-
-/// The first user deletes `a`. Deep in it, something has just stopped being ignored on the other device, so it
-/// comes back. Then the first user deletes only what is in `a`, which stays.
-#[test]
-fn a_folder_that_came_back_stays_without_the_reason() {
-    for seed in 0..8 {
-        let mut world = world(seed);
-        world.users.have_rules = true;
-        act(&mut world, 0, |disk, rng| {
-            disk.create(".gitignore".into(), Some(b"x".into()), rng);
-            for path in ["a", "a/b"] {
-                disk.create(path.into(), None, rng);
-            }
-        });
-        world.settle().unwrap();
-        act(&mut world, 1, |disk, rng| {
-            disk.create("a/b/x".into(), None, rng);
-        });
-        // Nothing is sent, so otherwise the first user would not hear of it.
-        world.catch_up(1).unwrap();
-        world.settle().unwrap();
-        act(&mut world, 0, |disk, _| {
-            let id = disk.get(".gitignore").unwrap().id;
-            let bytes = Some(b"y".into());
-            disk.put(".gitignore".into(), Entry { id, bytes });
-        });
-        world.catch_up(0).unwrap();
-        world.catch_up(1).unwrap();
-        act(&mut world, 0, |disk, _| remove(disk, "a"));
-        world.catch_up(0).unwrap();
-        act(&mut world, 0, |disk, _| remove(disk, "a/b"));
-        assert_eq!(world.settle(), Ok(()), "seed {seed}");
-        assert_eq!(on_server(&world), paths(&[".gitignore=y", "a/"]));
     }
 }

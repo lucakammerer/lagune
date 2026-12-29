@@ -1,12 +1,17 @@
 //! The real program on two computers, and the real server in a process of its own.
 
 use std::{
-    collections::BTreeMap,
-    env, fs,
+    collections::{BTreeMap, BTreeSet},
+    env,
+    ffi::OsStr,
+    fs,
     io::{BufRead, BufReader, Read, Write},
     mem,
     net::{Shutdown, TcpListener, TcpStream},
-    os::unix::fs::{PermissionsExt, symlink},
+    os::unix::{
+        ffi::OsStrExt,
+        fs::{MetadataExt, PermissionsExt, symlink},
+    },
     path::{Path, PathBuf},
     process::{Child, Command, Output, Stdio},
     sync::{
@@ -530,6 +535,161 @@ fn status_names_what_is_not_synced_and_why() {
     desktop.wait_for_status(&["not running"]);
     drop(on_laptop);
     laptop.wait_for_status(&["\"project/.env\"", "a rule"]);
+}
+
+/// The paths at the start of these lines, as they are written there.
+fn paths<'a>(lines: impl Iterator<Item = &'a str>) -> BTreeSet<String> {
+    let path = |line: &'a str| Some(line.strip_prefix("  \"")?.split_once("\": ")?.0.to_owned());
+    lines.filter_map(path).collect()
+}
+
+/// The size, the mode, when it was modified, and when anything about it changed.
+type Look = (u64, u32, (i64, i64), (i64, i64));
+
+fn looks_of(folder: &Path) -> BTreeMap<PathBuf, Look> {
+    let mut looks = BTreeMap::new();
+    let mut to_do = vec![folder.to_owned()];
+    while let Some(path) = to_do.pop() {
+        let it = fs::symlink_metadata(&path).unwrap();
+        // One of them is closed.
+        let entries = fs::read_dir(&path).into_iter().flatten().flatten();
+        if it.is_dir() {
+            to_do.extend(entries.map(|entry| entry.path()));
+        }
+        let modified = (it.mtime(), it.mtime_nsec());
+        let changed = (it.ctime(), it.ctime_nsec());
+        looks.insert(path, (it.size(), it.mode(), modified, changed));
+    }
+    looks
+}
+
+/// The bytes of every file in `folder` and `None` for every folder, but not what is in `left_out`.
+fn contents(folder: &Path, left_out: &BTreeSet<String>) -> BTreeMap<String, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    let mut to_do = vec![String::new()];
+    while let Some(above) = to_do.pop() {
+        for entry in fs::read_dir(folder.join(&above)).unwrap() {
+            let entry = entry.unwrap();
+            let Ok(name) = entry.file_name().into_string() else {
+                continue;
+            };
+            let path = format!("{above}{name}");
+            if left_out.contains(&path) || path == ".cloud-unfinished" {
+                continue;
+            }
+            if entry.file_type().unwrap().is_dir() {
+                to_do.push(format!("{path}/"));
+                found.insert(path, None);
+            } else {
+                found.insert(path, Some(fs::read(entry.path()).unwrap()));
+            }
+        }
+    }
+    found
+}
+
+/// Whoever moves relies on it, so the same folder is really synced after that.
+#[test]
+fn check_promises_what_the_sync_does() {
+    let (folder, _process, address) = start("cli-check");
+    let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
+    for name in ["project", "project/build", "closed"] {
+        fs::create_dir(laptop.path(name)).unwrap();
+    }
+    let mut git = Command::new("git");
+    git.args(["init", "--quiet"]).arg(laptop.path("project"));
+    assert!(git.status().unwrap().success());
+    laptop.write("project/.gitignore", ".env\nbuild/\n");
+    laptop.write("project/.env", "secret");
+    laptop.write("project/build/out", &"x".repeat(1500));
+    laptop.write("project/code", "code");
+    laptop.write(".laguneignore", "*.iso\n");
+    for len in 0..25 {
+        laptop.write(&format!("{len}.iso"), &"x".repeat(len));
+    }
+    symlink("project", laptop.path("link")).unwrap();
+    let pipe = Command::new("mkfifo").arg(laptop.path("pipe")).status();
+    assert!(pipe.unwrap().success());
+    let not_unicode = laptop.path("").join(OsStr::from_bytes(b"\xff.txt"));
+    fs::write(not_unicode, "x").unwrap();
+    laptop.write("private", "private");
+    laptop.write("one", "1");
+    fs::hard_link(laptop.path("one"), laptop.path("one too")).unwrap();
+    let alike = ["Photo.jpg", "photo.JPG", "caf\u{e9}", "cafe\u{301}"];
+    let forbidden = ["what?", "aux.txt", "end."];
+    // Nextcloud and a Mac make something like that.
+    let clouds = [".sync_1a2b.db", "film.mp4.nextcloud", ".photo.heic.icloud"];
+    for name in alike.iter().chain(&forbidden).chain(&clouds) {
+        laptop.write(name, name);
+    }
+    let long = ["long"; 11].concat();
+    let deep = [&*long; 4].join("/");
+    fs::create_dir_all(laptop.path(&deep)).unwrap();
+    laptop.write(&format!("{deep}/{long}"), "long");
+    fs::write(laptop.folder.join(".dropbox"), "").unwrap();
+    let allow = |name, mode| {
+        let mode = fs::Permissions::from_mode(mode);
+        fs::set_permissions(laptop.path(name), mode).unwrap();
+    };
+    allow("private", 0);
+    allow("closed", 0);
+
+    let before = looks_of(&laptop.folder.join("synced"));
+    let check = |options: &[&str]| {
+        let mut command = laptop.command();
+        command.arg("check").arg(laptop.path("")).args(options);
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let (short, text) = (check(&[]), check(&["--all"]));
+    assert!(looks_of(&laptop.folder.join("synced")) == before);
+    for expected in [
+        "Files that are not here: 2.",
+        "leaves this out: 27, 1.8 KB, files: 27",
+        "Git repositories: 1.",
+        "Symbolic links: 1.",
+        "Left out for another reason: 4",
+        "(hard links): 2.",
+        "The same name for a Mac or Windows: 2.",
+        "Names that Windows does not allow: 3",
+        "Paths with more than 200 characters: 1.",
+        "Nextcloud or ownCloud, because of \".sync_1a2b.db\"",
+        "Dropbox, because of ",
+        "\"link\": to \"project\"",
+        "\"project/build\": 1.5 KB, files: 1\n  \"24.iso\": 24 B, files: 1\n",
+    ] {
+        assert!(text.contains(expected), "{expected:?} is not in {text}");
+    }
+    assert!(short.contains("\"16.iso\""), "{short}");
+    assert!(!short.contains("\"15.iso\""), "{short}");
+    assert!(short.contains("  and 17 more, "), "{short}");
+    let left_out = text.split("\n\n").filter(|part| {
+        let starts = ["A rule", "Git ", "Symbolic ", "Left out "];
+        starts.iter().any(|start| part.starts_with(start))
+    });
+    let left_out = paths(left_out.flat_map(str::lines));
+
+    for computer in [&laptop, &desktop] {
+        let url = format!("http://{address}");
+        assert!(computer.login(&url, PASSWORD).status.success());
+    }
+    let _on_laptop = laptop.sync();
+    laptop.wait_for_status(&["Everything is synced", "except"]);
+    assert_eq!(paths(laptop.status().lines()), left_out);
+    let _on_desktop = desktop.sync();
+    desktop.wait_for_status(&["Everything is synced."]);
+    let arrived = contents(&desktop.path(""), &BTreeSet::new());
+    let promised = contents(&laptop.path(""), &left_out);
+    assert!(arrived == promised, "{:?}", arrived.keys());
+    let files: Vec<_> = arrived.values().flatten().collect();
+    let bytes: usize = files.iter().map(|bytes| bytes.len()).sum();
+    let folders = arrived.len() - files.len();
+    let files = files.len();
+    let first = format!("What a sync takes: {bytes} B, files: {files}, folders: {folders}\n");
+    assert!(text.starts_with(&first), "{first:?} is not in {text}");
+    // The next run has to be able to delete it.
+    allow("closed", 0o700);
 }
 
 /// The first sync can take hours.

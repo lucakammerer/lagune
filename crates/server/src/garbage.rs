@@ -283,7 +283,7 @@ impl Uses {
 
 /// SQLite does not notice every damaged page. If the row of a content is lost, its chunks would look like
 /// garbage, although the journal still has the version. What is gone has none any more.
-fn has_lost_chunks(database: &Connection) -> rusqlite::Result<bool> {
+pub fn has_lost_chunks(database: &Connection) -> rusqlite::Result<bool> {
     let lost = "SELECT 1 FROM journal WHERE content IS NOT NULL AND NOT EXISTS
                 (SELECT 1 FROM contents WHERE contents.content = journal.content)
                 AND NOT EXISTS (SELECT 1 FROM gone WHERE gone.content = journal.content)";

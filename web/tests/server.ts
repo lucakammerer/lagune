@@ -834,7 +834,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       if (isChange && server.answer) throw new Refusal(server.answer, server.why);
       if (isShared) answer = visitLink(link, shared, item, request.headers.cookie ?? "", bytes, response);
       else if (what === "login") {
-        const { name, password, code, device } = json(bytes.toString());
+        const { name, password, code, device, stays } = json(bytes.toString());
         const account = accounts.get(String(name));
         if (!account || password !== account.password) throw new Refusal(401);
         checkCode(account, code);
@@ -844,7 +844,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
         signedIn += 1;
         const { files } = account;
         sessions.set(token, { id: String(signedIn), name: String(name), files, device: String(device), seen });
-        const rules = "Path=/; HttpOnly; SameSite=Strict";
+        const rules = `Path=/; HttpOnly; SameSite=Strict${stays ? "; Max-Age=15552000" : ""}`;
         // Without TLS it takes no other one. The real server gives this one to all browsers there.
         const isSafari = /AppleWebKit(?!.*Chrome)/.test(request.headers["user-agent"] ?? "");
         const own = isSafari ? `lagune-token=${token}` : `__Host-token=${token}; Secure`;

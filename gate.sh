@@ -8,7 +8,7 @@ lint() {
   cargo clippy --workspace --all-targets --locked -- -D warnings
 }
 # All tests are in one of these. A new crate is in `crates` and a new file of the server in `server` without a word here.
-kills="device_kills hostile kills"
+kills="device_kills hostile kills server_kills"
 network="network review_web_app"
 kills() { only $kills; }
 network() { only $network; }
@@ -42,8 +42,12 @@ update() {
 sim() { cargo test -p sim --locked; }
 seeds() { cargo run --release --locked -p sim -- --seconds 60; }
 crates() { cargo test --workspace --exclude server --exclude sim --locked; }
-# What works on macOS too. All of it is also in `crates`. The Git of Apple, because Homebrew's is too new.
-mac() { PATH=/usr/bin:$PATH cargo test --locked -p engine -p protocol -p storage; }
+# What works on macOS too. All of it is also in `lint` and `crates`, except `fsevents`, which is empty on Linux.
+# The Git of Apple, because Homebrew's is too new.
+mac() {
+  cargo clippy -p fsevents --all-targets --locked -- -D warnings
+  PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p engine -p fsevents -p protocol -p storage
+}
 # The app and the website, in the installed Google Chrome. What browsers do with files, in the others too.
 web() {
   browsers

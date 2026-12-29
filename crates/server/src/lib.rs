@@ -1,6 +1,7 @@
 //! The server: what every device has to know, in the order in which it happened.
 
 mod accounts;
+mod backup;
 mod changes;
 mod connection;
 mod demo;
@@ -14,6 +15,7 @@ mod sign_ins;
 mod space;
 mod trash;
 mod uploads;
+mod verify;
 mod web;
 
 use std::{
@@ -41,10 +43,12 @@ use space::Reserved;
 use uploads::Uploads;
 
 pub use accounts::{Accounts, SHORTEST_PASSWORD};
+pub use backup::{BackedUp, back_up};
 pub use demo::{Limit, Limits};
 pub use network::{serve, serve_site, serve_the_internet};
 pub use sign_ins::believe;
 pub use space::Space;
+pub use verify::{Verified, verify};
 
 /// Asks what happened since the device had seen the journal up to `cursor`.
 pub struct Request {
@@ -768,6 +772,7 @@ fn open_database(folder: &Path, name: &str, tables: &str) -> Result<Connection, 
     database.pragma_update(None, "journal_mode", "WAL")?;
     // What a device was told must survive a power failure.
     database.pragma_update(None, "synchronous", "FULL")?;
+    database.execute_batch(backup::REMOVE_CHECKSUM)?;
     database.execute_batch(tables)?;
     // The last commit may be from a process that was killed before it was safe.
     let checkpoint = "PRAGMA wal_checkpoint";

@@ -262,6 +262,7 @@ dependencies = [
  "server",
  "socket2",
  "storage",
+ "unicode-normalization",
  "ureq",
 ]
 
@@ -470,6 +471,10 @@ checksum = "afa489199eaffb1211795df1c6236ce1ad0d41a6fa45250add73e3b02420f06e"
 dependencies = [
  "percent-encoding",
 ]
+
+[[package]]
+name = "fsevents"
+version = "0.1.1"
 
 [[package]]
 name = "futures-core"

@@ -473,7 +473,7 @@ function render(isMoving, near) {
     showScrolled(view.element);
 }
 /** As in style.css. The button for uploads is only an arrow there. */
-const isPhone = matchMedia("(max-width: 820px)");
+const isPhone = matchMedia("(max-width: 820px), (max-height: 500px) and (pointer: coarse)");
 function noneOf({ view }) {
     const [title, text] = {
         folder: [words.empty, isPhone.matches ? words.emptyFolderPhone : words.emptyFolder],
@@ -892,7 +892,8 @@ function choose() {
     const { id } = address;
     const { account } = api;
     let folder = current.id === id ? current.folder : undefined;
-    const chosen = create("input", { type: "file", multiple: true });
+    document.getElementById("chosen")?.remove();
+    const chosen = create("input", { type: "file", id: "chosen", multiple: true, hidden: true });
     chosen.addEventListener("change", async () => {
         const files = [...(chosen.files ?? [])];
         // The window of the system stays open, whoever signs in meanwhile.
@@ -913,6 +914,8 @@ function choose() {
         if (folder)
             upload(files, id, folder);
     });
+    // Safari can forget one that is nowhere in the page while its user still looks for photos.
+    document.body.append(chosen);
     chosen.click();
 }
 const canUpload = () => !app.hidden && isHere() && !document.querySelector("dialog[open]");

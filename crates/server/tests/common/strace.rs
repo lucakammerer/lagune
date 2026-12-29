@@ -41,19 +41,22 @@ pub fn count(trace: &Path) -> BTreeMap<String, usize> {
     counts
 }
 
-/// Calls `check` with the argument for strace for every fault that is possible at one of `counts`. The
-/// number is that of the thread, so that each can have a folder of its own.
-pub fn try_all(counts: &BTreeMap<String, usize>, check: impl Fn(usize, &str) + Sync) {
+/// The arguments for strace for every fault that is possible at one of `counts`.
+pub fn faults(counts: &BTreeMap<String, usize>) -> Vec<String> {
     let steps = counts
         .iter()
         .flat_map(|(call, &count)| (1..=count).map(move |step| (call, step)));
-    let faults: Vec<_> = steps
+    steps
         .flat_map(|(call, step)| {
             ["signal=KILL", "error=ENOSPC"]
                 .map(|fault| format!("inject={call}:{fault}:when={step}"))
         })
-        .collect();
+        .collect()
+}
 
+/// Calls `check` with each of `faults`. The number is that of the thread, so that each can have a folder
+/// of its own.
+pub fn try_all(faults: &[String], check: impl Fn(usize, &str) + Sync) {
     let threads = 4;
     let check = &check;
     thread::scope(|scope| {

@@ -10,13 +10,12 @@ import { chromium } from "playwright-core";
 const web = (file: string) => fileURLToPath(new URL(`../${file}`, import.meta.url));
 const name = readFileSync(web("name.txt"), "utf8").trim();
 const icon = readFileSync(web("icons/icon.svg"), "utf8");
-const [, back, front] = /<rect.* fill="(#\w+)".*fill="(#\w+)"/.exec(icon) ?? [];
-const mark = icon.replace(/<rect.*?\/>/, "");
+const lagoon = readFileSync(web("site/day.webp")).toString("base64");
 
 const PICTURES = [
-  { file: "site/social-de.png", language: "de", width: 1200, height: 630, words: "Dateien auf dem<br>eigenen Server" },
-  { file: "site/social-en.png", language: "en", width: 1200, height: 630, words: "Files on your<br>own server" },
-  { file: "../docs/github.png", language: "en", width: 1280, height: 640, words: "Files on your<br>own server" },
+  { file: "site/social-de.png", language: "de", width: 1200, height: 630, words: "Dateien auf dem eigenen Server" },
+  { file: "site/social-en.png", language: "en", width: 1200, height: 630, words: "Files on your own server" },
+  { file: "../docs/github.png", language: "en", width: 1280, height: 640, words: "Files on your own server" },
 ];
 
 const browser = await chromium.launch({ channel: "chrome", headless: true, args: ["--force-color-profile=srgb"] });
@@ -29,19 +28,21 @@ async function openApp(language: string, width: number, height: number) {
 }
 
 for (const { file, language, width, height, words } of PICTURES) {
-  // Larger than its place, so that no button is cut in the middle: what does not fit goes over the edge.
+  // As on the website: the app stands in the lagoon, and what does not fit goes over the lower edge.
   const app = await openApp(language, 1280, 900);
   await app.waitForTimeout(1000);
   const shot = (await app.screenshot()).toString("base64");
   const page = await browser.newPage({ viewport: { width, height } });
+  // The horizon is at 40.385 % of the picture, see --share in site.css, and here 330 px from the top.
   await page.setContent(`<!doctype html><style>
-      body { margin: 0; height: 100vh; overflow: hidden; background: ${back}; color: ${front};
-             font: 34px/40px -apple-system, system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
-      svg { position: absolute; left: 50px; top: 45px; width: 142px; }
-      div { position: absolute; left: 73px; bottom: 66px; }
-      b { display: block; margin-bottom: 16px; font-size: 60px; line-height: 64px; font-weight: 600; letter-spacing: -0.03em; }
-      img { position: absolute; left: 500px; top: 72px; border-radius: 18px 0 0; }
-    </style>${mark}<div><b>${name}</b>${words}</div><img alt="" src="data:image/png;base64,${shot}">`);
+      body { margin: 0; height: 100vh; overflow: hidden; color: #06282d; text-align: center;
+             background: url(data:image/webp;base64,${lagoon}) 50% -258px / 1400px 1456px;
+             font: 600 26px/36px -apple-system, system-ui, sans-serif; -webkit-font-smoothing: antialiased; }
+      p { display: flex; justify-content: center; gap: 12px; margin: 44px 0 14px; }
+      svg { width: 36px; height: 36px; }
+      h1 { margin: 0; font-size: 68px; line-height: 76px; font-weight: 650; letter-spacing: -0.042em; }
+      img { width: 960px; margin-top: 44px; border-radius: 14px; box-shadow: 0 0 0 0.5px rgb(0 0 0 / 0.085), 0 24px 60px rgb(3 34 40 / 0.28); }
+    </style><p>${icon}${name}</p><h1>${words}</h1><img alt="" src="data:image/png;base64,${shot}">`);
   await page.locator("img").evaluate((image) => (image as HTMLImageElement).decode());
   await page.screenshot({ path: web(file) });
 }

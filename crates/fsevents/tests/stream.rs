@@ -7,12 +7,21 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::{Duration, Instant},
 };
 
 use fsevents::{Event, Kind, Stream, database, now};
+
+/// One test after the other. All of them start and end streams, and during that a flush can miss something.
+fn alone() -> MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn folder(name: &str) -> PathBuf {
     empty(Path::new(env!("CARGO_TARGET_TMPDIR")).join(name))
@@ -46,6 +55,7 @@ fn wait_for(stream: &Stream, kind: Kind, paths: &[&str]) -> Vec<Event> {
 
 #[test]
 fn a_new_a_renamed_and_a_deleted_file() {
+    let _alone = alone();
     let path = folder("changes");
     let stream = start(&path, now());
     fs::create_dir(path.join("folder")).unwrap();
@@ -61,6 +71,7 @@ fn a_new_a_renamed_and_a_deleted_file() {
 
 #[test]
 fn a_new_start_has_what_happened_in_between() {
+    let _alone = alone();
     let path = folder("restart");
     let stream = start(&path, now());
     for name in ["before", "moved", "deleted"] {
@@ -91,6 +102,7 @@ fn a_new_start_has_what_happened_in_between() {
 /// Without that a device with a state from another computer would hear nothing.
 #[test]
 fn an_id_that_was_never_given_means_reading_everything() {
+    let _alone = alone();
     let path = folder("future");
     let stream = start(&path, u64::MAX - 1);
     wait_for(&stream, Kind::Rescan, &[""]);
@@ -98,8 +110,10 @@ fn an_id_that_was_never_given_means_reading_everything() {
     wait_for(&stream, Kind::Changed, &["new"]);
 }
 
+/// As long as nobody starts or ends a stream, see [`Stream::flush`].
 #[test]
 fn after_a_flush_everything_is_there_and_nothing_about_it() {
+    let _alone = alone();
     let path = folder("flush");
     let stream = start(&path, now());
     for round in 0..200 {
@@ -121,6 +135,7 @@ fn after_a_flush_everything_is_there_and_nothing_about_it() {
 /// It can be from a program that was killed when the ids were higher, and somebody deletes it.
 #[test]
 fn a_marker_of_somebody_else_does_not_end_a_flush() {
+    let _alone = alone();
     let path = folder("other-marker");
     let stream = start(&path, now());
     let other = format!("marker{}", u64::MAX);
@@ -140,9 +155,11 @@ fn a_marker_of_somebody_else_does_not_end_a_flush() {
 /// So a scan can find such a change only when it looks at the file for another reason.
 #[test]
 fn what_is_written_is_reported_when_the_file_is_closed() {
+    let _alone = alone();
     let path = folder("open");
-    let mut file = File::create(path.join("file")).unwrap();
     let stream = start(&path, now());
+    let mut file = File::create(path.join("file")).unwrap();
+    wait_for(&stream, Kind::Changed, &["file"]);
     stream.flush().unwrap();
     stream.wait(Duration::ZERO);
     file.write_all(b"content").unwrap();
@@ -157,6 +174,7 @@ fn what_is_written_is_reported_when_the_file_is_closed() {
 /// In both forms, for the watched folder and in it. The path has to be the one that `read_dir` has.
 #[test]
 fn names_with_umlauts() {
+    let _alone = alone();
     for (number, name) in ["Ä und ü", "A\u{308} und u\u{308}"].into_iter().enumerate() {
         let path = folder(&format!("umlauts-{number}")).join(name);
         fs::create_dir(&path).unwrap();
@@ -175,6 +193,7 @@ fn names_with_umlauts() {
 
 #[test]
 fn a_stream_can_end_while_events_arrive() {
+    let _alone = alone();
     let path = folder("ends");
     let is_over = AtomicBool::new(false);
     thread::scope(|scope| {
@@ -199,6 +218,7 @@ fn a_stream_can_end_while_events_arrive() {
 
 #[test]
 fn the_watched_folder_moves() {
+    let _alone = alone();
     let path = folder("root").join("here");
     fs::create_dir(&path).unwrap();
     let stream = start(&path, now());
@@ -223,6 +243,7 @@ impl Drop for Volume {
 
 #[test]
 fn a_volume_is_mounted_in_the_folder() {
+    let _alone = alone();
     // Only the owner of a folder can mount something there, and the volume of the other tests on GitHub
     // knows no owners.
     let path = empty(env::temp_dir().join("lagune-fsevents-mount"));

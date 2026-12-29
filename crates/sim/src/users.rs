@@ -439,9 +439,11 @@ impl Users {
             let is_there =
                 |wanted: &Item| wanted.place.0 == parent && (wanted.place.1 == *name || made_room);
             if let Some(wanted) = self.wanted.get_mut(&old).filter(|it| is_there(it)) {
-                // What another user has saved in it stays where the server has it. This one could not know
-                // that the folder in which it is now stays ignored.
-                match server.place(old).filter(|_| wanted.bytes != item.bytes) {
+                // Rules that another user has changed stay where the server has them. This one could not know
+                // that the folder in which they are now stays ignored.
+                let had_rules = RULE_FILES.iter().any(|name| server.had_name(old, name));
+                let is_changed = had_rules && wanted.bytes != item.bytes;
+                match server.place(old).filter(|_| is_changed) {
                     Some(place) => wanted.place = place,
                     None => drop(self.wanted.remove(&old)),
                 }

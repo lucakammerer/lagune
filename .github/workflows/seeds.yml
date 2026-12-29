@@ -1,0 +1,60 @@
+# Only while rare seeds are looked into.
+name: seeds
+on:
+  push:
+    branches: [work/engine-seeds]
+    paths: [long-run]
+permissions:
+  contents: read
+concurrency:
+  group: seeds
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: 0
+jobs:
+  long:
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix:
+        part: [0, 1, 2, 3]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      LENGTH: 4500
+      FIRST: 90000000000
+      PART: ${{ matrix.part }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --release --locked -p sim
+      - run: |
+          mkdir histories
+          one() {
+            seed=$1 count=0 end=$((SECONDS + LENGTH))
+            while left=$((end - SECONDS)); ((left > 0)); do
+              if target/release/sim --seed $seed --seconds $left > out.$1 2>&1; then
+                count=$((count + $(cut -d' ' -f1 out.$1)))
+                break
+              fi
+              failed=$(grep -oE -- '--seed [0-9]+' out.$1 | tail -1 | cut -d' ' -f2)
+              head -1 out.$1 | tee -a violations
+              count=$((count + failed - seed + 1)) seed=$((failed + 1))
+              SHRINK=1 EXACT=1 timeout 300 target/release/sim --seed $failed > histories/$failed.txt 2>&1 || true
+              SHRINK=1 FULL=1 timeout 60 target/release/sim --seed $failed > histories/$failed.full.txt 2>&1 || true
+            done
+            echo "$count histories from $1"
+          }
+          touch violations
+          for process in 0 1 2 3; do one $((FIRST + (PART * 4 + process) * 1000000000)) & done
+          wait
+          cat violations
+          ! test -s violations
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: histories-${{ matrix.part }}
+          path: histories
+          retention-days: 5
+          if-no-files-found: ignore

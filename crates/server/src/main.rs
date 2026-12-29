@@ -137,10 +137,11 @@ fn password(folder: &Path, name: &str, with_devices: bool) -> Result<(), Error> 
     let accounts = Accounts::open(&accounts)?;
     if_there(accounts.set_password(name, &password, with_devices)?, name)?;
     if accounts.has_second_factor(name)? {
+        let quote = if name.contains(' ') { "\"" } else { "" };
         eprintln!(
             "The new password is set. {name:?} also has a second factor, which is still on. If its phone \
              is lost, or if somebody else has turned it on, turn it off with\n\
-             lagune-server second-factor-off {} {name}",
+             lagune-server second-factor-off {} {quote}{name}{quote}",
             folder.display()
         );
     }

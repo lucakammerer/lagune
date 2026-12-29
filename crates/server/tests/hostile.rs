@@ -42,8 +42,13 @@ fn send(address: &str, what: &str, token: &Token, body: &[u8]) -> TcpStream {
 
 /// A server with one device each of ada and bob.
 fn start(test: &str) -> (Process, Token, Remote) {
+    start_with(Command::new("env"), test)
+}
+
+/// `command` is for [`Process::start_with`].
+fn start_with(command: Command, test: &str) -> (Process, Token, Remote) {
     let folder = empty_folder(test);
-    let process = Process::start(&folder);
+    let process = Process::start_with(command, &folder, "127.0.0.1:0", &[]);
     let [ada, bob] = ["ada", "bob"].map(|name| {
         create_account(&folder, name);
         let login = client::login(&process.url(), name, PASSWORD, "laptop");
@@ -236,7 +241,10 @@ fn the_largest_batch_needs_little_more_memory_than_its_bytes() {
 
 #[test]
 fn answers_that_nobody_reads_do_not_fill_the_memory() {
-    let (process, ada, _) = start("unread");
+    // Otherwise glibc keeps what each thread has given back. The image has musl, which does not.
+    let mut command = Command::new("env");
+    command.env("MALLOC_ARENA_MAX", "1");
+    let (process, ada, _) = start_with(command, "unread");
     let batch = (1..=20_000).map(|id| folder(id, format!("{id:0100}")));
     let remote = Remote::new(&process.url(), &ada);
     remote.sync(1, Cursor::START, &batch.collect()).unwrap();

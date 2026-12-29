@@ -594,7 +594,10 @@ fn one_search_cannot_take_all_memory() {
 fn lists_that_nobody_reads_do_not_take_all_memory() {
     let place = empty_folder("review-lists");
     create_account(&place, "ada");
-    let process = Process::start(&place);
+    // Otherwise glibc keeps what each thread has given back. The image has musl, which does not.
+    let mut command = Command::new("env");
+    command.env("MALLOC_ARENA_MAX", "1");
+    let process = Process::start_with(command, &place, "127.0.0.1:0", &[]);
     let browser = Browser::new(&process, "ada");
     let mut laptop = Laptop::new(&process, "ada");
     laptop.remote.put(b"bytes").unwrap();

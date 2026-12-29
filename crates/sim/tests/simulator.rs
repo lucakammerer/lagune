@@ -243,6 +243,13 @@ fn a_folder_that_a_rule_matches_may_come_back_with_the_one_around_it() {
     assert_eq!(check(615000084315, Engine::default()), Ok(()));
 }
 
+/// Others have moved a file with rules back while it is on a detour on this device, where the rules of its user
+/// have to make room for it. The simulator took it for one that is there, so nothing could stay ignored.
+#[test]
+fn what_is_ignored_may_stay_so_while_rules_are_on_a_detour() {
+    assert_eq!(check(917000227475, Engine::default()), Ok(()));
+}
+
 /// Those in which the server is restored from backups.
 fn seeds_with_restores(count: u64) -> impl Iterator<Item = u64> {
     (0..count).map(|number| number / 4 * 44 + 40 + number % 4)

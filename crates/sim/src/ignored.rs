@@ -827,6 +827,38 @@ fn rules_that_cannot_make_room_send_nothing() {
     assert_eq!(on_disk(&world, 1), expected);
 }
 
+/// Others swap a file with rules with another one, and swap them back while the first one still has the name
+/// of a detour here. Its user has made other rules in that place meanwhile, which have to make room.
+#[test]
+fn rules_that_make_room_for_some_on_a_detour_send_nothing() {
+    let mut detours = 0;
+    for seed in 0..32 {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=old", "x=new"]);
+        sync(&mut world);
+        let swap = |world: &mut World| {
+            for (old, new) in [(".gitignore", "y"), ("x", ".gitignore"), ("y", "x")] {
+                world.disks[0].relocate(old, new);
+            }
+            world.catch_up(0).unwrap();
+        };
+        swap(&mut world);
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.sync_one(1).unwrap();
+        if world.disks[1].get(".gitignore").is_some() {
+            continue;
+        }
+        detours += 1;
+        swap(&mut world);
+        add(&mut world, 1, &[".gitignore=.env", ".env=secret"]);
+        sync(&mut world);
+        assert!(!world.kept.contains(&b"secret"[..]), "seed {seed}");
+        assert!(world.disks[1].has(b"secret"), "seed {seed}");
+    }
+    assert!(detours > 0);
+}
+
 /// Others change the rules, and then a folder takes the place of an ignored file, or the other way round.
 /// Some rules only match folders, but nobody here has changed them.
 #[test]

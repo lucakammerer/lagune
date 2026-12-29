@@ -476,8 +476,10 @@ impl Device {
     /// tell who did it. Once it has everything and a rule matches, only its user can change that.
     fn note_stays(&mut self, disk: &Disk) {
         let is_on_its_way = |id: FileId| {
-            let new = self.remote.get(id);
-            new != self.synced.get(id) && new != self.local.get(id)
+            let (new, here) = (self.remote.get(id), self.local.get(id));
+            // Others can have moved it back meanwhile.
+            let is_on_detour = here.is_some_and(|node| node.name.starts_with(DETOUR));
+            (new != self.synced.get(id) || is_on_detour) && new != here
         };
         let changed = self.remote.iter().chain(self.local.iter());
         let changed = changed.filter(|(id, _)| is_on_its_way(*id));

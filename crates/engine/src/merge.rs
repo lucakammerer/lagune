@@ -814,9 +814,11 @@ impl Synced {
         held: &Held,
     ) -> Option<Vec<RuleFile>> {
         let is_on_its_way = |id| {
-            let new = remote.get(id);
-            new != self.get(id)
-                && new != local.get(id)
+            let (new, here) = (remote.get(id), local.get(id));
+            // Others can have moved it back meanwhile.
+            let is_on_detour = here.is_some_and(|node| is_detour(id, &node.name));
+            (new != self.get(id) || is_on_detour)
+                && new != here
                 && !held.repositories.keep_out(id, remote, local)
         };
         let mut changed = Vec::new();

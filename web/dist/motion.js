@@ -31,12 +31,18 @@ export function enter(element, from, options = {}) {
     const to = Object.fromEntries(keys.map((key) => [key, there[key]]));
     return element.animate([{ ...from }, to], { duration: time, delay, easing: easing(name), fill: "backwards" });
 }
+/** How it is at this moment, also in the middle of something else. */
+export function lookOf(element) {
+    const { opacity, transform } = getComputedStyle(element);
+    return { opacity, transform };
+}
 /**
- * From how it is at this moment, also in the middle of something else, to `to`. Then it is taken away.
+ * From how it is at this moment to `to`. Then it is taken away. Whoever lets several go asks for the `look` of all
+ * of them before, or the browser arranges the page again for each one.
  * With `isSolid` it is only seen through on the last part of its way.
  */
-export function leave(element, to, time = 170, gone = () => element.remove(), isSolid = false) {
-    const { opacity, transform } = getComputedStyle(element);
+export function leave(element, to, time = 170, gone = () => element.remove(), isSolid = false, look = lookOf(element)) {
+    const { opacity, transform } = look;
     element.classList.add("gone");
     element.inert = true;
     // Nobody would see it, and the browser does not say when it is over.

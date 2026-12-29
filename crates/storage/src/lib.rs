@@ -1,10 +1,12 @@
 //! Cuts files into chunks and keeps each of them once, under its BLAKE3 hash.
 
 use std::{
+    cell::Cell,
     collections::HashSet,
     fs::{self, File},
     io::{self, ErrorKind, Read, Write},
     path::{Path, PathBuf},
+    rc::Rc,
     sync::atomic::{AtomicU64, Ordering},
 };
 
@@ -20,6 +22,38 @@ const MAX_SIZE: usize = 4 * 1024 * 1024;
 /// leaves most chunks as they were. An empty file has none.
 pub fn chunks(source: impl Read) -> impl Iterator<Item = io::Result<Vec<u8>>> {
     StreamCDC::new(source, MIN_SIZE, AVERAGE_SIZE, MAX_SIZE).map(|chunk| Ok(chunk?.data))
+}
+
+/// The same for a part of a file that begins where a chunk does. Also says of each whether the whole file
+/// has it too. The last one could go on if there were more bytes, so only whoever knows that the file
+/// ends there may keep it.
+pub fn chunks_of_part(source: impl Read) -> impl Iterator<Item = io::Result<(Vec<u8>, bool)>> {
+    let arrived = Rc::new(Cell::new(0));
+    let source = Counted {
+        source,
+        arrived: arrived.clone(),
+    };
+    let mut end = 0;
+    chunks(source).map(move |chunk| {
+        let chunk = chunk?;
+        end += chunk.len() as u64;
+        let is_whole = arrived.get() > end || chunk.len() == MAX_SIZE;
+        Ok((chunk, is_whole))
+    })
+}
+
+struct Counted<R> {
+    source: R,
+    /// How many bytes were read.
+    arrived: Rc<Cell<u64>>,
+}
+
+impl<R: Read> Read for Counted<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let len = self.source.read(buffer)?;
+        self.arrived.set(self.arrived.get() + len as u64);
+        Ok(len)
+    }
 }
 
 /// Chunks in a folder on the disk.

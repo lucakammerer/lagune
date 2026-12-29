@@ -47,7 +47,7 @@ test("in the window of the website it has no way out, and grows with what is on 
   let release = () => {};
   const until = new Promise<void>((resolve) => (release = resolve));
   await page.route("**/demo/web/folder/*", (route) => until.then(() => route.continue()));
-  await page.getByRole("link", { name: "Demo öffnen" }).click();
+  await page.locator(".lead").getByRole("link", { name: "Demo öffnen" }).click();
   await page.waitForURL(/\/demo\/#[0-9a-f]{32}$/);
   await heading(page, "Studium").waitFor();
   await file(page, "Noten.csv").waitFor();
@@ -92,7 +92,7 @@ test("the demo is in the language of the website, and the way back leads to the 
   const { page, server } = await openDemo(t);
   await page.goto(`${server.url}/en`);
   await page.frameLocator("iframe").getByRole("heading", { level: 1, name: "Files" }).waitFor();
-  await page.getByRole("link", { name: "Open the demo" }).click();
+  await page.locator(".lead").getByRole("link", { name: "Open the demo" }).click();
   await heading(page, "Files").waitFor();
   await file(page, "Studium").click();
   await heading(page, "Studium").waitFor();
@@ -135,7 +135,7 @@ test("whoever leaves the demo is where they were on the website", async (t) => {
       // With other fonts the link can be out of sight, and then the page is scrolled before the click.
       addEventListener("click", () => sessionStorage.setItem("clicked at", String(scrollY)), { capture: true });
     });
-    await page.locator("[data-open]").filter({ hasText: "Im Vollbild" }).click();
+    await page.getByRole("banner").getByRole("link", { name: "Demo", exact: true }).click();
     await heading(page, "Dateien").waitFor();
     if (options === PHONE) await openSettings(page);
     await page.getByRole("link", { name: "Demo beenden" }).click();

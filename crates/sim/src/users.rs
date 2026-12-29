@@ -77,6 +77,8 @@ pub struct Users {
     pub collided: Ids,
     /// The names of what was on a detour when its user moved it to where it is ignored.
     pub names: BTreeSet<String>,
+    /// The files that ever had rules for a user. The server may never have heard of such a name.
+    rules: Ids,
     /// What a device got just before it was killed. It does not know that its user has seen it, so a
     /// change of it contradicts the others. Usually `log` says so too, but not if it had been ignored
     /// until the rules changed on another device.
@@ -109,6 +111,7 @@ impl Users {
             returned: Ids::new(),
             collided: Ids::new(),
             names: BTreeSet::new(),
+            rules: Ids::new(),
             not_recorded: None,
             contradicted: false,
             disputed: Ids::new(),
@@ -265,6 +268,9 @@ impl Users {
         }
         self.changes.push(about);
         self.log.extend(touches);
+        let has_rules = |item: &Item| item.bytes.is_some() && RULE_FILES.contains(&&*item.place.1);
+        let rules = new.iter().filter(|(_, item)| has_rules(item));
+        self.rules.extend(rules.map(|(id, _)| *id));
         for (id, item) in new.iter().filter(|(_, item)| item.bytes.is_none()) {
             if let Some(old) = old.get(id).filter(|old| old.place != item.place) {
                 let places = self
@@ -441,8 +447,7 @@ impl Users {
             if let Some(wanted) = self.wanted.get_mut(&old).filter(|it| is_there(it)) {
                 // Rules that another user has changed stay where the server has them. This one could not know
                 // that the folder in which they are now stays ignored.
-                let had_rules = RULE_FILES.iter().any(|name| server.had_name(old, name));
-                let is_changed = had_rules && wanted.bytes != item.bytes;
+                let is_changed = self.rules.contains(&old) && wanted.bytes != item.bytes;
                 match server.place(old).filter(|_| is_changed) {
                     Some(place) => wanted.place = place,
                     None => drop(self.wanted.remove(&old)),

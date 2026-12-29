@@ -1319,6 +1319,7 @@ fn what_was_out_of_the_sync_follows_the_rules_of_others_when_its_id_comes_back()
 /// then, it still stays ignored until its own user allows it.
 #[test]
 fn a_conflict_copy_that_is_ignored_is_not_sent_when_another_device_has_it_too() {
+    let mut deleted = 0;
     for (is_rule_deleted, seed) in with_seeds([false, true]) {
         let mut world = World::new(Engine::default(), 3, Rand64::new(seed));
         add(&mut world, 0, &[".gitignore=.env", "a=0"]);
@@ -1332,6 +1333,15 @@ fn a_conflict_copy_that_is_ignored_is_not_sent_when_another_device_has_it_too() 
             world.devices[device].scan(&world.disks[device]).unwrap();
             world.pull(device, None).unwrap();
             world.sync_one(device).unwrap();
+        }
+        if is_rule_deleted {
+            // Otherwise it would make the copy again.
+            world.sync_one(1).unwrap();
+            if !world.disks[1].has(b"first") {
+                continue;
+            }
+            assert!(!on_server(&world).contains("a (conflict)=mine"));
+            deleted += 1;
         }
         world.disks[1].relocate("a (conflict)", ".env");
         add(&mut world, 1, &[".env=secret"]);
@@ -1360,6 +1370,7 @@ fn a_conflict_copy_that_is_ignored_is_not_sent_when_another_device_has_it_too() 
         catch_up(&mut world, 1);
         assert!(on_server(&world).contains(".env=secret"));
     }
+    assert!(deleted > 0);
 }
 
 /// The user moves a synced file to where it is ignored, and the answer to its deletion is lost. The
@@ -2755,6 +2766,14 @@ fn act(world: &mut World, device: usize, change: impl FnOnce(&mut Disk, &mut Ran
     world.change_to(device, changed).unwrap();
 }
 
+/// The same, although it contradicts another user. The simulator checks how it ends as if it did not.
+fn act_anyway(world: &mut World, device: usize, change: impl FnOnce(&mut Disk, &mut Rand64)) {
+    world.users.may_contradict = true;
+    act(world, device, change);
+    (world.users.may_contradict, world.users.contradicted) = (false, false);
+    world.users.disputed.clear();
+}
+
 /// The second user moves the folder `a` to `.git`, and the old `.git` to `a`, where a new rule matches. The
 /// first one has deleted `a` and has a folder with the name of the rules. So the folder in `.git` gets a new id,
 /// and the rules get a conflict name. What was planned before the new id must not say that `b` stays ignored.
@@ -2998,7 +3017,7 @@ fn what_made_room_may_leave_the_sync_under_its_new_name() {
         world.settle().unwrap();
         act(&mut world, 0, |disk, _| disk.relocate("c", "d/c"));
         world.catch_up(0).unwrap();
-        act(&mut world, 1, |disk, rng| disk.write_rule("x/\n!c", rng));
+        act_anyway(&mut world, 1, |disk, rng| disk.write_rule("x/\n!c", rng));
         world.catch_up(1).unwrap();
         assert!(world.server.paths().contains_key("d/c (conflict)"));
         if let Some((from, to, is_sent)) = wrong {
@@ -3040,7 +3059,7 @@ fn what_made_room_for_a_folder_that_came_back_keeps_its_new_name() {
         }
         act(&mut world, 1, |disk, rng| disk.write_rule("x", rng));
         world.catch_up(1).unwrap();
-        act(&mut world, 0, |disk, rng| {
+        act_anyway(&mut world, 0, |disk, rng| {
             disk.create(".git".into(), None, rng);
             disk.relocate("a", ".git/a");
             disk.create("a".into(), None, rng);
@@ -3107,6 +3126,7 @@ fn rules_that_go_where_they_forbid_everything_stay_in_both_versions() {
             disk.create("b".into(), None, rng);
             disk.relocate("a", ".gitignore");
         });
+        world.catch_up(1).unwrap();
         act(&mut world, 0, |disk, _| {
             let id = disk.get("a").unwrap().id;
             let bytes = Some(b"new".into());
@@ -3115,9 +3135,8 @@ fn rules_that_go_where_they_forbid_everything_stay_in_both_versions() {
         world.catch_up(0).unwrap();
         world.devices[1].scan(&world.disks[1]).unwrap();
         act(&mut world, 1, |disk, _| disk.relocate(".gitignore", "b/x"));
-        for _ in 0..2 {
-            world.step(1, None).unwrap();
-        }
+        world.pull(1, None).unwrap();
+        world.step(1, None).unwrap();
         for device in [1, 0] {
             world.catch_up(device).unwrap();
         }

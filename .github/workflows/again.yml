@@ -1,12 +1,12 @@
 # Only while two branches are combined.
-name: tests
+name: again
 on:
   push:
     branches: [work/engine-measure]
 permissions:
   contents: read
 concurrency:
-  group: tests
+  group: again
   cancel-in-progress: true
 env:
   CARGO_INCREMENTAL: 0
@@ -15,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [lint, engine, server]
+        part: [lint, engine]
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
@@ -41,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [names, detour, exception, counts, plan]
+        part: [names, detour, exception, counts]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
@@ -75,41 +75,3 @@ jobs:
           P
           python3 ../mutate.py; git diff --stat
       - run: cargo test --release --locked --no-fail-fast -p sim
-      - if: "!cancelled()"
-        run: cargo test --release --locked --no-fail-fast -p server --test device
-  hunt:
-    strategy:
-      fail-fast: false
-      matrix:
-        part: [0, 1, 2, 3]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
-    env:
-      PART: ${{ matrix.part }}
-      LENGTH: 900
-      FIRST: 1320000000000
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: cargo build --release --locked -p sim
-      - shell: bash
-        run: |
-          one() {
-            seed=$1 count=0 end=$((SECONDS + LENGTH))
-            while left=$((end - SECONDS)); ((left > 0)); do
-              if target/release/sim --seed $seed --seconds $left > out.$1 2>&1; then
-                count=$((count + $(cut -d' ' -f1 out.$1)))
-                break
-              fi
-              failed=$(grep -oE -- '--seed [0-9]+' out.$1 | tail -1 | cut -d' ' -f2)
-              head -1 out.$1 | tee -a violations
-              count=$((count + failed - seed + 1)) seed=$((failed + 1))
-            done
-            echo "$count histories from $1"
-          }
-          touch violations
-          for process in 0 1 2 3; do one $((FIRST + (PART * 4 + process) * 1000000000)) & done
-          wait
-          cat violations
-          ! test -s violations

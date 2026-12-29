@@ -527,8 +527,8 @@ impl World {
             self.users.names.extend(on_detour.cloned());
             // Out of there, it has its own name again.
             let is_out = |&(id, item): &(&FileId, &Item)| {
-                let old = old.get(id).filter(|_| ignored.contains(id) && !now.contains(id));
-                old.is_some_and(|old| old.place.0 != item.place.0)
+                let has_moved = old.get(id).is_some_and(|old| old.place.0 != item.place.0);
+                has_moved && ignored.contains(id) && !now.contains(id)
             };
             for (_, item) in new.iter().filter(is_out) {
                 if disk::is_on_detour(&item.place.1) {

@@ -14,7 +14,9 @@ use blake3::{Hash, Hasher};
 use protocol::Refusal;
 
 use crate::{
-    Error, ROOM, Server, garbage::Sending, lock,
+    Error, ROOM, Server,
+    garbage::Sending,
+    lock,
     space::{self, Reserved},
 };
 

@@ -214,6 +214,11 @@ pub(super) fn time(root: &OwnedFd) -> Option<Time> {
     Some(Stamp::of(&fstat(&file).ok()?).changed)
 }
 
+/// In which folder a missing file is now. Nobody has to ask, see [`Events::wait_for_news`].
+pub(super) fn folder_of(_: &OwnedFd, _: &Key, _: &Found) -> Option<FileId> {
+    None
+}
+
 /// Whether the folder that is open here does not exist any more.
 pub(super) fn is_deleted(folder: &OwnedFd) -> Result<bool, Errno> {
     Ok(fstat(folder)?.st_nlink == 0)

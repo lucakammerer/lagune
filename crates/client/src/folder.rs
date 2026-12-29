@@ -54,6 +54,10 @@ const RECOVERED: &str = "recovered";
 /// The least time between two scans that look at everything, see [`Folder::look_for_open_files`].
 const LOOKS: Duration = Duration::from_secs(10);
 
+/// So often in a row a scan reads the folders where the system has what is missing. Then it moves all the
+/// time, or it cannot be found there.
+const SEARCHES: usize = 10;
+
 /// How the key of everything starts that is mounted in the synced folder.
 const MOUNTED: &[u8] = b"other disk";
 
@@ -672,12 +676,12 @@ impl Folder {
         }
         // What the look before did not find either.
         let mut missed = None;
+        let mut searches = 0;
         loop {
             // There may be no event about some of the folders, also about new ones that only this look
             // found, or the system dropped some. One more look for what is missing has to do for them,
-            // because that can happen in every look if a program writes all the time. If an event is late, it
-            // is there after that look.
-            let is_told = !system::HAS_LATE_EVENTS && self.found.unsettled.is_empty();
+            // because that can happen in every look if a program writes all the time.
+            let is_told = self.found.unsettled.is_empty();
             let is_missing = |id: &FileId| {
                 self.local().get(*id).is_none()
                     && self.keys.get(*id).is_some()
@@ -691,13 +695,30 @@ impl Folder {
                 let is_sure = !is_dropped && (missing.is_empty() || is_told);
                 let is_missed = |missed: &BTreeSet<_>| missing.is_subset(missed);
                 if !has_come && (is_sure || missed.as_ref().is_some_and(is_missed)) {
-                    return Ok(());
+                    searches += 1;
+                    if searches > SEARCHES || !self.search(&missing) {
+                        return Ok(());
+                    }
                 }
             }
             missed = is_complete.then_some(missing);
             (self.has_news, self.has_new_rules) = (false, false);
             (self.found, is_complete) = self.walk(synced, remote, new_id)?;
         }
+    }
+
+    /// Whether the system has something of `missing` in a folder that is synced. The next look reads that one.
+    fn search(&mut self, missing: &BTreeSet<FileId>) -> bool {
+        let keys = missing.iter().filter_map(|id| self.keys.get(*id));
+        let folders = keys.filter_map(|key| {
+            let folder = system::folder_of(&self.root, key, &self.found)?;
+            // Another name of a hard link was found there.
+            let is_there = |id| self.local().get(id).is_some_and(|node| node.parent == folder);
+            (!self.keys.ids(key).any(is_there)).then_some(folder)
+        });
+        let folders: Vec<_> = folders.collect();
+        self.found.unsettled.extend(&folders);
+        !folders.is_empty()
     }
 
     /// Whether the rules for `ids` may be other ones than at the last scan. Without events nobody knows.

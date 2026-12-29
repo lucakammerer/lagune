@@ -1,8 +1,6 @@
 //! What only macOS does in this way: it says which file is which, what happens in the folders, and who
 //! may read a file.
 
-#[cfg(debug_assertions)]
-use std::env;
 use std::{
     cell::Cell,
     collections::BTreeSet,
@@ -24,8 +22,8 @@ use exacl::AclEntry;
 use fsevents::Stream;
 use rustix::{
     fs::{
-        AtFlags, Dir, Stat, fcntl_fullfsync, fstat, fstatfs, fsync, getpath, getxattr, stat,
-        statat, unlinkat,
+        AtFlags, Dir, Mode, OFlags, Stat, fcntl_fullfsync, fstat, fstatfs, fsync, getpath,
+        getxattr, openat, stat, statat, unlinkat,
     },
     io::Errno,
     time::{ClockId, clock_gettime},
@@ -62,8 +60,7 @@ pub(super) const PAUSE_PER_FILE: Option<Duration> = Some(Duration::from_millis(1
 /// moves, anything may have come with it.
 pub(super) const EVENTS_NAME_PLACES: bool = true;
 
-/// To hear of the last ones takes about 20 milliseconds. That is too long to do it for every file. Even then
-/// some can be missing, and come the next time.
+/// To hear of the last ones takes about 20 milliseconds. That is too long to do it for every file.
 pub(super) const HAS_LATE_EVENTS: bool = true;
 
 /// How long the clock for the times of files may stand still.
@@ -206,9 +203,6 @@ pub(super) struct Events {
     flushes: usize,
     /// When a flush failed for the last time.
     failed: Option<Instant>,
-    /// What a test wants to hear only after the next flush.
-    #[cfg(debug_assertions)]
-    late: Vec<fsevents::Event>,
 }
 
 impl Events {
@@ -219,8 +213,6 @@ impl Events {
             is_behind: Cell::new(true),
             flushes: 0,
             failed: None,
-            #[cfg(debug_assertions)]
-            late: Vec::new(),
         }
     }
 
@@ -260,8 +252,7 @@ impl Events {
     pub fn read(&mut self, found: &Found) -> io::Result<Vec<Event>> {
         if let Some(stream) = &self.stream {
             let mut is_lost = false;
-            let is_behind = self.is_behind.replace(false);
-            if is_behind {
+            if self.is_behind.replace(false) {
                 is_lost = self.flushes == FLUSHES;
                 self.flushes += 1;
                 if !is_lost && stream.flush().is_err() {
@@ -270,7 +261,7 @@ impl Events {
             }
             let heard = stream.wait(Duration::ZERO);
             #[cfg(debug_assertions)]
-            let heard = if is_behind { self.delay(heard) } else { heard };
+            let heard = without_silent(heard);
             self.note(&heard, found);
             if is_lost {
                 self.lose();
@@ -286,22 +277,6 @@ impl Events {
     /// Something in the folder is gone, but maybe the system does not say so yet.
     pub fn wait_for_news(&self, _: &OwnedFd) {
         self.is_behind.set(true);
-    }
-
-    /// The system is sometimes late with an event. `LAGUNE_LATE` is how the names start for which it is so
-    /// in a test.
-    #[cfg(debug_assertions)]
-    fn delay(&mut self, heard: Vec<fsevents::Event>) -> Vec<fsevents::Event> {
-        let Some(start) = env::var_os("LAGUNE_LATE") else {
-            return heard;
-        };
-        let is_late = |event: &fsevents::Event| {
-            let name = event.path.file_name().unwrap_or_default();
-            name.as_bytes().starts_with(start.as_bytes())
-        };
-        let (late, mut heard): (Vec<_>, Vec<_>) = heard.into_iter().partition(is_late);
-        heard.extend(mem::replace(&mut self.late, late));
-        heard
     }
 
     /// Everything has to be read, and usually the stream starts again with that.
@@ -346,6 +321,18 @@ impl Events {
     }
 }
 
+/// In a test, there is no event about the names that start with `LAGUNE_SILENT`.
+#[cfg(debug_assertions)]
+fn without_silent(mut heard: Vec<fsevents::Event>) -> Vec<fsevents::Event> {
+    if let Some(start) = std::env::var_os("LAGUNE_SILENT") {
+        heard.retain(|event| {
+            let name = event.path.file_name().unwrap_or_default();
+            !name.as_bytes().starts_with(start.as_bytes())
+        });
+    }
+    heard
+}
+
 /// The folder in which `path` is, and its name there. If a scan does not know one of the folders on the way,
 /// it has to find that one first. `None` if it is in something that is not synced.
 fn place_of<'a>(path: &'a Path, found: &Found) -> Option<(FileId, Option<&'a OsStr>)> {
@@ -387,6 +374,20 @@ fn start(root: &OwnedFd) -> io::Result<Stream> {
 pub(super) fn time(_: &OwnedFd) -> Option<Time> {
     let now = clock_gettime(ClockId::Realtime);
     Some(super::time(now.tv_sec, now.tv_nsec) - TICK)
+}
+
+/// In which folder the system has the file with this key now. `None` if it was deleted, is nowhere where it
+/// would be synced, or must not be opened. The event about a move can come any time after the move itself.
+pub(super) fn folder_of(root: &OwnedFd, key: &Key, found: &Found) -> Option<FileId> {
+    let number = u64::from_le_bytes(<[u8; 8]>::try_from(&**key).ok()?);
+    let file = PathBuf::from(format!("/.vol/{}/{number}", fstat(root).ok()?.st_dev));
+    check_before_opening(root, file.as_os_str()).ok()?;
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = openat(root, file.as_path(), flags, Mode::empty()).ok()?;
+    let (root, file) = (getpath(root).ok()?, getpath(&file).ok()?);
+    let [root, file] = [&root, &file].map(|path| Path::new(OsStr::from_bytes(path.as_bytes())));
+    let (folder, _) = place_of(file.strip_prefix(root).ok()?, found)?;
+    Some(folder)
 }
 
 /// Whether the folder that is open here does not exist any more. Its own number of links does not say that.

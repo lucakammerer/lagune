@@ -1820,21 +1820,21 @@ fn a_file_that_moves_during_a_scan_never_looks_deleted() {
     }
 }
 
-/// If other programs start to listen at that moment, macOS says some things only after others that happened
-/// later.
+/// The event about a move can come any time later, for example if the program that moves the file has to wait
+/// for a processor just before.
 #[cfg(target_os = "macos")]
 #[test]
-fn a_file_that_moves_during_a_scan_never_looks_deleted_if_its_events_are_late() {
-    const NAME: &str = "a_file_that_moves_during_a_scan_never_looks_deleted_if_its_events_are_late";
-    if env::var_os("LAGUNE_LATE").is_none() {
+fn a_file_that_moves_during_a_scan_without_an_event_never_looks_deleted() {
+    const NAME: &str = "a_file_that_moves_during_a_scan_without_an_event_never_looks_deleted";
+    if env::var_os("LAGUNE_SILENT").is_none() {
         let mut command = Command::new(env::current_exe().unwrap());
-        command.args(["--exact", NAME]).env("LAGUNE_LATE", "x");
+        command.args(["--exact", NAME]).env("LAGUNE_SILENT", "x");
         let output = command.output().unwrap();
         let told = String::from_utf8(output.stdout).unwrap();
         assert!(told.contains("1 passed; 0 failed"), "{told}");
         return;
     }
-    let mut device = Device::with_three_folders("moves-with-late-events");
+    let mut device = Device::with_three_folders("moves-without-event");
     let synced: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
     let change = |path: &Path, [first, _, third]: [&str; 3]| {
         fs::rename(path.join(third).join("x"), path.join(first).join("x moved")).unwrap();

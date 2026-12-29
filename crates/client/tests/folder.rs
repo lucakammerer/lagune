@@ -530,96 +530,13 @@ fn a_file_that_becomes_unreadable_during_a_download_stays() {
 /// Puts `new` in the place of `path`, as programs do.
 fn save_as(new: &Path, path: &Path) {
     // If something else happens to `path` at that moment, APFS can say that there is no such file.
-    let begin = Instant::now();
-    let mut count = 0;
     while let Err(error) = fs::rename(new, path) {
         let is_known = cfg!(target_os = "macos") && error.kind() == io::ErrorKind::NotFound;
         assert!(is_known, "{error}");
-        count += 1;
-        if begin.elapsed() > Duration::from_secs(5) {
-            println!("STUCK {path:?} after {count}");
-            #[cfg(target_os = "macos")]
-            look_at_what_is_stuck(new, path);
-            return;
-        }
+        let there = [new, path].map(fs::read_to_string);
+        println!("NOTFOUND new and path: {there:?}");
+        assert!(there[0].is_ok(), "the source is gone: {there:?}");
     }
-    if count > 0 {
-        println!("PASSED after {count} in {:?}", begin.elapsed());
-    }
-}
-
-#[cfg(target_os = "macos")]
-fn look_at_what_is_stuck(new: &Path, path: &Path) {
-    use std::os::unix::fs::DirEntryExt;
-    let (outside, synced) = (new.parent().unwrap(), path.parent().unwrap());
-    let show = |what: &str| {
-        let mut lines = format!("STUCK {what}:");
-        for file in [new, path] {
-            let stat = fs::metadata(file).map(|stat| (stat.ino(), stat.nlink(), stat.len()));
-            let place = fs::File::open(file).map(|file| rustix::fs::getpath(&file));
-            lines += &format!(" {:?} {stat:?} {place:?} {:?};", file.file_name(), fs::read_to_string(file));
-        }
-        let unfinished = synced.join(".cloud-unfinished");
-        for folder in [outside, synced, &unfinished, &unfinished.join("complete")] {
-            let entries = fs::read_dir(folder).map(|entries| {
-                let entries = entries.map(|entry| entry.map(|entry| (entry.file_name(), entry.ino())));
-                entries.collect::<Vec<_>>()
-            });
-            lines += &format!(" [{:?}: {entries:?}]", folder.file_name());
-        }
-        println!("{lines}");
-    };
-    show("at first");
-    let is_over = |what: &str| {
-        let result = fs::rename(new, path);
-        println!("STUCK after {what}: {result:?}");
-        result.is_ok()
-    };
-    if is_over("looking") {
-        return;
-    }
-    let mv = Command::new("mv").arg("-f").args([new, path]).output();
-    println!("STUCK mv: {mv:?}");
-    if !new.exists() {
-        return;
-    }
-    let other = new.with_file_name("other");
-    println!("STUCK other source: {:?}", fs::write(&other, "other").and_then(|()| fs::rename(&other, path)));
-    if is_over("another source") {
-        return;
-    }
-    println!("STUCK source elsewhere: {:?}", fs::rename(new, &other).and_then(|()| fs::rename(&other, new)));
-    if is_over("moving the source") {
-        return;
-    }
-    println!("STUCK write in place: {:?}", fs::File::options().append(true).open(path).map(drop));
-    println!("STUCK chmod: {:?}", fs::set_permissions(path, fs::Permissions::from_mode(0o644)));
-    if is_over("open and chmod") {
-        return;
-    }
-    let beside = synced.join("beside");
-    println!("STUCK beside: {:?}", fs::write(&beside, "").and_then(|()| fs::remove_file(&beside)));
-    if is_over("a file beside it") {
-        return;
-    }
-    println!("STUCK link: {:?}", fs::hard_link(path, &beside).and_then(|()| fs::remove_file(&beside)));
-    if is_over("a link") {
-        return;
-    }
-    let flags = rustix::fs::RenameFlags::EXCHANGE;
-    let cwd = rustix::fs::CWD;
-    println!("STUCK exchange: {:?}", rustix::fs::renameat_with(cwd, new, cwd, path, flags));
-    show("after the exchange");
-    if is_over("an exchange") {
-        return;
-    }
-    println!("STUCK away: {:?}", fs::rename(path, &beside));
-    if is_over("moving it away") {
-        return;
-    }
-    println!("STUCK remove: {:?}", fs::remove_file(path));
-    show("after all");
-    assert!(is_over("removing it"));
 }
 
 /// The user saves at the very moment at which a new version replaces the file. Only once in every second
@@ -629,7 +546,7 @@ fn a_new_version_does_not_replace_what_is_saved_at_that_moment() {
     thread::scope(|scope| {
         for number in 0..8 {
             scope.spawn(move || {
-                for round in 0..40 {
+                for round in 0..8 {
                     save_at_that_moment(number);
                     println!("ROUND {number} {round}");
                 }

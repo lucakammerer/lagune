@@ -82,14 +82,6 @@ impl Disk {
         self.entries.iter().map(|(path, entry)| (&**path, entry))
     }
 
-    pub fn show(&self) -> String {
-        let entries = self.iter().map(|(path, entry)| {
-            let bytes = entry.bytes.as_deref().map(String::from_utf8_lossy);
-            format!("{path:?} {:?} {bytes:?}", entry.id)
-        });
-        entries.collect::<Vec<_>>().join(", ")
-    }
-
     pub fn items(&self) -> Items {
         let entries = self.iter().map(|(path, entry)| {
             let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));

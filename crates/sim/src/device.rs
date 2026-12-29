@@ -15,7 +15,7 @@ use crate::{
     disk::{CHOSEN_DETOUR, Disk, Entry, Item, Items},
     path,
     real::Real,
-    server, trace,
+    server,
 };
 use server::{Answer, Fault, Request, Server};
 
@@ -173,33 +173,6 @@ impl Device {
         }
     }
 
-    pub fn show(&self) -> String {
-        let records = self.synced.changes_since(&Synced::default()).into_iter();
-        let records = records.map(|id| format!("{id:?} {:?}", self.synced.record(id)));
-        let records = records.collect::<Vec<_>>().join("\n            ");
-        let nothing = [
-            ", name: None",
-            ", undone: None",
-            ", has_left: false",
-            ", new_name: None",
-            ", exception: None",
-            ", aside: None",
-            ", is_expected: false",
-        ];
-        let records = nothing
-            .iter()
-            .fold(records, |records, nothing| records.replace(nothing, ""));
-        let stays = self.all_stays();
-        let stays = stays.map(|(id, stay)| format!("{id:?} {:?} {}", stay.place, stay.must_stay));
-        let stays = stays.collect::<Vec<_>>().join(", ");
-        format!(
-            "cursor {}\n            {records}\n            stays {stays}\n            shared {:?}\n            exempt {:?}",
-            self.cursors.len(),
-            self.shared,
-            self.exempt
-        )
-    }
-
     /// What it has stored, for a process that starts later, after a new login with the number `id`.
     pub fn stored(&self, id: usize) -> Self {
         Self {
@@ -272,7 +245,6 @@ impl Device {
         if let Some(real) = &mut self.real {
             real.scan(disk, &self.synced, &self.remote, &self.local, &self.ignored)?;
         }
-        trace::log(|| format!("    {} scans, ignored {:?}", self.id, self.ignored));
         Ok(())
     }
 
@@ -527,7 +499,6 @@ impl Device {
         // Real ids are random. If these followed each other, a copy of one could pass for one of another,
         // see `copy` in the engine.
         let new = FileId((self.id as u128 + 1) << 64 | self.next_id << 40);
-        trace::log(|| format!("    {id:?} gets the new id {new:?}"));
         if disk.change_id(id, new) {
             if let Some(real) = &mut self.real {
                 real.change_id(id, new);
@@ -573,7 +544,6 @@ impl Device {
     pub fn restart_halfway(&mut self, disk: &mut Disk) -> Result<(), String> {
         self.is_restored = false;
         self.scan(disk)?;
-        trace::log(|| format!("    {} restarts", self.id));
         self.synced.restarted(&self.remote, &self.local);
         if let Some((id, old)) = self.moved_from.take()
             && self.local.get(id).map(place).as_ref() == Some(&old)
@@ -649,21 +619,6 @@ impl Device {
             self.scan(disk)?;
             return self.plan(disk);
         }
-        trace::log(|| {
-            let join = |ops: Vec<String>| ops.join("\n            ");
-            let show = |ops: &VecDeque<Op>| join(ops.iter().map(|op| format!("{op:?}")).collect());
-            let asides = self.asides.iter().map(|aside| format!("{aside:?}"));
-            format!(
-                "    {} plans, held {:?}\n        remote {}\n        local {}\n        asides {}\n        downloads {}\n        uploads {}",
-                self.id,
-                self.held,
-                server::show(&self.remote),
-                server::show(&self.local),
-                join(asides.collect()),
-                show(&self.downloads),
-                show(&self.uploads)
-            )
-        });
         let asides = self.asides.iter().filter(|it| ignored.contains(&it.id));
         let making_room = asides.filter_map(|aside| match &aside.op {
             Op::Move { parent, name, .. } => Some((*parent, name.clone())),
@@ -922,7 +877,6 @@ impl Device {
             return Ok(false);
         };
         self.is_restored = false;
-        trace::log(|| format!("    {} starts over", self.id));
         let mut common = Tree::default();
         let mut cursor = Cursor::START;
         let mut len = 0;
@@ -969,9 +923,7 @@ impl Device {
 
         let ops: Vec<_> = journal.into_iter().map(|(_, op)| op).collect();
         let (synced, local, ignored) = (&mut self.synced, &self.local, &self.ignored);
-        trace::log(|| format!("    common {}", server::show(&common)));
         (self.engine.rewind)(synced, &self.remote, local, ignored, &common, &ops);
-        trace::log(|| format!("    after rewind {}", self.show()));
         self.remote = common;
         self.cursors.truncate(len);
         self.receive(&later)?;
@@ -1024,7 +976,6 @@ impl Device {
         }
         let mut created = Vec::new();
         for entry in entries {
-            trace::log(|| format!("    {} receives {entry:?}", self.id));
             let (device, op) = entry;
             self.remote
                 .apply(op)
@@ -1188,7 +1139,6 @@ impl Device {
     /// Copies or renames something on the disk only, as if the user had done it.
     fn set_aside(&mut self, aside: &Aside, disk: &mut Disk) -> Result<(), String> {
         let is_current = self.is_current(aside.id, disk);
-        trace::log(|| format!("    {} sets aside {aside:?}, {is_current}", self.id));
         let old_path = path(&self.local, aside.id);
         let old_rules = self.local.get(aside.id).filter(|node| has_rules(node));
         let old_rules = old_rules.map(place);
@@ -1371,7 +1321,6 @@ impl Device {
             }
             batch.push((op.clone(), bytes.map(<[u8]>::to_vec)));
         }
-        trace::log(|| format!("    {} sends {batch:?}", self.id));
         self.send(batch, server, kept, fault).map(|()| true)
     }
 
@@ -1422,7 +1371,6 @@ impl Device {
             Op::Edit { .. } => true,
             Op::Delete { .. } => disk.is_empty_folder(&old_path),
         };
-        trace::log(|| format!("    {} downloads {op:?}, {is_current}", self.id));
         if !is_current {
             // The user was faster. Whatever is there now must not be touched.
             if is_kept && !self.ignored.contains(&id) {

@@ -1958,8 +1958,8 @@ fn what_takes_the_place_of_a_hidden_folder_may_stay_ignored() {
     }
 }
 
-/// The old `.env` is not in the hidden folder any more, and rules come and go where it is now. The new one
-/// still has its old place.
+/// The old `.env` is not in the hidden folder any more, and the rules go where it is now. A new one still has
+/// its old place.
 #[test]
 fn what_takes_a_place_in_a_hidden_folder_may_stay_ignored() {
     for seed in 0..32 {
@@ -1972,10 +1972,10 @@ fn what_takes_a_place_in_a_hidden_folder_may_stay_ignored() {
         sync(&mut world);
         world.disks[1].relocate("web", "out/.git/web");
         world.disks[1].relocate("out/.git/web/.env", "old");
-        add(&mut world, 1, &["out/.git/web/.env=2"]);
         sync(&mut world);
         world.disks[0].remove(".cloudignore");
         sync(&mut world);
+        add(&mut world, 1, &["out/.git/web/.env=2"]);
         world.disks[1].relocate("out/.git/web", "web");
         sync(&mut world);
         assert!(!on_server(&world).contains("web/.env=2"), "seed {seed}");

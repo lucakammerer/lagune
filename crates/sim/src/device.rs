@@ -645,7 +645,10 @@ impl Device {
             }
             Err(asides) => self.asides = asides.into(),
         }
-        (self.engine.keep_ignored)(synced, &self.remote, local, &self.by_rules, &self.held);
+        let gives_new_id = self.asides.iter().any(Aside::gives_new_id);
+        if !gives_new_id {
+            (self.engine.keep_ignored)(synced, &self.remote, local, &self.by_rules, &self.held);
+        }
         let asides = self.asides.iter().filter(|it| ignored.contains(&it.id));
         let making_room = asides.filter_map(|aside| match &aside.op {
             Op::Move { parent, name, .. } => Some((*parent, name.clone())),
@@ -678,7 +681,10 @@ impl Device {
         for aside in self.asides.clone() {
             self.note_stays_within(&aside, false);
         }
-        self.note_stays(disk);
+        // The next plan is made for the same.
+        if !gives_new_id {
+            self.note_stays(disk);
+        }
         Ok(())
     }
 
@@ -1063,8 +1069,7 @@ impl Device {
         };
         while let Some(aside) = self.asides.pop_front() {
             // If an ignored folder gets another id, nothing on the disk changes.
-            let is_new_id = matches!(aside.op, Op::Create { .. }) && aside.op.content().is_none();
-            if is_new_id || is_possible(&aside.op) {
+            if aside.gives_new_id() || is_possible(&aside.op) {
                 self.set_aside(&aside, disk)?;
                 return Ok(true);
             }
@@ -1124,9 +1129,8 @@ impl Device {
     fn set_aside(&mut self, aside: &Aside, disk: &mut Disk) -> Result<(), String> {
         let is_current = self.is_current(aside.id, disk);
         let old_path = path(&self.local, aside.id);
-        if let Op::Create { id, kind, .. } = aside.op
-            && kind == Kind::Folder
-        {
+        if aside.gives_new_id() {
+            let id = aside.op.id();
             if is_current {
                 disk.put(old_path, Entry { id, bytes: None });
                 if let Some(real) = &mut self.real {

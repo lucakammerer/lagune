@@ -732,7 +732,10 @@ impl Synced {
     /// what the rules here say about it. If others change something about the rules, or move a folder
     /// above, it stays ignored, and what they forbid counts at once.
     ///
-    /// Call this after every [`merge`] with the same trees and the same `held`, and store both together.
+    /// Call this after every [`merge`] with the same trees and the same `held`, and store both together. But
+    /// not if that [gives a folder another id](Aside::gives_new_id): what is ignored in there is not known
+    /// yet, and until the next merge nothing comes from others.
+    ///
     /// `ignored` is what the last scan left out because of the rules, or because of this, each with
     /// [`Rules::said`](crate::Rules::said).
     pub fn keep_ignored(
@@ -988,6 +991,14 @@ pub struct Aside {
     pub op: Op,
 }
 
+impl Aside {
+    /// Whether this only gives a folder another id. Then [`merge`] returns nothing else, and nothing on
+    /// the disk changes.
+    pub fn gives_new_id(&self) -> bool {
+        matches!(self.op, Op::Create { .. }) && self.op.content().is_none()
+    }
+}
+
 /// What could not get out of the way now. The next plan does without that, so of these files only what
 /// it allows may be synced. Everything else goes on, except for what relies on it.
 #[derive(Debug, Default)]
@@ -1130,6 +1141,11 @@ pub fn merge(
         if asides.is_empty() {
             (_, asides) = add_ignored(synced, &merged, local.tree, ignored);
             asides.retain(is_possible);
+            // First, see `keep_ignored`. What is noted about a folder says nothing about what is in it, so
+            // after that no other one could become the same as a new one.
+            if asides.iter().any(Aside::gives_new_id) {
+                asides.retain(Aside::gives_new_id);
+            }
             for Aside { id, op } in &asides {
                 if let Op::Move { name, .. } = op
                     && !ignored.contains(id)

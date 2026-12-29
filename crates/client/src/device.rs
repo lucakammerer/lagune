@@ -275,8 +275,9 @@ impl Device {
             self.plan()?;
             let asides = mem::take(&mut self.asides);
             // This changes only what is known about the folder, and scans it again. Or it is not possible.
-            let is_no_change = |op: &Op| is_new_id(op) || self.repository(op).is_some();
-            if let Some(aside) = asides.iter().find(|aside| is_no_change(&aside.op)) {
+            let is_no_change =
+                |aside: &&Aside| aside.gives_new_id() || self.repository(&aside.op).is_some();
+            if let Some(aside) = asides.iter().find(is_no_change) {
                 if !self.set_aside(aside)? {
                     self.held.insert(aside);
                 }
@@ -498,8 +499,10 @@ impl Device {
             Err(asides) => self.asides = asides.into(),
         }
         let (local, by_rules) = (self.folder.local(), self.folder.by_rules());
-        self.synced
-            .keep_ignored(&self.remote, local, by_rules, &self.held);
+        if !self.asides.iter().any(Aside::gives_new_id) {
+            self.synced
+                .keep_ignored(&self.remote, local, by_rules, &self.held);
+        }
         self.repositories = if self.downloads.is_empty() && self.asides.is_empty() {
             Repositories::default()
         } else {
@@ -767,8 +770,9 @@ impl Device {
 
     /// Copies or renames something in the folder only, as if the user had done it. False if that is not
     /// possible now.
-    fn set_aside(&mut self, Aside { id, op }: &Aside) -> Result<bool, Error> {
-        if is_new_id(op) {
+    fn set_aside(&mut self, aside: &Aside) -> Result<bool, Error> {
+        let Aside { id, op } = aside;
+        if aside.gives_new_id() {
             let is_current = self.folder.is_current(*id).map_err(Error::Disk)?;
             if !is_current {
                 return self.scan_again(*id);
@@ -1032,17 +1036,6 @@ fn open_folder(path: &Path, loaded: &mut Loaded) -> io::Result<Folder> {
         Some(mark) => Folder::open_again(path, mark, mem::take(&mut loaded.keys)),
         None => Folder::open(path),
     }
-}
-
-/// Whether `op`, which gets something out of the way, only gives a folder another id.
-fn is_new_id(op: &Op) -> bool {
-    matches!(
-        op,
-        Op::Create {
-            kind: Kind::Folder,
-            ..
-        }
-    )
 }
 
 /// Does `op` in the folder. Everything until now is stored before that. For `is_sent` see

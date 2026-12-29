@@ -560,6 +560,30 @@ fn rules_of_others_do_not_send_what_was_ignored() {
     }
 }
 
+/// Two folders are ignored on the second device. Others change the rules and sync a file in each of them.
+/// Both become the same as the new ones, and what else is in them stays here.
+#[test]
+fn ignored_folders_keep_their_names_when_others_sync_something_in_them() {
+    for (rules, seed) in with_seeds(["log\ntmp\nother", "log/*\ntmp/*\n!.keep"]) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=log\ntmp"]);
+        sync(&mut world);
+        add(&mut world, 1, &["log/x=1", "tmp/x=2"]);
+        world.catch_up(1).unwrap();
+        let rules = format!(".gitignore={rules}");
+        let new = [&*rules, "log/", "log/.keep=", "tmp/", "tmp/.keep="];
+        add(&mut world, 0, &new);
+        add(&mut world, 0, &[".git/"]);
+        let (id, bytes) = (FileId(1), Some(index(&["log/.keep", "tmp/.keep"])));
+        world.disks[0].put(".git/index".into(), Entry { id, bytes });
+        sync(&mut world);
+        let mut expected = paths(&new);
+        assert_eq!(on_server(&world), expected, "seed {seed}");
+        expected.extend(paths(&["log/x=1", "tmp/x=2"]));
+        assert_eq!(on_disk(&world, 1), expected, "seed {seed}");
+    }
+}
+
 /// The first user takes the rules away, and nothing is sent. Then the second one adds it to a repository,
 /// although a rule for something else did not change anything.
 #[test]

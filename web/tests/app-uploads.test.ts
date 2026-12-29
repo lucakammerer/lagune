@@ -4,8 +4,9 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Page } from "playwright-core";
 import {
-  choose, dialogs, gate, heading, names, openIn, openSettings, pick, said, signIn, spoken, text,
+  choose, dialogs, gate, heading, names, openIn, openSettings, pick, row, said, signIn, spoken, text,
 } from "./chrome.ts";
+import { PNG } from "./samples.ts";
 import { type Server } from "./server.ts";
 
 const put = (server: Server, parent: string, name: string, id: string) =>
@@ -32,6 +33,20 @@ test("an upload goes into the folder whose name is on the screen, also while tha
   await pick(page, ["Vertrag.txt", "x"]);
   await page.waitForTimeout(4000);
   assert.ok(!names(server, ids["Studium"]).includes("Vertrag.txt"), "it is in the folder from before");
+});
+
+test("an image that arrives at a full minute gets its small picture too", async (t) => {
+  const { page, server } = await openIn(t, "Leer");
+  // Until the server has said when that was, its row has the minute.
+  const { put, tree } = server.ada;
+  server.ada.put = (...all) => {
+    put.apply(server.ada, all);
+    const node = tree.get(all[1].id);
+    if (node) node.changed -= node.changed % 60;
+  };
+  await pick(page, ["Bild.png", PNG]);
+  await said(page, "1 Datei hochgeladen.");
+  await row(page, "Bild.png").locator(".th canvas").waitFor();
 });
 
 test("an upload does not go into the folder from before if this one could not be loaded", async (t) => {

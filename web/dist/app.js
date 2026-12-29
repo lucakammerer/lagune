@@ -7,6 +7,7 @@ import * as api from "./api.js";
 import { Bar } from "./bar.js";
 import { letDrag, letDrop, letDropFiles } from "./drag.js";
 import { Current, failure, parseAddress, placeOf, writeAddress } from "./folder.js";
+import { share } from "./links.js";
 import { hideLogin, isSigningIn, showLogin } from "./login.js";
 import { downloadLink, Look } from "./look.js";
 import { enter, leave, rise } from "./motion.js";
@@ -18,7 +19,7 @@ import { connect, deviceLines, isNow, settings } from "./settings.js";
 import { Side } from "./side.js";
 import { followTheme } from "./theme.js";
 import { forgetThumbs, recallThumbs, saveThumbs } from "./thumbs.js";
-import { asking, endUploads, forgetLost, lose, onUploads, pendingIn, upload, uploaded, uploading } from "./transfer.js";
+import { asking, endUploads, forgetLost, leaveUploads, lose, onUploads, pendingIn, upload, uploaded, uploading } from "./transfer.js";
 import { language, words } from "./words.js";
 const NAME = document.documentElement.dataset["name"] ?? "";
 const ROOT = { view: "folder", id: api.ROOT };
@@ -142,7 +143,7 @@ function openDevices(at) {
     if (isDemo)
         return;
     void loadDevices();
-    const lines = deviceLines(devices).map(([name, state]) => create("div", { className: "dv", role: "listitem" }, create("span", { className: "cut", textContent: name }), create("span", { className: "m", textContent: state })));
+    const lines = deviceLines(devices).map(({ name, state }) => create("div", { className: "dv", role: "listitem" }, create("span", { className: "cut", textContent: name }), create("span", { className: "m", textContent: state })));
     const content = lines.length > 0
         ? create("div", { role: "list" }, ...lines)
         : create("p", { className: "dv m", textContent: words.noDevices });
@@ -154,7 +155,11 @@ function openDevices(at) {
     openBeside(dialog, at);
 }
 function openSettings() {
-    settings({ isDemo, isFramed, devices, signOut: wantSignOut });
+    const reload = async () => {
+        await loadDevices();
+        return devices;
+    };
+    settings({ isDemo, isFramed, devices, reload, signOut: wantSignOut });
 }
 function openSearch() {
     if (app.hidden || document.querySelector("dialog[open]"))
@@ -468,7 +473,7 @@ function render(isMoving, near) {
     showScrolled(view.element);
 }
 /** As in style.css. The button for uploads is only an arrow there. */
-const isPhone = matchMedia("(max-width: 820px)");
+const isPhone = matchMedia("(max-width: 820px), (max-height: 500px) and (pointer: coarse)");
 function noneOf({ view }) {
     const [title, text] = {
         folder: [words.empty, isPhone.matches ? words.emptyFolderPhone : words.emptyFolder],
@@ -676,6 +681,8 @@ function actOn(row, at) {
     const open = { text: words.open, icon: entry.folder ? "folder" : "file", act: () => openRow(row) };
     const load = { text: words.download, icon: "down", act: () => downloadLink(entry.id, entry.name).click() };
     const groups = [[open, ...(entry.folder ? [] : [load])]];
+    if (!isDemo)
+        groups[0]?.push({ text: words.makeLink, icon: "link", act: () => share(entry) });
     const found = address.view === "recent" ? recent?.find(({ id }) => id === row.id) : undefined;
     if (found) {
         groups[0]?.push({ text: words.openFolder, icon: "folder", act: () => go({ view: "folder", id: found.parent }) });
@@ -818,16 +825,18 @@ function showFile(isMoving) {
         close: closeFile,
         beside,
         go: ({ id }) => go({ ...address, file: id }, "instead"),
-        remove: ({ id }) => {
-            closeFile();
-            remove(id);
-        },
-        putBack: ({ id }) => {
-            closeFile();
-            void putBack(id);
-        },
-        bringBack: (item, versions, version, time) => actions.bringBack(place, item.id, versions, version, { name: item.name, time }),
         thumb: (id) => view?.list?.thumb(id),
+        owner: {
+            remove: ({ id }) => {
+                closeFile();
+                remove(id);
+            },
+            putBack: ({ id }) => {
+                closeFile();
+                void putBack(id);
+            },
+            bringBack: (item, versions, version, time) => actions.bringBack(place, item.id, versions, version, { name: item.name, time }),
+        },
     }, isMoving);
 }
 function itemOf(row) {
@@ -883,7 +892,8 @@ function choose() {
     const { id } = address;
     const { account } = api;
     let folder = current.id === id ? current.folder : undefined;
-    const chosen = create("input", { type: "file", multiple: true });
+    document.getElementById("chosen")?.remove();
+    const chosen = create("input", { type: "file", id: "chosen", multiple: true, hidden: true });
     chosen.addEventListener("change", async () => {
         const files = [...(chosen.files ?? [])];
         // The window of the system stays open, whoever signs in meanwhile.
@@ -904,6 +914,8 @@ function choose() {
         if (folder)
             upload(files, id, folder);
     });
+    // Safari can forget one that is nowhere in the page while its user still looks for photos.
+    document.body.append(chosen);
     chosen.click();
 }
 const canUpload = () => !app.hidden && isHere() && !document.querySelector("dialog[open]");
@@ -1235,6 +1247,7 @@ function setUp() {
         if (notThere() > 0 || isTakingBack())
             event.preventDefault();
     });
+    addEventListener("pagehide", leaveUploads);
     if (isDemo)
         addEventListener("pagehide", saveDemo);
     if (isDemo && start.until !== null)

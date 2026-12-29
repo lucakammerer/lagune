@@ -4,8 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use engine::{
-    Aside, Content, FileId, Held, IgnoreFiles, Kind, Node, Op, Record, Rules, Scan, Synced, Tree,
-    batch_len, merge, plan, with_ignored,
+    Aside, Content, FileId, Held, IgnoreFiles, Kind, Map, Node, Op, Record, Rules, Scan, Synced,
+    Tree, batch_len, merge, plan, with_ignored,
 };
 use proptest::prelude::*;
 use proptest::test_runner::FileFailurePersistence;
@@ -479,8 +479,15 @@ proptest! {
         let mut model = Model::new();
         for op in ops {
             let result = tree.apply(&op);
-            let next = apply_blindly(&model, &op).filter(is_tree);
+            let next = apply_blindly(&model, &op);
+            let built = next.as_ref().and_then(|model| {
+                let mut nodes = Map::default();
+                model.iter().for_each(|(id, node)| nodes.insert(*id, node.clone()));
+                Tree::new(nodes)
+            });
+            let next = next.filter(is_tree);
             prop_assert_eq!(result.is_ok(), next.is_some(), "{:?} gave {:?}", op, result);
+            prop_assert_eq!(built.as_ref(), next.as_ref().map(|_| &tree), "after {:?}", op);
             model = next.unwrap_or(model);
             prop_assert_eq!(&nodes(&tree), &model, "after {:?}", op);
         }
@@ -587,9 +594,11 @@ proptest! {
         check_conflict(&old, &one, &other, &nodes(&merged));
         check_conflict(&old, &other, &one, &nodes(&merged));
         // Only if there is something new called like the detour of file 1, and that goes on it, see
-        // `what_is_called_like_a_detour_gets_the_name_of_the_file`. No other file has such a name here.
+        // `what_is_called_like_a_detour_gets_the_name_of_the_file`. No other file has such a name here. What
+        // others have deleted is as new as that.
         let is_like_detour = |(id, node): (FileId, &Node)| {
-            id != FileId(1) && !old.contains_key(&id) && node.name == format!(".cloud-{:032x}", 1)
+            let is_new = !old.contains_key(&id) || remote.get(id).is_none();
+            id != FileId(1) && is_new && node.name == format!(".cloud-{:032x}", 1)
         };
         let is_unclear = local.iter().any(is_like_detour)
             && plan(&local, &merged).iter().any(|op| takes_detour(op, FileId(1)));
@@ -1469,10 +1478,10 @@ fn what_is_held_is_never_deleted() {
 }
 
 /// Two files with rules ignored `.env`. One of them made room, but what takes its place is not there yet.
-/// The other one cannot make room, so nothing will take its place. The rules decide as soon as the first
-/// new one is there, and not before.
+/// The other one cannot make room, so nothing will take its place. As soon as the first new one is there,
+/// its user can change what the rules say about it. Others cannot, and neither can another rule.
 #[test]
-fn what_is_ignored_waits_only_for_rules_that_can_come() {
+fn what_is_ignored_stays_so_until_its_user_changes_the_rules_for_it() {
     let d = FileId(1);
     let file = |id: u128, parent, name: &str| Op::Create {
         id: FileId(id),
@@ -1491,9 +1500,11 @@ fn what_is_ignored_waits_only_for_rules_that_can_come() {
     let env = file(6, d, ".env");
     assert_eq!(local.apply(&env), Ok(()));
     let ignored = BTreeSet::from([env.id()]);
+    let mut by_rules = BTreeMap::from([(env.id(), None)]);
     let mut synced = synced_with(&old);
     let mut held = Held::default();
     let asides = merge(&mut synced, &remote, &local, &ignored, &held).unwrap_err();
+    synced.keep_ignored(&remote, &local, &by_rules, &held);
     let [first, second] = &asides[..] else {
         panic!("{asides:?}")
     };
@@ -1501,12 +1512,80 @@ fn what_is_ignored_waits_only_for_rules_that_can_come() {
     assert_eq!(local.apply(&first.op), Ok(()));
     held.insert(second);
     merge(&mut synced, &remote, &local, &ignored, &held).unwrap();
-    // The one that made room was the only one that matched it.
-    let is_ignored = |synced: &Synced| {
-        let rules = Rules::new(IgnoreFiles::default());
-        Scan::new(synced, &remote).is_ignored(&rules, env.id(), d, ".env", false)
+    synced.keep_ignored(&remote, &local, &by_rules, &held);
+    let rules = |gitignore: &'static [u8]| {
+        Rules::new(IgnoreFiles {
+            gitignore,
+            ..IgnoreFiles::default()
+        })
     };
-    assert!(is_ignored(&synced), "it would be sent");
+    let is_ignored = |synced: &Synced, gitignore: &'static [u8]| {
+        Scan::new(synced, &remote).is_ignored(&rules(gitignore), env.id(), d, ".env", false)
+    };
+    // The one that made room was the only one that matched it. Nobody knows yet what the new one says.
+    for gitignore in [&b""[..], b"!.env"] {
+        assert!(is_ignored(&synced, gitignore), "it would be sent");
+    }
     synced.apply(&new_rules);
-    assert!(!is_ignored(&synced), "it would never be sent");
+    assert_eq!(local.apply(&new_rules), Ok(()));
+    by_rules.insert(env.id(), rules(b"*.log\n!.env").said(".env", false));
+    merge(&mut synced, &remote, &local, &ignored, &held).unwrap();
+    synced.keep_ignored(&remote, &local, &by_rules, &held);
+    let cases: [(&[u8], bool); 5] = [
+        (b"*.log\n!.env", true),
+        (b"!.env", true),
+        (b"!.env\n!*.log", true),
+        (b"", true),
+        (b"!.env\n!.env*", false),
+    ];
+    for (gitignore, is_kept) in cases {
+        assert_eq!(is_ignored(&synced, gitignore), is_kept, "{gitignore:?}");
+    }
+}
+
+/// Others changed the rules so that they allow `.env`, and then they delete them. The user here edits them
+/// before that arrives, which wins, but says nothing about `.env`. It does not matter whether the device had
+/// recorded the first change before it was killed.
+#[test]
+fn edited_rules_that_others_had_changed_allow_nothing() {
+    let [rules, env] = [1, 2].map(FileId);
+    let file = |id, name: &str| Op::Create {
+        id,
+        parent: FileId::ROOT,
+        name: name.into(),
+        kind: Kind::File(Content([0; 32])),
+    };
+    let edit = |byte| Op::Edit {
+        id: rules,
+        content: Content([byte; 32]),
+    };
+    let old = changed(&Tree::default(), &[file(rules, ".gitignore")]);
+    let no_rule = Rules::new(IgnoreFiles::default());
+    let said = no_rule.said(".env", false);
+    let sync = |synced: &mut Synced, remote: &Tree, local: &Tree, said| {
+        let (ignored, held) = (BTreeSet::from([env]), Held::default());
+        merge(synced, remote, local, &ignored, &held).unwrap();
+        synced.keep_ignored(remote, local, &BTreeMap::from([(env, said)]), &held);
+    };
+    for is_recorded in [true, false] {
+        let mut local = changed(&old, &[file(env, ".env")]);
+        let mut synced = synced_with(&old);
+        let mut remote = changed(&old, &[edit(1)]);
+        sync(&mut synced, &remote, &local, None);
+        local = changed(&local, &[edit(1)]);
+        if is_recorded {
+            synced.apply(&edit(1));
+            sync(&mut synced, &remote, &local, said);
+        }
+
+        remote = changed(&remote, &[Op::Delete { id: rules }]);
+        if is_recorded {
+            sync(&mut synced, &remote, &local, said);
+        }
+        local = changed(&local, &[edit(2)]);
+        sync(&mut synced, &remote, &local, said);
+        let scan = Scan::new(&synced, &remote);
+        let is_ignored = scan.is_ignored(&no_rule, env, FileId::ROOT, ".env", false);
+        assert!(is_ignored, "recorded: {is_recorded}");
+    }
 }

@@ -20,6 +20,7 @@ use common::{PASSWORD, Process, create_account, empty_folder};
 use cursor::cursor_after;
 use engine::{Content, FileId, Kind, Op};
 use protocol::{Batch, Cursor, Token, encode};
+use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 const MIB: usize = 1024 * 1024;
 
@@ -41,8 +42,13 @@ fn send(address: &str, what: &str, token: &Token, body: &[u8]) -> TcpStream {
 
 /// A server with one device each of ada and bob.
 fn start(test: &str) -> (Process, Token, Remote) {
+    start_with(Command::new("env"), test)
+}
+
+/// `command` is for [`Process::start_with`].
+fn start_with(command: Command, test: &str) -> (Process, Token, Remote) {
     let folder = empty_folder(test);
-    let process = Process::start(&folder);
+    let process = Process::start_with(command, &folder, "127.0.0.1:0", &[]);
     let [ada, bob] = ["ada", "bob"].map(|name| {
         create_account(&folder, name);
         let login = client::login(&process.url(), name, PASSWORD, "laptop");
@@ -101,6 +107,92 @@ fn strangers_cannot_fill_the_memory() {
     drop(strangers);
 }
 
+/// The server reads what they send before it refuses it, so that the next question on that connection
+/// arrives. Here one byte is always missing, on more connections than there may be.
+#[test]
+fn strangers_who_never_finish_need_little_memory() {
+    // Each connection is an open file of this process too.
+    let most = getrlimit(Resource::Nofile).maximum;
+    let limit = Rlimit {
+        current: most,
+        maximum: most,
+    };
+    setrlimit(Resource::Nofile, limit).unwrap();
+    let (process, _, bob) = start("unfinished");
+    let before = peak(&process);
+    let head = head("sync", &[0; 32], 65_000);
+    let request = [head.as_bytes(), &[7; 64_999]].concat();
+    let strangers = (0..2_000).map(|_| {
+        let mut stream = TcpStream::connect(&process.address).unwrap();
+        // It fails if the server has hung up already, because others came.
+        let _ = stream.write_all(&request);
+        stream
+    });
+    let strangers: Vec<_> = strangers.collect();
+    let growth = growth(&process, before, 64 * MIB);
+    assert!(growth < 64 * MIB, "{growth} bytes");
+    let (sender, answer) = mpsc::channel();
+    thread::spawn(move || sender.send(bob.put(b"bytes").is_ok()));
+    let answer = answer.recv_timeout(Duration::from_secs(10));
+    assert_eq!(answer, Ok(true));
+    drop(strangers);
+}
+
+/// It needs no more than it is long, in however many parts it arrives.
+#[test]
+fn a_login_that_comes_byte_by_byte_needs_little_memory() {
+    let (process, ..) = start("byte-by-byte");
+    let before = peak(&process);
+    let mut stream = TcpStream::connect(&process.address).unwrap();
+    stream.set_nodelay(true).unwrap();
+    let head = "POST /login HTTP/1.1\r\nHost: cloud\r\nContent-Length: 8000\r\n\r\n";
+    stream.write_all(head.as_bytes()).unwrap();
+    for _ in 0..7_000 {
+        stream.write_all(b"a").unwrap();
+        // So that the server reads them one by one.
+        thread::sleep(Duration::from_micros(200));
+    }
+    let growth = peak(&process) - before;
+    assert!(growth < 8 * MIB, "{growth} bytes");
+}
+
+/// Whoever comes when too many wait is told so at once, wherever a password is asked for.
+#[test]
+fn few_wait_until_their_password_is_looked_at() {
+    let (process, ..) = start("in-line");
+    let app = "Sec-Fetch-Site: same-origin\r\nContent-Type: application/json\r\n";
+    let wrong = encode(&("ada", "wrong", "stranger"));
+    let json = br#"{"name":"ada","password":"wrong","device":"stranger"}"#;
+    for (what, headers, body) in [("login", "", &wrong[..]), ("web/login", app, &json[..])] {
+        let request = format!(
+            "POST /{what} HTTP/1.1\r\nHost: cloud\r\nConnection: close\r\n{headers}\
+             Content-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let request = [request.as_bytes(), body].concat();
+        let strangers = (0..100).map(|_| {
+            let mut stream = TcpStream::connect(&process.address).unwrap();
+            stream.write_all(&request).unwrap();
+            stream
+        });
+        let strangers: Vec<_> = strangers.collect();
+        let mut busy = 0;
+        for mut stream in strangers {
+            let mut answer = Vec::new();
+            stream.read_to_end(&mut answer).unwrap();
+            let answer = String::from_utf8_lossy(&answer).to_lowercase();
+            if answer.starts_with("http/1.1 503") {
+                assert!(answer.contains("\r\nretry-after: 5\r\n"), "{answer}");
+                busy += 1;
+            }
+        }
+        // One has its turn and 20 wait.
+        assert!((1..=79).contains(&busy), "{what}: {busy}");
+        // Nobody waits any more, so there is a place again.
+        client::login(&process.url(), "ada", PASSWORD, "laptop").unwrap();
+    }
+}
+
 /// Only a batch can be large.
 #[test]
 fn the_server_does_not_read_more_than_a_question_can_have() {
@@ -115,8 +207,8 @@ fn the_server_does_not_read_more_than_a_question_can_have() {
     bob.put(&[7; 4 * MIB]).unwrap();
 }
 
+/// An operation can have 3 bytes and needs 128 in memory.
 #[test]
-#[ignore = "an operation of 3 bytes needs 128 in memory, see Network in DECISIONS.md"]
 fn a_batch_needs_little_more_memory_than_its_bytes() {
     let (process, ada, _) = start("many-operations");
     let before = peak(&process);
@@ -129,10 +221,30 @@ fn a_batch_needs_little_more_memory_than_its_bytes() {
     assert!(times < 10, "{growth} bytes, {times} times the request");
 }
 
+/// The shortest changes of which a batch can have as many as it likes.
 #[test]
-#[ignore = "every answer has the whole rest of the journal, see Network in DECISIONS.md"]
+fn the_largest_batch_needs_little_more_memory_than_its_bytes() {
+    let (process, ada, _) = start("most-operations");
+    let before = peak(&process);
+    let id = FileId(1 << 120);
+    let batch: Batch = vec![(Op::Delete { id }, Vec::new()); 4 * MIB / 20];
+    let body = encode(&(1i64, Cursor::START, batch));
+    let mut stream = send(&process.address, "sync", &ada, &body);
+    let mut status = [0; 12];
+    stream.read_exact(&mut status).unwrap();
+    // It has read all of it, and there is nothing to delete.
+    assert_eq!(&status, b"HTTP/1.1 200");
+    let growth = peak(&process) - before;
+    let times = growth / body.len();
+    assert!(times < 10, "{growth} bytes, {times} times the request");
+}
+
+#[test]
 fn answers_that_nobody_reads_do_not_fill_the_memory() {
-    let (process, ada, _) = start("unread");
+    // Otherwise glibc keeps what each thread has given back. The image has musl, which does not.
+    let mut command = Command::new("env");
+    command.env("MALLOC_ARENA_MAX", "1");
+    let (process, ada, _) = start_with(command, "unread");
     let batch = (1..=20_000).map(|id| folder(id, format!("{id:0100}")));
     let remote = Remote::new(&process.url(), &ada);
     remote.sync(1, Cursor::START, &batch.collect()).unwrap();
@@ -382,7 +494,7 @@ fn a_device_that_is_revoked_learns_that_nobody_waits_for_its_question() {
     // Until the server has seen both tokens.
     thread::sleep(Duration::from_secs(1));
     let remote = Remote::new(&process.url(), &phone);
-    remote.revoke(stolen).unwrap();
+    remote.sign_out(PASSWORD, Some(stolen)).unwrap();
     for byte in body {
         slow.write_all(&[byte]).unwrap();
         // It fails if the server hangs up, which is what it should do.
@@ -543,8 +655,32 @@ fn answer(stream: &mut TcpStream) -> Option<(u16, Vec<u8>)> {
         assert_eq!(error.kind(), ErrorKind::ConnectionReset);
     }
     let status = std::str::from_utf8(answer.get(9..12)?).unwrap();
+    let status = status.parse().unwrap();
     let end = answer.windows(4).position(|bytes| bytes == b"\r\n\r\n")? + 4;
-    Some((status.parse().unwrap(), answer.split_off(end)))
+    let body = answer.split_off(end);
+    let head = answer.to_ascii_lowercase();
+    let head = String::from_utf8(head).unwrap();
+    let body = match head.contains("\r\ntransfer-encoding: chunked\r\n") {
+        true => joined(&body)?,
+        false => body,
+    };
+    Some((status, body))
+}
+
+/// What is in a body that came in parts. `None` if the end is missing.
+fn joined(mut body: &[u8]) -> Option<Vec<u8>> {
+    let mut parts = Vec::new();
+    loop {
+        let end = body.windows(2).position(|bytes| bytes == b"\r\n")?;
+        let len = std::str::from_utf8(&body[..end]).unwrap();
+        let len = usize::from_str_radix(len, 16).unwrap();
+        if len == 0 {
+            return Some(parts);
+        }
+        body = &body[end + 2..];
+        parts.extend(body.get(..len)?);
+        body = body.get(len + 2..)?;
+    }
 }
 
 fn understood<T: serde::de::DeserializeOwned>(body: &[u8]) -> bool {
@@ -710,7 +846,11 @@ fn damaged_requests_do_no_harm() {
     // A request that nobody waited for may still be under way.
     entries.extend(remote.sync(number + 1, cursor, &Vec::new()).unwrap());
     let said = std::fs::read_to_string(&log).unwrap();
-    assert_eq!(said, "");
+    // The damage can be in the name too.
+    let sign_ins = ["signed in: ", "wrong password: ", "no such account with "];
+    let is_sign_in = |line: &&str| sign_ins.iter().any(|start| line.starts_with(start));
+    let errors: Vec<_> = said.lines().filter(|line| !is_sign_in(line)).collect();
+    assert_eq!(errors, [""; 0]);
     drop(process);
     let process = start();
     let remote = Remote::new(&process.url(), &second);

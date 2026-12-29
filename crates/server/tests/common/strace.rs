@@ -13,6 +13,7 @@ pub const WRITES: &str = "?write,?writev,?pwrite64,?pwritev,?pwritev2,?fsync,?fd
 
 /// Starts this program again with the variable `name` set to `value`. Every system call of `calls` goes
 /// to the file `trace`. Whether it succeeded.
+#[allow(dead_code, reason = "some tests start another program")]
 pub fn strace(trace: &Path, calls: &str, args: &[&str], name: &str, value: &OsStr) -> bool {
     let output = command(trace, calls, args, name, value).output();
     output.expect("this test needs strace").status.success()
@@ -41,19 +42,22 @@ pub fn count(trace: &Path) -> BTreeMap<String, usize> {
     counts
 }
 
-/// Calls `check` with the argument for strace for every fault that is possible at one of `counts`. The
-/// number is that of the thread, so that each can have a folder of its own.
-pub fn try_all(counts: &BTreeMap<String, usize>, check: impl Fn(usize, &str) + Sync) {
+/// The arguments for strace for every fault that is possible at one of `counts`.
+pub fn faults(counts: &BTreeMap<String, usize>) -> Vec<String> {
     let steps = counts
         .iter()
         .flat_map(|(call, &count)| (1..=count).map(move |step| (call, step)));
-    let faults: Vec<_> = steps
+    steps
         .flat_map(|(call, step)| {
             ["signal=KILL", "error=ENOSPC"]
                 .map(|fault| format!("inject={call}:{fault}:when={step}"))
         })
-        .collect();
+        .collect()
+}
 
+/// Calls `check` with each of `faults`. The number is that of the thread, so that each can have a folder
+/// of its own.
+pub fn try_all(faults: &[String], check: impl Fn(usize, &str) + Sync) {
     let threads = 4;
     let check = &check;
     thread::scope(|scope| {

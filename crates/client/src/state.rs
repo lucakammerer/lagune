@@ -11,7 +11,7 @@ use std::{
 };
 
 use blake3::Hash;
-use engine::{FileId, Kind, Node, Op, Synced, Tree};
+use engine::{FileId, Map, Op, Synced, Tree};
 use protocol::{Cursor, decode, encode};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, types::Value};
 use rustix::{
@@ -135,25 +135,28 @@ impl State {
 
     /// What is stored now, without the changes that were not committed.
     pub fn loaded(&self) -> io::Result<Loaded> {
-        // Of each part, only one entry at a time is in memory as it is stored.
-        let mut nodes = BTreeMap::<_, Vec<_>>::new();
+        // Of each part, only one entry at a time is in memory as it is stored. They come sorted, so that
+        // none has to make room for another one.
+        let mut nodes = Map::default();
         self.read(Part::Remote, |key, value| {
-            let node: Node = decode(value)?;
-            let siblings = nodes.entry(node.parent).or_default();
-            siblings.push((id(key)?, node));
+            nodes.insert(id(key)?, decode(value)?);
             Ok(())
         })?;
-        let remote = tree(nodes)?;
+        let remote = Tree::new(nodes).ok_or_else(damaged)?;
         let mut synced = Synced::default();
         self.read(Part::Synced, |key, value| {
             synced.load(id(key)?, decode(value)?);
             Ok(())
         })?;
         synced.share(&remote);
-        let mut keys = Keys::default();
+        let (mut keys, mut prepared) = (Map::default(), BTreeMap::new());
         self.read(Part::Key, |key, value| {
             let (id_part, key) = key.split_at_checked(16).ok_or_else(damaged)?;
-            keys.load(id(id_part)?, key.into(), decode(value)?);
+            let (id, key) = (id(id_part)?, key.into());
+            match decode(value)? {
+                true => _ = prepared.insert(id, key),
+                false => keys.insert(id, key),
+            }
             Ok(())
         })?;
         let seen: i64 = self.single(SEEN)?.unwrap_or_default();
@@ -168,7 +171,7 @@ impl State {
             sent: self.single(SENT)?.unwrap_or_default(),
             pending: self.single(PENDING)?.unwrap_or_default(),
             mark: self.single(MARK)?,
-            keys,
+            keys: Keys::new(keys, prepared),
         })
     }
 
@@ -336,31 +339,6 @@ pub fn is_running(folder: &Path) -> io::Result<bool> {
     }
 }
 
-/// The tree of these nodes by parent.
-fn tree(mut nodes: BTreeMap<FileId, Vec<(FileId, Node)>>) -> io::Result<Tree> {
-    let mut tree = Tree::default();
-    let mut folders = vec![FileId::ROOT];
-    while let Some(folder) = folders.pop() {
-        for (id, node) in nodes.remove(&folder).unwrap_or_default() {
-            if node.kind == Kind::Folder {
-                folders.push(id);
-            }
-            let Node { parent, name, kind } = node;
-            let op = Op::Create {
-                id,
-                parent,
-                name,
-                kind,
-            };
-            tree.apply(&op).map_err(|_| damaged())?;
-        }
-    }
-    match nodes.is_empty() {
-        true => Ok(tree),
-        false => Err(damaged()),
-    }
-}
-
 fn id(key: &[u8]) -> io::Result<FileId> {
     let bytes = key.try_into().map_err(|_| damaged())?;
     Ok(FileId(u128::from_be_bytes(bytes)))
@@ -390,6 +368,8 @@ fn failed(error: rusqlite::Error) -> io::Error {
 mod tests {
     use std::{env, fs, process, sync::Barrier};
 
+    use engine::{Content, Held, IgnoreFiles, Kind, Rules, Scan};
+
     use super::*;
 
     /// As if the user asked for a plan just when the first sync begins.
@@ -411,5 +391,41 @@ mod tests {
             assert!(results.iter().all(Result::is_ok), "{round}: {results:?}");
         }
         fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The exceptions of versions 0.1.0 and 0.1.1 have the files with rules that went away, and those that
+    /// came instead. Their ids are no counts, so what this is about stays ignored until its user changes the
+    /// rules here.
+    #[test]
+    fn what_was_ignored_in_versions_0_1_0_and_0_1_1_stays_so() {
+        type RuleFile = (FileId, FileId, &'static str);
+        type Exception = (FileId, &'static str, bool, Vec<RuleFile>, Vec<RuleFile>);
+        const NONE: Option<()> = None;
+        let rules = |id| vec![(FileId(id), FileId::ROOT, ".gitignore")];
+        let exception: Exception = (FileId::ROOT, ".env", true, rules(1), rules(u128::MAX));
+        let record = (NONE, NONE, NONE, false, NONE, Some(exception), NONE, false);
+        let (id, remote) = (FileId(3), Tree::default());
+        let mut synced = Synced::default();
+        synced.load(id, decode(&encode(&record)).unwrap());
+        let rules = Rules::new(IgnoreFiles::default());
+        let is_ignored = |synced: &Synced| {
+            Scan::new(synced, &remote).is_ignored(&rules, id, FileId::ROOT, ".env", false)
+        };
+        assert!(is_ignored(&synced));
+        let mut local = Tree::default();
+        let create = Op::Create {
+            id,
+            parent: FileId::ROOT,
+            name: ".env".into(),
+            kind: Kind::File(Content([0; 32])),
+        };
+        local.apply(&create).unwrap();
+        let by_rules = BTreeMap::from([(id, rules.said(".env", false))]);
+        synced.keep_ignored(&remote, &local, &by_rules, &Held::default());
+        let mut stored = Synced::default();
+        let record = synced.record(id).unwrap();
+        stored.load(id, decode(&encode(&record)).unwrap());
+        assert_eq!(stored, synced);
+        assert!(is_ignored(&stored));
     }
 }

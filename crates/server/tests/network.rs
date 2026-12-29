@@ -175,7 +175,7 @@ fn only_a_device_that_is_logged_in_gets_an_answer() {
     let phone = Remote::new(&url, &phone);
     let names = |devices: Vec<(i64, String)>| devices.into_iter().map(|(_, name)| name);
     assert!(names(phone.devices().unwrap()).eq(["laptop", "phone"]));
-    phone.revoke(stolen).unwrap();
+    phone.sign_out(PASSWORD, Some(stolen)).unwrap();
     assert!(names(phone.devices().unwrap()).eq(["phone"]));
 
     for denied in [laptop, Remote::new(&url, &[0; 32])] {
@@ -210,7 +210,7 @@ fn what_a_device_was_still_sending_when_it_was_revoked_is_denied() {
     let mut wants_body = [0; b"HTTP/1.1 100 Continue\r\n\r\n".len()];
     stream.read_exact(&mut wants_body).unwrap();
     assert!(wants_body.starts_with(b"HTTP/1.1 100 "));
-    phone.revoke(stolen).unwrap();
+    phone.sign_out(PASSWORD, Some(stolen)).unwrap();
     stream.write_all(&body).unwrap();
     let timeout = Some(Duration::from_secs(60));
     stream.set_read_timeout(timeout).unwrap();
@@ -254,9 +254,11 @@ fn a_revoked_device_does_not_learn_what_happens_later() {
     let entries = laptop.sync(1, Cursor::START, &quarter).unwrap();
     let time = start.elapsed();
     let cursor = cursor_after(Cursor::START, &entries);
+    let same = laptop.clone();
     let sending = thread::spawn(move || laptop.sync(2, cursor, &large));
     thread::sleep(time);
-    phone.revoke(stolen).unwrap();
+    // Not with the password: that takes a while, and the file could be done before.
+    same.revoke(stolen).unwrap();
     let secret = Op::Create {
         id: FileId(3),
         parent: FileId::ROOT,
@@ -423,7 +425,6 @@ fn start_with_files(folder: &Path, limit: usize) -> Process {
 /// accepts nobody and cannot open a chunk either. No password is needed for that. Half of the
 /// strangers never say all of it, the others wait until their password is hashed.
 #[test]
-#[ignore = "strangers have no limit yet, see read-server-1"]
 fn strangers_lock_nobody_out() {
     let folder = empty_folder("silent");
     create_account(&folder, "ada");
@@ -456,6 +457,38 @@ fn strangers_lock_nobody_out() {
         thread::spawn(move || sender.send(device.put(b"bytes")));
         let answer = answer.recv_timeout(Duration::from_secs(10));
         assert!(matches!(answer, Ok(Ok(_))), "{who}: {answer:?}");
+    }
+    drop(strangers);
+}
+
+#[test]
+fn strangers_take_no_connection_from_whoever_signs_in() {
+    let folder = empty_folder("sign-ins-and-strangers");
+    create_account(&folder, "ada");
+    let process = start_with_files(&folder, 64);
+    let login = protocol::encode(&("ada", PASSWORD, "laptop"));
+    let head = format!(
+        "POST /login HTTP/1.1\r\nHost: cloud\r\nContent-Length: {}\r\n\r\n",
+        login.len()
+    );
+    let logins = (0..15).map(|_| {
+        let mut stream = TcpStream::connect(&process.address).unwrap();
+        let request = [head.as_bytes(), &login].concat();
+        stream.write_all(&request).unwrap();
+        stream
+    });
+    let mut logins: Vec<_> = logins.collect();
+    let answer = |stream: &mut TcpStream| {
+        let mut status = [0; 12];
+        stream.read_exact(&mut status).unwrap();
+        assert_eq!(&status, b"HTTP/1.1 200");
+    };
+    // As soon as one has its answer, the others stand in line.
+    answer(&mut logins[0]);
+    let strangers = (0..100).map(|_| TcpStream::connect(&process.address).unwrap());
+    let strangers: Vec<_> = strangers.collect();
+    for login in &mut logins[1..] {
+        answer(login);
     }
     drop(strangers);
 }
@@ -514,7 +547,7 @@ fn the_work_for_a_device_ends_when_it_is_revoked() {
 
     // Waits until the server reads the first one.
     let mut writer = fs::File::options().write(true).open(pipe).unwrap();
-    phone.revoke(stolen).unwrap();
+    phone.sign_out(PASSWORD, Some(stolen)).unwrap();
     writer.write_all(b"bytes").unwrap();
     drop(writer);
     // Nobody writes the second one.
@@ -623,7 +656,7 @@ fn a_revoked_device_gets_no_chunk_that_it_asked_for_before() {
     let answer = thread::spawn(move || laptop.get(&chunk));
     // Waits until the server reads it.
     let mut writer = fs::File::options().write(true).open(pipe).unwrap();
-    phone.revoke(stolen).unwrap();
+    phone.sign_out(PASSWORD, Some(stolen)).unwrap();
     writer.write_all(b"bytes").unwrap();
     drop(writer);
     let answer = answer.join().unwrap();
@@ -671,7 +704,8 @@ fn a_device_that_keeps_the_server_busy_can_be_revoked() {
     thread::sleep(Duration::from_secs(3));
 
     let (sender, answer) = mpsc::channel();
-    thread::spawn(move || sender.send(Remote::new(&url, &phone).revoke(stolen)));
+    let phone = Remote::new(&url, &phone);
+    thread::spawn(move || sender.send(phone.sign_out(PASSWORD, Some(stolen))));
     let answer = answer.recv_timeout(Duration::from_secs(20));
     assert!(matches!(answer, Ok(Ok(()))), "{answer:?}");
     drop(requests);
@@ -908,6 +942,20 @@ fn a_device_gives_up_on_a_dead_connection() {
             scope.spawn(move || gives_up(when));
         }
     });
+}
+
+/// Something on the way may answer like that too, and then nobody should look for their phone.
+#[test]
+fn only_a_login_needs_a_code() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = thread::spawn(move || {
+        let answer = b"HTTP/1.1 426 Upgrade Required\r\nContent-Length: 0\r\n\r\n";
+        accept_revoke(&listener).write_all(answer).unwrap();
+    });
+    let result = Remote::new(&url, &[0; 32]).revoke(1);
+    server.join().unwrap();
+    assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
 }
 
 const DONE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n\0";

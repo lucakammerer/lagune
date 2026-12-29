@@ -7,53 +7,25 @@ mod ignored;
 mod real;
 #[cfg(test)]
 mod restored;
-#[cfg(test)]
-mod review;
 mod server;
-pub mod trace;
 mod users;
 
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, iter,
     path::{Path, PathBuf},
-    sync::{
-        atomic::{AtomicU32, AtomicU64, Ordering::Relaxed},
-        mpsc::{self, RecvTimeoutError},
-    },
+    sync::mpsc::{self, RecvTimeoutError},
     thread,
     time::Duration,
 };
 
 use device::Device;
 use disk::{CHOSEN_DETOUR, Disk, Item, Items, NAMES, NAMES_WITH_ALL_RULES, NAMES_WITH_RULES};
-use engine::{Aside, FileId, Held, Op, Rules, Scan, Synced, Tree};
+use engine::{Aside, FileId, Held, Op, Rules, Said, Scan, Synced, Tree};
 use oorandom::Rand64;
 use real::Real;
 use server::{Data, Fault, Server};
 use users::{Known, Users};
-
-/// Only for a review: a bit for every exception that does not count.
-pub static WITHOUT: AtomicU32 = AtomicU32::new(0);
-/// How often there was a pause, and how often everything was checked after it, only what nobody disputes,
-/// and only that nothing is lost. Then all files that a user wants when only the rest is checked, and how many
-/// of them are disputed.
-pub static CHECKS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
-
-/// A bit for every correction that does not count.
-pub static OLD: AtomicU32 = AtomicU32::new(0);
-
-pub fn old(correction: u32) -> bool {
-    OLD.load(Relaxed) >> correction & 1 == 1
-}
-
-fn allows(exception: u32) -> bool {
-    WITHOUT.load(Relaxed) >> exception & 1 == 0
-}
-
-fn count(check: usize, more: usize) {
-    CHECKS[check].fetch_add(more as u64, Relaxed);
-}
 
 type Ids = BTreeSet<FileId>;
 /// What the last synced, remote and local trees should become without what is ignored, or what has to
@@ -62,6 +34,8 @@ pub type Merge = fn(&mut Synced, &Tree, &Tree, &Ids, &Held) -> Result<Tree, Vec<
 /// Whether the scan leaves out something with this id, parent and name, which may be a folder. The
 /// tree is the remote one.
 pub type IsIgnored = fn(&Scan, &Tree, &Rules, FileId, FileId, &str, bool) -> bool;
+/// Notes what stays ignored although others change the rules. The trees are the remote and the local one.
+pub type KeepIgnored = fn(&mut Synced, &Tree, &Tree, &BTreeMap<FileId, Option<Said>>, &Held);
 /// The second tree together with what is ignored in the third one.
 pub type WithIgnored = fn(&Synced, &Tree, &Tree, &Ids) -> Tree;
 /// Whether an operation must not be sent yet. The trees are the remote and the local one.
@@ -80,6 +54,7 @@ pub type Plan = fn(&Tree, &Tree) -> Vec<Op>;
 pub struct Engine {
     pub is_ignored: IsIgnored,
     pub merge: Merge,
+    pub keep_ignored: KeepIgnored,
     pub with_ignored: WithIgnored,
     pub waits_for_rules: WaitsForRules,
     pub is_another: IsAnother,
@@ -96,6 +71,7 @@ impl Default for Engine {
                 scan.is_ignored(rules, id, parent, name, is_folder)
             },
             merge: engine::merge,
+            keep_ignored: Synced::keep_ignored,
             with_ignored: engine::with_ignored,
             waits_for_rules: Synced::waits_for_rules,
             is_another: Synced::is_another,
@@ -188,18 +164,7 @@ fn usual_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(),
     // And for users who do what the device has just planned, in a quarter with rules.
     let is_hasty = seed >= 1 << 32 && seed / 2 % 8 == 3;
     let mut plans = Rand64::new(!(u128::from(seed) << 64));
-    for step in 0..events as usize {
-        let generators = &mut [
-            &mut world.rng,
-            &mut faults,
-            &mut restores,
-            &mut snapshots,
-            &mut plans,
-        ];
-        if trace::skips(step, generators) {
-            continue;
-        }
-        trace::log(|| format!("--- step {step}"));
+    for _ in 0..events {
         if may_restore {
             match restores.rand_range(0..20) {
                 0 | 1 => world.backup = world.server.back_up(),
@@ -247,10 +212,7 @@ fn usual_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(),
             }
             _ => world.change(device)?,
         }
-        world.show();
     }
-    trace::skips(events as usize, &mut [&mut world.rng]);
-    trace::log(|| "--- the end".into());
     world.settle()
 }
 
@@ -270,11 +232,7 @@ fn wide_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(), 
     world.users.may_contradict = world.rng.rand_range(0..4) != 0;
     let may_fail = seed % 2 == 1;
     let mut is_offline = vec![false; devices];
-    for step in 0..events as usize {
-        if trace::skips(step, &mut [&mut world.rng]) {
-            continue;
-        }
-        trace::log(|| format!("--- step {step}"));
+    for _ in 0..events {
         if world.rng.rand_range(0..pause) == 0 {
             world.settle()?;
         }
@@ -313,10 +271,7 @@ fn wide_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(), 
             }
             _ => world.change(device)?,
         }
-        world.show();
     }
-    trace::skips(events as usize, &mut [&mut world.rng]);
-    trace::log(|| "--- the end".into());
     world.settle()
 }
 
@@ -392,28 +347,6 @@ impl World {
         }
     }
 
-    fn show(&self) {
-        for (id, disk) in self.disks.iter().enumerate() {
-            trace::state(format!("disk {id}"), || disk.show());
-            trace::state(format!("synced {id}"), || self.devices[id].show());
-        }
-        trace::state("server".into(), || self.server.show());
-        trace::state("latest".into(), || {
-            let latest = self.users.latest.iter();
-            let latest: Vec<_> = latest.map(|it| String::from_utf8_lossy(it)).collect();
-            format!("{latest:?}")
-        });
-        trace::state("disputed".into(), || format!("{:?}", self.users.disputed));
-        trace::state("wanted".into(), || {
-            let wanted = self.users.wanted.iter();
-            let wanted = wanted.map(|(id, item)| {
-                let bytes = item.bytes.as_deref().map(String::from_utf8_lossy);
-                format!("{id:?} {:?} {bytes:?}", item.place)
-            });
-            wanted.collect::<Vec<_>>().join(", ")
-        });
-    }
-
     /// Every device also has a real folder in `folder`.
     fn use_folders(&mut self, folder: Option<&Path>) -> Result<(), String> {
         let Some(folder) = folder else {
@@ -453,7 +386,6 @@ impl World {
     }
 
     fn take_snapshot(&mut self, device: usize) {
-        trace::log(|| format!("snapshot of {device}"));
         let (this, disk) = (&self.devices[device], &self.disks[device]);
         let known = self.users.known_by(device);
         self.snapshots[device] = (this.stored(this.id), disk.clone(), known);
@@ -463,7 +395,6 @@ impl World {
     /// its first sync if there is none. Then its user logs in again. So what the device sent since the
     /// snapshot counts as sent by another one.
     fn go_back(&mut self, device: usize) -> Result<(), String> {
-        trace::log(|| format!("{device} goes back"));
         let old = self.devices[device].id;
         self.server.retire(old);
         let (stored, disk, known) = &self.snapshots[device];
@@ -480,7 +411,6 @@ impl World {
         self.has_gone_back = true;
         self.replaced.retain(|(other, ..)| *other != device);
         self.devices[device] = stored.stored(old + self.devices.len());
-        self.devices[device].went_back = true;
         self.disks[device] = disk.clone();
         // What was only on this disk is gone.
         let (kept, disks) = (&self.kept, &self.disks);
@@ -494,7 +424,6 @@ impl World {
     /// The server loses everything since the last backup. What the users did before that and after it
     /// can contradict each other.
     fn restore(&mut self) {
-        trace::log(|| "the server is restored".into());
         self.note_sent();
         self.server.restore(self.backup.clone());
         self.noted = self.server.since(0).len();
@@ -509,7 +438,6 @@ impl World {
     /// The user gives files the names that the device has planned for them, before it does that. Often they
     /// also make a rule for these names, before or after that, and the device may be killed.
     fn forestall(&mut self, device: usize, rng: &mut Rand64) -> Result<(), String> {
-        trace::log(|| format!("the user of {device} may be hasty"));
         self.devices[device].prepare(&mut self.disks[device])?;
         self.change_ids(device)?;
         let renames = self.devices[device].planned_names();
@@ -568,12 +496,10 @@ impl World {
         // If the answer to an upload got lost, the device does not know yet that this is synced.
         let is_known = |id, place: &_| stays_synced(id, place) && this.knows(id);
         let unknown = this.ignored_on(&changed, is_known, |_, place| this.stays(place))?;
-        let unknown = match allows(1) {
-            true => &unknown - &now,
-            false => Ids::new(),
-        };
-        let switched = &(&now ^ &ignored) | &unknown;
-        let is_deleted = |id: &FileId| server.had(*id) && !server.has(*id) && !ignored.contains(id);
+        let switched = &(&now ^ &ignored) | &(&unknown - &now);
+        // A folder that was left there comes back with the one around it, also if a rule matches it.
+        let is_ignored = |id| ignored.contains(&id) && !this.has_left_folder(id);
+        let is_deleted = |id: &FileId| server.had(*id) && !server.has(*id) && !is_ignored(*id);
         let deleted = old.keys().copied().filter(is_deleted).collect();
         if self.users.change(device, &old, &new, &switched, &deleted) {
             // It may have been the reason why a deleted folder came back.
@@ -584,7 +510,7 @@ impl World {
             let gone = old.iter().filter(|(id, item)| !is_same(id, item));
             let above = |id: &FileId| Some(old.get(id)?.place.0);
             let folders = gone.flat_map(|(id, _)| iter::successors(above(id), above));
-            let is_back = |id: &FileId| server.has_returned(*id) || !crate::old(10) && self.users.is_overruled(*id);
+            let is_back = |id: &FileId| server.has_returned(*id) || self.users.is_overruled(*id);
             let returned: Ids = folders.filter(is_back).collect();
             self.users.returned.extend(returned);
             // All had it after the last pause, but this device does not know that, or has not compared the two
@@ -593,12 +519,22 @@ impl World {
             let changed_here = old.iter().filter(|&(id, item)| new.get(id) != Some(item));
             let made_again = changed_here.map(|(id, _)| *id);
             let settled = &self.users.settled;
-            let is_new = |id| !this.knows(id) || (!crate::old(12) && self.has_gone_back && !this.is_synced(id));
+            let is_new = |id| !this.knows(id) || (self.has_gone_back && !this.is_synced(id));
             let made_again = made_again.filter(|id| settled.contains_key(id) && is_new(*id));
-            self.users.disputed.extend(made_again.filter(|_| allows(2)));
+            self.users.disputed.extend(made_again);
             let names = now.iter().filter_map(|id| Some(&new.get(id)?.place.1));
             let on_detour = names.filter(|name| name.starts_with(DETOUR));
             self.users.names.extend(on_detour.cloned());
+            // Out of there, it has its own name again.
+            let is_out = |&(id, item): &(&FileId, &Item)| {
+                let has_moved = old.get(id).is_some_and(|old| old.place.0 != item.place.0);
+                has_moved && ignored.contains(id) && !now.contains(id)
+            };
+            for (_, item) in new.iter().filter(is_out) {
+                if disk::is_on_detour(&item.place.1) {
+                    self.users.names.remove(&item.place.1);
+                }
+            }
             for (id, item) in &old {
                 if let Some(bytes) = &item.bytes
                     && new.get(id).is_none_or(|now| now.bytes != item.bytes)
@@ -620,7 +556,6 @@ impl World {
                 let result = real.change(disk, &changed);
                 result.map_err(|error| format!("the user cannot do that: {error}"))?;
             }
-            trace::log(|| format!("the user of {device} makes it: {}", changed.show()));
             *disk = changed;
         }
         Ok(())
@@ -636,7 +571,6 @@ impl World {
     }
 
     fn step(&mut self, device: usize, fault: Option<Fault>) -> Result<bool, String> {
-        trace::log(|| format!("{device} does a step, {fault:?}"));
         if self.users.have_rules {
             // Its user may have deleted the other one by now, but the server does not know that yet.
             let in_the_way = self.devices[device].in_the_way(&self.disks[device]);
@@ -667,9 +601,8 @@ impl World {
                 items.any(|(other, item)| other != id && item.bytes.as_ref() == Some(&bytes))
             };
             let others = self.disks.iter().enumerate();
-            let is_left = |disk: &Disk| if crate::old(13) { disk.has(&bytes) } else { has_other(disk) };
-            let mut others = others.filter(|(other, disk)| *other != device && !is_left(disk));
-            if !crate::old(8) && others.any(|(other, _)| self.replaced.contains(&(other, copy, bytes.clone()))) {
+            let mut others = others.filter(|(other, disk)| *other != device && !has_other(disk));
+            if others.any(|(other, _)| self.replaced.contains(&(other, copy, bytes.clone()))) {
                 continue;
             }
             // Another user may have replaced or deleted it already. The other device can still send that,
@@ -677,7 +610,7 @@ impl World {
             let others = self.devices.iter().zip(&self.disks).enumerate();
             let others = others.filter(|(other, (this, disk))| {
                 let replaced = (*other, id, bytes.clone());
-                let was_replaced = self.replaced.contains(&replaced) && !disk.has(&bytes) && !old(4);
+                let was_replaced = self.replaced.contains(&replaced) && !disk.has(&bytes);
                 *other != device && (was_replaced || this.has_replaced(id, &bytes, disk))
             });
             let unsent = others.map(|(other, _)| (other, id, bytes.clone()));
@@ -685,7 +618,6 @@ impl World {
             self.had.insert(bytes);
         }
         self.change_ids(device)?;
-        self.show();
         if fault == Some(Fault::Killed) {
             self.kill(device)?;
         }
@@ -693,7 +625,6 @@ impl World {
     }
 
     fn kill(&mut self, device: usize) -> Result<(), String> {
-        trace::log(|| format!("{device} is killed"));
         let created = self.devices[device].not_recorded.take();
         let items = self.disks[device].items();
         let created = created.and_then(|id| Some((id, items.get(&id)?)));
@@ -724,11 +655,11 @@ impl World {
             let is_only_here = |(id, item): &(&FileId, &Item)| !this.has_synced(**id, &item.place);
             let only_here = items.iter().filter(is_only_here);
             let only_here = only_here.map(|(id, _)| *id).collect();
-            let had = |id, name: &str| self.server.had_name(id, name);
-            self.users.change_ids(&new_ids, &items, &only_here, had);
+            let users = &mut self.users;
+            users.change_ids(&new_ids, &items, &only_here, &self.server);
         }
         let returning = std::mem::take(&mut self.devices[device].returning);
-        if !old(6) && !returning.is_empty() {
+        if !returning.is_empty() {
             // Its user can delete it again before the next pause, but what made room keeps its new name.
             let this = &self.devices[device];
             let places = returning.iter().filter_map(|id| this.last_seen(*id));
@@ -764,7 +695,6 @@ impl World {
 
     /// One device syncs until it has nothing left to do. Returns how many operations it did.
     fn catch_up(&mut self, device: usize) -> Result<usize, String> {
-        trace::log(|| format!("{device} catches up"));
         self.devices[device].is_full = false;
         let operations = self.sync_all(device, None)?;
         self.note_sent();
@@ -810,7 +740,6 @@ impl World {
     /// exactly what the users want, and the server still every byte it ever accepted. If the users
     /// contradicted each other, all must have the same, with the latest version of every user.
     fn settle(&mut self) -> Result<(), String> {
-        trace::log(|| "a pause".into());
         // In the first round everything gets to the server, in the second one to all devices. Then
         // something may no longer be ignored, and that can have rules again.
         let most_rounds = if self.users.have_rules { 6 } else { 2 };
@@ -845,19 +774,10 @@ impl World {
         let has_gone_back = std::mem::take(&mut self.has_gone_back);
         let is_restored = std::mem::take(&mut self.is_restored);
         let is_disputed = has_gone_back || self.users.may_contradict;
-        count(0, 1);
-        self.devices.iter_mut().for_each(|it| it.went_back = false);
         if !std::mem::take(&mut self.users.contradicted) {
-            count(1, 1);
             self.check_wanted(&now, &left)?;
         } else if is_disputed && !self.users.have_rules && !is_restored {
-            count(2, 1);
-            count(4, self.users.wanted.len());
-            let wanted = self.users.wanted.keys();
-            count(5, wanted.filter(|id| self.users.disputed.contains(id)).count());
             self.check_undisputed(&now, has_gone_back)?;
-        } else {
-            count(3, 1);
         }
         self.users.disputed.clear();
         self.users.disputed_before.clear();
@@ -986,7 +906,7 @@ impl World {
                 let made_room = now.place.0 == item.place.0 && now.place.1.contains("(conflict");
                 // If its user moved it while it was on a detour, the engine may give it its own name back.
                 let was_on_detour =
-                    now.place.0 == item.place.0 && disk::is_on_detour(&item.place.1) && allows(6);
+                    now.place.0 == item.place.0 && disk::is_on_detour(&item.place.1);
                 (now.place == item.place || may_make_room && made_room || was_on_detour)
                     && now.bytes == item.bytes
             })
@@ -1017,7 +937,7 @@ impl World {
                 let made_room = now.place.0 == wanted.place.0 && now.place.1.contains("(conflict");
                 now.bytes == wanted.bytes && (now.place == wanted.place || made_room)
             });
-            if !is_same && !(allows(0) && self.users.is_undone(*id, now)) {
+            if !is_same && !self.users.is_undone(*id, now) {
                 let now = now.get(id);
                 return Err(format!(
                     "nobody disputes {id:?}: disks have {now:?}, users want {wanted:?}"
@@ -1075,9 +995,7 @@ impl World {
             let is_saved = |file: &FileId| {
                 self.server.has_returned(*id) && edits.contains(&(*file, item.bytes.clone()))
             };
-            let is_reason = |file: &FileId| {
-                disputed.contains(file) && (was_gone || !old(0) && is_saved(file))
-            };
+            let is_reason = |file: &FileId| disputed.contains(file) && (was_gone || is_saved(file));
             sources(id, item).is_some_and(|(_, files)| files.iter().any(is_reason))
         };
         let mut back = now.iter().filter(|&(id, item)| {
@@ -1275,9 +1193,16 @@ mod tests {
     }
 
     /// The computer goes back to just before it made a conflict copy that the server has by now. It makes the
-    /// copy again, and its user edits that before the device hears of the other one. So both versions stay.
+    /// copy again, and its user edits that before the device hears of the other one, or before it has compared
+    /// them. So both versions stay.
     #[test]
     fn a_copy_that_is_made_again_can_be_edited_before_it_is_synced() {
+        for has_heard in [false, true] {
+            edit_a_copy_that_is_made_again(has_heard);
+        }
+    }
+
+    fn edit_a_copy_that_is_made_again(has_heard: bool) {
         let mut world = World::new(Engine::default(), 2, Rand64::new(0));
         world.users.may_contradict = true;
         let put = |disk: &mut Disk, path: &str, bytes: &str| {
@@ -1299,6 +1224,9 @@ mod tests {
 
         world.go_back(1).unwrap();
         world.sync_one(1).unwrap();
+        if has_heard {
+            world.pull(1, None).unwrap();
+        }
         let mut changed = world.disks[1].clone();
         put(&mut changed, "a (conflict)", "third");
         world.change_to(1, changed).unwrap();
@@ -1370,6 +1298,36 @@ mod tests {
             is_rare |= world.disks[0].get("a/x/q/p/t").is_some();
         }
         assert!(is_rare);
+    }
+
+    /// One user puts something in a folder and moves it, and another one deletes it, first the file in it. The
+    /// device of the first one hears of that before it sees the move. A third one puts something in it too, so
+    /// it comes back in its old place, and the moved one gets a new id. The file in it comes back with it.
+    #[test]
+    fn what_is_in_a_moved_folder_comes_back_with_it_also_if_that_has_a_new_id() {
+        let mut world = World::new(Engine::default(), 3, Rand64::new(0));
+        world.users.may_contradict = true;
+        change(&mut world, |disk, rng| {
+            disk.create("d".into(), None, rng);
+            disk.create("d/x".into(), Some(b"1".to_vec()), rng);
+        });
+        world.settle().unwrap();
+        change_on(&mut world, 1, |disk, rng| {
+            disk.create("d/y".into(), None, rng);
+        });
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        change_on(&mut world, 1, |disk, _| disk.relocate("d", "a"));
+        change_on(&mut world, 2, |disk, _| drop(disk.remove("d/x")));
+        change_on(&mut world, 2, |disk, _| drop(disk.remove("d")));
+        change_on(&mut world, 0, |disk, rng| {
+            disk.create("d/new".into(), None, rng);
+        });
+        world.catch_up(2).unwrap();
+        world.pull(1, None).unwrap();
+        world.devices[1].prepare(&mut world.disks[1]).unwrap();
+        world.catch_up(0).unwrap();
+        assert_eq!(world.settle(), Ok(()));
+        assert!(world.disks[0].get("a/x").is_some());
     }
 
     /// A user deletes a conflict copy, and before the next pause the same version is in conflict again. So the

@@ -95,10 +95,6 @@ impl Server {
         Ok(Some(answer))
     }
 
-    pub fn show(&self) -> String {
-        show(&self.data.tree)
-    }
-
     pub fn back_up(&self) -> Data {
         self.data.clone()
     }
@@ -197,6 +193,11 @@ impl Server {
         self.data.tree.get(id).is_some()
     }
 
+    pub fn place(&self, id: FileId) -> Option<(FileId, String)> {
+        let node = self.data.tree.get(id)?;
+        Some((node.parent, node.name.clone()))
+    }
+
     /// Everything that ever happened, also what a restored server does not know any more.
     fn ops(&self) -> impl Iterator<Item = &Op> {
         let entries = self.lost.iter().chain(&self.data.journal);
@@ -257,17 +258,5 @@ pub fn kind(bytes: Option<&[u8]>) -> Kind {
 }
 
 pub fn hash(bytes: &[u8]) -> Content {
-    let content = Content(blake3::hash(bytes).into());
-    crate::trace::hashed(bytes, content);
-    content
-}
-
-pub fn show(tree: &Tree) -> String {
-    let nodes = tree.iter().map(|(id, node)| {
-        let path = crate::path(tree, id);
-        format!("{path:?} {id:?} {:?}", node.kind)
-    });
-    let mut nodes: Vec<_> = nodes.collect();
-    nodes.sort();
-    nodes.join(", ")
+    Content(blake3::hash(bytes).into())
 }

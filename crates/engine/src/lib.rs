@@ -11,18 +11,8 @@ mod plan;
 mod scan;
 mod tree;
 
-/// Only for a review: the mistake that the engine makes on purpose.
-pub static MISTAKE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
-/// From 40 to 49 they only happen on a computer that went back.
-pub static PAUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
-pub fn makes(mistake: u32) -> bool {
-    use core::sync::atomic::Ordering::Relaxed;
-    MISTAKE.load(Relaxed) == mistake && !(mistake / 10 == 4 && PAUSED.load(Relaxed))
-}
-
-pub use foreign::{UNFINISHED, is_never_synced};
-pub use ignore::{IgnoreFiles, RULE_FILES, Rules, Tracked};
+pub use foreign::{Repositories, UNFINISHED, is_never_synced};
+pub use ignore::{IgnoreFiles, RULE_FILES, Rules, Said, Tracked};
 pub use map::Map;
 pub use merge::{Aside, Held, Record, Synced, merge, with_ignored};
 pub use plan::{batch_len, plan};

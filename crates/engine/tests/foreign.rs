@@ -182,7 +182,11 @@ fn others_make_no_folder_a_repository() {
             }
             for op in [create(9, 1, "Refs", file(9)), move_to(3, 1, "HEAD.")] {
                 let found = repositories.changed_by(&op, &remote, &local);
-                assert_eq!(found, is_repository.then_some(FileId(1)), "{names:?}, {op:?}");
+                assert_eq!(
+                    found,
+                    is_repository.then_some(FileId(1)),
+                    "{names:?}, {op:?}"
+                );
             }
             // Also deep in it. But the folder as a whole can move, and what is beside it can change.
             remote = changed(&remote, &[create(10, 1, "info", Kind::Folder)]);

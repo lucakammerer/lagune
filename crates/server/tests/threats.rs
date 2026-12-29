@@ -240,7 +240,9 @@ fn a_folder_does_not_become_a_repository_because_of_another_device() {
         assert!(error.starts_with("\"docs\": it is a repository"), "{error}");
         assert!(!has_run(&docs));
     }
-    let names = fs::read_dir(&docs).unwrap().map(|it| it.unwrap().file_name());
+    let names = fs::read_dir(&docs)
+        .unwrap()
+        .map(|it| it.unwrap().file_name());
     let mut names: Vec<_> = names.collect();
     names.sort_unstable();
     // Everything else gets here, or anybody could stop the sync of a folder like that.
@@ -284,7 +286,10 @@ fn another_device_changes_nothing_in_a_repository_without_git_folder() {
     for _ in 0..2 {
         sync(&process, &folder).unwrap_err();
         for path in ["HEAD", "config", "objects/x", "description"] {
-            assert_eq!(read(&folder, &format!("own.git/{path}")).as_deref(), Some("own"));
+            assert_eq!(
+                read(&folder, &format!("own.git/{path}")).as_deref(),
+                Some("own")
+            );
         }
         assert!(!own.join("hooks").exists());
     }

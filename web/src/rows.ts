@@ -2,7 +2,7 @@
 // pictures and whatever is just done to it stay, and so that a new order can be seen as a movement.
 
 import type { Entry } from "./api.ts";
-import { enter, flip, leave, places, toPixels } from "./motion.ts";
+import { enter, flip, leave, lookOf, places, toPixels } from "./motion.ts";
 import { type By, date, size } from "./names.ts";
 import { button, create, drawing, icon, iconButton, newName, type Place, refocus, ring, shown } from "./page.ts";
 import { isImage, showThumb } from "./thumbs.ts";
@@ -153,12 +153,13 @@ export class List {
       next.set(row.id, this.#update(row, old));
     }
     const order = [...this.#shown.keys()];
+    const going = new Map<HTMLElement, DOMRect>();
     for (const [id, old] of this.#shown) {
       if (next.get(id)?.element === old.element) continue;
       const place = before.get(id);
       // The new one of the same file takes its place at once.
-      if (place && !next.has(id)) this.#fade(old.element, place);
-      else old.element.remove();
+      if (place && !next.has(id)) going.set(old.element, place);
+      old.element.remove();
     }
     this.#shown = next;
     let cursor = this.#rows.firstChild;
@@ -172,6 +173,7 @@ export class List {
       if (element === cursor) cursor = cursor.nextSibling;
       else this.#rows.insertBefore(element, cursor);
     }
+    this.#fade(going);
     this.#count();
     this.#watch();
     if (isMoving) {
@@ -526,19 +528,26 @@ export class List {
     );
   }
 
-  /** It stays where it was until nobody sees it any more, below the others that take its place. */
-  #fade(element: HTMLElement, place: DOMRect): void {
+  /**
+   * They stay where they were until nobody sees them any more, below the others that take their place. All of them
+   * at once, or the browser would arrange the whole list again for each one.
+   */
+  #fade(going: Map<HTMLElement, DOMRect>): void {
+    if (going.size === 0) return;
     const box = this.#ghosts.getBoundingClientRect();
-    for (const one of [element, ...element.querySelectorAll<HTMLElement>("[data-id]")]) delete one.dataset["id"];
-    element.classList.remove("moving", "busy");
-    Object.assign(element.style, {
-      left: `${place.left - box.left}px`,
-      top: `${place.top - box.top}px`,
-      width: `${place.width}px`,
-      height: `${place.height}px`,
-    });
-    this.#ghosts.append(element);
-    leave(element, { opacity: 0, transform: "scale(.96)" }, 180);
+    for (const [element, place] of going) {
+      for (const one of [element, ...element.querySelectorAll<HTMLElement>("[data-id]")]) delete one.dataset["id"];
+      element.classList.remove("moving", "busy");
+      Object.assign(element.style, {
+        left: `${place.left - box.left}px`,
+        top: `${place.top - box.top}px`,
+        width: `${place.width}px`,
+        height: `${place.height}px`,
+      });
+      this.#ghosts.append(element);
+    }
+    const looks = [...going.keys()].map((element) => [element, lookOf(element)] as const);
+    for (const [element, look] of looks) leave(element, { opacity: 0, transform: "scale(.96)" }, 180, undefined, false, look);
   }
 
   #watch(): void {

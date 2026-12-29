@@ -473,6 +473,24 @@ test("whoever scrolls up a little in the tiles still sees the first of them in t
   assert.ok(Math.abs(after - before) < 2, `row ${tile} from ${before} to ${after}`);
 });
 
+test("another order arranges the list only a few times", async (t) => {
+  const page = await openLong(t);
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Performance.enable");
+  const count = async () => {
+    const { metrics } = await cdp.send("Performance.getMetrics");
+    return metrics.find(({ name }) => name === "LayoutCount")?.value ?? 0;
+  };
+  await page.locator(VIEW).evaluate((view) => { view.scrollTop = 0; });
+  await still(page);
+  const before = await count();
+  await page.getByRole("button", { name: "Geändert" }).evaluate((button: HTMLElement) => button.click());
+  const layouts = (await count()) - before;
+  t.diagnostic(`layouts: ${layouts}`);
+  assert.equal(await page.locator(`${VIEW} .fs .go .cut`).first().textContent(), "file 1500 with a long name with a long name with a long name.txt");
+  assert.ok(layouts < 15, `${layouts} layouts`);
+});
+
 test("the keyboard goes to the next row, also while that one is still empty", async (t) => {
   const page = await openLong(t);
   const at = () =>

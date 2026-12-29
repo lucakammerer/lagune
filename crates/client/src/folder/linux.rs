@@ -40,6 +40,9 @@ pub(super) const FINDER_FILES: &[&str] = &[];
 /// There is an event as soon as a program writes to a file.
 pub(super) const PAUSE_PER_FILE: Option<Duration> = None;
 
+/// They are about the folder itself, wherever it is.
+pub(super) const EVENTS_NAME_PLACES: bool = false;
+
 /// They are there as soon as something has happened.
 pub(super) const HAS_LATE_EVENTS: bool = false;
 

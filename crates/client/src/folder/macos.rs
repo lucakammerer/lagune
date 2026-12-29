@@ -56,6 +56,10 @@ const DEAF: Duration = Duration::from_secs(600);
 /// then. That takes some microseconds for each, and never more than about a hundredth of a processor.
 pub(super) const PAUSE_PER_FILE: Option<Duration> = Some(Duration::from_millis(1));
 
+/// What came into a folder while that was elsewhere has an event about that other place. So whenever a folder
+/// moves, anything may have come with it.
+pub(super) const EVENTS_NAME_PLACES: bool = true;
+
 /// To hear of the last ones takes about 20 milliseconds. That is too long to do it for every file.
 pub(super) const HAS_LATE_EVENTS: bool = true;
 

@@ -907,7 +907,7 @@ impl Folder {
         let mut ids = self.keys.ids(&key);
         let is_folder = FileType::from_raw_mode(stat.st_mode) == FileType::Directory;
         Ok(match is_folder {
-            true => ids.all(|id| self.local().get(id).is_none()),
+            true => system::EVENTS_NAME_PLACES || ids.all(|id| self.local().get(id).is_none()),
             false => ids.any(|id| missing.contains(&id)),
         })
     }

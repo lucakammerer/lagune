@@ -3084,3 +3084,55 @@ fn a_folder_that_came_back_stays_without_the_reason() {
         assert_eq!(on_server(&world), paths(&[".gitignore=y", "a/"]));
     }
 }
+
+/// The second user makes a file one with rules and then moves it into a folder that only these leave out. The
+/// device already knows by then that the first one has changed the file, and cannot say whose change it was. So
+/// the folder stays ignored, and both versions stay. The simulator has to notice if one does not.
+#[test]
+fn rules_that_go_where_they_forbid_everything_stay_in_both_versions() {
+    let wrong = [
+        None,
+        Some((0, ".gitignore", None)),
+        Some((0, ".gitignore", Some("z"))),
+        Some((1, "b/x", None)),
+    ];
+    for (wrong, seed) in with_seeds(wrong) {
+        let mut world = world(seed);
+        world.users.have_rules = true;
+        act(&mut world, 0, |disk, rng| {
+            disk.create("a".into(), Some(b"b/".into()), rng);
+        });
+        world.settle().unwrap();
+        act(&mut world, 1, |disk, rng| {
+            disk.create("b".into(), None, rng);
+            disk.relocate("a", ".gitignore");
+        });
+        act(&mut world, 0, |disk, _| {
+            let id = disk.get("a").unwrap().id;
+            let bytes = Some(b"new".into());
+            disk.put("a".into(), Entry { id, bytes });
+        });
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        act(&mut world, 1, |disk, _| disk.relocate(".gitignore", "b/x"));
+        for _ in 0..2 {
+            world.step(1, None).unwrap();
+        }
+        for device in [1, 0] {
+            world.catch_up(device).unwrap();
+        }
+        if let Some((device, path, new)) = wrong {
+            let disk = &mut world.disks[device];
+            match new {
+                Some(new) => disk.relocate(path, new),
+                None => drop(disk.remove(path)),
+            }
+            assert!(world.settle().is_err(), "seed {seed}");
+            continue;
+        }
+        assert_eq!(world.settle(), Ok(()), "seed {seed}");
+        assert_eq!(on_server(&world), paths(&[".gitignore=new"]));
+        let expected = paths(&[".gitignore=new", "b/", "b/x=b/"]);
+        assert_eq!(on_disk(&world, 1), expected);
+    }
+}

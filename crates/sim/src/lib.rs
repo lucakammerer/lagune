@@ -655,8 +655,8 @@ impl World {
             let is_only_here = |(id, item): &(&FileId, &Item)| !this.has_synced(**id, &item.place);
             let only_here = items.iter().filter(is_only_here);
             let only_here = only_here.map(|(id, _)| *id).collect();
-            let had = |id, name: &str| self.server.had_name(id, name);
-            self.users.change_ids(&new_ids, &items, &only_here, had);
+            let users = &mut self.users;
+            users.change_ids(&new_ids, &items, &only_here, &self.server);
         }
         let returning = std::mem::take(&mut self.devices[device].returning);
         if !returning.is_empty() {

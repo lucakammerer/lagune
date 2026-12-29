@@ -161,7 +161,9 @@ fn measure(synced: &Path, lagune: &str, files: usize) -> bool {
             for other in env::var("PROGRAMS").unwrap().split(' ') {
                 let name = Path::new(other).file_name().unwrap().to_str().unwrap();
                 let mut watcher = Command::new("sh");
-                watcher.args(["-c", &profile]).env("OTHER", format!("{name}-{round}"));
+                watcher
+                    .args(["-c", &profile])
+                    .env("OTHER", format!("{name}-{round}"));
                 let mut watcher = watcher.spawn().unwrap();
                 thread::sleep(Duration::from_secs(1));
                 let start = Instant::now();
@@ -169,7 +171,8 @@ fn measure(synced: &Path, lagune: &str, files: usize) -> bool {
                 program.env("XDG_STATE_HOME", &folder);
                 let device = Running::start(program, synced);
                 let took = start.elapsed();
-                println!("start of {name}: {took:.2?}, {} MB", device.memory() / 1_000_000);
+                let megabytes = device.memory() / 1_000_000;
+                println!("start of {name}: {took:.2?}, {megabytes} MB");
                 drop(device);
                 watcher.wait().unwrap();
             }

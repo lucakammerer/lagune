@@ -132,7 +132,8 @@ impl Tree {
     /// tree.
     pub fn new(nodes: Map<FileId, Node>) -> Option<Self> {
         // Sorted, so that no entry of the map has to make room for another one.
-        let mut keys: Vec<_> = nodes.iter().map(|(&id, node)| place_key(id, node)).collect();
+        let keys = nodes.iter().map(|(&id, node)| place_key(id, node));
+        let mut keys: Vec<_> = keys.collect();
         keys.sort_unstable();
         if nodes.contains_key(&FileId::ROOT) || !nodes.iter().all(|(_, node)| is_name(&node.name)) {
             return None;

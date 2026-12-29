@@ -11,7 +11,7 @@ use std::{
 };
 
 use blake3::Hash;
-use engine::{FileId, Kind, Node, Op, Synced, Tree};
+use engine::{FileId, Map, Op, Synced, Tree};
 use protocol::{Cursor, decode, encode};
 use rusqlite::{Connection, ErrorCode, OptionalExtension, types::Value};
 use rustix::{
@@ -141,25 +141,28 @@ impl State {
 
     /// What is stored now, without the changes that were not committed.
     pub fn loaded(&self) -> io::Result<Loaded> {
-        // Of each part, only one entry at a time is in memory as it is stored.
-        let mut nodes = BTreeMap::<_, Vec<_>>::new();
+        // Of each part, only one entry at a time is in memory as it is stored. They come sorted, so that
+        // none has to make room for another one.
+        let mut nodes = Map::default();
         self.read(Part::Remote, |key, value| {
-            let node: Node = decode(value)?;
-            let siblings = nodes.entry(node.parent).or_default();
-            siblings.push((id(key)?, node));
+            nodes.insert(id(key)?, decode(value)?);
             Ok(())
         })?;
-        let remote = tree(nodes)?;
+        let remote = Tree::new(nodes).ok_or_else(damaged)?;
         let mut synced = Synced::default();
         self.read(Part::Synced, |key, value| {
             synced.load(id(key)?, decode(value)?);
             Ok(())
         })?;
         synced.share(&remote);
-        let mut keys = Keys::default();
+        let (mut keys, mut prepared) = (Map::default(), BTreeMap::new());
         self.read(Part::Key, |key, value| {
             let (id_part, key) = key.split_at_checked(16).ok_or_else(damaged)?;
-            keys.load(id(id_part)?, key.into(), decode(value)?);
+            let (id, key) = (id(id_part)?, key.into());
+            match decode(value)? {
+                true => _ = prepared.insert(id, key),
+                false => keys.insert(id, key),
+            }
             Ok(())
         })?;
         let seen: i64 = self.single(SEEN)?.unwrap_or_default();
@@ -174,7 +177,7 @@ impl State {
             sent: self.single(SENT)?.unwrap_or_default(),
             pending: self.single(PENDING)?.unwrap_or_default(),
             mark: self.single(MARK)?,
-            keys,
+            keys: Keys::new(keys, prepared),
         })
     }
 
@@ -340,31 +343,6 @@ pub fn is_running(folder: &Path) -> io::Result<bool> {
         Ok(file) => Ok(fcntl_getlk(&file, &Flock::from(FlockType::WriteLock))?.is_some()),
         Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error),
-    }
-}
-
-/// The tree of these nodes by parent.
-fn tree(mut nodes: BTreeMap<FileId, Vec<(FileId, Node)>>) -> io::Result<Tree> {
-    let mut tree = Tree::default();
-    let mut folders = vec![FileId::ROOT];
-    while let Some(folder) = folders.pop() {
-        for (id, node) in nodes.remove(&folder).unwrap_or_default() {
-            if node.kind == Kind::Folder {
-                folders.push(id);
-            }
-            let Node { parent, name, kind } = node;
-            let op = Op::Create {
-                id,
-                parent,
-                name,
-                kind,
-            };
-            tree.apply(&op).map_err(|_| damaged())?;
-        }
-    }
-    match nodes.is_empty() {
-        true => Ok(tree),
-        false => Err(damaged()),
     }
 }
 

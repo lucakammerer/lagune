@@ -51,6 +51,7 @@ async function open(t: TestContext, policy = PAGE_POLICY): Promise<Bare> {
 declare const api: typeof import("../src/api.ts");
 declare const upload: typeof import("../src/upload.ts");
 declare const preview: typeof import("../src/preview.ts");
+declare const queue: InstanceType<typeof upload.Queue>;
 
 test("an upload says how far it is, and stops at once", async (t) => {
   const { page, server } = await open(t);
@@ -71,7 +72,7 @@ test("an upload says how far it is, and stops at once", async (t) => {
   release();
   assert.equal(states[0], "stopped");
   assert.ok(sent > 0 && sent < all, `${sent} of ${all}`);
-  await page.waitForFunction("queue.items[1].state === 'done'");
+  await page.waitForFunction(() => queue.items[1]?.state === "done");
   assert.deepEqual([...server.ada.tree.values()].map(({ name }) => name), ["small"]);
 });
 

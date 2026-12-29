@@ -23,6 +23,7 @@ rustix = { version = "1.1.7", features = ["event", "fs", "process", "time"] }
 serde = { version = "1.0.230", default-features = false }
 socket2 = { version = "0.6.7", features = ["all"] }
 storage = { path = "../storage" }
+unicode-normalization = "0.1"
 ureq = { version = "3.6.0", default-features = false, features = ["platform-verifier", "rustls"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
@@ -31,7 +32,11 @@ name-to-handle-at = "0.1.0"
 [target.'cfg(target_os = "macos")'.dependencies]
 exacl = "0.13.0"
 fsevents = { path = "../fsevents" }
-unicode-normalization = "0.1.26"
 
 [dev-dependencies]
 server = { path = "../server" }
+
+# It starts itself again as the server.
+[[test]]
+name = "program_kills"
+harness = false

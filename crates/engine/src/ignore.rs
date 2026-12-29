@@ -11,11 +11,21 @@ pub(crate) fn is_git_folder(name: &str) -> bool {
 /// Whether some disk may open what is called `name` as `other`.
 pub(crate) fn is_called(name: &str, other: &str) -> bool {
     let mut rest = name.chars().filter(|&sign| !is_invisible(sign));
-    let is_next = |sign: char| rest.next().is_some_and(|it| it.eq_ignore_ascii_case(&sign));
+    let is_next = |sign: char| rest.next().is_some_and(|it| folded(it) == folded(sign));
     let starts_like_it = other.chars().all(is_next);
     let end = rest.find(|sign| !['.', ' '].contains(sign));
     // On Windows, a colon ends the name of a file, and a backslash that of a folder.
     starts_like_it && end.is_none_or(|sign| [':', '\\'].contains(&sign))
+}
+
+/// Without the difference between capital and small letters, as a disk may compare names. For Unicode, two
+/// more signs are the same as an ASCII letter.
+fn folded(sign: char) -> char {
+    match sign {
+        '\u{17f}' => 's',
+        '\u{212a}' => 'k',
+        _ => sign.to_ascii_lowercase(),
+    }
 }
 
 fn is_invisible(sign: char) -> bool {

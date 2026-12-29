@@ -136,9 +136,10 @@ fn others_make_no_folder_a_repository() {
         create(3, 2, "x", file(3)),
     ];
     let start = changed(&Tree::default(), &start);
-    let cases: [(&[&str], bool); 6] = [
+    let cases: [(&[&str], bool); 7] = [
         (&["HEAD", "objects", "refs"], true),
         (&["head", "Objects", "refs. "], true),
+        (&["HEAD", "object\u{17f}", "Ref\u{17f}"], true),
         (&["HEAD", "commondir"], true),
         (&["HEAD", "objects"], false),
         (&["objects", "refs", "commondir"], false),

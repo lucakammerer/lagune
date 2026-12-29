@@ -129,6 +129,7 @@ struct Found {
     limit: usize,
     folders: usize,
     synced: Size,
+    absent: Section,
     by_rule: Section,
     git: Section,
     links: Section,
@@ -195,6 +196,10 @@ impl Found {
                     self.folders += 1;
                     to_do.push((child, here.clone(), OsString::from(&node.name)));
                     continue;
+                }
+                if is_placeholder(&node.name) {
+                    let line = format!("{path:?}");
+                    self.absent.add(self.limit, Size::default(), line);
                 }
                 let stat = statat(&here, &*node.name, AtFlags::SYMLINK_NOFOLLOW);
                 let size = stat.as_ref().map_or(Size::unknown(), Size::of_file);
@@ -278,6 +283,12 @@ impl Found {
             self.synced, self.folders
         );
         let limit = self.limit;
+        let title = format!(
+            "Files that are not here: {}. Another program has only put something small in their place, and \
+             that is all a sync would take. Let it load them first:",
+            self.absent.count
+        );
+        self.absent.describe(limit, &title, &mut text);
         let title = "Another program syncs this too, or did. Let only one do that, or they undo what the \
                      other one does:";
         self.clouds.describe(limit, title, &mut text);
@@ -379,6 +390,12 @@ fn program_of(name: &str, is_folder: bool) -> Option<&'static str> {
         ".stfolder" => Some("Syncthing"),
         _ => None,
     }
+}
+
+/// Whether another program has put this in the place of a file that it has not loaded.
+fn is_placeholder(name: &str) -> bool {
+    let mut ends = [".nextcloud", ".owncloud"].into_iter();
+    ends.any(|end| name.ends_with(end)) || name.starts_with('.') && name.ends_with(".icloud")
 }
 
 /// Whether Windows cannot have a file with this name.

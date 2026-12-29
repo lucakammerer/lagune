@@ -616,8 +616,9 @@ fn check_promises_what_the_sync_does() {
     fs::hard_link(laptop.path("one"), laptop.path("one too")).unwrap();
     let alike = ["Photo.jpg", "photo.JPG", "caf\u{e9}", "cafe\u{301}"];
     let forbidden = ["what?", "aux.txt", "end."];
-    // Nextcloud makes something like that.
-    for name in alike.iter().chain(&forbidden).chain(&[".sync_1a2b.db"]) {
+    // Nextcloud and a Mac make something like that.
+    let clouds = [".sync_1a2b.db", "film.mp4.nextcloud", ".photo.heic.icloud"];
+    for name in alike.iter().chain(&forbidden).chain(&clouds) {
         laptop.write(name, name);
     }
     let long = ["long"; 11].concat();
@@ -643,6 +644,7 @@ fn check_promises_what_the_sync_does() {
     let (short, text) = (check(&[]), check(&["--all"]));
     assert!(looks_of(&laptop.folder.join("synced")) == before);
     for expected in [
+        "Files that are not here: 2.",
         "leaves this out: 27, 1.8 KB, files: 27",
         "Git repositories: 1.",
         "Symbolic links: 1.",

@@ -479,8 +479,8 @@ impl History {
             self.server = None;
         }
         let mut dead = 0;
-        for who in 0..2 {
-            let program = &mut self.computers[who].program;
+        for (who, computer) in self.computers.iter_mut().enumerate() {
+            let program = &mut computer.program;
             let is_dead = program.as_mut().is_none_or(Process::is_dead);
             assert!(is_killed(who) || !is_dead, "computer {who} just stopped");
             if is_killed(who) {

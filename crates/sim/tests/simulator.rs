@@ -2,7 +2,7 @@
 
 use std::{path::Path, process::Command, thread};
 
-use engine::{Aside, FileId, Kind, Node, Op, Tree};
+use engine::{Aside, FileId, IgnoreFiles, Kind, Node, Op, Rules, Tree};
 use sim::{Engine, Merge, Plan, check, check_on_disk};
 
 const SEEDS: std::ops::Range<u64> = 0..2000;
@@ -286,6 +286,21 @@ fn what_was_in_a_moved_folder_may_stay_when_the_folder_is_moved_back() {
     for seed in [15149904787467700777, 1603553156647046993] {
         assert_eq!(check(seed, Engine::default()), Ok(()));
     }
+}
+
+/// Others delete a folder, and it stays on one device because of what is ignored in it. Its user moves the
+/// folder around it, which was deleted too, so both come back. The simulator took the first one for ignored,
+/// because a rule matches it.
+#[test]
+fn a_folder_that_a_rule_matches_may_come_back_with_the_one_around_it() {
+    assert_eq!(check(615000084315, Engine::default()), Ok(()));
+}
+
+/// Others have moved a file with rules back while it is on a detour on this device, where the rules of its user
+/// have to make room for it. The simulator took it for one that is there, so nothing could stay ignored.
+#[test]
+fn what_is_ignored_may_stay_so_while_rules_are_on_a_detour() {
+    assert_eq!(check(917000227475, Engine::default()), Ok(()));
 }
 
 /// Those in which the server is restored from backups.
@@ -599,6 +614,25 @@ fn catches_an_engine_that_sends_ignored_files() {
 fn catches_an_engine_that_never_stops_waiting_for_rules() {
     let failure = caught_engine(Engine {
         waits_for_rules: |_, op, _, _, _| matches!(op, Op::Create { .. }),
+        ..Engine::default()
+    });
+    assert!(failure.contains("does not sync"), "{failure}");
+}
+
+/// What was ignored when others changed the rules stays so, also after its user allows it. This engine thinks
+/// that they had allowed more before.
+#[test]
+fn catches_an_engine_that_lets_nobody_allow_what_was_ignored() {
+    let failure = caught_engine(Engine {
+        keep_ignored: |synced, remote, local, ignored, held| {
+            let allowed = Rules::new(IgnoreFiles {
+                gitignore: &b"!*\n".repeat(100),
+                ..IgnoreFiles::default()
+            });
+            let said = allowed.said("a", false);
+            let ignored = ignored.keys().map(|id| (*id, said)).collect();
+            synced.keep_ignored(remote, local, &ignored, held);
+        },
         ..Engine::default()
     });
     assert!(failure.contains("does not sync"), "{failure}");

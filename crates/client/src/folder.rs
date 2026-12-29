@@ -23,8 +23,8 @@ use std::{
 };
 
 use engine::{
-    Content, FileId, IgnoreFiles, Kind, Map, Node, Op, RULE_FILES, Rules, Scan, Synced, Tracked,
-    Tree, UNFINISHED,
+    Content, FileId, IgnoreFiles, Kind, Map, Node, Op, RULE_FILES, Rules, Said, Scan, Synced,
+    Tracked, Tree, UNFINISHED,
 };
 use rustix::{
     fs::{
@@ -222,8 +222,8 @@ struct Found {
     local: Tree,
     ignored: BTreeSet<FileId>,
     left_out: BTreeMap<FileId, Reason>,
-    /// What is ignored although no rule matches it any more.
-    without_rule: BTreeSet<FileId>,
+    /// What is ignored because of the rules, with what they say if none leaves it out any more.
+    by_rules: BTreeMap<FileId, Option<Said>>,
     /// The files that need not be read again as long as they look like this.
     stamps: Map<FileId, Stamp>,
     /// The folders that have to be read again. All others need not be as long as there is no event.
@@ -424,6 +424,11 @@ impl Folder {
         &self.found.left_out
     }
 
+    /// The rest of that, with what [`Rules::said`] about it.
+    pub(crate) fn by_rules(&self) -> &BTreeMap<FileId, Option<Said>> {
+        &self.found.by_rules
+    }
+
     /// [`Folder::local`] and [`Folder::ignored`], but without what is closed where the server has
     /// something else. Merging would move that away, or make it one with a folder of the server. It
     /// stays, and only what the server has there has to wait, see [`Folder::in_the_way`].
@@ -493,7 +498,7 @@ impl Folder {
                     "Git's own data is never synced, so commits that were not pushed are only here"
                         .into()
                 }
-                None if self.found.without_rule.contains(&id) => {
+                None if matches!(self.by_rules().get(&id), Some(Some(_))) => {
                     "it was left out before and still is, although no rule says so any more. To sync \
                      it, rename it"
                         .into()
@@ -1702,7 +1707,7 @@ impl Found {
             local: Tree::default(),
             ignored: BTreeSet::new(),
             left_out: BTreeMap::new(),
-            without_rule: BTreeSet::new(),
+            by_rules: BTreeMap::new(),
             stamps: Map::default(),
             unsettled: BTreeSet::from([FileId::ROOT]),
             unread: BTreeSet::new(),
@@ -1763,7 +1768,7 @@ impl Found {
     fn decide_again(&mut self, id: FileId) {
         self.ignored.remove(&id);
         self.left_out.remove(&id);
-        self.without_rule.remove(&id);
+        self.by_rules.remove(&id);
     }
 
     /// Whether a scan knows already that the folder `id` is in its place.
@@ -1818,10 +1823,7 @@ impl Found {
         self.stamps.remove(&id);
         self.left_out.remove(&id);
         self.ignored.insert(id);
-        match rules.is_ignored(name, is_folder) {
-            true => self.without_rule.remove(&id),
-            false => self.without_rule.insert(id),
-        };
+        self.by_rules.insert(id, rules.said(name, is_folder));
     }
 
     /// Makes the next scan read the folder `id` and those above it.

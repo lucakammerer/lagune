@@ -25,9 +25,9 @@ fail() {
   exit 1
 }
 trap 'fail "line $LINENO"' ERR
-# Until a command succeeds.
+# Until a command succeeds. `limit` is for what takes longer than a minute.
 wait_for() {
-  local problem=$1 end=$((SECONDS + 60))
+  local problem=$1 end=$((SECONDS + ${limit:-60}))
   shift
   until "$@" > /dev/null 2>&1; do
     [ $SECONDS -lt $end ] || fail "$problem"
@@ -38,9 +38,12 @@ events() { osascript -e "tell application \"System Events\" to $*"; }
 ui() { events "tell process \"Lagune\" to $*"; }
 key() { events "key code $1"; }
 type() { events "keystroke \"$1\""; }
+# The only button there. Return can go to the window in which macOS suggests a password.
+press() { ui "click button 1 of group 1 of window \"Lagune\""; }
 # Those of the app, and not of the other computer below.
 syncs() { pgrep -f "Helpers/lagune sync $HOME"; }
 no_syncs() { ! syncs; }
+is_one() { [ "$(pgrep -x Lagune | wc -l)" -eq 1 ]; }
 is_state() { [ "$("$lagune" status --json | plutil -extract state raw -)" = "$1" ]; }
 # By its name, because what macOS suggests for a password is a window too.
 has_window() { ui "get name of window \"Lagune\""; }
@@ -101,18 +104,25 @@ serve() {
 sign_in() {
   sleep 1
   ui "set frontmost to true"
-  type "localhost:4850"
+  type "${2:-localhost:4850}"
   key 48
   type ada
   key 48
   type "$1"
-  key 36
+  press
 }
 # Each counts once.
 new_code() {
   sleep $((31 - $(date +%s) % 30))
   type "$(code)"
+  press
+}
+# With the keys, which the question has to get too.
+sign_out() {
+  menu
+  type Sign
   key 36
+  wait_for "it does not ask" ui "get button \"Sign out\" of sheet 1 of window \"Lagune\""
 }
 dark() { events "tell appearance preferences to set dark mode to $1"; }
 
@@ -128,10 +138,21 @@ grep -q security-framework "$volume/Lagune.app/Contents/Resources/THIRD_PARTY.tx
 open "$volume/Lagune.app"
 wait_for "it does not start from the image" has_window
 sips -s format png "$volume/Lagune.app/Contents/Resources/Lagune.icns" --out "$shots/icon.png" > /dev/null
+cp -R "$volume/Lagune.app" /Applications
+open "$app"
+is_installed() { is_one && ps -o command= -p "$(pgrep -x Lagune)" | grep "^$app"; }
+wait_for "the one from the image does not make way" is_installed
 pkill -x Lagune
 wait_for "it does not end" eval '! pgrep -x Lagune'
-cp -R "$volume/Lagune.app" /Applications
 hdiutil detach "$volume"
+for _ in 1 2 3; do
+  open -n "$app" &
+  open -n "$app" &
+  sleep 5
+  is_one || fail "of two that start at once, not one stays: $(pgrep -x Lagune | wc -l)"
+  pkill -x Lagune
+  wait_for "it does not end" eval '! pgrep -x Lagune'
+done
 
 say "A server with an account that has a second factor"
 mkdir "$work/server"
@@ -169,23 +190,21 @@ for language in en de; do
   [ $language = de ] || { pkill -x Lagune; wait_for "it does not end" eval '! pgrep -x Lagune'; }
 done
 dark false
-ui "set frontmost to true"
+# Without `https`, and with a certificate that nobody trusts.
+openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=localhost -days 1 -keyout "$work/key" -out "$work/certificate" 2> /dev/null
+openssl s_server -accept 4851 -key "$work/key" -cert "$work/certificate" -quiet > /dev/null 2>&1 &
+sign_in "a wrong one" 0.0.0.0:4851
+wait_for "a wrong certificate is not named" shows "Das Zertifikat des Servers"
+picture sign-in-certificate
 type "localhost:4850"
-key 48
-type ada
-key 48
-type "a wrong one"
-key 36
+press
 wait_for "a wrong password is not named" shows "Passwort ist falsch"
 picture sign-in-wrong-password
 type "$password"
-key 36
+press
 wait_for "nobody asks for the code" shows "auch den Code"
 picture sign-in-code
-# Each counts once, and the other computer has had this one.
-sleep $((31 - $(date +%s) % 30))
-type "$(code)"
-key 36
+new_code
 wait_for "it does not sign in" is_state stopped
 grep -q '^keychain ' ~/.local/state/lagune/login || fail "the token is in the file"
 ! grep -rq "$password" ~/.local/state/lagune || fail "the password is on the disk"
@@ -196,6 +215,18 @@ for is_dark in false true; do
   dark $is_dark
   picture "folder-de-$is_dark"
 done
+ui "click button \"Anderer Ordner …\" of group 1 of window \"Lagune\"" > /dev/null 2>&1 || true
+sleep 3
+events 'keystroke "h" using {command down, shift down}' || true
+sleep 2
+key 36
+sleep 2
+screencapture -x "$shots/home-folder-de.png"
+ui "get entire contents of every window" | cut -c1-3000 || true
+key 36
+sleep 1
+key 53
+sleep 1
 key 36
 sleep 0.7
 picture_of_mark mark-syncing
@@ -240,13 +271,22 @@ kill -CONT "$(syncs)" "$(pgrep -x Lagune)"
 wait_for "it does not wake up" is_same
 [ "$(find ~/Lagune -name '*.txt' | wc -l)" -eq 303 ] || fail "something is gone"
 
+say "lagune stands still"
+kill -STOP "$(syncs)"
+echo stuck > ~/Lagune/stuck.txt
+limit=120 wait_for "nobody sees that nothing happens" says "braucht dich"
+picture stuck-de
+press
+wait_for "it does not go on" is_same
+[ "$(syncs | wc -l)" -eq 1 ] || fail "two of them run"
+
 say "The folder is away for a while"
 mv ~/Lagune ~/elsewhere
 wait_for "nobody misses the folder" says "braucht dich"
 picture away-de
 picture_of_mark mark-away
 sleep 12
-[ "$(find "$work/there" -name '*.txt' | wc -l)" -eq 303 ] || fail "it deletes what it does not see"
+[ "$(find "$work/there" -name '*.txt' | wc -l)" -eq 304 ] || fail "it deletes what it does not see"
 mv ~/elsewhere ~/Lagune
 wait_for "it does not find the folder again" says "Auf dem neuesten Stand"
 
@@ -282,6 +322,21 @@ say "Quit as at the end of a session"
 osascript -e 'tell application "Lagune" to quit'
 wait_for "the app does not end" eval '! pgrep -x Lagune'
 no_syncs || fail "lagune outlives the app"
+start en
+wait_for "it does not start again" says "Up to date"
+# It takes a moment then, and whoever opens it again meanwhile wants it to stay.
+kill -STOP "$(syncs)"
+osascript -e 'tell application "Lagune" to quit' > /dev/null 2>&1 &
+sleep 1
+open "$app"
+sleep 5
+wait_for "it does not stay" says "Up to date"
+echo again > ~/Lagune/again.txt
+wait_for "it does not go on" is_same
+kill -STOP "$(syncs)"
+osascript -e 'tell application "Lagune" to quit'
+wait_for "the app does not end" eval '! pgrep -x Lagune'
+no_syncs || fail "lagune outlives the app"
 
 say "The server is away for a while"
 start en
@@ -291,12 +346,18 @@ wait_for "nobody misses the server" says "No connection to the server"
 serve
 wait_for "it does not find the server again" says "Up to date"
 
-say "Sign out"
-menu
-# With the keys, which the question has to get too.
-type Sign
+say "Sign out, at first without an answer"
+kill -STOP "$server_process"
+sign_out
 key 36
-wait_for "it does not ask" ui "get button \"Sign out\" of sheet 1 of window \"Lagune\""
+wait_for "nobody says that it takes a moment" says "One moment"
+picture stopping-en
+wait_for "it waits for ever" shows "This Mac is still signed in"
+picture still-signed-in-en
+key 36
+kill -CONT "$server_process"
+wait_for "it does not go on" says "Up to date"
+sign_out
 picture sign-out-en
 key 36
 wait_for "it does not sign out" is_state signed_out
@@ -317,9 +378,9 @@ wait_for "no window" shows "With your account on your own server."
 sign_in "$password"
 wait_for "nobody asks for the code" shows "Enter the code"
 new_code
-is_asked_or_synced() { shows "What is in it already is uploaded" || says "Up to date"; }
-wait_for "nothing happens after signing in again" is_asked_or_synced
-! shows "What is in it already is uploaded" || key 36
+# It may be another account, so the folder from before does not count.
+wait_for "nobody asks for the folder" shows "What is in it already is uploaded"
+key 36
 wait_for "it does not sync after signing in again" says "Up to date"
 
 say "Signed out by another computer, and a wrong password after that"
@@ -330,5 +391,27 @@ open "$app"
 wait_for "no window" shows "This Mac was signed out"
 sign_in "a wrong one"
 wait_for "a wrong password is not named" shows "password is wrong"
+type "$password"
+press
+wait_for "nobody asks for the code" shows "Enter the code"
+new_code
+wait_for "nobody asks for the folder" shows "What is in it already is uploaded"
+
+say "A folder that does not work, and a login that is damaged"
+osascript -e 'tell application "Lagune" to quit'
+wait_for "the app does not end" eval '! pgrep -x Lagune'
+defaults write de.lucakammerer.lagune folder "$HOME"
+start de
+wait_for "nobody sees that it does not work" says "braucht dich"
+open "$app"
+wait_for "it does not say why" shows "was sich Lagune selbst merkt"
+picture unfit-de
+echo "?" > ~/.local/state/lagune/login
+wait_for "nobody sees that the login is damaged" shows "ist beschädigt"
+picture damaged-de
+choose "Diesen Mac abmelden …"
+wait_for "it does not ask" ui "get button \"Abmelden\" of sheet 1 of window \"Lagune\""
+key 36
+wait_for "it does not sign out" is_state signed_out
 
 say "Everything works"

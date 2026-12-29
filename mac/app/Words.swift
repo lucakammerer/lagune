@@ -42,6 +42,22 @@ func sentence(_ why: Why) -> String {
         return words(
             "Dieser Ordner geht nicht. Er liegt nicht auf einem Laufwerk mit APFS, oder ein anderes Programm wie iCloud synchronisiert ihn schon.",
             "This folder does not work. It is not on a disk with APFS, or another program such as iCloud syncs it already.")
+    case "holds_state":
+        return words(
+            "Dieser Ordner geht nicht, denn darin liegt auch, was sich Lagune selbst merkt. Nimm einen Ordner nur für Lagune, zum Beispiel einen neuen in deinem Benutzerordner.",
+            "This folder does not work, because it also contains what Lagune itself keeps. Use a folder only for Lagune, for example a new one in your home folder.")
+    case "damaged":
+        return words(
+            "Was sich Lagune auf diesem Mac merkt, ist beschädigt. Deine Dateien sind noch da. Wähl im Menü „Diesen Mac abmelden“ und melde dich neu an.",
+            "What Lagune keeps on this Mac is damaged. Your files are still there. Choose “Sign this Mac out” in the menu, and sign in again.")
+    case "no_program":
+        return words(
+            "Ein Teil von Lagune fehlt oder lässt sich nicht starten. Lade die App neu und ersetze sie.",
+            "A part of Lagune is missing or does not start. Download the app again and replace it.")
+    case "stuck":
+        return words(
+            "Seit einer Weile geht es nicht weiter. Vielleicht antwortet der Server nicht mehr.",
+            "Nothing has happened for a while. Maybe the server does not answer any more.")
     case "no_access":
         return words(
             "macOS lässt Lagune nicht in den Ordner. Erlauben kannst du das in den Systemeinstellungen unter Datenschutz & Sicherheit, Dateien & Ordner.",
@@ -61,7 +77,17 @@ func sentence(_ why: Why) -> String {
             "Der Speicher des Servers ist fast voll. Neues bleibt hier und wird gesendet, sobald wieder Platz ist.",
             "The storage of the server is almost full. What is new stays here and is sent as soon as there is space.")
     case "no_answer":
-        return words("Der Server antwortet nicht.", "The server does not answer.")
+        return words(
+            "Der Server antwortet nicht. Ist die Adresse richtig, und ist dieser Mac im Internet?",
+            "The server does not answer. Is the address right, and is this Mac online?")
+    case "no_lagune":
+        return words(
+            "Unter dieser Adresse antwortet kein Lagune-Server, oder er ist älter als diese App.",
+            "What answers at this address is not a Lagune server, or it is older than this app.")
+    case "wrong_certificate":
+        return words(
+            "Das Zertifikat des Servers ist ungültig. Vielleicht ist es abgelaufen, oder es gehört zu einer anderen Adresse. Es wurde nichts gesendet.",
+            "The certificate of the server is not valid. It may have expired, or belong to another address. Nothing was sent.")
     case "not_encrypted":
         return words(
             "Die Adresse muss mit https beginnen. Sonst könnte unterwegs jeder mitlesen.",
@@ -122,6 +148,7 @@ func sentence(_ item: Status.LeftOut) -> String {
     case "unreadable": return words("Es lässt sich nicht lesen.", "It cannot be read.")
     case "name_taken":
         return words("Der Name ist auf diesem Mac schon vergeben.", "Its name is taken on this Mac.")
+    case "damaged": return words("Es kam beschädigt an.", "It arrived damaged.")
     case "changes": return words("Es ändert sich die ganze Zeit.", "It changes all the time.")
     case "waits":
         return words(

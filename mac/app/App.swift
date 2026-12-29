@@ -9,6 +9,7 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private var window: NSWindow?
     private var changes: AnyCancellable?
+    private var isQuitting = false
 
     static func main() {
         // `lagune` may have ended before it has read all that it gets.
@@ -21,22 +22,42 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_: Notification) {
-        let id = Bundle.main.bundleIdentifier ?? ""
-        let others = NSRunningApplication.runningApplications(withBundleIdentifier: id).filter { $0 != .current }
-        // For example the one in the disk image beside the one in the applications. It shows its window.
-        if let other = others.first?.bundleURL {
-            NSWorkspace.shared.openApplication(at: other, configuration: .init()) { _, _ in exit(0) }
-            return
+        Task {
+            guard await isOnlyOne() else { exit(0) }
+            begin()
+            await sync.watch()
         }
+    }
+
+    /// If there is another one, that shows its window. Only one in a disk image makes way for one that is not,
+    /// because it cannot start at login. The lock ends with the app, and only one can have it if two start at once.
+    private func isOnlyOne() async -> Bool {
+        let folder = URL.applicationSupportDirectory.appending(path: "Lagune")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var isAsked = false
+        for _ in 0..<100 {
+            if open(folder.path, O_RDONLY | O_EXLOCK | O_NONBLOCK | O_CLOEXEC) >= 0 || errno != EWOULDBLOCK { return true }
+            let id = Bundle.main.bundleIdentifier ?? ""
+            let others = NSRunningApplication.runningApplications(withBundleIdentifier: id).filter { $0 != .current }
+            if let other = others.first, let place = other.bundleURL, !isAsked {
+                guard canStartAtLogin, !isInPlace(place) else {
+                    _ = try? await NSWorkspace.shared.openApplication(at: place, configuration: .init())
+                    return false
+                }
+                isAsked = other.terminate()
+            }
+            try? await Task.sleep(for: .milliseconds(100))
+        }
+        return false
+    }
+
+    private func begin() {
         NSApp.mainMenu = mainMenu()
         let menu = NSMenu()
         menu.delegate = self
         item.menu = menu
         show()
         changes = sync.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in self?.show() }
-        let center = NSWorkspace.shared.notificationCenter
-        center.addObserver(self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
-        Task { await sync.watch() }
     }
 
     /// Before the first look at the state, nobody knows whether the window is needed.
@@ -45,22 +66,24 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if now == .signedOut || now == .noFolder { openWindow() }
     }
 
-    /// Whoever starts it again, for example because the menu bar is full, wants to see something.
+    /// Whoever starts it again, for example because the menu bar is full, wants to see something. Also if it
+    /// was just about to quit.
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+        isQuitting = false
         openWindow()
         return false
     }
 
     /// Also when the user logs out or switches the Mac off. If this app is killed, `lagune` ends by itself.
     func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
+        isQuitting = true
         Task {
             await sync.stop()
-            app.reply(toApplicationShouldTerminate: true)
+            if !isQuitting { sync.restart() }
+            app.reply(toApplicationShouldTerminate: isQuitting)
         }
         return .terminateLater
     }
-
-    @objc private func wake() { sync.start() }
 
     // The menu bar
 
@@ -196,7 +219,7 @@ private func mark(_ now: Sync.Now?) -> NSImage {
     let badge: String?
     switch now {
     case nil, .synced: badge = nil
-    case .syncing, .waiting: badge = "arrow.triangle.2.circlepath"
+    case .syncing, .waiting, .stopping: badge = "arrow.triangle.2.circlepath"
     case .paused: badge = "pause.fill"
     case .signedOut, .noFolder, .needsYou: badge = "exclamationmark"
     }

@@ -243,6 +243,7 @@ private struct Overview: View {
         switch now {
         case .needsYou(let why): return sentence(why)
         case .waiting: return words("Lagune versucht es weiter.", "Lagune keeps trying.")
+        case .stopping: return words("Das dauert höchstens eine halbe Minute.", "This takes half a minute at most.")
         case .paused: return words("Bis du weitermachst, ändert sich nichts.", "Nothing changes until you go on.")
         default: return short(sync.folder ?? "")
         }
@@ -256,12 +257,12 @@ private struct Overview: View {
 
     /// What helps against that.
     @ViewBuilder private func action(_ why: Why) -> some View {
-        if ["not_there", "unfit_folder", "no_access"].contains(why.code) {
+        if ["not_there", "unfit_folder", "holds_state", "no_access"].contains(why.code) {
             Button(words("Ordner wählen …", "Choose folder…")) {
                 if let folder = askForFolder() { Task { await sync.choose(folder.path) } }
             }
-        } else if sync.ended != nil {
-            Button(words("Jetzt versuchen", "Try now")) { sync.start() }
+        } else if sync.ended != nil || sync.blind != nil || sync.isStuck {
+            Button(words("Jetzt versuchen", "Try now")) { Task { await sync.tryAgain() } }
         } else {
             pause
         }
@@ -303,6 +304,7 @@ extension Sync.Now {
         case .syncing(nil), .syncing(0?): return words("Der Ordner wird gelesen", "Reading the folder")
         case .syncing(1?): return words("Noch 1 Änderung", "1 change left")
         case .syncing(let left?): return words("Noch \(number(left)) Änderungen", "\(number(left)) changes left")
+        case .stopping: return words("Einen Moment", "One moment")
         case .waiting: return words("Keine Verbindung zum Server", "No connection to the server")
         // That goes away by itself, if it is not every time.
         case .needsYou(let why) where why.code == "crashed":
@@ -313,7 +315,11 @@ extension Sync.Now {
 }
 
 /// One in a disk image or in quarantine is somewhere else the next time.
-let canStartAtLogin = !["/Volumes/", "/private/var/folders/"].contains { Bundle.main.bundlePath.hasPrefix($0) }
+func isInPlace(_ app: URL) -> Bool {
+    !["/Volumes/", "/private/var/folders/"].contains { app.path.hasPrefix($0) }
+}
+
+let canStartAtLogin = isInPlace(Bundle.main.bundleURL)
 
 private func short(_ path: String) -> String { (path as NSString).abbreviatingWithTildeInPath }
 
@@ -322,5 +328,17 @@ private func askForFolder() -> URL? {
     let panel = NSOpenPanel()
     (panel.canChooseFiles, panel.canChooseDirectories, panel.canCreateDirectories) = (false, true, true)
     panel.prompt = words("Wählen", "Choose")
-    return panel.runModal() == .OK ? panel.url : nil
+    let check = FolderCheck()
+    panel.delegate = check
+    return withExtendedLifetime(check) { panel.runModal() == .OK ? panel.url : nil }
+}
+
+/// `lagune` would refuse that too, but only when the dialog is gone.
+private final class FolderCheck: NSObject, NSOpenSavePanelDelegate {
+    func panel(_: Any, validate url: URL) throws {
+        let state = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/state/lagune/")
+        guard state.path.hasPrefix(url.appending(path: "/").path) else { return }
+        let text = sentence(Why(code: "holds_state", text: ""))
+        throw NSError(domain: "Lagune", code: 1, userInfo: [NSLocalizedDescriptionKey: text])
+    }
 }

@@ -25,6 +25,11 @@ struct Status: Decodable, Equatable {
     let recent: [Change]
 }
 
+/// Not in `Status`, because it is another one each time.
+private struct Sign: Decodable {
+    let silent: Int?
+}
+
 struct Why: Decodable, Equatable {
     let code: String
     let text: String
@@ -78,6 +83,8 @@ private func failure(_ arguments: [String], input: String = "") async -> Why? {
 final class Sync: ObservableObject {
     enum Now: Equatable {
         case signedOut, noFolder, paused, synced
+        /// The user has signed out, for example, and the last sync still has to end.
+        case stopping
         /// How many changes are left, if that is known.
         case syncing(Int?)
         /// The server does not answer, which needs nobody to do anything.
@@ -86,13 +93,20 @@ final class Sync: ObservableObject {
     }
 
     @Published private(set) var status: Status?
+    /// Why nobody knows the state.
+    @Published private(set) var blind: Why?
+    /// `lagune sync` is there, but does nothing any more.
+    @Published private(set) var isStuck = false
     /// Why the last `lagune sync` has ended, unless this app ended it.
     @Published private(set) var ended: Why?
     @Published private(set) var folder = UserDefaults.standard.string(forKey: "folder")
 
     private var process: Process?
     private var input: Pipe?
-    private var isStopping = false
+    @Published private var isStopping = false
+    /// This clock does not count the sleep of the Mac, and after that `lagune` first has to say something.
+    private let clock = SuspendingClock()
+    private var silentSince: SuspendingClock.Instant?
     private var failures = 0
     private var next: Task<Void, Never>?
     /// The system would slow down an app without a window otherwise. The Mac may still sleep.
@@ -100,11 +114,14 @@ final class Sync: ObservableObject {
         options: .userInitiatedAllowingIdleSystemSleep, reason: "syncs a folder")
 
     var now: Now? {
+        if let blind { return .needsYou(blind) }
         guard let status else { return nil }
         if status.state == "signed_out" { return .signedOut }
         if folder == nil { return .noFolder }
         // Another one may run in the Terminal. Then this one waits for its end.
         if let ended, !status.running { return .needsYou(ended) }
+        if isStopping { return .stopping }
+        if isStuck { return .needsYou(Why(code: "stuck", text: "")) }
         switch status.state {
         case "paused": return .paused
         case "synced": return .synced
@@ -129,9 +146,18 @@ final class Sync: ObservableObject {
     }
 
     func refresh() async {
-        guard let status: Status = decode(await run(["status"]).output) else { return }
+        let output = await run(["status"]).output
+        let status: Status? = decode(output)
         // Whoever shows it need not do that again if nothing is new.
+        let blind = status == nil ? decode(output) ?? Why(code: "no_program", text: "") : nil
+        if blind != self.blind { self.blind = blind }
+        guard let status else { return }
         if status != self.status { self.status = status }
+        // `lagune` gives a sign every ten seconds, however long something takes.
+        let sign: Sign? = decode(output)
+        silentSince = (sign?.silent ?? 0) > 60 ? silentSince ?? clock.now : nil
+        let isStuck = silentSince.map { clock.now - $0 > .seconds(15) } ?? false
+        if isStuck != self.isStuck { self.isStuck = isStuck }
     }
 
     func start() {
@@ -180,12 +206,18 @@ final class Sync: ObservableObject {
         try? input?.fileHandleForWriting.close()
         let began = Date()
         while let process {
-            if began.timeIntervalSinceNow < -3 { kill(process.processIdentifier, SIGKILL) }
+            if began.timeIntervalSinceNow < -3, process.isRunning { kill(process.processIdentifier, SIGKILL) }
             try? await Task.sleep(for: .milliseconds(20))
         }
     }
 
-    private func restart() {
+    /// Now, and not only when it is time for the next attempt.
+    func tryAgain() async {
+        await stop()
+        restart()
+    }
+
+    func restart() {
         isStopping = false
         failures = 0
         start()

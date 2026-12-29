@@ -971,7 +971,19 @@ fn a_device_that_does_not_read_holds_up_no_other_one() {
     thread::sleep(Duration::from_secs(5));
     let (_, _, new) = log_in(&process, "new");
     let start = Instant::now();
-    let all = thread::spawn(move || new.sync(1, Cursor::START, &Batch::new()));
+    let all = thread::spawn(move || {
+        // It is more than a device takes at once.
+        let (mut cursor, mut count) = (Cursor::START, 0);
+        for number in 1.. {
+            let entries = new.sync(number, cursor, &Batch::new()).unwrap();
+            assert!(!entries.is_empty(), "there are only {count} entries");
+            cursor = cursor_after(cursor, &entries);
+            count += entries.len();
+            if count >= 700_000 {
+                break;
+            }
+        }
+    });
     // What happens meanwhile does not come into the middle of it.
     for number in 700_000u32.. {
         if all.is_finished() {
@@ -982,7 +994,7 @@ fn a_device_that_does_not_read_holds_up_no_other_one() {
         cursor = cursor_after(cursor, &entries);
     }
     println!("new device: {:?}", start.elapsed());
-    assert!(all.join().unwrap().unwrap().len() >= 700_000);
+    all.join().unwrap();
     let start = Instant::now();
     assert_eq!(first.get(&chunk).unwrap().len(), 1024 * 1024);
     let waited = start.elapsed();

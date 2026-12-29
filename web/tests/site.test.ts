@@ -503,6 +503,8 @@ for (const [width, height] of [[320, 568], [360, 640], [390, 844], [820, 1180], 
     const viewport = { width, height };
     for (const colorScheme of ["light", "dark"] as const) {
       const page = await open(t, "/", { viewport, colorScheme });
+      const tops = await page.locator(".view").evaluateAll((all) => all.map((it) => parseFloat(getComputedStyle(it).backgroundPositionY)));
+      assert.ok(tops.every((top) => top <= 0), `the picture begins at ${tops}`);
       for (const text of await page.locator(".scene :is(h1, h2, p, .btn), .top a").filter({ visible: true }).all()) {
         await text.scrollIntoViewIfNeeded();
         // The colour of the text, and then the same place without it.

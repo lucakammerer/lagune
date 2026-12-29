@@ -26,6 +26,10 @@ mod tests;
 /// For how long after its last part an upload can go on. The line can be gone for a night.
 const LIFE: Duration = Duration::from_secs(24 * 60 * 60);
 
+/// So long after something was deleted, every file system says that its space is free. XFS, Btrfs and ZFS do
+/// not know that at once.
+const LATE: Duration = Duration::from_secs(60);
+
 /// How many of them an account can have, those included that were done a moment ago.
 const MOST: usize = 64;
 
@@ -182,22 +186,36 @@ impl Server {
         }
     }
 
-    /// Does `work`, which reserves `bytes`. As long as the disk is too full for that, what was left behind of
-    /// other files goes, in any account: it must not keep out what somebody sends now.
+    /// Does `work`, which reserves `bytes`. If the disk is too full for that, what was left behind of other
+    /// files goes, in any account, and it is done once more: they must not keep out what somebody sends now.
+    ///
+    /// Whoever waits here may have the journal or an upload, so nothing below may wait for one of these.
     pub(crate) fn with_room<T>(
         &self,
         bytes: u64,
         mut work: impl FnMut() -> Result<T, Error>,
     ) -> Result<T, Error> {
-        let mut result = work();
-        while result.as_ref().is_err_and(space::is_full) && self.forget_oldest(bytes)? {
-            result = work();
+        let result = work();
+        if !result.as_ref().is_err_and(space::is_full) {
+            return result;
         }
+        let mut cleared = lock(&self.space.cleared);
+        // What went for somebody else meanwhile may be enough for this too.
+        let result = work();
+        if !result.as_ref().is_err_and(space::is_full)
+            || cleared.is_some_and(|time| time.elapsed() < LATE)
+            || !self.forget_oldest(bytes)?
+        {
+            return result;
+        }
+        let result = work();
+        let is_full = result.as_ref().is_err_and(space::is_full);
+        *cleared = is_full.then(Instant::now);
         result
     }
 
-    /// Forgets the upload that nobody has gone on with for the longest time. None if there would not be enough
-    /// space for `bytes` more even without all of these, and then it says so.
+    /// Forgets the uploads that nobody has gone on with for the longest time, as many as it takes for `bytes`
+    /// more. None if all of them would not be enough, and then it says so.
     fn forget_oldest(&self, bytes: u64) -> Result<bool, Error> {
         let servers = self.space.servers();
         let others = servers.iter().map(|other| &**other);
@@ -214,14 +232,24 @@ impl Server {
                 }
             }
         }
-        let sizes = idle.iter().map(|(_, size, ..)| *size);
-        let is_enough = sizes.sum::<u64>() >= self.space.missing_for(bytes)?;
-        let oldest = idle.into_iter().min_by_key(|(last, ..)| *last);
-        let Some((_, _, key, server)) = oldest.filter(|_| is_enough) else {
+        idle.sort_by_key(|(last, ..)| *last);
+        let missing = match self.space.missing_for(bytes)? {
+            // Only the system says that it is full.
+            0 => bytes,
+            missing => missing,
+        };
+        let mut freed = 0;
+        let last = idle.iter().position(|(_, size, ..)| {
+            freed += size;
+            freed >= missing
+        });
+        let Some(last) = last else {
             return Ok(false);
         };
-        // Unless somebody has gone on with it just now.
-        server.forget_uploads_if(|other, upload| *other == key && upload.is_idle(ROOM));
+        for (_, _, key, server) in &idle[..=last] {
+            // Unless somebody has gone on with it just now.
+            server.forget_uploads_if(|other, upload| other == key && upload.is_idle(ROOM));
+        }
         Ok(true)
     }
 

@@ -3,6 +3,7 @@ use std::{
     path::{Path, PathBuf},
     process,
     sync::atomic::{AtomicU64, Ordering},
+    thread,
 };
 
 use super::*;
@@ -175,11 +176,10 @@ fn what_was_left_behind_keeps_nobody_out() {
     fs::remove_dir_all(folder).unwrap();
 }
 
-/// Otherwise a file that never fits would cost everybody what they have sent so far, with every try.
-#[test]
-fn only_so_much_goes_as_somebody_needs() {
-    let folder = empty_folder("just-enough-room");
-    let (least, space) = disk(&folder, &[1, 2, 3]);
+/// Three uploads that nobody has gone on with for long, and a full disk.
+fn three_left(test: &str, names: &[u8]) -> (PathBuf, Arc<AtomicU64>, Arc<Server>) {
+    let folder = empty_folder(test);
+    let (least, space) = disk(&folder, names);
     let server = Server::open_with(&folder, space.clone(), None);
     let server = Arc::new(server.unwrap());
     space.share(&server);
@@ -189,12 +189,53 @@ fn only_so_much_goes_as_somebody_needs() {
     pass(&server, ROOM);
     space.pass(ROOM);
     least.store(0, Ordering::SeqCst);
-    let is_left = || [1, 2, 3].map(|name| is_there(&server, name));
-    let full = server.make_room(2, 3 * CHUNK).unwrap_err();
-    assert!(matches!(full, Error::Refused(Refusal::Full)), "{full:?}");
-    assert_eq!(is_left(), [true; 3]);
+    (folder, least, server)
+}
+
+fn are_left(server: &Server) -> [bool; 3] {
+    [1, 2, 3].map(|name| is_there(server, name))
+}
+
+fn is_full(result: Result<(), Error>) -> bool {
+    matches!(result, Err(Error::Refused(Refusal::Full)))
+}
+
+/// Otherwise a file that never fits would cost everybody what they have sent so far, with every try.
+#[test]
+fn only_so_much_goes_as_somebody_needs() {
+    let (folder, _, server) = three_left("just-enough-room", &[1, 2, 3]);
+    assert!(is_full(server.make_room(2, 3 * CHUNK)));
+    assert_eq!(are_left(&server), [true; 3]);
     server.make_room(2, 3 * CHUNK / 2).unwrap();
-    assert_eq!(is_left(), [false, false, true]);
-    drop(server);
+    assert_eq!(are_left(&server), [false, false, true]);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+/// As XFS, Btrfs and ZFS do it.
+#[test]
+fn not_all_goes_if_the_disk_says_only_later_what_is_free() {
+    let (folder, least, server) = three_left("late-room", &[]);
+    for _ in 0..3 {
+        assert!(is_full(server.make_room(2, CHUNK / 2)));
+        assert_eq!(are_left(&server), [false, true, true]);
+    }
+    least.store(CHUNK, Ordering::SeqCst);
+    server.make_room(2, CHUNK / 2).unwrap();
+    assert_eq!(are_left(&server), [false, true, true]);
+    fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn what_goes_for_one_is_there_for_the_next() {
+    let (folder, least, server) = three_left("room-for-two", &[]);
+    let clearing = lock(&server.space.cleared);
+    let same = server.clone();
+    // Not in a scope, which would wait for ever if this test failed.
+    let next = thread::spawn(move || same.make_room(2, CHUNK / 2));
+    thread::sleep(Duration::from_millis(100));
+    least.store(CHUNK, Ordering::SeqCst);
+    drop(clearing);
+    next.join().unwrap().unwrap();
+    assert_eq!(are_left(&server), [true; 3]);
     fs::remove_dir_all(folder).unwrap();
 }

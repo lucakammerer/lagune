@@ -23,6 +23,8 @@ pub struct Space {
     reserved: Mutex<Reservations>,
     /// Everybody who uses it, see [`Server::with_room`].
     servers: Mutex<Vec<Weak<Server>>>,
+    /// Held while something goes to make room, see there too. When that was, if it did not help.
+    pub(crate) cleared: Mutex<Option<Instant>>,
 }
 
 /// For what is being written or still on its way. `free` does not know of it yet.
@@ -58,6 +60,7 @@ impl Space {
             free: Box::new(free),
             reserved: Mutex::default(),
             servers: Mutex::default(),
+            cleared: Mutex::default(),
         }
     }
 

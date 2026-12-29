@@ -1,0 +1,57 @@
+name: probe
+on:
+  push:
+concurrency:
+  group: probe-${{ github.ref_name }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo fmt --check
+        if: always()
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        if: always()
+      - run: cargo test --locked -p client --test cli --test folder
+        if: always()
+  measure:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sed -i.x 's/from_secs(10);/from_secs(1);/; s/^        quiet += 1;/        eprintln!("Q {:?} {quiet}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64()); quiet += 1;/' crates/client/src/pulse.rs
+          sed -i.x 's/from_secs(24 \* 60 \* 60)/from_secs(240)/' crates/client/src/main.rs
+          git diff
+          cargo build --release --locked -p client -p server
+      - run: python3 .github/measure.py target/release/lagune target/release/lagune-server "$RUNNER_TEMP/w" 200000
+  keychain:
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: cargo build --locked -p client -p server
+      - timeout-minutes: 3
+        run: |
+          mkdir s h
+          echo "correct horse battery" | target/debug/lagune-server create s ada
+          target/debug/lagune-server serve s 127.0.0.1:4850 &
+          sleep 2
+          echo "correct horse battery" | env HOME=$PWD/h XDG_STATE_HOME=$PWD/st perl -e 'alarm 60; exec @ARGV' target/debug/lagune login http://127.0.0.1:4850 ada x --json || echo "exit $?"
+          ls -R st h | head -30
+      - run: cargo test --locked -p client --test cli -- other_programs status_names the_token
+      - run: cargo clippy --locked -p client --all-targets -- -D warnings && cargo fmt --check

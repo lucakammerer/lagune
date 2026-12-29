@@ -2,6 +2,7 @@
 
 use std::{
     borrow::Cow,
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fmt::{self, Display, Formatter},
@@ -668,9 +669,14 @@ impl Folder {
             }
             stamps
         });
-        stamps.sort_unstable_by_key(|(id, _)| *id);
-        for (id, stamp) in stamps {
+        // Sorted, so that no entry of the map has to make room for another one. The memory for both at once
+        // would be too much.
+        stamps.sort_unstable_by_key(|(id, _)| Reverse(*id));
+        while let Some((id, stamp)) = stamps.pop() {
             self.found.stamps.insert(id, stamp);
+            if stamps.len().is_multiple_of(1 << 16) {
+                stamps.shrink_to_fit();
+            }
         }
     }
 
@@ -682,9 +688,10 @@ impl Folder {
         let file = open_file(folder, node.name.as_ref()).ok()??;
         let stat = fstat(&file).ok()?;
         let (key, mount) = name_to_handle_at(&file, Path::new(""), AT_EMPTY_PATH).ok()?;
+        let known = self.keys.get(id)?;
         let is_same = stat.st_size <= SMALL
             && mount == self.mount
-            && self.keys.get(id).is_some_and(|known| known[..] == key.handle[..])
+            && known[..] == key.handle[..]
             && hash(&file).ok()? == content;
         is_same.then(|| Stamp::of(&stat))
     }

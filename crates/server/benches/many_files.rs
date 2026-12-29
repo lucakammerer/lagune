@@ -165,7 +165,7 @@ fn measure(synced: &Path, lagune: &str, files: usize) -> bool {
                     .args(["-c", &profile])
                     .env("OTHER", format!("{name}-{round}"));
                 let mut watcher = watcher.spawn().unwrap();
-                thread::sleep(Duration::from_secs(1));
+                thread::sleep(Duration::from_secs(6));
                 let start = Instant::now();
                 let mut program = Command::new(other);
                 program.env("XDG_STATE_HOME", &folder);

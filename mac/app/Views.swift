@@ -73,8 +73,10 @@ private struct SignIn: View {
         VStack(spacing: 18) {
             Title(
                 text: words("Anmelden", "Sign in"),
-                detail: note ?? words(
-                    "Mit deinem Konto auf deinem eigenen Server.", "With your account on your own server."))
+                detail: needsCode
+                    ? sentence(Why(code: "code_needed", text: ""))
+                    : note ?? words(
+                        "Mit deinem Konto auf deinem eigenen Server.", "With your account on your own server."))
             VStack(spacing: 12) {
                 field(words("Adresse des Servers", "Address of the server"), .address) {
                     TextField("", text: $address, prompt: Text(verbatim: "https://"))
@@ -123,8 +125,7 @@ private struct SignIn: View {
                 address: url, account: account, password: password, code: needsCode ? code : "", name: name)
             isRunning = false
             guard let why else { return password = "" }
-            if why.code == "code_needed" { needsCode = true }
-            problem = sentence(why)
+            if why.code == "code_needed" { needsCode = true } else { problem = sentence(why) }
             switch why.code {
             case "code_needed", "wrong_code", "two_codes": focus = .code
             case "wrong_password": focus = .password
@@ -211,8 +212,9 @@ private struct Overview: View {
                 if case .needsYou(let why) = now { action(why) } else { pause }
             }
             .padding([.horizontal, .top], 28).padding(.bottom, 14)
+            let items = sync.status?.notSynced ?? []
             List {
-                if let items = sync.status?.notSynced, !items.isEmpty {
+                if !items.isEmpty {
                     Section(words("Nicht synchronisiert", "Not synced") + ": " + number(items.count)) {
                         ForEach(items, id: \.self) { row($0.path, sentence($0)) }
                     }
@@ -231,7 +233,11 @@ private struct Overview: View {
                     }
                 }
             }
-            .listStyle(.inset)
+            .listStyle(.inset).scrollContentBackground(.hidden)
+            // Under the title.
+            .padding(.leading, 12)
+            // A section that appears above the others would be scrolled halfway out of sight.
+            .id(items.isEmpty)
         }
     }
 

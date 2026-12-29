@@ -11,6 +11,7 @@ func date(_ time: TimeInterval) -> String {
     formatter.dateStyle = .short
     formatter.timeStyle = .short
     formatter.doesRelativeDateFormatting = true
+    formatter.formattingContext = .middleOfSentence
     return formatter.string(from: Date(timeIntervalSince1970: time))
 }
 

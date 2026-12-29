@@ -3081,17 +3081,21 @@ fn what_is_below_a_mounted_disk_is_not_deleted() {
     let mut device = Device::with_three_folders("mounted");
     let image = device.path.join("../outside/image.dmg");
     let hdiutil = |args: &[&str], path: &Path| {
+        let mut told = String::new();
         // The system may still be busy with the disk.
         for _ in 0..20 {
-            let status = Command::new("hdiutil").args(args).arg(path).status();
-            if status.unwrap().success() {
+            let mut command = Command::new("hdiutil");
+            let output = command.args(args).arg(path).output().unwrap();
+            if output.status.success() {
                 return;
             }
+            told = String::from_utf8_lossy(&output.stderr).into_owned();
             thread::sleep(Duration::from_millis(500));
         }
-        panic!("{args:?}");
+        panic!("{args:?}: {told}");
     };
-    hdiutil(&["create", "-size", "30m", "-fs", "APFS"], &image);
+    // An attempt that failed can leave a part of it.
+    hdiutil(&["create", "-ov", "-size", "30m", "-fs", "APFS"], &image);
     let ids: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
     let are_there = |device: &Device| {
         let local = device.folder.local();

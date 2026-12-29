@@ -21,7 +21,8 @@ jobs:
         with:
           persist-credentials: false
       - if: matrix.engine == 'old'
-        run: sed -i 's/gives_new_ids: true,/gives_new_ids: false,/' crates/sim/src/lib.rs && git diff --stat
+        run: |
+          sed -i 's/gives_new_ids: true,/gives_new_ids: false,/' crates/sim/src/lib.rs && git diff --stat
       - run: cargo build --release --locked -p sim
       - shell: bash
         run: |

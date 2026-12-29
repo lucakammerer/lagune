@@ -40,6 +40,9 @@ pub(super) const FINDER_FILES: &[&str] = &[];
 /// There is an event as soon as a program writes to a file.
 pub(super) const PAUSE_PER_FILE: Option<Duration> = None;
 
+/// They are there as soon as something has happened.
+pub(super) const HAS_LATE_EVENTS: bool = false;
+
 /// The file system that the synced folder is on, and where that is mounted.
 pub(super) struct Disk {
     pub device: u64,
@@ -206,6 +209,11 @@ pub(super) fn time(root: &OwnedFd) -> Option<Time> {
     let flags = OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC;
     let file = openat(root, ".", flags, Mode::empty()).ok()?;
     Some(Stamp::of(&fstat(&file).ok()?).changed)
+}
+
+/// Whether the folder that is open here does not exist any more.
+pub(super) fn is_deleted(folder: &OwnedFd) -> Result<bool, Errno> {
+    Ok(fstat(folder)?.st_nlink == 0)
 }
 
 /// Makes sure that [`sync_disk`] includes the bytes of a file that a scan has just read. It does anyway.

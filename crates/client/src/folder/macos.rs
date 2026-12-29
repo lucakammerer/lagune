@@ -22,7 +22,7 @@ use exacl::AclEntry;
 use fsevents::Stream;
 use rustix::{
     fs::{
-        AtFlags, Dir, Stat, fcntl_fullfsync, fstat, fstatfs, fsync, getpath, getxattr, statat,
+        AtFlags, Dir, Stat, fcntl_fullfsync, fstat, fstatfs, fsync, getpath, getxattr, stat, statat,
         unlinkat,
     },
     io::Errno,
@@ -55,6 +55,9 @@ const DEAF: Duration = Duration::from_secs(600);
 /// There is no event as long as a program that writes to a file has it open. So all are looked at now and
 /// then. That takes some microseconds for each, and never more than about a hundredth of a processor.
 pub(super) const PAUSE_PER_FILE: Option<Duration> = Some(Duration::from_millis(1));
+
+/// To hear of the last ones takes about 20 milliseconds. That is too long to do it for every file.
+pub(super) const HAS_LATE_EVENTS: bool = true;
 
 /// How long the clock for the times of files may stand still.
 const TICK: Time = 20_000_000;
@@ -353,6 +356,14 @@ fn start(root: &OwnedFd) -> io::Result<Stream> {
 pub(super) fn time(_: &OwnedFd) -> Option<Time> {
     let now = clock_gettime(ClockId::Realtime);
     Some(super::time(now.tv_sec, now.tv_nsec) - TICK)
+}
+
+/// Whether the folder that is open here does not exist any more. Its own number of links does not say that.
+pub(super) fn is_deleted(folder: &OwnedFd) -> Result<bool, Errno> {
+    match stat(place(folder)?) {
+        Err(Errno::NOENT) => Ok(true),
+        result => result.map(|_| false),
+    }
 }
 
 /// Makes sure that [`sync_disk`] includes the bytes of a file that a scan has just read.

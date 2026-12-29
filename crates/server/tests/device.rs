@@ -2467,6 +2467,7 @@ fn a_full_server_gets_what_is_left_when_there_is_space_again() {
 
 /// Its name in the tree looks like that of the other folder, but on the disk both have a place.
 #[test]
+#[cfg_attr(target_os = "macos", ignore = "APFS takes no name that is not Unicode")]
 fn a_folder_whose_name_is_not_unicode_holds_up_nothing() {
     let (process, folder) = start("no-text");
     let mut first = Computer::new(&process, &folder, "first");

@@ -699,12 +699,43 @@ impl Folder {
         }
     }
 
-    /// Whether the rules may be other ones than at the last scan. Without events nobody knows.
-    pub(crate) fn has_new_rules(&mut self) -> io::Result<bool> {
+    /// Whether the rules for `ids` may be other ones than at the last scan. Without events nobody knows.
+    pub(crate) fn has_new_rules(&mut self, ids: &[FileId]) -> io::Result<bool> {
+        if system::HAS_LATE_EVENTS && self.has_same_rules(ids) {
+            return Ok(false);
+        }
         // One about rules can be among the lost ones. Those lost in the last look of a scan do not count:
         // if a program writes all the time, that can happen in every scan, and nothing would be sent.
         let (_, is_dropped) = self.receive(&BTreeSet::new())?;
         Ok(self.has_new_rules || is_dropped)
+    }
+
+    /// Whether all files with rules above `ids` look as at the last scan. False if nobody can say.
+    fn has_same_rules(&self, ids: &[FileId]) -> bool {
+        let mut folders = BTreeSet::new();
+        for id in ids {
+            let mut id = *id;
+            while let Some(node) = self.local().get(id)
+                && folders.insert(node.parent)
+            {
+                id = node.parent;
+            }
+        }
+        folders.into_iter().all(|id| {
+            let Ok(Some(folder)) = self.folder(self.local(), id) else {
+                return false;
+            };
+            RULE_FILES.iter().all(|name| {
+                let before = self.local().at(id, name);
+                match (before, look(&folder, name.as_ref())) {
+                    (None, Ok(None)) => true,
+                    (Some(id), Ok(Some(stat))) => {
+                        self.found.stamps.get(&id) == Some(&Stamp::of(&stat))
+                    }
+                    _ => false,
+                }
+            })
+        })
     }
 
     /// Fails if something synced only looks deleted: it is still there, or where it was, in `synced`, in
@@ -1155,7 +1186,7 @@ impl Folder {
                 }
             }
         }
-        if fstat(&self.root)?.st_nlink == 0 {
+        if system::is_deleted(&self.root)? {
             // It looks empty, but that is no reason to delete everything on the other devices.
             let message = "the synced folder itself was deleted";
             return Err(io::Error::new(ErrorKind::NotFound, message));

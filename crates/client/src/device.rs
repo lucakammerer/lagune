@@ -848,9 +848,7 @@ impl Device {
             ops.iter().for_each(|op| self.let_wait(op));
             self.waiting.extend(waiting);
             false
-        } else if ops.iter().any(has_moved)
-            || ops.iter().any(is_new) && self.folder.has_new_rules().map_err(Error::Disk)?
-        {
+        } else if ops.iter().any(has_moved) || self.has_new_rules(ops.iter())? {
             // The rules may forbid it by now, and nobody can take back what is sent.
             return self.scan().map(|()| true);
         } else {
@@ -860,6 +858,13 @@ impl Device {
             self.uploads.drain(..len.min(self.uploads.len()));
         }
         Ok(is_sent)
+    }
+
+    /// Whether the rules may forbid by now what is new in `ops`.
+    fn has_new_rules<'a>(&mut self, ops: impl Iterator<Item = &'a Op>) -> Result<bool, Error> {
+        let new = ops.filter(|op| matches!(op, Op::Create { .. }));
+        let new: Vec<_> = new.map(Op::id).collect();
+        Ok(!new.is_empty() && self.folder.has_new_rules(&new).map_err(Error::Disk)?)
     }
 
     fn send_ops(&mut self, ops: Vec<Op>) -> Result<bool, Error> {
@@ -919,8 +924,7 @@ impl Device {
             }
         }
         // That can take hours, and only what comes now makes it visible for the others.
-        let is_new = |(op, _): &(Op, _)| matches!(op, Op::Create { .. });
-        if batch.iter().any(is_new) && self.folder.has_new_rules().map_err(Error::Disk)? {
+        if self.has_new_rules(batch.iter().map(|(op, _)| op))? {
             return self.scan().map(|()| true);
         }
         match (self.send(&batch), files.first()) {

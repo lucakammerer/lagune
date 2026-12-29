@@ -86,17 +86,26 @@ async function sumOf(file, signal) {
 }
 /**
  * WebKit says nothing at all if a file has changed just before it reads it for a request, and the request does
- * not end. Reading it from here fails, so then this ends it.
+ * not end. Reading it from here fails every time, so then this ends it. A disk that fails only once does not.
  */
 async function whileReadable(file, start, signal, work) {
     const changed = new AbortController();
-    const look = () => read(file, signal, start, start + 1).catch((error) => changed.abort(error));
-    const looking = setInterval(look, 1000);
+    const over = new AbortController();
+    const look = async () => {
+        let failures = 0;
+        while (failures < 3) {
+            await wait(1000, over.signal);
+            await read(file, over.signal, start, start + 1).then(() => (failures = 0), () => (failures += 1));
+            over.signal.throwIfAborted();
+        }
+        changed.abort(new Unreadable());
+    };
+    look().catch(() => { });
     try {
         return await work(AbortSignal.any([signal, changed.signal]));
     }
     finally {
-        clearInterval(looking);
+        over.abort();
     }
 }
 /** A disk that does not answer keeps nobody from stopping. */

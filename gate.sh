@@ -8,7 +8,7 @@ lint() {
   cargo clippy --workspace --all-targets --locked -- -D warnings
 }
 # All tests are in one of these. A new crate is in `crates` and a new file of the server in `server` without a word here.
-kills="device_kills hostile kills"
+kills="device_kills hostile kills server_kills"
 network="network review_web_app"
 kills() { only $kills; }
 network() { only $network; }

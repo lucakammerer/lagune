@@ -1,6 +1,6 @@
 //! What is ignored without a rule stays so when the server is restored from a backup.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use engine::{Content, FileId, Held, IgnoreFiles, Kind, Op, Rules, Scan, Synced, Tree, merge};
 
@@ -30,16 +30,8 @@ fn rules_that_never_arrived_are_not_back_after_a_restore() {
     local.apply(&journal[0]).unwrap();
     local.apply(&create(3, ".env")).unwrap();
     let ignored = BTreeSet::from([env]);
-    let no_rules = Rules::new(IgnoreFiles::default());
     let sync = |synced: &mut Synced, remote: &Tree, local: &Tree| {
-        let held = Held::default();
-        let merged = merge(synced, remote, local, &ignored, &held).unwrap();
-        let said = match local.at(FileId::ROOT, ".gitignore") {
-            Some(_) => None,
-            None => no_rules.said(".env", false),
-        };
-        synced.keep_ignored(remote, local, &BTreeMap::from([(env, said)]), &held);
-        merged
+        merge(synced, remote, local, &ignored, &Held::default()).unwrap()
     };
     sync(&mut synced, &remote, &local);
 
@@ -51,6 +43,7 @@ fn rules_that_never_arrived_are_not_back_after_a_restore() {
     synced.apply(&journal[1]);
 
     remote.apply(&Op::Delete { id: new }).unwrap();
+    let no_rules = Rules::new(IgnoreFiles::default());
     let is_ignored = |synced: &Synced, remote: &Tree| {
         Scan::new(synced, remote).is_ignored(&no_rules, env, FileId::ROOT, ".env", false)
     };

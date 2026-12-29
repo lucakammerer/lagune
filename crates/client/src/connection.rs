@@ -32,8 +32,6 @@ pub fn agent() -> Agent {
         // Nobody else may get the password or the token.
         .max_redirects(0)
         .proxy(None)
-        // What it means is ours to say.
-        .http_status_as_error(false)
         .build();
     let connector = ().chain(Tcp).chain(RustlsConnector::default());
     Agent::with_parts(config, connector, DefaultResolver::default())

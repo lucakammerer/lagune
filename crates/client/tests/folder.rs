@@ -2634,24 +2634,3 @@ fn rules_above_the_synced_folder_count() {
     device.scan();
     assert!(device.folder.ignored().contains(&device.id(".env")));
 }
-
-#[test]
-fn a_file_that_moves_after_many_folders_left_does_not_look_deleted() {
-    let mut device = Device::new("many-left");
-    fs::create_dir(device.path.join("a")).unwrap();
-    fs::create_dir(device.path.join("b")).unwrap();
-    device.write("a/x", "x");
-    // So this folder is read in every scan.
-    symlink("nowhere", device.path.join("a/link")).unwrap();
-    for number in 0..2000 {
-        fs::create_dir_all(device.path.join(format!("many/{number}"))).unwrap();
-    }
-    device.sync();
-    // The system now says of each that it is not watched any more.
-    let outside = device.path.with_file_name("outside");
-    fs::rename(device.path.join("many"), outside.join("many")).unwrap();
-    device.sync();
-    fs::rename(device.path.join("a/x"), device.path.join("b/x")).unwrap();
-    device.scan();
-    assert!(device.paths().contains("b/x"), "{:?}", device.paths());
-}

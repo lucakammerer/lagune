@@ -442,7 +442,7 @@ fn main() {
 
     check_power(&folder.with_file_name("kills-recorded"), counts["fsync"]);
 
-    strace::try_all(&strace::faults(&counts), |thread, fault| {
+    strace::try_all(&counts, |thread, fault| {
         let folder = folder.with_file_name(format!("kills-{thread}"));
         let is_done = start(&folder, &["-e", fault]);
         let has_answered = check(&folder);

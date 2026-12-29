@@ -26,7 +26,7 @@ fn main() {
             OLD.store(old, Relaxed);
             check(seed, Engine::default())
         };
-        let (old, new) = (run(2048 | 1 << 14), run(2048));
+        let (old, new) = (run(2048 | 4096 | 8192), run(2048));
         before += u64::from(old.is_err());
         after += u64::from(new.is_err());
         for (index, result) in [&old, &new].into_iter().enumerate() {

@@ -11,24 +11,17 @@ mod strace;
 
 use std::{
     collections::BTreeMap,
-    env, fs,
-    io::{self, Read, Write},
-    net::{Shutdown, TcpListener, TcpStream},
-    panic,
+    env, fs, panic,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{
-        Arc, LazyLock, Once,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
 };
 
-use blake3::{Hash, Hasher};
+use blake3::Hash;
 use client::{Device, Remote};
 use common::{PASSWORD, Process, create_account, empty_folder};
 use disk::Disk;
-use engine::Content;
 use lock::wait_for_lock;
 use protocol::Cursor;
 use rusqlite::Connection;
@@ -36,36 +29,6 @@ use rusqlite::Connection;
 /// Set in the process that is killed: the folder of the device, the address of the server, the number
 /// of the device and its token, and then the names of files that its user creates later.
 const DEVICE: &str = "KILLED_DEVICE";
-
-/// If this is set, no kill is left out, see [`some_kills`].
-const EVERY_KILL: &str = "EVERY_KILL";
-
-/// Large files, each of more than one chunk. Those that end with a 2 are what somebody makes of the
-/// others.
-static LARGE: LazyLock<BTreeMap<&str, String>> = LazyLock::new(|| {
-    let names = [
-        "edited here",
-        "edited here 2",
-        "edited there",
-        "edited there 2",
-        "renamed here",
-        "renamed here 2",
-        "renamed there",
-        "renamed there 2",
-        "saved there",
-        "saved there 2",
-        "saved meanwhile",
-        "changed",
-        "changed 2",
-        "new here",
-        "new there",
-        "new meanwhile",
-    ];
-    names.map(|name| (name, large(name))).into()
-});
-
-/// How often a killed device left behind the only copy of what its user saved while it got that file.
-static LEFT: AtomicUsize = AtomicUsize::new(0);
 
 type Login = (i64, [u8; 32]);
 
@@ -254,23 +217,6 @@ fn copy_of_template(folder: &Path) -> Process {
     Process::start(folder)
 }
 
-/// The first device syncs in a process with these arguments for strace. Whether that succeeded.
-fn sync_with(folder: &Path, url: &str, (number, token): &Login, args: &[&str]) -> bool {
-    let token = Hash::from_bytes(*token);
-    let first = folder.join("first");
-    let device = format!("{} {url} {number} {token}", first.display());
-    let trace = folder.with_extension("trace");
-    let calls = format!("{},?sendto", strace::WRITES);
-    let mut command = strace::command(&trace, &calls, args, DEVICE, device.as_ref());
-    // What it says when it is killed is no news.
-    let mut process = command
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    process.wait().unwrap().success()
-}
-
 /// Two devices have the same files, and then both users change some. The first one syncs with these
 /// arguments for strace. Returns whether that succeeded, and what both have in the end.
 fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
@@ -332,7 +278,18 @@ fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
     write(first, "cache/here", "new here");
     write(first, "new", "first new");
 
-    let is_done = sync_with(folder, &url, &logins[0], args);
+    let token = Hash::from_bytes(logins[0].1);
+    let device = format!("{} {url} {} {token}", first.display(), logins[0].0);
+    let trace = folder.with_extension("trace");
+    let calls = format!("{},?sendto", strace::WRITES);
+    let mut command = strace::command(&trace, &calls, args, DEVICE, device.as_ref());
+    // What it says when it is killed is no news.
+    let mut process = command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let is_done = process.wait().unwrap().success();
 
     let mut device = open(first, &url, &logins[0]);
     device.sync().unwrap();
@@ -344,228 +301,6 @@ fn history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> (bool, Files) {
     assert_eq!(ignored, Some(Some("new here".into())));
     assert_eq!(found, others);
     (is_done, found)
-}
-
-/// Letters, so that nobody finds a part of it anywhere else.
-fn large(name: &str) -> String {
-    if let Some(before) = name.strip_suffix(" 2") {
-        return format!("2{}", large(before));
-    }
-    let mut bytes = vec![0; 2_500_000];
-    Hasher::new()
-        .update(name.as_bytes())
-        .finalize_xof()
-        .fill(&mut bytes);
-    let letters = bytes.iter().map(|byte| char::from(b'a' + byte % 26));
-    letters.collect()
-}
-
-/// What the user of the first device does while it sends large files, and while it gets some.
-struct Meanwhile {
-    first: PathBuf,
-    sent: Once,
-    received: Once,
-}
-
-impl Meanwhile {
-    fn change_what_is_sent(&self) {
-        self.sent.call_once(|| {
-            write(&self.first, "changed", &LARGE["changed 2"]);
-            rename(&self.first, "renamed here", "renamed");
-        });
-    }
-
-    fn change_what_is_received(&self) {
-        self.received.call_once(|| {
-            save_as_new_file(&self.first, "saved there", &LARGE["saved meanwhile"]);
-            rename(&self.first, "renamed there", "renamed too");
-            write(&self.first, "new there", &LARGE["new meanwhile"]);
-        });
-    }
-
-    /// Another address of the server. The user is busy while the device sends its second chunk, and while it
-    /// waits for the first one of the very file that the user then saves.
-    fn on_the_way_to(self: &Arc<Self>, server: &str) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
-        let (this, address) = (self.clone(), server.to_owned());
-        let puts = Arc::new(AtomicUsize::new(0));
-        let chunk = storage::chunks(LARGE["saved there 2"].as_bytes()).next();
-        let awaited = blake3::hash(&chunk.unwrap().unwrap());
-        thread::spawn(move || {
-            for device in listener.incoming().map(Result::unwrap) {
-                let server = TcpStream::connect(&address).unwrap();
-                let mut back = (server.try_clone().unwrap(), device.try_clone().unwrap());
-                thread::spawn(move || {
-                    let _ = io::copy(&mut back.0, &mut back.1);
-                    let _ = back.1.shutdown(Shutdown::Both);
-                });
-                let (this, puts) = (this.clone(), puts.clone());
-                thread::spawn(move || {
-                    pass(device, server, |request| {
-                        if request.starts_with(b"POST /put ")
-                            && puts.fetch_add(1, Ordering::Relaxed) == 1
-                        {
-                            this.change_what_is_sent();
-                        }
-                        // The device never sends it, so this is the question for it.
-                        if request.windows(32).any(|it| it == awaited.as_bytes()) {
-                            this.change_what_is_received();
-                        }
-                    });
-                });
-            }
-        });
-        url
-    }
-}
-
-/// A device waits for each answer, so every request begins with what is read next.
-fn pass(mut device: TcpStream, mut server: TcpStream, look: impl Fn(&[u8])) {
-    let mut buffer = vec![0; 1 << 16];
-    while let Ok(len @ 1..) = device.read(&mut buffer) {
-        look(&buffer[..len]);
-        if server.write_all(&buffer[..len]).is_err() {
-            break;
-        }
-    }
-    let _ = server.shutdown(Shutdown::Both);
-}
-
-/// The names of what is in the files, by their paths. Fails if there is half of one.
-fn large_files(folder: &Path) -> BTreeMap<String, &'static str> {
-    let files = files(folder).into_iter();
-    let files = files.filter(|(path, _)| !path.starts_with(".cloud-unfinished"));
-    let named = files.filter_map(|(path, bytes)| {
-        let bytes = bytes?;
-        let Some((name, _)) = LARGE.iter().find(|(_, known)| **known == bytes) else {
-            panic!("{path:?} has {} strange bytes", bytes.len());
-        };
-        Some((path, *name))
-    });
-    named.collect()
-}
-
-/// Like [`history`], but with large files, of which the first user changes some during the sync.
-fn large_history(folder: &Path, logins: &[Login; 2], args: &[&str]) -> bool {
-    let process = copy_of_template(folder);
-    let folders: [PathBuf; 2] = ["first", "second"].map(|name| folder.join(name));
-    let [first, second] = &folders;
-    for folder in &folders {
-        for name in ["state", "synced"] {
-            fs::create_dir_all(folder.join(name)).unwrap();
-        }
-    }
-    for name in [
-        "edited here",
-        "edited there",
-        "renamed here",
-        "renamed there",
-        "saved there",
-    ] {
-        write(first, name, &LARGE[name]);
-    }
-    open(first, &process.url(), &logins[0]).sync().unwrap();
-    let mut other = open(second, &process.url(), &logins[1]);
-    other.sync().unwrap();
-
-    write(second, "edited there", &LARGE["edited there 2"]);
-    write(second, "renamed there", &LARGE["renamed there 2"]);
-    write(second, "saved there", &LARGE["saved there 2"]);
-    write(second, "new there", &LARGE["new there"]);
-    other.sync().unwrap();
-    write(first, "edited here", &LARGE["edited here 2"]);
-    write(first, "renamed here", &LARGE["renamed here 2"]);
-    write(first, "changed", &LARGE["changed"]);
-    write(first, "new here", &LARGE["new here"]);
-
-    let user = Arc::new(Meanwhile {
-        first: first.clone(),
-        sent: Once::new(),
-        received: Once::new(),
-    });
-    let url = user.on_the_way_to(&process.address);
-    let is_done = sync_with(folder, &url, &logins[0], args);
-    if args.is_empty() {
-        assert!(user.sent.is_completed() && user.received.is_completed());
-    }
-    let complete = first.join("synced/.cloud-unfinished/complete");
-    let mut left = fs::read_dir(complete).into_iter().flatten();
-    let is_it = |bytes: Vec<u8>| bytes == LARGE["saved meanwhile"].as_bytes();
-    let is_left = left.any(|entry| is_it(fs::read(entry.unwrap().path()).unwrap()));
-    LEFT.fetch_add(is_left.into(), Ordering::Relaxed);
-    // If it was killed before that.
-    user.change_what_is_sent();
-    user.change_what_is_received();
-    large_files(first);
-
-    let mut device = open(first, &process.url(), &logins[0]);
-    for _ in 0..2 {
-        device.sync().unwrap();
-        other.sync().unwrap();
-    }
-    let found = large_files(first);
-    assert_eq!(found, large_files(second));
-    for name in [
-        "edited here 2",
-        "edited there 2",
-        "renamed here 2",
-        "renamed there 2",
-        "saved meanwhile",
-        "changed 2",
-        "new here",
-        "new meanwhile",
-    ] {
-        assert!(
-            found.values().any(|it| *it == name),
-            "no {name:?} in {found:?}"
-        );
-    }
-    // What a user replaced is an old version, unless that was before anybody sent it.
-    let server = Remote::new(&process.url(), &logins[1].1);
-    for (name, bytes) in LARGE.iter().filter(|(name, _)| **name != "changed") {
-        let content = Content(blake3::hash(bytes.as_bytes()).into());
-        let chunks = server.chunks(content).unwrap();
-        let chunks = chunks.unwrap_or_else(|| panic!("the server never had {name:?}: {found:?}"));
-        let chunks = chunks.iter().map(|hash| server.get(hash).unwrap());
-        let is_whole = chunks.collect::<Vec<_>>().concat() == bytes.as_bytes();
-        assert!(is_whole, "{name:?}");
-    }
-    for folder in &folders {
-        let left = files(folder).into_keys();
-        let mut left = left.filter(|path| path.starts_with(".cloud-unfinished/"));
-        assert!(left.all(|path| path == ".cloud-unfinished/complete"));
-    }
-    is_done
-}
-
-/// A large file needs hundreds of writes that are all alike. Of each such row this has the first one, the
-/// last one and one between them that is always the same. Everything else is here too.
-fn some_kills(trace: &Path) -> Vec<String> {
-    let trace = fs::read_to_string(trace).unwrap();
-    let mut counts = BTreeMap::new();
-    let mut rows: Vec<(&str, Vec<String>)> = Vec::new();
-    for line in trace.lines() {
-        let call = line.split_once('(').unwrap().0;
-        let step = counts.entry(call).or_insert(0);
-        *step += 1;
-        let fault = format!("inject={call}:signal=KILL:when={step}");
-        // The call and its file.
-        let what = line.split_once('>').map_or(call, |(what, _)| what);
-        match rows.last_mut() {
-            Some((last, row)) if *last == what => row.push(fault),
-            _ => rows.push((what, vec![fault])),
-        }
-    }
-    let is_every = env::var_os(EVERY_KILL).is_some();
-    let picked = rows.iter().flat_map(|(_, row)| {
-        let random = usize::from(blake3::hash(row[0].as_bytes()).as_bytes()[0]);
-        let between = random * row.len() / 256;
-        let is_picked = move |step: usize| [0, between, row.len() - 1].contains(&step);
-        let row = row.iter().enumerate();
-        row.filter(move |(step, _)| is_every || is_picked(*step))
-    });
-    picked.map(|(_, fault)| fault.clone()).collect()
 }
 
 /// The number of the last request that a device in this folder knows after a restart.
@@ -706,7 +441,7 @@ fn main() {
         assert!(counts.contains_key(call), "no {call} in {counts:?}");
     }
     let [kills, survived] = [const { AtomicUsize::new(0) }; 2];
-    strace::try_all(&strace::faults(&counts), |thread, fault| {
+    strace::try_all(&counts, |thread, fault| {
         let folder = folder.join(format!("{}", thread + 1));
         let (is_done, found) = history(&folder, &logins, &["-e", fault]);
         assert_eq!(found, expected);
@@ -718,32 +453,4 @@ fn main() {
     // Ids are random, so not every history has the same order and as many writes.
     let [kills, survived] = [kills, survived].map(AtomicUsize::into_inner);
     assert!(survived * 10 < kills, "{survived} of {kills} survived");
-
-    for (name, bytes) in &*LARGE {
-        assert!(storage::chunks(bytes.as_bytes()).count() > 1, "{name:?}");
-    }
-    let folder = folder.join("large");
-    fs::create_dir(&folder).unwrap();
-    copy(&folder.with_file_name("template"), &folder.join("template"));
-    assert!(large_history(&folder.join("0"), &logins, &[]));
-    let faults = some_kills(&folder.join("0.trace"));
-    let survived = AtomicUsize::new(0);
-    strace::try_all(&faults, |thread, fault| {
-        let folder = folder.join(format!("{}", thread + 1));
-        let is_done = large_history(&folder, &logins, &["-e", fault]);
-        survived.fetch_add(is_done.into(), Ordering::Relaxed);
-    });
-    let (kills, survived) = (faults.len(), survived.into_inner());
-    println!("{kills} kills with large files, {survived} came too late");
-    assert!(survived * 10 < kills, "{survived} of {kills} survived");
-
-    // Only a kill between two renamings does that, and the files come in another order every time.
-    let mut steps = (1..=10).cycle().take(100);
-    while LEFT.load(Ordering::Relaxed) == 0 {
-        let step = steps.next().expect("a kill between the two renamings");
-        let fault = format!("inject=renameat2:signal=KILL:when={step}");
-        large_history(&folder.join("0"), &logins, &["-e", &fault]);
-    }
-    let left = LEFT.load(Ordering::Relaxed);
-    println!("{left} times only the device still had what the user saved");
 }

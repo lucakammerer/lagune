@@ -12,9 +12,7 @@ use std::{
 };
 
 use blake3::{Hash, Hasher};
-use engine::{
-    Aside, Content, FileId, Held, Kind, Node, Op, RULE_FILES, Repositories, Synced, Tree,
-};
+use engine::{Aside, Content, FileId, Held, Kind, Node, Op, RULE_FILES, Synced, Tree};
 use protocol::{Batch, Cursor, Refusal};
 use rustix::time::{ClockId, clock_gettime};
 
@@ -232,7 +230,6 @@ impl Device {
         for op in &self.downloads {
             // What relies on something that was left out fails too.
             if self.held.allows_local(op)
-                && self.repository(op).is_none()
                 && self.folder.in_the_way(op).is_none()
                 && local.apply(op).is_ok()
             {
@@ -271,10 +268,8 @@ impl Device {
         loop {
             self.plan()?;
             let asides = mem::take(&mut self.asides);
-            // This changes only what is known about the folder, and scans it again. Or it is not possible.
-            let is_no_change =
-                |aside: &&Aside| aside.gives_new_id() || self.repository(&aside.op).is_some();
-            if let Some(aside) = asides.iter().find(is_no_change) {
+            // This changes only what is known about the folder, and scans it again.
+            if let Some(aside) = asides.iter().find(|aside| is_new_id(&aside.op)) {
                 if !self.set_aside(aside)? {
                     self.held.insert(aside);
                 }
@@ -502,18 +497,6 @@ impl Device {
             // What it planned is about the old ids.
             self.synced = before;
             self.synced.note_local(&self.remote, local, ignored);
-        }
-        let (local, by_rules) = (self.folder.local(), self.folder.by_rules());
-        self.held.repositories = if self.downloads.is_empty() && self.asides.is_empty() {
-            Repositories::default()
-        } else {
-            Repositories::new(&self.remote, local)
-        };
-        if !self.asides.iter().any(Aside::gives_new_id) {
-            self.synced
-                .keep_ignored(&self.remote, local, by_rules, &self.held);
-        }
-        if !forgotten.is_empty() {
             forgotten.into_iter().for_each(|id| self.give_new_id(id));
             self.scan()?;
             return self.make_plans();
@@ -755,52 +738,11 @@ impl Device {
         self.problems.insert(self.path(id), reason.to_string());
         if let Error::Disk(error) = &mut reason {
             let node = self.folder.local().get(id).or(self.remote.get(id));
-            let name = node.map_or(".", |node| &node.name);
+            let name = node.map_or("", |node| &node.name);
             *error = io::Error::new(error.kind(), format!("{name:?}: {error}"));
         }
         self.problem.get_or_insert(reason);
         false
-    }
-
-    /// The repository that `op` would change or make in the folder, see [`Repositories`].
-    fn repository(&self, op: &Op) -> Option<FileId> {
-        let (remote, local) = (&self.remote, self.folder.local());
-        self.held.repositories.changed_by(op, remote, local)
-    }
-
-    /// Always false. One reason for each of them is enough, and it matters most if something may be only
-    /// here, because nothing sends that later.
-    fn leave_repository(&mut self, repository: FileId, is_only_here: bool) -> bool {
-        if !is_only_here && self.problems.contains_key(&self.path(repository)) {
-            return false;
-        }
-        let reason = if is_only_here {
-            "it is a repository for Git, so what others do in it does not come here. Something in \
-             it may be only here now, because others have deleted it or have something else in \
-             its place. A copy of the whole folder with another name would be sent"
-        } else {
-            "it is a repository for Git, or would be with what others put there, and Git runs \
-             what a repository says. So that does not come here"
-        };
-        let error = io::Error::new(ErrorKind::PermissionDenied, reason);
-        self.leave_out(repository, Error::Disk(error))
-    }
-
-    /// Whether the server has something else in the place of `id`, which others deleted. Git saves nearly
-    /// every file as a new one.
-    fn is_replaced(&self, id: FileId) -> bool {
-        let local = self.folder.local();
-        let mut names = Vec::new();
-        let mut above = id;
-        while self.remote.get(above).is_none()
-            && let Some(node) = local.get(above)
-        {
-            names.push(&node.name);
-            above = node.parent;
-        }
-        let mut names = names.into_iter().rev();
-        let found = names.try_fold(above, |folder, name| self.remote.at(folder, name));
-        found.is_some()
     }
 
     /// `op` is not possible now, because something else is not.
@@ -816,17 +758,13 @@ impl Device {
             Some(_) => local,
             None => &self.remote,
         };
-        match id {
-            FileId::ROOT => ".".into(),
-            _ => tree.names(id).join("/"),
-        }
+        tree.names(id).join("/")
     }
 
     /// Copies or renames something in the folder only, as if the user had done it. False if that is not
     /// possible now.
-    fn set_aside(&mut self, aside: &Aside) -> Result<bool, Error> {
-        let Aside { id, op } = aside;
-        if aside.gives_new_id() {
+    fn set_aside(&mut self, Aside { id, op }: &Aside) -> Result<bool, Error> {
+        if is_new_id(op) {
             let is_current = self.folder.is_current(*id).map_err(Error::Disk)?;
             if !is_current {
                 return self.scan_again(*id);
@@ -839,13 +777,7 @@ impl Device {
             self.scan()?;
             return Ok(true);
         }
-        if let Some(repository) = self.repository(op) {
-            let is_ignored = self.folder.ignored().contains(id);
-            return Ok(self.leave_repository(repository, !is_ignored));
-        }
         let is_copy = matches!(op, Op::Create { .. });
-        let has_rules = |this: &Self| this.folder.local().get(*id).is_some_and(has_rules);
-        let had_rules = has_rules(self);
         let mut set_aside = || {
             if !is_copy {
                 return apply(
@@ -874,8 +806,6 @@ impl Device {
                     self.moved.insert(*id);
                     self.synced.made_room(op);
                     self.state.set_synced(*id, &self.synced);
-                    // What the last scan says about the rules would count as said without this file.
-                    self.is_outdated |= had_rules || has_rules(self);
                 }
                 Ok(true)
             }
@@ -999,10 +929,6 @@ impl Device {
             return Ok(false);
         };
         let id = op.id();
-        if let Some(repository) = self.repository(&op) {
-            let is_only_here = matches!(op, Op::Delete { .. }) && !self.is_replaced(id);
-            return Ok(self.leave_repository(repository, is_only_here));
-        }
         // Something further back may make room.
         if !self.held.allows_local(&op) || self.left_out && self.folder.local().check(&op).is_err()
         {
@@ -1059,10 +985,6 @@ impl Device {
                 self.state.set_synced(id, &self.synced);
                 if let Op::Move { .. } = op {
                     self.moved.insert(id);
-                    // The rules may say something else about what is ignored in it.
-                    let is_folder = |node: &Node| node.kind == Kind::Folder;
-                    self.is_outdated |= !self.folder.ignored().is_empty()
-                        && self.folder.local().get(id).is_some_and(is_folder);
                 }
                 if had_rules || has_rules(self) {
                     self.scan()?;
@@ -1096,6 +1018,17 @@ fn open_folder(path: &Path, loaded: &mut Loaded) -> io::Result<Folder> {
         Some(mark) => Folder::open_again(path, mark, mem::take(&mut loaded.keys)),
         None => Folder::open(path),
     }
+}
+
+/// Whether `op`, which gets something out of the way, only gives a folder another id.
+fn is_new_id(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Create {
+            kind: Kind::Folder,
+            ..
+        }
+    )
 }
 
 /// Does `op` in the folder. Everything until now is stored before that. For `is_sent` see

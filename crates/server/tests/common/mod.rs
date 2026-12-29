@@ -16,7 +16,7 @@ pub fn empty_folder(test: &str) -> PathBuf {
     folder
 }
 
-pub const PASSWORD: &str = "Ä long password";
+pub const PASSWORD: &str = "Ä password";
 
 /// How many MB no upload may take.
 pub const KEEP_FREE: &str = "LAGUNE_KEEP_FREE_MB";
@@ -61,12 +61,7 @@ impl Process {
     }
 
     /// `command` starts the server.
-    pub fn spawn(command: Command) -> Self {
-        Self::try_spawn(command).expect("the server listens")
-    }
-
-    /// `None` if it ends before it listens.
-    pub fn try_spawn(mut command: Command) -> Option<Self> {
+    pub fn spawn(mut command: Command) -> Self {
         // The disk of the tests is a small one.
         if command.get_envs().all(|(name, _)| name != KEEP_FREE) {
             command.env(KEEP_FREE, "0");
@@ -75,12 +70,11 @@ impl Process {
         let mut line = String::new();
         let stdout = child.stdout.take().unwrap();
         BufReader::new(stdout).read_line(&mut line).unwrap();
-        let address = line.trim_end().strip_prefix("listening on ");
-        let process = Self {
+        let address = line.trim_end().strip_prefix("listening on ").unwrap();
+        Self {
             child,
-            address: address.unwrap_or_default().into(),
-        };
-        address.is_some().then_some(process)
+            address: address.into(),
+        }
     }
 
     pub fn url(&self) -> String {

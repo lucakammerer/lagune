@@ -27,7 +27,7 @@ use std::{
 
 use device::Device;
 use disk::{CHOSEN_DETOUR, Disk, Item, Items, NAMES, NAMES_WITH_ALL_RULES, NAMES_WITH_RULES};
-use engine::{Aside, FileId, Held, Op, Rules, Said, Scan, Synced, Tree};
+use engine::{Aside, FileId, Held, Op, Rules, Scan, Synced, Tree};
 use oorandom::Rand64;
 use real::Real;
 use server::{Data, Fault, Server};
@@ -62,8 +62,6 @@ pub type Merge = fn(&mut Synced, &Tree, &Tree, &Ids, &Held) -> Result<Tree, Vec<
 /// Whether the scan leaves out something with this id, parent and name, which may be a folder. The
 /// tree is the remote one.
 pub type IsIgnored = fn(&Scan, &Tree, &Rules, FileId, FileId, &str, bool) -> bool;
-/// Notes what stays ignored although others change the rules. The trees are the remote and the local one.
-pub type KeepIgnored = fn(&mut Synced, &Tree, &Tree, &BTreeMap<FileId, Option<Said>>, &Held);
 /// The second tree together with what is ignored in the third one.
 pub type WithIgnored = fn(&Synced, &Tree, &Tree, &Ids) -> Tree;
 /// Whether an operation must not be sent yet. The trees are the remote and the local one.
@@ -82,7 +80,6 @@ pub type Plan = fn(&Tree, &Tree) -> Vec<Op>;
 pub struct Engine {
     pub is_ignored: IsIgnored,
     pub merge: Merge,
-    pub keep_ignored: KeepIgnored,
     pub with_ignored: WithIgnored,
     pub waits_for_rules: WaitsForRules,
     pub is_another: IsAnother,
@@ -99,7 +96,6 @@ impl Default for Engine {
                 scan.is_ignored(rules, id, parent, name, is_folder)
             },
             merge: engine::merge,
-            keep_ignored: Synced::keep_ignored,
             with_ignored: engine::with_ignored,
             waits_for_rules: Synced::waits_for_rules,
             is_another: Synced::is_another,
@@ -572,10 +568,12 @@ impl World {
         // If the answer to an upload got lost, the device does not know yet that this is synced.
         let is_known = |id, place: &_| stays_synced(id, place) && this.knows(id);
         let unknown = this.ignored_on(&changed, is_known, |_, place| this.stays(place))?;
-        let switched = &(&now ^ &ignored) | &(&unknown - &now);
-        // A folder that was left there comes back with the one around it, also if a rule matches it.
-        let is_ignored = |id| ignored.contains(&id) && !this.has_left_folder(id);
-        let is_deleted = |id: &FileId| server.had(*id) && !server.has(*id) && !is_ignored(*id);
+        let unknown = match allows(1) {
+            true => &unknown - &now,
+            false => Ids::new(),
+        };
+        let switched = &(&now ^ &ignored) | &unknown;
+        let is_deleted = |id: &FileId| server.had(*id) && !server.has(*id) && !ignored.contains(id);
         let deleted = old.keys().copied().filter(is_deleted).collect();
         if self.users.change(device, &old, &new, &switched, &deleted) {
             // It may have been the reason why a deleted folder came back.
@@ -601,16 +599,6 @@ impl World {
             let names = now.iter().filter_map(|id| Some(&new.get(id)?.place.1));
             let on_detour = names.filter(|name| name.starts_with(DETOUR));
             self.users.names.extend(on_detour.cloned());
-            // Out of there, it has its own name again.
-            let is_out = |&(id, item): &(&FileId, &Item)| {
-                let old = old.get(id).filter(|_| ignored.contains(id) && !now.contains(id));
-                old.is_some_and(|old| old.place.0 != item.place.0)
-            };
-            for (_, item) in new.iter().filter(is_out) {
-                if disk::is_on_detour(&item.place.1) {
-                    self.users.names.remove(&item.place.1);
-                }
-            }
             for (id, item) in &old {
                 if let Some(bytes) = &item.bytes
                     && new.get(id).is_none_or(|now| now.bytes != item.bytes)
@@ -736,8 +724,8 @@ impl World {
             let is_only_here = |(id, item): &(&FileId, &Item)| !this.has_synced(**id, &item.place);
             let only_here = items.iter().filter(is_only_here);
             let only_here = only_here.map(|(id, _)| *id).collect();
-            let users = &mut self.users;
-            users.change_ids(&new_ids, &items, &only_here, &self.server);
+            let had = |id, name: &str| self.server.had_name(id, name);
+            self.users.change_ids(&new_ids, &items, &only_here, had);
         }
         let returning = std::mem::take(&mut self.devices[device].returning);
         if !old(6) && !returning.is_empty() {

@@ -53,8 +53,8 @@ pub(crate) struct Holding {
 /// A file on its way to the server.
 #[derive(Default)]
 pub(crate) struct Sending {
-    /// Only from a browser. A device can be gone for days between two chunks, and hears in the end what is
-    /// missing.
+    /// Only if all of it comes in one request. A device can be gone for days between two chunks, and hears
+    /// in the end what is missing.
     pub held: Option<Held>,
     /// Space for the rest of it, if somebody knows how much that is.
     pub reserved: Option<Reserved>,
@@ -62,21 +62,11 @@ pub(crate) struct Sending {
     pub new: Vec<(Hash, u64)>,
 }
 
-impl Sending {
-    /// How much of the disk is free again without it, if nobody else needs any of it.
-    pub(crate) fn size(&self) -> u64 {
-        let left = self.held.as_ref().map(|held| lock(held).left.clone());
-        let chunks = self.new.iter().chain(left.iter().flatten());
-        chunks.map(|(_, len)| len).sum()
-    }
-}
-
 impl Server {
     /// Removes what has been garbage for [`KEPT`]. A version of a file is none, unless it was replaced or
     /// deleted at least `days` ago. `now` is in seconds since 1970. If the clock is wrong, devices may
     /// have to send something again, but nothing else is lost before it has been wrong for that long.
     pub fn collect(&self, now: i64, days: Option<u32>) -> Result<(), Error> {
-        self.forget_old_uploads();
         let chunks = self.store.list()?;
         for chunk in self.condemn(chunks, now, days)? {
             self.remove(&chunk, |uses| uses.doomed.remove(&chunk))?;
@@ -283,7 +273,7 @@ impl Uses {
 
 /// SQLite does not notice every damaged page. If the row of a content is lost, its chunks would look like
 /// garbage, although the journal still has the version. What is gone has none any more.
-pub fn has_lost_chunks(database: &Connection) -> rusqlite::Result<bool> {
+fn has_lost_chunks(database: &Connection) -> rusqlite::Result<bool> {
     let lost = "SELECT 1 FROM journal WHERE content IS NOT NULL AND NOT EXISTS
                 (SELECT 1 FROM contents WHERE contents.content = journal.content)
                 AND NOT EXISTS (SELECT 1 FROM gone WHERE gone.content = journal.content)";

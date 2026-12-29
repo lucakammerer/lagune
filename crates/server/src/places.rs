@@ -9,10 +9,8 @@ use tokio::{
     time::timeout,
 };
 
-use crate::connection::{self, Stay};
-
 /// What one permit is, in bytes.
-pub const UNIT: usize = 1024;
+const UNIT: usize = 1024;
 
 /// So much memory, for [`Place::memory`].
 pub fn memory(bytes: usize) -> Arc<Semaphore> {
@@ -21,19 +19,9 @@ pub fn memory(bytes: usize) -> Arc<Semaphore> {
 
 /// A part of everything that it was taken from, for example of what one address may have and of what there
 /// is for all.
-pub struct Place {
-    permits: Vec<OwnedSemaphorePermit>,
-    _stay: Option<Stay>,
-}
+pub struct Place(Vec<OwnedSemaphorePermit>);
 
 impl Place {
-    fn of(permits: Vec<OwnedSemaphorePermit>) -> Self {
-        Self {
-            permits,
-            _stay: None,
-        }
-    }
-
     /// Waits until each of `from` has so many permits, one after the other. So whoever waits for their own
     /// keeps nothing that others need. `None` if that takes longer than `patience`.
     pub async fn take(
@@ -42,12 +30,14 @@ impl Place {
         patience: Duration,
     ) -> Option<Self> {
         let permits = u32::try_from(permits).ok()?;
-        let mut taken = Vec::new();
+        let mut place = Self(Vec::new());
         let all = async {
             for semaphore in from {
-                taken.push(semaphore.acquire_many_owned(permits).await.ok()?);
+                place
+                    .0
+                    .push(semaphore.acquire_many_owned(permits).await.ok()?);
             }
-            Some(Self::of(taken))
+            Some(place)
         };
         timeout(patience, all).await.ok()?
     }
@@ -64,24 +54,12 @@ impl Place {
     /// One permit of each, if they have one now.
     pub fn take_now(from: impl IntoIterator<Item = Arc<Semaphore>>) -> Option<Self> {
         let permits = from.into_iter().map(|it| it.try_acquire_owned().ok());
-        permits.collect::<Option<_>>().map(Self::of)
-    }
-
-    /// The connection of this request stays as long too, see [`connection::stay`].
-    pub fn staying(mut self) -> Self {
-        self._stay = connection::stay();
-        self
-    }
-
-    /// Both as one.
-    pub fn and(mut self, other: Self) -> Self {
-        self.permits.extend(other.permits);
-        self
+        permits.collect::<Option<_>>().map(Self)
     }
 
     /// Gives back what is more than `bytes`.
     pub fn shrink(&mut self, bytes: usize) {
-        for permits in &mut self.permits {
+        for permits in &mut self.0 {
             let rest = permits.num_permits().saturating_sub(bytes.div_ceil(UNIT));
             drop(permits.split(rest));
         }

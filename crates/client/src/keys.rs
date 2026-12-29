@@ -30,23 +30,8 @@ pub(crate) struct Keys {
 }
 
 impl Keys {
-    /// Everything that is stored already.
-    pub fn new(keys: Map<FileId, Key>, prepared: BTreeMap<FileId, Key>) -> Self {
-        // Sorted, so that no entry of the map has to make room for another one.
-        let all = keys.iter().chain(&prepared);
-        let mut sorted: Vec<_> = all.map(|(&id, key)| (hash(key), id)).collect();
-        sorted.sort_unstable();
-        let mut ids = Map::default();
-        sorted.into_iter().for_each(|id| ids.insert(id, ()));
-        Self {
-            keys,
-            prepared,
-            ids,
-            changes: Changes::new(),
-        }
-    }
-
-    fn add(&mut self, id: FileId, key: Key, is_prepared: bool) {
+    /// Adds what is stored already.
+    pub fn load(&mut self, id: FileId, key: Key, is_prepared: bool) {
         self.ids.insert((hash(&key), id), ());
         if is_prepared {
             self.prepared.insert(id, key);
@@ -84,7 +69,7 @@ impl Keys {
     pub fn know(&mut self, id: FileId, key: Key) {
         self.forget(id);
         self.changes.insert((id, key.clone()), Some(false));
-        self.add(id, key, false);
+        self.load(id, key, false);
     }
 
     pub fn forget(&mut self, id: FileId) -> Option<Key> {
@@ -100,7 +85,7 @@ impl Keys {
 
     pub fn prepare(&mut self, id: FileId, key: Key) {
         self.changes.insert((id, key.clone()), Some(true));
-        self.add(id, key, true);
+        self.load(id, key, true);
     }
 
     /// Notes that what was prepared for `id` has its place, or that it never got it.

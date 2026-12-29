@@ -1,6 +1,5 @@
 //! The server and the synced folder as a device sees them.
 
-mod check;
 mod connection;
 mod device;
 mod folder;
@@ -16,11 +15,10 @@ use std::{
 
 use blake3::Hash;
 use engine::{Content, Op};
-use protocol::{Batch, Cursor, Deleted, LIMIT, Refusal, SignedIn, Token, Version, decode, encode};
+use protocol::{Batch, Cursor, Deleted, LIMIT, Refusal, Token, Version, decode, encode};
 use serde::{Serialize, de::DeserializeOwned};
 use ureq::Agent;
 
-pub use check::check;
 use connection::agent;
 pub use device::{Device, Pace, Report};
 pub use folder::{Folder, Reason};
@@ -36,8 +34,6 @@ pub enum Error {
     Failed(io::Error),
     /// Something on this computer is not possible, for example because the disk is full.
     Disk(io::Error),
-    /// The password is right, but the account has a second factor. For [`login_with_code`].
-    CodeNeeded,
     /// The user wants nothing to be sent or changed now, see [`Remote::paused_by`].
     Paused,
 }
@@ -47,34 +43,17 @@ impl Display for Error {
         match self {
             Self::Refused(Refusal::Denied) => write!(
                 f,
-                "this computer is signed out. Its files stay here. To sync them again, run \
-                 `lagune sign-out` and then `lagune login`. Every file that is both here and on \
-                 the server is there twice then"
+                "the server denies access: the account or the password is wrong, or this device was \
+                 revoked"
             ),
             Self::Refused(Refusal::Full) => write!(
                 f,
                 "the disk of the server is almost full, so it takes nothing new. It stays here and is \
                  sent as soon as there is space again"
             ),
-            Self::Refused(Refusal::WrongCode) => write!(
-                f,
-                "the code is wrong, or it was used before. If it is the one that your phone shows \
-                 now, its clock or that of the server may be wrong. One for an emergency works anyway"
-            ),
-            Self::Refused(Refusal::TwoCodes) => write!(
-                f,
-                "there were many wrong codes with the right password, so one is not enough now. Sign \
-                 in again and type two in a row, for example 123456 654321: the one that your phone \
-                 shows now, and then the next one. One for an emergency works too. If the wrong ones \
-                 were not yours, somebody knows your password, so change it"
-            ),
             Self::Refused(refusal) => write!(f, "the server refused: {refusal:?}"),
             Self::Failed(error) => write!(f, "no valid answer from the server: {error}"),
             Self::Disk(error) => write!(f, "{error}"),
-            Self::CodeNeeded => write!(
-                f,
-                "the account has a second factor, so a code is needed in the line after the password"
-            ),
             Self::Paused => write!(f, "the sync is paused"),
         }
     }
@@ -96,19 +75,6 @@ impl From<ureq::Error> for Error {
 /// as for [`Remote::new`].
 pub fn login(url: &str, name: &str, password: &str, device: &str) -> Result<(i64, Token), Error> {
     ask(&agent(), url, "login", "", &(name, password, device))
-}
-
-/// The same with a code of the second factor, or one for an emergency. An older server does not
-/// understand that, but only a newer one asks for it.
-pub fn login_with_code(
-    url: &str,
-    name: &str,
-    password: &str,
-    device: &str,
-    code: &str,
-) -> Result<(i64, Token), Error> {
-    let question = (name, password, device, Some(code));
-    ask(&agent(), url, "login", "", &question)
 }
 
 /// The connection of a device that is logged in.
@@ -204,20 +170,9 @@ impl Remote {
         self.ask("devices", &())
     }
 
-    /// Every device and browser of the account. An older server does not understand that.
-    pub fn signed_in(&self) -> Result<Vec<SignedIn>, Error> {
-        self.ask("signed-in", &())
-    }
-
-    /// Signs out this device, which has the number `device`. When this returns, its token is worth nothing.
+    /// When this returns, the token of that device is worth nothing.
     pub fn revoke(&self, device: i64) -> Result<(), Error> {
         self.ask("revoke", &device)
-    }
-
-    /// The same for another device or browser of the account, or for all others if it is `None`. Denied
-    /// if the password is wrong.
-    pub fn sign_out(&self, password: &str, device: Option<i64>) -> Result<(), Error> {
-        self.ask("sign-out", &(password, device))
     }
 
     fn ask<T: DeserializeOwned>(&self, what: &str, value: &impl Serialize) -> Result<T, Error> {
@@ -247,21 +202,12 @@ fn ask<T: DeserializeOwned>(
     let mut answer = request
         .header("Authorization", authorization)
         .send(encode(question))?;
-    // From anywhere else it is not from the server.
-    if what == "login" && answer.status() == 426 {
-        return Err(Error::CodeNeeded);
-    }
     if answer.status() != 200 {
-        let hint = match answer.status().as_u16() {
-            404 => ". It may be older than this program",
-            429 => ", too many tries. Wait ten minutes",
-            _ => "",
-        };
-        let message = format!("status {}{hint}", answer.status());
+        let message = format!("status {}", answer.status());
         return Err(io::Error::new(ErrorKind::InvalidData, message).into());
     }
     let limit = match what {
-        "login" | "room" | "put" | "get" | "revoke" | "sign-out" => LIMIT as u64,
+        "login" | "room" | "put" | "get" | "revoke" => LIMIT as u64,
         // A list.
         _ => u64::MAX,
     };

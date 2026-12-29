@@ -10,9 +10,8 @@ use core::iter;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Content, FileId, Kind, Map, Node, Op, RULE_FILES, Said, Tree,
-    foreign::{Repositories, without_foreign},
-    ignore::Counts,
+    Content, FileId, Kind, Map, Node, Op, RULE_FILES, Tree,
+    foreign::without_foreign,
     plan::{detour_id, is_detour},
     scan::Scan,
 };
@@ -73,26 +72,35 @@ pub struct Record {
 /// Something that is ignored or not, whatever the rules say, until its user moves it.
 ///
 /// Ignored is what had to get out of the way of a synced file, because its new name may match no
-/// rule, and what the rules here do not leave out any more because another device changed something.
-/// Not ignored is what a conflict keeps.
+/// rule, and what lost its rules because another device deleted them, usually together with the
+/// whole project. Not ignored is what a conflict keeps.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Exception {
     parent: FileId,
     name: String,
     is_ignored: bool,
-    /// What another device changed, if that is the reason: files with rules, and folders that moved. One
-    /// without a name stands for all that was there before `said`.
-    changed: Vec<RuleFile>,
-    /// What the rules said last, see [`Exception::said`].
-    said: Vec<RuleFile>,
+    /// The files with rules that go away, if that is the reason.
+    lost: Vec<RuleFile>,
+    /// Those that take their places. When all of them are there, the rules decide again. Empty as long
+    /// as there is none for one of them.
+    until: Vec<RuleFile>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct RuleFile {
     id: FileId,
     parent: FileId,
-    /// Empty in [`Exception::changed`] unless it was deleted.
     name: String,
+}
+
+impl RuleFile {
+    fn place(&self) -> (FileId, &str) {
+        (self.parent, &self.name)
+    }
+
+    fn is_in(&self, tree: &Tree) -> bool {
+        tree.at(self.parent, &self.name) == Some(self.id)
+    }
 }
 
 impl Exception {
@@ -101,38 +109,9 @@ impl Exception {
             parent,
             name: name.into(),
             is_ignored,
-            changed: Vec::new(),
-            said: Vec::new(),
+            lost: Vec::new(),
+            until: Vec::new(),
         }
-    }
-
-    /// What the rules here said about it at the last merge. If they allow more now, its user did that.
-    /// `None` as long as something from another device is on its way, because then nobody can tell.
-    ///
-    /// Stored as a file without a name, because versions 0.1.0 and 0.1.1 had files with rules there.
-    fn said(&self) -> Option<Said> {
-        let [RuleFile { id, name, .. }] = &self.said[..] else {
-            return None;
-        };
-        let counts = |bits: u128| Counts {
-            against: (bits >> 32) as u32,
-            in_favour: bits as u32,
-        };
-        name.is_empty().then_some(Said {
-            file: counts(id.0 >> 64),
-            folder: counts(id.0),
-        })
-    }
-
-    fn set_said(&mut self, said: Said) {
-        let without_name = |id| RuleFile {
-            id: FileId(id),
-            parent: FileId::ROOT,
-            name: String::new(),
-        };
-        let bits = |it: Counts| u128::from(it.against) << 32 | u128::from(it.in_favour);
-        self.said = vec![without_name(bits(said.file) << 64 | bits(said.folder))];
-        self.changed = vec![without_name(0)];
     }
 }
 
@@ -235,8 +214,7 @@ impl Synced {
     /// it is on this device, if its user has moved one of them. Then it must not be sent before,
     /// because they may forbid it, and nobody can take it back. After that, a new scan is needed.
     ///
-    /// If other rules have that place here and are `held`, only those count until they make room. The same
-    /// goes for the rules and the places in a repository that is here, see [`Repositories`].
+    /// If other rules have that place here and are `held`, only those count until they make room.
     pub fn waits_for_rules(&self, op: &Op, remote: &Tree, local: &Tree, held: &Held) -> bool {
         let Op::Create {
             id, parent, name, ..
@@ -250,8 +228,7 @@ impl Synced {
             if own.is_some_and(|id| !local.get(id).is_some_and(is_folder)) {
                 return false;
             }
-            let is_kept_out = |id: &FileId| held.repositories.keep_out(*id, remote, local);
-            let rules = remote.at(folder, name).filter(|id| !is_kept_out(id));
+            let rules = remote.at(folder, name);
             let rules = rules.and_then(|id| Some((id, remote.get(id)?)));
             rules.is_some_and(|(id, node)| {
                 // If it is neither here nor on a detour, this device is about to take it away there too.
@@ -266,8 +243,7 @@ impl Synced {
             let has_moved =
                 places.is_some_and(|(new, old)| (new.parent, &new.name) != (old.parent, &old.name));
             let node = local.get(folder);
-            has_moved && !held.repositories.keep_out(folder, remote, local)
-                || node.is_some_and(|node| is_detour(folder, &node.name))
+            has_moved || node.is_some_and(|node| is_detour(folder, &node.name))
         };
         let above = |&id: &FileId| Some(remote.get(id).or(local.get(id))?.parent);
         let folders = iter::successors(Some(*parent), above);
@@ -290,11 +266,25 @@ impl Synced {
         // On a detour, it still has the place from before.
         let old_name = self.names.get(&id).filter(|_| is_detour(id, name));
         let mut exceptions = [&self.asides, &self.exceptions].into_iter();
-        exceptions.find_map(|exceptions| {
+        let exception = exceptions.find_map(|exceptions| {
             let exception = exceptions.get(&id)?;
             let is_name = exception.name == name || Some(&exception.name) == old_name;
-            (exception.parent == parent && is_name).then_some(exception.is_ignored)
-        })
+            (exception.parent == parent && is_name).then_some(exception)
+        })?;
+        if crate::makes(65) && exception.is_ignored {
+            return None;
+        }
+        (!self.is_over(exception)).then_some(exception.is_ignored)
+    }
+
+    /// Whether there are new rules instead of those that went away. What has left its place is not
+    /// there, see [`Synced::rewind`].
+    fn is_over(&self, exception: &Exception) -> bool {
+        let is_there = |file: &RuleFile| {
+            let node = self.get(file.id).filter(|_| !self.left.contains(&file.id));
+            node.is_some_and(|node| (node.parent, &node.name) == (file.parent, &file.name))
+        };
+        !crate::makes(20) && !exception.until.is_empty() && exception.until.iter().all(is_there)
     }
 
     /// The places of what is synced, whether it is a folder, and its id, if it can be in another one on
@@ -308,12 +298,12 @@ impl Synced {
         ids.filter_map(|id| Some((self.place(id, remote)?, id)))
     }
 
-    /// The places of everything that is ignored, whatever the rules say, with what they said if its
-    /// user can change that. What takes one is no new file either.
-    pub(crate) fn ignored_places(&self) -> impl Iterator<Item = ((FileId, &str), Option<Said>)> {
+    /// The places of everything that is ignored, whatever the rules say. What takes one is no new file
+    /// either.
+    pub(crate) fn ignored_places(&self) -> impl Iterator<Item = (FileId, &str)> {
         let exceptions = self.exceptions.values().chain(self.asides.values());
-        let ignored = exceptions.filter(|it| it.is_ignored);
-        ignored.map(|it| ((it.parent, &*it.name), it.said()))
+        let ignored = exceptions.filter(|it| it.is_ignored && !self.is_over(it));
+        ignored.map(|it| (it.parent, &*it.name))
     }
 
     /// Where `id` was synced last, and whether it is a folder. What takes its place is no new file,
@@ -374,7 +364,8 @@ impl Synced {
     fn move_exceptions(&mut self, old: FileId, new: FileId) {
         let exceptions = self.exceptions.values_mut().chain(self.asides.values_mut());
         let parents = exceptions.flat_map(|exception| {
-            let parents = exception.changed.iter_mut().map(|file| &mut file.parent);
+            let files = exception.lost.iter_mut().chain(&mut exception.until);
+            let parents = files.map(|file| &mut file.parent);
             parents.chain([&mut exception.parent])
         });
         for parent in parents.filter(|parent| **parent == old) {
@@ -510,13 +501,6 @@ impl Synced {
         // ones can be forgotten.
         let different = remote.differences(local);
         let local = &Local::new(self, local, ignored, &different);
-        // The same for what its user has moved from there to where nobody looks.
-        for id in self.left.iter().filter(|id| local.tree.get(**id).is_none()) {
-            if let Some(node) = self.nodes.get(id) {
-                let name = || node.name.clone();
-                self.names.entry(*id).or_insert_with(name);
-            }
-        }
         let place = |id| self.place(id, remote);
         let is_shared = |id| self.is_shared(id);
         let places = self.nodes.iter().filter_map(|(&id, _)| {
@@ -804,132 +788,6 @@ impl Synced {
         }
     }
 
-    /// Only the user of this device decides that something ignored is sent: by moving it, or by changing
-    /// what the rules here say about it. If others change something about the rules, or move a folder
-    /// above, it stays ignored, and what they forbid counts at once.
-    ///
-    /// Call this after every [`merge`] with the same trees and the same `held`, and store both together. But
-    /// not if that [gives a folder another id](Aside::gives_new_id): what is ignored in there is not known
-    /// yet, and until the next merge nothing comes from others.
-    ///
-    /// `ignored` is what the last scan left out because of the rules, or because of this, each with
-    /// [`Rules::said`](crate::Rules::said).
-    pub fn keep_ignored(
-        &mut self,
-        remote: &Tree,
-        local: &Tree,
-        ignored: &BTreeMap<FileId, Option<Said>>,
-        held: &Held,
-    ) {
-        let mut exceptions = core::mem::take(&mut self.exceptions);
-        // What is visible again was allowed by its user.
-        exceptions.retain(|id, exception| {
-            exception.changed.is_empty() || local.get(*id).is_none() || ignored.contains_key(id)
-        });
-        // Also those of which only the place is left.
-        for exception in exceptions.values_mut() {
-            let changed = self.changed_rules(exception.parent, remote, local, held);
-            if changed.is_none_or(|changed| !changed.is_empty()) {
-                exception.said.clear();
-            }
-        }
-        for (&id, &said) in ignored {
-            let Some(node) = local.get(id) else {
-                continue;
-            };
-            let changed = self.changed_rules(node.parent, remote, local, held);
-            let mut changed = changed.unwrap_or_default();
-            // A file with rules that ignores itself does so again if its user puts it back.
-            changed.retain(|file| file.id != id);
-            let is_there = |it: &&Exception| {
-                (it.parent, &it.name) == (node.parent, &node.name) && it.is_ignored
-            };
-            let old = exceptions.get(&id).filter(is_there).cloned();
-            if old.as_ref().is_some_and(|old| old.changed.is_empty()) {
-                continue; // It made room, so that has nothing to do with rules.
-            }
-            if !changed.is_empty() {
-                let new = || Exception::new(node.parent, &node.name, true);
-                let mut exception = old.unwrap_or_else(new);
-                exception.said.clear();
-                changed.retain(|file| !exception.changed.contains(file));
-                exception.changed.append(&mut changed);
-                exceptions.insert(id, exception);
-                continue;
-            }
-            let Some(mut exception) = old else {
-                continue;
-            };
-            // Its user edited the rules before others could delete them, or put them back. Not if others
-            // had changed something before that, because then it is not said that a rule matched.
-            let is_own = |file: &RuleFile| {
-                local.at(file.parent, &file.name) == Some(file.id) && remote.get(file.id).is_none()
-            };
-            let is_decided = exception.said().is_none() && exception.changed.iter().all(is_own);
-            if let Some(said) = said.filter(|_| !is_decided) {
-                exception.set_said(said);
-                exceptions.insert(id, exception);
-            } else {
-                exceptions.remove(&id);
-            }
-        }
-        self.exceptions = exceptions;
-    }
-
-    /// What others have changed about the rules for what is in `folder`, but is not on this disk yet.
-    /// `None` if that cannot be said, because nobody looks into the folder.
-    fn changed_rules(
-        &self,
-        mut folder: FileId,
-        remote: &Tree,
-        local: &Tree,
-        held: &Held,
-    ) -> Option<Vec<RuleFile>> {
-        let is_on_its_way = |id| {
-            let (new, here) = (remote.get(id), local.get(id));
-            // Others can have moved it back meanwhile.
-            let is_on_detour = here.is_some_and(|node| is_detour(id, &node.name));
-            (new != self.get(id) || is_on_detour)
-                && new != here
-                && !held.repositories.keep_out(id, remote, local)
-        };
-        let mut changed = Vec::new();
-        loop {
-            for name in RULE_FILES {
-                let here = local.at(folder, name);
-                // While this one cannot get out of the way, those of others do not come here.
-                let is_held = here.is_some_and(|id| held.names.contains(&id));
-                let there = remote.at(folder, name).filter(|_| !is_held);
-                if let Some(id) = here.or(there)
-                    && here.into_iter().chain(there).any(is_on_its_way)
-                {
-                    // If its user edits it later, that wins against a deletion, but others may have written
-                    // the rest of it.
-                    let is_deleted = remote.get(id).is_none();
-                    let name = if is_deleted { name } else { "" };
-                    changed.push(RuleFile {
-                        id,
-                        parent: folder,
-                        name: name.into(),
-                    });
-                }
-            }
-            if folder == FileId::ROOT {
-                return Some(changed);
-            }
-            let node = local.get(folder)?;
-            // One that others deleted only stays because of what is ignored in it.
-            if remote.get(folder).is_some() && is_on_its_way(folder) {
-                changed.push(RuleFile {
-                    id: folder,
-                    parent: node.parent,
-                    name: String::new(),
-                });
-            }
-            folder = node.parent;
-        }
-    }
-
     /// Something was ignored in a folder where nobody looks any more, and now it is somewhere else. What
     /// took its place in there stays ignored, whatever is noted about the old one from now on. So the place
     /// gets an id of its own, until its folder is seen again.
@@ -1074,14 +932,6 @@ pub struct Aside {
     pub op: Op,
 }
 
-impl Aside {
-    /// Whether this only gives a folder another id. That comes first, so [`merge`] returns nothing else with
-    /// it, and nothing on the disk changes.
-    pub fn gives_new_id(&self) -> bool {
-        matches!(self.op, Op::Create { .. }) && self.op.content().is_none()
-    }
-}
-
 /// What could not get out of the way now. The next plan does without that, so of these files only what
 /// it allows may be synced. Everything else goes on, except for what relies on it.
 #[derive(Debug, Default)]
@@ -1090,8 +940,6 @@ pub struct Held {
     copies: BTreeSet<FileId>,
     /// What still has the name that something else should have.
     names: BTreeSet<FileId>,
-    /// What others change in these does not get here either.
-    pub repositories: Repositories,
 }
 
 impl Held {
@@ -1230,19 +1078,13 @@ pub fn merge(
         .filter(|(id, _)| !held.copies.contains(id) && !crate::makes(42) && !crate::makes(63))
         .filter_map(|(id, node)| copy(synced, &nodes, remote, local, &mut taken, id, node))
         .collect();
-    let is_possible = |aside: &Aside| !held.names.contains(&aside.id);
-    let (merged, mut asides) = build(&ids, &nodes, remote, local);
-    asides.retain(is_possible);
-    let (_, mut in_the_way) = add_ignored(synced, &merged, local.tree, ignored);
-    in_the_way.retain(is_possible);
-    let result = if in_the_way.iter().any(Aside::gives_new_id) {
-        // Before anything else, see `keep_ignored`. What is noted about a folder says nothing about what is
-        // in it, so after that it could not become the same as a new one.
-        in_the_way.retain(Aside::gives_new_id);
-        Err(in_the_way)
-    } else if copies.is_empty() {
+    let result = if copies.is_empty() {
+        let is_possible = |aside: &Aside| !held.names.contains(&aside.id);
+        let (merged, mut asides) = build(&ids, &nodes, remote, local);
+        asides.retain(is_possible);
         if asides.is_empty() {
-            asides = in_the_way;
+            (_, asides) = add_ignored(synced, &merged, local.tree, ignored);
+            asides.retain(is_possible);
             for Aside { id, op } in &asides {
                 if let Op::Move { name, .. } = op
                     && !ignored.contains(id)
@@ -1251,6 +1093,7 @@ pub fn merge(
                 }
             }
         }
+        keep_ignored(synced, &merged, local, &asides, held);
         keep_ignored_within(synced, local, &asides);
         if asides.is_empty() {
             Ok(merged)
@@ -1319,6 +1162,104 @@ pub fn with_ignored(
     ignored: &BTreeSet<FileId>,
 ) -> Tree {
     add_ignored(synced, merged, local, ignored).0
+}
+
+/// Notes what is ignored because of a rule that goes away on this device without its user having
+/// done that. It must not count as new after that. If there are `asides`, only they happen now. What is
+/// `held` stays where it is, and its rules with it.
+fn keep_ignored(synced: &mut Synced, merged: &Tree, local: &Local, asides: &[Aside], held: &Held) {
+    let makes_room = |id| {
+        let mut asides = asides.iter();
+        asides.any(|aside| aside.id == id && matches!(aside.op, Op::Move { .. }))
+    };
+    let mut exceptions = core::mem::take(&mut synced.exceptions);
+    exceptions.retain(|_, exception| {
+        // The user changed the rules before they were gone, so that wins. Or put them back.
+        let is_kept = |file: &RuleFile| {
+            let stays = local.ignored.contains(&file.id) && !makes_room(file.id)
+                || held.names.contains(&file.id);
+            file.is_in(local.tree) && (stays || file.is_in(merged))
+        };
+        if !exception.lost.is_empty() && exception.lost.iter().all(is_kept) {
+            return false;
+        }
+        // What is held stays, so there is nothing to wait for in its place, unless other rules were
+        // there before it.
+        let is_held = |file: &&RuleFile| {
+            let mut others = exception.lost.iter().filter(|other| other != file);
+            held.names.contains(&file.id)
+                && file.is_in(local.tree)
+                && others.all(|other| other.place() != file.place())
+        };
+        let staying: Vec<_> = exception.lost.iter().filter(is_held).cloned().collect();
+        let goes = |file: &RuleFile| staying.iter().all(|other| other.place() != file.place());
+        exception.lost.retain(goes);
+        exception.until.retain(goes);
+        !synced.is_over(exception)
+    });
+    synced.exceptions = exceptions;
+    let is_file = |node: Option<&Node>| node.is_some_and(|node| node.kind != Kind::Folder);
+    // The new file with rules in this place, if there is one.
+    let new = |parent, name: &str| {
+        let new = merged.at(parent, name);
+        new.filter(|&id| is_file(merged.get(id)))
+    };
+    let lost_rules = |parent: FileId| {
+        RULE_FILES.into_iter().filter_map(move |name| {
+            let id = local.tree.at(parent, name)?;
+            let is_lost = if asides.is_empty() {
+                let is_held = held.names.contains(&id);
+                is_file(local.get(id)) && new(parent, name) != Some(id) && !is_held
+            } else {
+                is_file(local.tree.get(id)) && makes_room(id)
+            };
+            is_lost.then(|| RuleFile {
+                id,
+                parent,
+                name: name.into(),
+            })
+        })
+    };
+    for &id in local.ignored {
+        let Some(node) = local.tree.get(id) else {
+            continue;
+        };
+        let above = |id: &FileId| Some(local.tree.get(*id)?.parent);
+        let folders = iter::successors(Some(node.parent), above);
+        // A file with rules that ignores itself does so again if its user puts it back.
+        let more = folders.flat_map(lost_rules).filter(|file| file.id != id);
+        let old = synced
+            .exceptions
+            .get(&id)
+            .filter(|exception| (exception.parent, &exception.name) == (node.parent, &node.name));
+        if old.is_some_and(|old| old.lost.is_empty()) {
+            continue; // It made room, so that has nothing to do with rules.
+        }
+        // It needs all of them back, not only those that went away first or last. The same file in
+        // another place was other rules.
+        let mut lost = old.map(|old| old.lost.clone()).unwrap_or_default();
+        for file in more {
+            if !lost.contains(&file) {
+                lost.push(file);
+            }
+        }
+        if lost.is_empty() {
+            continue;
+        }
+        // The new ones can come long after the old ones went away, and can be replaced again before
+        // that. If some come back and others do not, nobody knows what the new ones do not say.
+        let until = lost.iter().map(|file| {
+            let id = new(file.parent, &file.name)?;
+            Some(RuleFile { id, ..file.clone() })
+        });
+        let until: Option<Vec<_>> = until.collect();
+        let exception = Exception {
+            lost,
+            until: until.unwrap_or_default(),
+            ..Exception::new(node.parent, &node.name, true)
+        };
+        synced.exceptions.insert(id, exception);
+    }
 }
 
 /// Notes what is ignored in a folder that has to make room. A rule like `/web/.env` does not match

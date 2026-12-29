@@ -1,45 +1,42 @@
-//! The synced folder on a disk.
-
-#[cfg(target_os = "linux")]
-mod linux;
+//! The synced folder on a disk of Linux.
 
 use std::{
     borrow::Cow,
-    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fmt::{self, Display, Formatter},
     fs::File,
     io::{self, ErrorKind, Read, Seek},
-    iter, mem,
+    iter,
+    mem::{self, MaybeUninit},
     os::{
-        fd::{AsFd, OwnedFd},
+        fd::{AsFd, AsRawFd, OwnedFd},
         unix::ffi::OsStrExt,
     },
     path::{Path, PathBuf},
-    sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::Duration,
 };
 
 use engine::{
-    Content, FileId, IgnoreFiles, Kind, Map, Node, Op, RULE_FILES, Rules, Said, Scan, Synced,
-    Tracked, Tree, UNFINISHED,
+    Content, FileId, IgnoreFiles, Kind, Map, Node, Op, RULE_FILES, Rules, Scan, Synced, Tracked,
+    Tree, UNFINISHED,
 };
+use name_to_handle_at::{AT_EMPTY_PATH, MountId, name_to_handle_at};
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     fs::{
         Access, AtFlags, CWD, Dir, FileType, FlockOperation, Gid, Mode, OFlags, RenameFlags, Stat,
-        accessat, fchmod, fchown, flock, fstat, fsync, mkdirat, openat, renameat_with, statat,
-        unlinkat,
+        XattrFlags, accessat, fchmod, fchown, fgetxattr, flock, fremovexattr, fsetxattr, fstat,
+        fsync,
+        inotify::{self, CreateFlags, ReadFlags, WatchFlags},
+        mkdirat, openat, renameat_with, statat, syncfs, unlinkat,
     },
     io::Errno,
     path::Arg,
 };
 
 use crate::keys::{Changes, Key, Keys};
-#[cfg(target_os = "linux")]
-use linux as system;
-use system::{Disk, Events, key_of, wait_for_event};
 
 /// What this program is still making, in [`UNFINISHED`]. Its user has never seen it.
 const PARTIAL: &str = "partial";
@@ -47,11 +44,6 @@ const PARTIAL: &str = "partial";
 const COMPLETE: &str = "complete";
 /// Where the user finds what nobody can assign after the process was killed.
 const RECOVERED: &str = "recovered";
-
-/// How many threads read files at once after a restart, see [`Folder::read_ahead`].
-const READERS: usize = 4;
-/// How large such a file may be. For larger ones it is best to read one after the other.
-const SMALL: i64 = 1 << 20;
 
 /// How the key of everything starts that is mounted in the synced folder.
 const MOUNTED: &[u8] = b"other disk";
@@ -129,6 +121,9 @@ impl Stamp {
     }
 }
 
+/// Where Linux has the rights of single users and groups.
+const ACL: &str = "system.posix_acl_access";
+
 /// Who may read and write a file.
 #[derive(PartialEq, Eq)]
 struct Rights {
@@ -144,10 +139,16 @@ impl Rights {
     fn of(folder: &OwnedFd, name: &str) -> Option<Self> {
         let file = open_file(folder, name.as_ref()).ok()??;
         let stat = fstat(&file).ok()?;
+        let mut acl = vec![0; 1 << 16]; // It cannot be larger.
+        let len = match fgetxattr(&file, ACL, &mut acl[..]) {
+            Err(Errno::NODATA | Errno::OPNOTSUPP) => 0,
+            len => len.ok()?,
+        };
+        acl.truncate(len);
         Some(Self {
             group: Gid::from_raw(stat.st_gid),
             mode: Mode::from_raw_mode(stat.st_mode),
-            acl: system::acl(&file).ok()?,
+            acl,
         })
     }
 
@@ -161,7 +162,15 @@ impl Rights {
             Err(Errno::PERM | Errno::INVAL) => mode - Mode::RWXG - self.refused_to_group(),
             result => result.map(|()| mode)?,
         };
-        system::set_acl(file, &self.acl)?;
+        if self.acl.is_empty() {
+            // It may have got one from the folder in which it was created.
+            match fremovexattr(file, ACL) {
+                Ok(()) | Err(Errno::NODATA | Errno::OPNOTSUPP) => {}
+                Err(error) => return Err(error),
+            }
+        } else {
+            fsetxattr(file, ACL, &self.acl, XattrFlags::empty())?;
+        }
         fchmod(file, mode)
     }
 
@@ -178,7 +187,9 @@ impl Rights {
 /// Reads and changes the synced folder.
 pub struct Folder {
     root: OwnedFd,
-    disk: Disk,
+    /// The file system that it is on, and where that is mounted.
+    disk: u64,
+    mount: MountId,
     found: Found,
     keys: Keys,
     /// What the scans that failed since the last one have read, as long as the file looks like this.
@@ -192,25 +203,14 @@ pub struct Folder {
     only_looks: bool,
     /// What another look at the same folder has read, see [`Folder::only_look`].
     read_before: Contents,
-    events: Events,
+    /// Where the system says what happens in the folders. `None` if it does not.
+    events: Option<OwnedFd>,
+    /// The folder that each of these is about.
+    watches: BTreeMap<i32, FileId>,
     /// One of them said that something happened after the last scan began to read.
     has_news: bool,
     /// And that this was about a file with rules.
     has_new_rules: bool,
-}
-
-/// What the system said about the folders.
-enum Event {
-    /// There was something that it does not say any more.
-    Dropped,
-    /// It happened in the folder `id`.
-    In {
-        id: FileId,
-        /// `None` if it was about the folder itself.
-        name: Option<OsString>,
-        /// It may have been elsewhere before.
-        is_new: bool,
-    },
 }
 
 /// The content of every file that need not be read as long as it looks like this.
@@ -222,8 +222,8 @@ struct Found {
     local: Tree,
     ignored: BTreeSet<FileId>,
     left_out: BTreeMap<FileId, Reason>,
-    /// What is ignored because of the rules, with what they say if none leaves it out any more.
-    by_rules: BTreeMap<FileId, Option<Said>>,
+    /// What is ignored although no rule matches it any more.
+    without_rule: BTreeSet<FileId>,
     /// The files that need not be read again as long as they look like this.
     stamps: Map<FileId, Stamp>,
     /// The folders that have to be read again. All others need not be as long as there is no event.
@@ -269,8 +269,14 @@ impl Folder {
 
     fn new(path: &Path) -> io::Result<Self> {
         let root = open_folder(CWD, path)?;
+        let handle = name_to_handle_at(&root, Path::new(""), AT_EMPTY_PATH);
+        let (_, mount) = handle.map_err(|error| {
+            let message = format!("the disk of {path:?} cannot say which file is which: {error}");
+            io::Error::new(error.kind(), message)
+        })?;
         Ok(Self {
-            disk: Disk::of(&root, path)?,
+            disk: fstat(&root)?.st_dev,
+            mount,
             root,
             found: Found::new(),
             keys: Keys::default(),
@@ -279,7 +285,8 @@ impl Folder {
             mark: None,
             only_looks: false,
             read_before: Contents::new(),
-            events: Events::new(),
+            events: inotify::init(CreateFlags::NONBLOCK | CreateFlags::CLOEXEC).ok(),
+            watches: BTreeMap::new(),
             has_news: false,
             has_new_rules: false,
         })
@@ -383,7 +390,7 @@ impl Folder {
     /// records it. Otherwise a new file that the disk does not have yet would look deleted after that.
     pub(crate) fn secure(&mut self) -> io::Result<()> {
         if self.is_unsafe {
-            system::sync_disk(&self.root)?;
+            syncfs(&self.root)?;
             self.is_unsafe = false;
         }
         Ok(())
@@ -422,11 +429,6 @@ impl Folder {
     /// What of that is not synced although no rule says so.
     pub fn left_out(&self) -> &BTreeMap<FileId, Reason> {
         &self.found.left_out
-    }
-
-    /// The rest of that, with what [`Rules::said`] about it.
-    pub(crate) fn by_rules(&self) -> &BTreeMap<FileId, Option<Said>> {
-        &self.found.by_rules
     }
 
     /// [`Folder::local`] and [`Folder::ignored`], but without what is closed where the server has
@@ -498,7 +500,7 @@ impl Folder {
                     "Git's own data is never synced, so commits that were not pushed are only here"
                         .into()
                 }
-                None if matches!(self.by_rules().get(&id), Some(Some(_))) => {
+                None if self.found.without_rule.contains(&id) => {
                     "it was left out before and still is, although no rule says so any more. To sync \
                      it, rename it"
                         .into()
@@ -530,8 +532,20 @@ impl Folder {
     /// Returns when something has happened since the last scan, or after `timeout`. Says whether
     /// something may have happened.
     pub(crate) fn wait(&self, timeout: Duration) -> bool {
+        let Some(events) = &self.events else {
+            thread::sleep(timeout);
+            return false;
+        };
         // The system says it only once, and the device also asks during a sync.
-        self.has_news || self.events.wait(timeout)
+        if self.has_news {
+            return true;
+        }
+        let count = poll(
+            &mut [PollFd::new(events, PollFlags::IN)],
+            Timespec::try_from(timeout).ok().as_ref(),
+        );
+        // If this fails, the next scan just comes earlier.
+        count != Ok(0)
     }
 
     /// Finds what changed since the last scan. Reads the folders in which something happened, and in
@@ -567,16 +581,11 @@ impl Folder {
             }
             self.found.is_guess = true;
             self.found.distrust_all();
-            // Otherwise what is in there would be read once more.
-            if self.kept.is_empty() && self.read_before.is_empty() {
-                self.read_ahead(synced);
-            }
         }
         let (now, is_complete) = match self.walk(synced, remote, new_id) {
             Ok(walked) => walked,
             Err(error) => {
-                let failed = mem::replace(&mut self.found, before);
-                self.keep(&failed);
+                self.found = before;
                 return Err(error);
             }
         };
@@ -596,80 +605,20 @@ impl Folder {
             self.keep(&failed);
             return Err(error);
         }
-        self.events.retain(|id| self.found.is_open(id));
+        self.watches.retain(|&watch, id| {
+            let is_used = self.found.is_open(*id);
+            if !is_used && let Some(events) = &self.events {
+                // This fails if the folder does not exist any more.
+                let _ = inotify::remove_watch(events, watch);
+            }
+            is_used
+        });
         // It is not there, so it never got its place, or its user has deleted it.
         for id in self.keys.prepared().keys().copied().collect::<Vec<_>>() {
             self.keys.settle(id, false);
         }
         self.kept.clear();
         Ok(())
-    }
-
-    /// Reads the files that are the same as before the restart, several at once. The scan then only looks
-    /// at them, and reads all others itself.
-    fn read_ahead(&mut self, synced: &Synced) {
-        // Whatever changes a file from now on also changes its stamp then.
-        let Some(start) = system::time(&self.root) else {
-            return;
-        };
-        let folders: Vec<_> = self.found.unsettled.iter().copied().collect();
-        let next = AtomicUsize::new(0);
-        let read = || {
-            let mut stamps = Vec::new();
-            while let Some(&id) = folders.get(next.fetch_add(1, Ordering::Relaxed)) {
-                let Ok(Some(folder)) = self.folder(self.local(), id) else {
-                    continue;
-                };
-                for (id, node) in self.local().children(id) {
-                    if synced.get(id) == Some(node)
-                        && let Some(stamp) = self.stamp_if_same(&folder, id, node)
-                        && stamp.changed < start
-                    {
-                        stamps.push((id, stamp));
-                    }
-                }
-            }
-            stamps
-        };
-        let most = thread::available_parallelism().map_or(1, usize::from);
-        let mut stamps = thread::scope(|scope| {
-            // If there cannot be another one, the others do its work.
-            let reader = |_| thread::Builder::new().spawn_scoped(scope, read).ok();
-            let readers: Vec<_> = (1..most.min(READERS)).filter_map(reader).collect();
-            let mut stamps = read();
-            for reader in readers {
-                stamps.extend(reader.join().expect("it does not panic"));
-            }
-            stamps
-        });
-        // Sorted, so that no entry of the map has to make room for another one. The memory for both at once
-        // would be too much.
-        stamps.sort_unstable_by_key(|(id, _)| Reverse(*id));
-        while let Some((id, stamp)) = stamps.pop() {
-            self.found.stamps.insert(id, stamp);
-            if stamps.len().is_multiple_of(1 << 16) {
-                stamps.shrink_to_fit();
-            }
-        }
-    }
-
-    /// How the file `id` looks if it still is `node`, which is in `folder`. `None` also if it is large.
-    fn stamp_if_same(&self, folder: &OwnedFd, id: FileId, node: &Node) -> Option<Stamp> {
-        let Kind::File(content) = node.kind else {
-            return None;
-        };
-        // To open a pipe would already wake up whoever writes to it.
-        let there = look(folder, node.name.as_ref()).ok()??;
-        if FileType::from_raw_mode(there.st_mode) != FileType::RegularFile {
-            return None;
-        }
-        let file = open_file(folder, node.name.as_ref()).ok()??;
-        let stat = fstat(&file).ok()?;
-        let key = self.disk.key(folder, node.name.as_ref(), &stat).ok()??;
-        let is_same = stat.st_size <= SMALL
-            && self.keys.get(id) == Some(&key)
-            && hash(&file).ok()? == content;
-        is_same.then(|| Stamp::of(&stat))
     }
 
     /// Remembers what a scan that `failed` has read.
@@ -846,38 +795,63 @@ impl Folder {
         Ok(())
     }
 
+    /// Makes the system say from now on what happens in `folder`. False if it does not, for example
+    /// because it does that only for a limited number of folders.
+    fn watch(&mut self, folder: &OwnedFd, id: FileId) -> bool {
+        let flags = WatchFlags::CREATE | WatchFlags::DELETE | WatchFlags::MOVE;
+        let flags = flags | WatchFlags::MODIFY | WatchFlags::ATTRIB;
+        // By its name, it could be another one by now.
+        let path = format!("/proc/self/fd/{}", folder.as_raw_fd());
+        let events = self.events.as_ref();
+        let watch = events.and_then(|events| inotify::add_watch(events, path, flags).ok());
+        watch.is_some_and(|watch| {
+            self.watches.insert(watch, id);
+            true
+        })
+    }
+
     /// Notes in which folders something happened. Says whether something of `missing` may have come
     /// into one of them, or whether their rules may be other ones now. Then, whether the system dropped
     /// events, so that nobody can say.
     fn receive(&mut self, missing: &BTreeSet<FileId>) -> io::Result<(bool, bool)> {
         let (mut has_come, mut is_dropped) = (false, false);
+        let Some(events) = &self.events else {
+            return Ok((has_come, is_dropped));
+        };
+        let mut buffer = [MaybeUninit::uninit(); 4096];
+        let mut events = inotify::Reader::new(events, &mut buffer);
         loop {
-            let events = self.events.read()?;
-            if events.is_empty() {
-                return Ok((has_come, is_dropped));
-            }
-            for event in events {
+            let event = match events.next() {
+                Err(Errno::AGAIN) => return Ok((has_come, is_dropped)),
+                event => event?,
+            };
+            if event.events().contains(ReadFlags::QUEUE_OVERFLOW) {
+                self.found.distrust_all();
                 self.has_news = true;
-                let Event::In { id, name, is_new } = event else {
-                    self.found.distrust_all();
-                    is_dropped = true;
-                    continue;
-                };
-                if self.found.is_open(id) {
-                    self.found.unsettled.insert(id);
-                }
-                let is_rules = |name: &OsString| RULE_FILES.iter().any(|file| name == *file);
-                let is_rules = name.as_ref().is_some_and(is_rules);
-                has_come |= is_rules;
-                self.has_new_rules |= is_rules;
-                // One is enough. Otherwise this may never catch up with something that moves all the time.
-                if !missing.is_empty()
-                    && !has_come
-                    && is_new
-                    && let Some(name) = name
-                {
-                    has_come = self.may_have(id, &name, missing)?;
-                }
+                is_dropped = true;
+            }
+            let Some(&id) = self.watches.get(&event.wd()) else {
+                continue;
+            };
+            if self.found.is_open(id) {
+                self.found.unsettled.insert(id);
+            }
+            self.has_news = true;
+            let name = event
+                .file_name()
+                .map(|name| OsStr::from_bytes(name.to_bytes()));
+            let is_rules = name.is_some_and(|name| RULE_FILES.iter().any(|file| name == *file));
+            has_come |= is_rules;
+            self.has_new_rules |= is_rules;
+            // One is enough. Otherwise this may never catch up with something that moves all the time.
+            if !missing.is_empty()
+                && !has_come
+                && event
+                    .events()
+                    .intersects(ReadFlags::CREATE | ReadFlags::MOVED_TO)
+                && let Some(name) = name
+            {
+                has_come = self.may_have(id, name, missing)?;
             }
         }
     }
@@ -935,7 +909,7 @@ impl Folder {
         new_id: &mut dyn FnMut(&str) -> FileId,
     ) -> io::Result<bool> {
         let scan = Scan::new(synced, remote);
-        let start = system::time(&self.root);
+        let start = self.time();
         let mut is_complete = true;
         let mut linked = Vec::new();
         // What there is to look at in each folder, together with the folders on the way there.
@@ -970,7 +944,7 @@ impl Folder {
                     return Ok(None); // It was moved or deleted a moment ago.
                 };
                 // Whatever happens after this and is not seen here causes an event.
-                let is_watched = !was_settled && self.events.watch(&folder, parent);
+                let is_watched = !was_settled && self.watch(&folder, parent);
                 let rules = read_rules(&folder, above, node)?;
                 if was_settled {
                     return Ok(Some((rules, None)));
@@ -1044,14 +1018,14 @@ impl Folder {
                 // Most files are like this, so nothing else may take long for them.
                 if let Some(id) = before
                     && let Some(shown) = name.to_str()
-                    && (stat.st_dev, stat.st_nlink) == (self.disk.device, 1)
+                    && (stat.st_dev, stat.st_nlink) == (self.disk, 1)
                     && now.stamps.get(&id) == Some(&Stamp::of(&stat))
                     && !scan.is_ignored(&rules, id, parent, shown, false)
                 {
                     gone.remove(&*name);
                     continue;
                 }
-                let Some(key) = self.disk.key(&folder, &name, &stat).map_err(failed)? else {
+                let Some(key) = self.key(&folder, &name, &stat).map_err(failed)? else {
                     wait_for_event(&folder);
                     continue;
                 };
@@ -1177,6 +1151,15 @@ impl Folder {
         Ok(is_complete)
     }
 
+    /// What time it is for the file system. Its clock stands still for some milliseconds or more, so
+    /// a later change can get this time too, but never an earlier one. `None` if it does not say.
+    fn time(&self) -> Option<Time> {
+        // This file has no name and disappears at once.
+        let flags = OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC;
+        let file = openat(&self.root, ".", flags, Mode::empty()).ok()?;
+        Some(Stamp::of(&fstat(&file).ok()?).changed)
+    }
+
     /// The content of the file `id` when it was read last if it still has the same stamp.
     fn unchanged(&self, id: FileId, stamp: &Stamp) -> Option<Content> {
         if let Some((kept, content)) = self.kept.get(&id)
@@ -1288,12 +1271,27 @@ impl Folder {
         }
     }
 
-    /// The key of `name` in `folder` and how it looks. `None` if there is nothing any more.
+    /// The key of `name` in `folder`, which looks like `stat`. `None` if there is nothing any more.
+    fn key(&self, folder: &OwnedFd, name: &OsStr, stat: &Stat) -> io::Result<Option<Key>> {
+        if stat.st_dev == self.disk {
+            match name_to_handle_at(folder, name.as_ref(), 0) {
+                Ok((key, mount)) if mount == self.mount => return Ok(Some(key.handle.into())),
+                Ok(_) => {} // From elsewhere on this disk, so it is only here while it is mounted.
+                Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+                Err(error) => return Err(error),
+            }
+        }
+        // Something here may have the same key as something on that disk.
+        let key = [stat.st_dev, stat.st_ino].map(u64::to_le_bytes).concat();
+        Ok(Some([MOUNTED, &key].concat().into()))
+    }
+
+    /// The same with how it looks.
     fn look(&self, folder: &OwnedFd, name: &OsStr) -> io::Result<Option<(Key, Stat)>> {
         let Some(stat) = look(folder, name)? else {
             return Ok(None);
         };
-        let key = self.disk.key(folder, name, &stat)?;
+        let key = self.key(folder, name, &stat)?;
         Ok(key.map(|key| (key, stat)))
     }
 
@@ -1305,11 +1303,6 @@ impl Folder {
             return Ok(Some(folder));
         }
         for name in tree.names(id) {
-            // To open it would mount a disk that is only mounted when somebody needs it.
-            let there = look(&folder, name.as_ref())?;
-            if there.is_none_or(|stat| stat.st_dev != self.disk.device) {
-                return Ok(None);
-            }
             folder = match open_folder(&folder, name) {
                 Ok(folder) => folder,
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
@@ -1707,7 +1700,7 @@ impl Found {
             local: Tree::default(),
             ignored: BTreeSet::new(),
             left_out: BTreeMap::new(),
-            by_rules: BTreeMap::new(),
+            without_rule: BTreeSet::new(),
             stamps: Map::default(),
             unsettled: BTreeSet::from([FileId::ROOT]),
             unread: BTreeSet::new(),
@@ -1768,7 +1761,7 @@ impl Found {
     fn decide_again(&mut self, id: FileId) {
         self.ignored.remove(&id);
         self.left_out.remove(&id);
-        self.by_rules.remove(&id);
+        self.without_rule.remove(&id);
     }
 
     /// Whether a scan knows already that the folder `id` is in its place.
@@ -1823,7 +1816,10 @@ impl Found {
         self.stamps.remove(&id);
         self.left_out.remove(&id);
         self.ignored.insert(id);
-        self.by_rules.insert(id, rules.said(name, is_folder));
+        match rules.is_ignored(name, is_folder) {
+            true => self.without_rule.remove(&id),
+            false => self.without_rule.insert(id),
+        };
     }
 
     /// Makes the next scan read the folder `id` and those above it.
@@ -1934,7 +1930,7 @@ fn rules_below(above: Option<Rules>, node: Option<&Node>, files: IgnoreFiles) ->
     }
 }
 
-pub(crate) fn open_folder(folder: impl AsFd, path: impl Arg) -> Result<OwnedFd, Errno> {
+fn open_folder(folder: impl AsFd, path: impl Arg) -> Result<OwnedFd, Errno> {
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     openat(folder, path, flags, Mode::empty())
 }
@@ -2005,11 +2001,11 @@ fn hash(file: &File) -> io::Result<Content> {
     Ok(Content(hasher.finalize().into()))
 }
 
-/// The key of something that is mounted in the synced folder. Something else here may have the same number
-/// as something on that disk.
-fn mounted_key(stat: &Stat) -> Key {
-    let key = [stat.st_dev, stat.st_ino].map(u64::to_le_bytes).concat();
-    [MOUNTED, &key].concat().into()
+fn key_of(folder: &OwnedFd) -> io::Result<Key> {
+    Ok(name_to_handle_at(folder, Path::new(""), AT_EMPTY_PATH)?
+        .0
+        .handle
+        .into())
 }
 
 /// Fails if nothing in `folder` may be changed. Asked before a download, which can be large. Otherwise
@@ -2019,7 +2015,15 @@ fn may_change(folder: &OwnedFd) -> Result<(), Errno> {
     accessat(folder, ".", access, AtFlags::empty())
 }
 
-pub(crate) fn entries(folder: &OwnedFd) -> io::Result<Vec<OsString>> {
+/// Something in `folder` is gone, but maybe the system does not say so yet. It holds a lock from the
+/// change until the event is there, and whoever reads the folder has to wait for that.
+fn wait_for_event(folder: &OwnedFd) {
+    if let Ok(mut entries) = Dir::read_from(folder) {
+        entries.next();
+    }
+}
+
+fn entries(folder: &OwnedFd) -> io::Result<Vec<OsString>> {
     let names = Dir::read_from(folder)?.map(|entry| {
         let entry = entry?;
         Ok(OsStr::from_bytes(entry.file_name().to_bytes()).to_owned())

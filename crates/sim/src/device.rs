@@ -5,8 +5,8 @@ use std::{
 };
 
 use engine::{
-    Aside, FileId, Held, IgnoreFiles, Kind, Node, Op, RULE_FILES, Rules, Said, Scan, Synced,
-    Tracked, Tree,
+    Aside, FileId, Held, IgnoreFiles, Kind, Node, Op, RULE_FILES, Rules, Scan, Synced, Tracked,
+    Tree,
 };
 use oorandom::Rand64;
 use protocol::Cursor;
@@ -45,8 +45,6 @@ pub struct Device {
     moved: BTreeSet<FileId>,
     /// What is not synced. If it is a folder, it is empty in `local`, because nobody looked into it.
     ignored: BTreeSet<FileId>,
-    /// The same, with what [`Rules::said`] about it.
-    by_rules: BTreeMap<FileId, Option<Said>>,
     /// The disk at the last scan, with the new names of what had to get out of the way since, and
     /// what of it must not be sent, once that is needed. Unlike `ignored` this does not ask the
     /// engine.
@@ -116,43 +114,23 @@ pub struct Device {
 
 type Place = (FileId, String);
 
-/// Something ignored that made room for something else, or whose rules another device changed.
+/// Something ignored that made room for something else, or lost its rules.
 #[derive(Clone)]
 pub struct Stay {
     /// Where it is. If the user moves it, only the rules count again.
     place: Place,
-    /// What this device last left on the disk of [`rules_for`] it. `None` if it made room, because then
-    /// that does not matter.
-    rules: Option<RulesFor>,
-    /// It made room, or was about to. Then it stays ignored also after a rule matched it again.
-    has_made_room: bool,
-    /// It must not be sent. Not any more if its user changed the rules for it or moved it, but it is no
+    /// Where the rules were, if there were any in a folder above.
+    rules: Option<Place>,
+    /// It must not be sent. Not any more if there are new rules or its user moved it, but it is no
     /// mistake if it still stays.
     must_stay: bool,
 }
 
-type RulesFor = Vec<(String, Vec<u8>)>;
-
-/// The path of `id`, and the path and the bytes of everything that says whether it is ignored. `None` if
-/// it is not there.
-fn rules_for(id: FileId, disk: &Disk) -> Option<RulesFor> {
-    let (path, _) = disk.iter().find(|(_, entry)| entry.id == id)?;
-    let mut rules = vec![(path.to_string(), Vec::new())];
-    let mut rest = path;
-    while !rest.is_empty() {
-        rest = rest.rsplit_once('/').map_or("", |(folder, _)| folder);
-        let within = match rest {
-            "" => String::new(),
-            _ => format!("{rest}/"),
-        };
-        for name in RULE_FILES.into_iter().chain([".git", ".git/index"]) {
-            let path = format!("{within}{name}");
-            if let Some(entry) = disk.get(&path) {
-                rules.push((path, entry.bytes.clone().unwrap_or_default()));
-            }
-        }
-    }
-    Some(rules)
+/// The places of all of these, and of the rules that they had.
+fn stay_places<'a>(
+    stays: impl Iterator<Item = &'a mut Stay>,
+) -> impl Iterator<Item = &'a mut Place> {
+    stays.flat_map(|stay| stay.rules.iter_mut().chain([&mut stay.place]))
 }
 
 impl Device {
@@ -170,7 +148,6 @@ impl Device {
             is_outdated: false,
             moved: BTreeSet::new(),
             ignored: BTreeSet::new(),
-            by_rules: BTreeMap::new(),
             scanned: Disk::default(),
             private: None,
             shared: BTreeMap::new(),
@@ -249,7 +226,6 @@ impl Device {
         self.is_outdated = false;
         self.moved.clear();
         self.ignored.clear();
-        self.by_rules.clear();
         let decides = |name: &str| name == ".git" || RULE_FILES.contains(&name);
         let mut names = disk.iter().filter_map(|(path, _)| path.rsplit('/').next());
         if self.stays.is_empty() && !names.any(decides) {
@@ -280,7 +256,6 @@ impl Device {
             let is_folder = entry.bytes.is_none();
             if (self.engine.is_ignored)(&scan, &self.remote, rules, id, parent, name, is_folder) {
                 self.ignored.insert(id);
-                self.by_rules.insert(id, rules.said(name, is_folder));
             } else if is_folder {
                 let rules = rules.enter(name, ignore_files(path, disk)?);
                 folders.insert(path, (id, rules));
@@ -289,10 +264,15 @@ impl Device {
         if !self.stays.is_empty() || !self.making_room.is_empty() {
             let items = disk.items();
             self.note_replaced_stays(&items);
-            for (id, stay) in self.all_stays_mut() {
-                stay.must_stay &= items.get(&id).is_some_and(|item| item.place == stay.place);
+            let files = items.values().filter(|item| item.bytes.is_some());
+            let files: BTreeSet<_> = files.map(|item| &item.place).collect();
+            let before = self.stays_before.iter_mut().filter(|_| !crate::old(5));
+            let before = before.map(|(id, stay)| (&*id, stay));
+            for (id, stay) in self.stays.iter_mut().chain(before) {
+                let has_rules = stay.rules.as_ref().is_some_and(|it| files.contains(it));
+                let is_there = items.get(id).is_some_and(|item| item.place == stay.place);
+                stay.must_stay &= is_there && !has_rules;
             }
-            self.note_rules(disk, true);
         }
         self.exempt_replacements();
         if let Some(real) = &mut self.real {
@@ -350,11 +330,12 @@ impl Device {
                     **other != id || parent != old_parent && crate::allows(7)
                 };
                 if let Some(&other) = ids.get(&place).filter(is_new) {
+                    let rules = stay.rules.clone();
                     let stay = Stay {
                         place,
+                        rules,
                         // After a kill, nobody knows whether it is the same folder.
                         must_stay: stay.must_stay && parent == old_parent,
-                        ..stay.clone()
                     };
                     new.push((other, stay));
                 }
@@ -366,35 +347,17 @@ impl Device {
                 let stay = Stay {
                     place: place.clone(),
                     rules: None,
-                    has_made_room: true,
                     must_stay: false,
                 };
                 new.push((other, stay));
             }
         }
         for (id, stay) in new {
-            let old = self.stays.get_mut(&id);
-            if let Some(old) = old.filter(|old| old.place == stay.place) {
-                old.has_made_room |= stay.has_made_room;
-            }
             let is_in = |old: &Stay| items.get(&id).is_some_and(|item| item.place == old.place);
             // It can have left the place of another one.
             if !self.shared.contains_key(&id) && !self.stays.get(&id).is_some_and(is_in) {
                 let before = self.stays.insert(id, stay);
                 self.stays_before.extend(before.map(|stay| (id, stay)));
-            }
-        }
-    }
-
-    /// Notes the rules that are on the disk now. If its user changed those for something since the last
-    /// time, it need not stay any more. Nothing that others do ends that.
-    fn note_rules(&mut self, disk: &Disk, is_by_user: bool) {
-        for (id, stay) in self.all_stays_mut() {
-            if let Some(old) = &mut stay.rules
-                && let Some(rules) = rules_for(id, disk)
-            {
-                stay.must_stay &= !is_by_user || *old == rules;
-                *old = rules;
             }
         }
     }
@@ -405,12 +368,6 @@ impl Device {
             .iter()
             .map(|(id, stay)| (*id, stay))
             .chain(before)
-    }
-
-    fn all_stays_mut(&mut self) -> impl Iterator<Item = (FileId, &mut Stay)> {
-        let before = self.stays_before.iter_mut().map(|(id, stay)| (*id, stay));
-        let stays = self.stays.iter_mut().map(|(id, stay)| (*id, stay));
-        stays.chain(before)
     }
 
     /// What the rules on `disk` leave out, and everything in it. `is_synced` says what they do not
@@ -445,18 +402,9 @@ impl Device {
         Ok(left_out)
     }
 
-    /// What may be ignored. If another device changed the rules, what they matched may stay so.
+    /// What may be ignored. If another device took rules away, what they matched may stay so.
     pub fn may_ignore(&self, disk: &Disk, server: &Server) -> Result<BTreeSet<FileId>, String> {
         self.ignored_on(disk, |id, _| server.has(id), |_, place| self.stays(place))
-    }
-
-    /// Whether `id` was synced and is still on the disk, but only as a folder with something ignored.
-    pub fn has_left_folder(&self, id: FileId) -> bool {
-        let node = self.local.get(id);
-        node.is_some_and(|node| node.kind == Kind::Folder)
-            && self.synced.get(id).is_some()
-            && self.remote.get(id).is_none()
-            && !self.ignored.contains(&id)
     }
 
     /// Whether `id` was synced last when it was in this place.
@@ -533,53 +481,25 @@ impl Device {
         Ok(())
     }
 
-    /// Notes what may stay ignored because others have changed rules in a folder above, or have moved
-    /// one, and this device does not have that yet. If its user changes the rules before that, nobody can
-    /// tell who did it. Once it has everything and a rule matches, only its user can change that.
-    fn note_stays(&mut self, disk: &Disk) {
-        let is_on_its_way = |id: FileId| {
-            let (new, here) = (self.remote.get(id), self.local.get(id));
-            // Others can have moved it back meanwhile.
-            let is_on_detour = here.is_some_and(|node| node.name.starts_with(DETOUR));
-            (new != self.synced.get(id) || is_on_detour) && new != here
-        };
-        let changed = self.remote.iter().chain(self.local.iter());
-        let changed = changed.filter(|(id, _)| is_on_its_way(*id));
-        let folders = changed.flat_map(|(id, node)| {
-            let has_rules = RULE_FILES.contains(&&*node.name);
-            let is_folder = node.kind == Kind::Folder;
-            [has_rules.then_some(node.parent), is_folder.then_some(id)]
-        });
-        let changed: BTreeSet<_> = folders.flatten().collect();
+    /// Notes what may stay ignored because the plan takes the rules at `rules` away. If the user
+    /// does the same before that, nobody can tell who did it.
+    fn note_stays(&mut self, rules: &Place) {
         for &id in &self.ignored {
             let Some(node) = self.local.get(id) else {
                 continue;
             };
+            let place = (node.parent, node.name.clone());
             let above = |id: &FileId| Some(self.local.get(*id)?.parent);
-            let mut folders = iter::successors(Some(node.parent), above);
-            let here = place(node);
-            let old = self.stays.get(&id).filter(|old| old.place == here);
-            let has_made_room = old.is_some_and(|old| old.has_made_room);
-            if !folders.any(|id| changed.contains(&id)) {
-                let is_matched = self.by_rules.get(&id) == Some(&None);
-                if old.is_some() && is_matched && !has_made_room {
-                    self.stays.remove(&id);
-                }
-                self.stays_before.retain(|(other, stay)| {
-                    let is_same = *other == id && stay.place == here;
-                    !is_matched || !is_same || stay.has_made_room
-                });
-            } else if old.is_none_or(|old| !old.must_stay) {
+            let is_within = iter::successors(Some(node.parent), above).any(|id| id == rules.0);
+            let old = self.stays.get(&id);
+            if old.is_none_or(|old| old.place != place || !old.must_stay) {
                 let stay = Stay {
-                    place: here.clone(),
-                    // Its user may have deleted it since the scan. What takes its place may stay too.
-                    rules: Some(rules_for(id, disk).unwrap_or_default()),
-                    has_made_room,
+                    place,
+                    rules: is_within.then(|| rules.clone()),
                     must_stay: false,
                 };
                 // Its old place can be in a folder where nobody looks.
-                let before = self.stays.insert(id, stay);
-                let before = before.filter(|stay| stay.place != here);
+                let before = self.stays.insert(id, stay).filter(|_| crate::allows(8));
                 self.stays_before.extend(before.map(|stay| (id, stay)));
             }
         }
@@ -595,15 +515,11 @@ impl Device {
             let above = |id: &FileId| Some(self.local.get(*id)?.parent);
             if iter::successors(above(&id), above).any(|id| id == aside.id)
                 && let Some(node) = self.local.get(id)
+                && (is_done || !self.stays.contains_key(&id))
             {
-                if !is_done && let Some(old) = self.stays.get_mut(&id) {
-                    old.has_made_room = true;
-                    continue;
-                }
                 let stay = Stay {
                     place: place(node),
                     rules: None,
-                    has_made_room: true,
                     must_stay: is_done,
                 };
                 self.stays.insert(id, stay);
@@ -611,20 +527,16 @@ impl Device {
         }
     }
 
-    /// This device changed the disk `before` for others. Whatever was ignored because some rule matched
-    /// it there, and none matches now, must stay ignored.
-    fn note_lost_rules(&mut self, before: &Disk, now: &Disk) -> Result<(), String> {
+    /// This device took the rules at `rules` away. Whatever was ignored because some rule matched it
+    /// on the disk `before`, and none matches now, must stay ignored.
+    fn note_lost_rules(&mut self, rules: &Place, before: &Disk, now: &Disk) -> Result<(), String> {
         let matched = |disk| self.ignored_on(disk, |_, _| false, |_, _| false);
         let lost = &matched(before)? - &matched(now)?;
         for id in lost.intersection(&self.ignored) {
-            // If its user has just moved a folder above, the device never saw it ignored there.
-            let entry = now.get(&path(&self.local, *id));
-            let is_known = entry.is_some_and(|entry| entry.id == *id);
-            if let Some(stay) = self.stays.get_mut(id).filter(|_| is_known) {
-                stay.must_stay |= stay.rules.is_some();
+            if let Some(stay) = self.stays.get_mut(id) {
+                stay.must_stay |= stay.rules.as_ref() == Some(rules);
             }
         }
-        self.note_rules(now, false);
         Ok(())
     }
 
@@ -662,8 +574,7 @@ impl Device {
             // What is in a folder is still in the same one.
             let exempt = self.exempt.values_mut().flatten();
             let before = self.stays_before.iter_mut().map(|(_, stay)| stay);
-            let stays = self.stays.values_mut().chain(before);
-            let places = stays.map(|stay| &mut stay.place).chain(exempt);
+            let places = stay_places(self.stays.values_mut().chain(before)).chain(exempt);
             let places = places.chain(&mut self.making_room);
             for (parent, _) in places.filter(|(parent, _)| *parent == id) {
                 *parent = new;
@@ -744,6 +655,7 @@ impl Device {
         self.not_sent = false;
         self.waiting.clear();
         self.note_returning();
+        let mut lost_rules = Vec::new();
         let before = self.synced.clone();
         let (synced, local, ignored) = (&mut self.synced, &self.local, &self.ignored);
         engine::PAUSED.store(!self.went_back, Ordering::Relaxed);
@@ -776,17 +688,18 @@ impl Device {
         let on_disk: BTreeSet<_> = disk.iter().map(|(_, entry)| entry.id).collect();
         forgotten.retain(|id| self.engine.gives_new_ids && on_disk.contains(id));
         if !forgotten.is_empty() {
-            *synced = before;
-            synced.note_local(&self.remote, local, ignored);
+            if !engine::makes(33) {
+                self.synced = before;
+            }
+            if !engine::makes(31) {
+                self.synced
+                    .note_local(&self.remote, &self.local, &self.ignored);
+            }
             for id in forgotten {
                 self.give_new_id(id, disk);
             }
             self.scan(disk)?;
             return self.plan(disk);
-        }
-        let gives_new_id = self.asides.iter().any(Aside::gives_new_id);
-        if !gives_new_id {
-            (self.engine.keep_ignored)(synced, &self.remote, local, &self.by_rules, &self.held);
         }
         trace::log(|| {
             let join = |ops: Vec<String>| ops.join("\n            ");
@@ -837,10 +750,16 @@ impl Device {
         for aside in self.asides.clone() {
             self.note_stays_within(&aside, false);
         }
-        // The next plan is made for the same.
-        if !gives_new_id {
-            self.note_stays(disk);
+        let asides = self.asides.iter().map(|aside| &aside.op);
+        for op in asides.chain(&self.downloads) {
+            let node = self.local.get(op.id());
+            if let Some(node) = node.filter(|node| has_rules(node))
+                && !matches!(op, Op::Edit { .. })
+            {
+                lost_rules.push((node.parent, node.name.clone()));
+            }
         }
+        lost_rules.iter().for_each(|rules| self.note_stays(rules));
         Ok(())
     }
 
@@ -1283,7 +1202,8 @@ impl Device {
         };
         while let Some(aside) = self.asides.pop_front() {
             // If an ignored folder gets another id, nothing on the disk changes.
-            if aside.gives_new_id() || is_possible(&aside.op) {
+            let is_new_id = matches!(aside.op, Op::Create { .. }) && aside.op.content().is_none();
+            if is_new_id || is_possible(&aside.op) {
                 self.set_aside(&aside, disk)?;
                 return Ok(true);
             }
@@ -1344,8 +1264,11 @@ impl Device {
         let is_current = self.is_current(aside.id, disk);
         trace::log(|| format!("    {} sets aside {aside:?}, {is_current}", self.id));
         let old_path = path(&self.local, aside.id);
-        if aside.gives_new_id() {
-            let id = aside.op.id();
+        let old_rules = self.local.get(aside.id).filter(|node| has_rules(node));
+        let old_rules = old_rules.map(place);
+        if let Op::Create { id, kind, .. } = aside.op
+            && kind == Kind::Folder
+        {
             if is_current {
                 disk.put(old_path, Entry { id, bytes: None });
                 if let Some(real) = &mut self.real {
@@ -1359,8 +1282,7 @@ impl Device {
                 self.new_ids.push((aside.id, id));
                 let exempt = self.exempt.values_mut().flatten();
                 let before = self.stays_before.iter_mut().map(|(_, stay)| stay);
-                let stays = self.stays.values_mut().chain(before);
-                let places = stays.map(|stay| &mut stay.place).chain(exempt);
+                let places = stay_places(self.stays.values_mut().chain(before)).chain(exempt);
                 let places = places.chain(&mut self.making_room);
                 for (parent, _) in places.chain(self.shared.values_mut().flatten()) {
                     if *parent == aside.id {
@@ -1371,7 +1293,6 @@ impl Device {
             return self.scan(disk);
         }
         let had_place = self.local.get(aside.id).map(place);
-        let had_rules = self.local.get(aside.id).is_some_and(has_rules);
         self.local
             .apply(&aside.op)
             .map_err(|error| format!("engine refused {aside:?}: {error:?}"))?;
@@ -1396,7 +1317,6 @@ impl Device {
                 let stay = Stay {
                     place,
                     rules: None,
-                    has_made_room: true,
                     must_stay: true,
                 };
                 // The engine does not know yet that this is done, so it may take what is new in the old place
@@ -1414,18 +1334,15 @@ impl Device {
         }
         if id == aside.id {
             self.synced.made_room(&aside.op);
-            // What the last scan says about the rules would count as said without this file.
-            self.is_outdated |= had_rules || self.local.get(id).is_some_and(has_rules);
             // If it only gets its old name back, the rules may decide again.
             if !old_path.contains(DETOUR) {
                 self.note_stays_within(aside, true);
             }
-            self.note_rules(disk, true);
-            let before = (!self.stays.is_empty()).then(|| disk.clone());
+            let before = old_rules.map(|rules| (rules, disk.clone()));
             disk.relocate(&old_path, &new_path);
             self.moved.insert(id);
-            if let Some(before) = before {
-                self.note_lost_rules(&before, disk)?;
+            if let Some((rules, before)) = before {
+                self.note_lost_rules(&rules, &before, disk)?;
             }
             self.scanned.relocate(&old_path, &new_path);
         } else {
@@ -1559,8 +1476,8 @@ impl Device {
         };
         let old_path = path(&self.local, id);
         let node = self.local.get(id);
-        let had_rules = node.is_some_and(has_rules);
-        let is_folder = node.is_some_and(|node| node.kind == Kind::Folder);
+        let old_rules = node.filter(|node| has_rules(node));
+        let old_rules = old_rules.map(|node| (node.parent, node.name.clone()));
         let is_kept = !matches!(op, Op::Edit { .. }) || self.is_kept(id, disk);
         let mut is_current = match op {
             Op::Create { .. } => true,
@@ -1588,9 +1505,7 @@ impl Device {
             }
             return self.scan(disk).map(|()| true);
         }
-        self.note_rules(disk, true);
-        // A large disk takes too long to copy before every step.
-        let before = (!self.stays.is_empty()).then(|| disk.clone());
+        let before = old_rules.map(|rules| (rules, disk.clone()));
         let real_bytes = bytes.clone();
         let replaced = match op {
             Op::Create { parent, name, .. } => {
@@ -1620,14 +1535,11 @@ impl Device {
         } else if let Op::Create { .. } = op {
             self.not_recorded = Some(id);
         }
-        if let Some(before) = before {
-            self.note_lost_rules(&before, disk)?;
-        }
-        if had_rules || self.local.get(id).is_some_and(has_rules) {
+        if before.is_some() || self.local.get(id).is_some_and(has_rules) {
+            if let Some((rules, before)) = before.filter(|_| !matches!(op, Op::Edit { .. })) {
+                self.note_lost_rules(&rules, &before, disk)?;
+            }
             self.scan(disk)?;
-        } else if let Op::Move { .. } = op {
-            // The rules may say something else about what is ignored in it.
-            self.is_outdated |= is_folder && !self.ignored.is_empty();
         }
         match replaced.and_then(|entry| entry.bytes) {
             Some(bytes) if !kept.contains(&bytes) && !disk.has(&bytes) => {

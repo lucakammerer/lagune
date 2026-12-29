@@ -4,8 +4,16 @@ import * as api from "./api.js";
 import { freeName, key, problem } from "./names.js";
 class Unreadable extends Error {
 }
+/**
+ * In bytes. A larger file goes in parts, the first of which is so long. A proxy may give each of them only a
+ * minute, and the server keeps something of every part that is longer than 4 MiB.
+ */
+const SMALL = 5 * 1024 * 1024;
+/** Cloudflare lets no request through that has more than 100 MB. */
+const LARGE = 64 * 1024 * 1024;
 const DEFAULTS = {
     send: api.upload,
+    end: api.endParts,
     look: api.folder,
     /** In milliseconds, before a file whose connection broke is sent again. */
     pauses: [1000, 3000, 10_000],
@@ -27,7 +35,7 @@ export class Queue {
     add(files, parent, folder) {
         const known = this.#remember(parent, folder);
         for (const file of files) {
-            const item = { file, parent, name: file.name, state: "waiting", sent: 0 };
+            const item = { file, parent, name: file.name, state: "waiting", sent: 0, arrived: 0 };
             const there = known.entries.get(key(file.name));
             if (problem(file.name, parent)) {
                 item.state = "failed";
@@ -74,6 +82,9 @@ export class Queue {
     }
     /** Forgets what is over. */
     clear() {
+        for (const item of this.items)
+            if (!isOpen(item))
+                this.#drop(item);
         const open = this.items.filter((item) => isOpen(item));
         this.items.splice(0, Infinity, ...open);
         this.#changed();
@@ -92,6 +103,11 @@ export class Queue {
         this.#changed();
         return { missing: lost.length - unsure, unsure };
     }
+    /** For closing the page. Nobody can go on with the parts after that. */
+    leave() {
+        for (const item of this.items)
+            this.#drop(item);
+    }
     /** Whether closing the page would lose something. */
     get isBusy() {
         return this.items.some(isOpen);
@@ -102,9 +118,18 @@ export class Queue {
         const sum = (of) => counted.reduce((all, item) => all + of(item), 0);
         return { sent: sum((item) => item.sent), all: sum((item) => item.file.size) };
     }
+    /** Whatever the server has of it goes. If it does not hear that, it waits for a day. */
+    #drop(item) {
+        if (item.upload !== undefined)
+            this.#server.end(item.upload).catch(() => { });
+        delete item.upload;
+        item.arrived = 0;
+    }
     #wait(item, state) {
+        if (state !== "waiting")
+            this.#drop(item);
         item.state = state;
-        item.sent = 0;
+        item.sent = item.arrived;
         delete item.why;
         delete item.there;
         this.#changed();
@@ -151,6 +176,7 @@ export class Queue {
     #finish(item) {
         item.state = "done";
         item.sent = item.file.size;
+        delete item.upload;
         this.#folders.get(item.parent)?.entries.set(key(item.name), undefined);
     }
     /** False if its user has to decide first. */
@@ -209,34 +235,72 @@ export class Queue {
     }
     async #send(item, target, signal) {
         const { send, pauses } = this.#server;
-        for (const pause of [...pauses, undefined]) {
+        const { file } = item;
+        let length = SMALL;
+        /** Since the last part that arrived. */
+        let tries = 0;
+        // Then the server says first where to go on, and sees whether it needs anything more at all.
+        let isUnsure = item.upload !== undefined;
+        while (true) {
             try {
                 // Also notices a folder that was dropped here, and a file that is written meanwhile.
-                await item.file.slice(0, 1).arrayBuffer();
+                await file.slice(0, 1).arrayBuffer();
             }
             catch {
                 throw new Unreadable();
             }
             signal.throwIfAborted();
+            const start = item.arrived;
+            let bytes = file;
+            let part;
+            if (file.size > SMALL) {
+                item.upload ??= api.newId();
+                part = { upload: item.upload, start, size: file.size };
+                bytes = file.slice(start, isUnsure ? start : start + length);
+            }
+            const begin = performance.now();
             try {
-                await send(target, item.file, signal, (sent) => {
-                    // The bytes of the way around the file count too.
-                    item.sent = Math.min(sent, item.file.size);
+                const progress = (sent) => {
+                    // The bytes of the way around the file count too. And the next part may begin before the end of the
+                    // last one, but nobody wants to see that.
+                    item.sent = Math.max(item.sent, start + Math.min(sent, bytes.size));
                     this.#changed();
-                });
-                return;
+                };
+                const arrived = await send(target, bytes, signal, progress, part);
+                if (arrived >= file.size)
+                    return;
+                item.arrived = arrived;
+                if (isUnsure)
+                    item.sent = arrived;
+                if (arrived > start)
+                    tries = 0;
+                else if (!isUnsure)
+                    throw new api.Failed("offline");
+                isUnsure = false;
+                // A line that gets slower must not need a minute for the next one.
+                const time = performance.now() - begin;
+                if (time > 30_000)
+                    length = SMALL;
+                else if (time < 10_000 && bytes.size === length)
+                    length = Math.min(2 * length, LARGE);
             }
             catch (error) {
                 if (!(error instanceof api.Failed))
                     throw error;
-                if (error.why !== "offline" && error.why !== "server")
+                if (error.why !== "offline")
+                    item.sent = item.arrived;
+                if (!["offline", "busy", "server"].includes(error.why))
                     throw error;
                 if (await this.#hasArrived(item, signal))
                     return;
+                const pause = pauses[tries];
                 if (error.why === "server" || pause === undefined)
                     throw error;
                 await wait(pause, signal);
-                item.sent = 0;
+                tries += 1;
+                length = SMALL;
+                isUnsure = part !== undefined;
+                item.sent = item.arrived;
             }
         }
     }
@@ -257,6 +321,7 @@ export class Queue {
     async #stopped(item, session) {
         const isUnsure = item.target !== undefined && item.sent >= item.file.size;
         item.state = "stopped";
+        this.#drop(item);
         this.#changed();
         const hasArrived = await this.#hasArrived(item, session).catch(() => false);
         // Its user may have started it again meanwhile.
@@ -273,6 +338,9 @@ export class Queue {
         item.why =
             error instanceof api.Failed ? error.why : error instanceof Unreadable ? "unreadable" : "server";
         const { why, parent, file } = item;
+        // Whoever tries it again goes on with it.
+        if (why !== "offline" && why !== "busy" && !api.isOut(why))
+            this.#drop(item);
         for (const other of this.items) {
             const isSame = api.isOut(why) ||
                 (other.state === "waiting" &&
@@ -291,7 +359,7 @@ function isOpen({ state }) {
 }
 function ask(item, there, seen) {
     item.state = "asking";
-    item.sent = 0;
+    item.sent = item.arrived;
     item.there = there;
     item.seen = seen;
 }

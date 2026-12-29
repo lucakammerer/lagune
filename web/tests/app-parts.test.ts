@@ -1,0 +1,39 @@
+// A large file on the way that most servers at home have: through somebody who breaks off what is large or
+// takes long.
+
+import assert from "node:assert/strict";
+import { randomBytes } from "node:crypto";
+import { test } from "node:test";
+import { file, signIn, visit } from "./chrome.ts";
+import { startProxy } from "./proxy.ts";
+import { start } from "./server.ts";
+
+test("a large file arrives over a slow line that breaks off again and again", async (t) => {
+  const server = await start();
+  t.after(() => server.close());
+  // No more than 12 MB of a request come through before its time is over.
+  const proxy = await startProxy(server.url, { time: 1500, speed: 8000 });
+  t.after(() => proxy.close());
+  const { page } = await visit(t);
+  await page.goto(`${proxy.url}/`);
+  await signIn(page);
+  proxy.cuts = 1;
+  const large = randomBytes(40_000_000);
+  const [chooser] = await Promise.all([
+    page.waitForEvent("filechooser"),
+    page.getByRole("button", { name: "Hochladen", exact: true }).click(),
+  ]);
+  const mimeType = "application/octet-stream";
+  await chooser.setFiles([
+    { name: "groß.bin", mimeType, buffer: large },
+    { name: "klein.txt", mimeType, buffer: Buffer.from("klein") },
+  ]);
+  // Never a file before all of it is there.
+  await file(page, "groß.bin").waitFor({ timeout: 40_000 });
+  await file(page, "klein.txt").waitFor();
+  const [first, second] = [...server.ada.tree.values()];
+  assert.ok(first?.bytes?.equals(large));
+  assert.equal(second?.bytes?.toString(), "klein");
+  assert.ok(proxy.broken > 1, `only ${proxy.broken} broke off`);
+  assert.equal(server.log.filter((line) => line === "POST /web/upload 200").length, 1);
+});

@@ -67,7 +67,11 @@ fn a_file_in_parts_is_cut_like_the_whole_one() {
     mixed.extend(vec![0; 9_000 * KIB]);
     let expected = cut(&mixed);
     // Twice the largest one, one byte more than it, and where a chunk of the file ends.
-    for len in [8192 * KIB, 4096 * KIB + 1, expected[0].len() + expected[1].len()] {
+    for len in [
+        8192 * KIB,
+        4096 * KIB + 1,
+        expected[0].len() + expected[1].len(),
+    ] {
         let (mut parts, mut start) = (Vec::new(), 0);
         while start < mixed.len() {
             let end = mixed.len().min(start + len.max(4096 * KIB + 1));

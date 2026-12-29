@@ -18,7 +18,7 @@ import { connect, deviceLines, isNow, settings } from "./settings.js";
 import { Side } from "./side.js";
 import { followTheme } from "./theme.js";
 import { forgetThumbs, recallThumbs, saveThumbs } from "./thumbs.js";
-import { asking, endUploads, forgetLost, lose, onUploads, pendingIn, upload, uploaded, uploading } from "./transfer.js";
+import { asking, endUploads, forgetLost, leaveUploads, lose, onUploads, pendingIn, upload, uploaded, uploading } from "./transfer.js";
 import { language, words } from "./words.js";
 const NAME = document.documentElement.dataset["name"] ?? "";
 const ROOT = { view: "folder", id: api.ROOT };
@@ -1239,6 +1239,7 @@ function setUp() {
         if (notThere() > 0 || isTakingBack())
             event.preventDefault();
     });
+    addEventListener("pagehide", leaveUploads);
     if (isDemo)
         addEventListener("pagehide", saveDemo);
     if (isDemo && start.until !== null)

@@ -343,6 +343,8 @@ export class Files {
   }
 }
 
+const MIB = 1024 * 1024;
+
 export function newId(): string {
   return randomBytes(16).toString("hex");
 }
@@ -424,6 +426,33 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     const place = files.place(parent, name);
     if (old) throw new Refusal(409, "taken");
     files.put(device, { id, ...place, bytes });
+  };
+
+  /** Of files that come in parts, by the cookie and what the browser calls the upload. */
+  const partials = new Map<string, { bytes: Buffer; isDone: boolean }>();
+
+  const part = (session: Session, key: string, headers: IncomingMessage["headers"], bytes: Buffer) => {
+    const { files, device } = session;
+    const { id, parent, name, seen } = json(String(headers["lagune-file"]));
+    const { start, size } = json(String(headers["lagune-part"]));
+    if (typeof start !== "number" || typeof size !== "number") throw new Refusal(400);
+    const partial = partials.get(key) ?? { bytes: Buffer.of(), isDone: false };
+    partials.set(key, partial);
+    if (partial.isDone) return { arrived: size };
+    // Before anything of it counts. If it is as large as what is there, it may be the same.
+    const there = [...files.tree.values()].find((node) => node.parent === parent && node.name === name);
+    if (seen !== undefined) files.get(id);
+    else if (there?.bytes?.length !== size) files.place(parent, name);
+    if (start === partial.bytes.length) {
+      const all = Buffer.concat([partial.bytes, bytes]);
+      // The real one keeps whole chunks, wherever they end.
+      partial.bytes = all.subarray(0, all.length < size ? all.length - (all.length % MIB) : size);
+    }
+    if (partial.bytes.length === size) {
+      upload(files, device, headers, partial.bytes);
+      partial.isDone = true;
+    }
+    return { arrived: partial.bytes.length };
   };
 
   const change = (files: Files, device: string, what: string, body: Record<string, unknown>) => {
@@ -619,7 +648,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       response.writeHead(303, { location: server.elsewhere }).end();
       return;
     }
-    const isChange = request.method === "POST" && !/(log(in|out)|password|(browsers|devices).out)$/.test(url.pathname);
+    const isChange = request.method === "POST" && !/(log(in|out)|password|(browsers|devices|part).(out|end))$/.test(url.pathname);
     const lost = isChange ? server.lose[0] : undefined;
     if (isChange) server.lose = server.lose.slice(1);
     let status = 200;
@@ -636,9 +665,14 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       const isOther = session && sender !== undefined && sender !== encodeURIComponent(session.name);
       if (what !== "login" && isOther) throw new Refusal(401, "other_account");
       const parts: Buffer[] = [];
-      for await (const part of request) {
-        parts.push(part);
-        if (what === "upload") await server.hold;
+      try {
+        for await (const part of request) {
+          parts.push(part);
+          if (what === "upload" || what === "part") await server.hold;
+        }
+      } catch (error) {
+        // What has arrived of a part counts.
+        if (what !== "part") throw error;
       }
       const bytes = Buffer.concat(parts);
       if (lost === "b") {
@@ -669,6 +703,11 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
         } else if (what === "devices" && request.method === "POST") signOutDevices(session, json(bytes.toString()));
         else if (what === "password") changePassword(session, json(bytes.toString()));
         else if (what === "upload") upload(files, device, request.headers, bytes);
+        else if (what === "part" && id === "end") partials.delete(`${cookie} ${json(bytes.toString())["upload"]}`);
+        else if (what === "part") {
+          const { upload } = json(String(request.headers["lagune-part"]));
+          answer = part(session, `${cookie} ${upload}`, request.headers, bytes);
+        }
         else if (request.method === "POST") answer = change(files, device, what, json(bytes.toString()));
         else answer = look(files, what, id, url.searchParams);
       }

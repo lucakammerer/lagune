@@ -187,38 +187,58 @@ export async function start(url, limitOf, signal) {
     return { bytes: bytes.subarray(0, limit), whole: length <= limit };
 }
 /**
+ * Sends a whole file, or a `part` of it. Says how much of the file has arrived, and there the next part
+ * begins: the server may keep less than it got. When it has all of them, the file is where it should be.
+ *
  * Never replaces anything that its user has not seen. With the same target it can be sent again, also
  * if the first try has arrived. Only this old way tells how much was sent; `fetch` does not.
  */
-export function upload(target, file, signal, progress) {
+export function upload(target, bytes, signal, progress, part) {
     return new Promise((resolve, reject) => {
         signal.throwIfAborted();
-        const url = new URL("web/upload", location.href).href;
+        const url = new URL(part ? "web/part" : "web/upload", location.href).href;
         const request = new XMLHttpRequest();
         const stop = () => request.abort();
         request.open("POST", url);
         for (const [name, value] of Object.entries(sender()))
             request.setRequestHeader(name, value);
         request.setRequestHeader("lagune-file", ascii(target));
+        if (part)
+            request.setRequestHeader("lagune-part", JSON.stringify(part));
         request.upload.onprogress = ({ loaded }) => progress?.(loaded);
         request.onload = () => {
             // Behind a redirect, something else has answered, and the file is nowhere.
             if (request.responseURL !== url)
                 reject(new Failed("offline"));
-            else if (request.status === 200)
-                resolve();
-            else {
-                // The server has kept nothing of it.
-                progress?.(0);
+            else if (request.status !== 200)
                 reject(refusal(request.status, request.responseText));
+            else if (!part)
+                resolve(bytes.size);
+            else {
+                try {
+                    resolve(parseArrived(JSON.parse(request.responseText)));
+                }
+                catch (error) {
+                    reject(new Failed("server", error));
+                }
             }
         };
         request.onerror = () => reject(new Failed("offline"));
         request.onabort = () => reject(signal.reason);
         request.onloadend = () => signal.removeEventListener("abort", stop);
         signal.addEventListener("abort", stop);
-        request.send(file);
+        request.send(bytes);
     });
+}
+export function parseArrived(value) {
+    const arrived = count(Object(value).arrived);
+    if (arrived === null)
+        throw unknown();
+    return arrived;
+}
+/** The server forgets the parts that it has. Also while the page closes. */
+export async function endParts(upload) {
+    await send("web/part/end", { upload }, true);
 }
 /** A header can only have ASCII. */
 export function ascii(target) {
@@ -344,9 +364,9 @@ export function newId() {
     const bytes = crypto.getRandomValues(new Uint8Array(16));
     return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
-async function send(url, body) {
+async function send(url, body, keepalive = false) {
     const headers = { "content-type": "application/json" };
-    return ask(url, { method: "POST", headers, body: JSON.stringify(body) });
+    return ask(url, { method: "POST", headers, body: JSON.stringify(body), keepalive });
 }
 async function read(url, signal) {
     return jsonOf(await ask(url, signal ? { signal } : {}), signal);
@@ -438,9 +458,14 @@ export function whyOf(status, body, isDemo = false) {
             if (/"demo_busy"/.test(body))
                 return "crowded";
             return /"busy"/.test(body) ? "busy" : "offline";
-        // A proxy says that it has got no answer, with the one above too.
+        // A proxy says that it has got no answer, or that it took too long, with the one above too. Those from
+        // 520 on are what Cloudflare says.
+        case 408:
         case 502:
         case 504:
+        case 520:
+        case 522:
+        case 524:
             return "offline";
         case 507:
             return /"demo_full"/.test(body) ? "demo full" : "full";

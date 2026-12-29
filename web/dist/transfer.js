@@ -88,6 +88,7 @@ export function endUploads() {
     const { missing, unsure } = queue.end();
     lose(missing, unsure);
 }
+export const leaveUploads = () => queue.leave();
 export function lose(missing, unsure = 0) {
     lost.missing += missing;
     lost.unsure += unsure;

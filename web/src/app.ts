@@ -43,7 +43,7 @@ import { connect, deviceLines, isNow, settings } from "./settings.ts";
 import { Side } from "./side.ts";
 import { followTheme } from "./theme.ts";
 import { forgetThumbs, recallThumbs, saveThumbs } from "./thumbs.ts";
-import { asking, endUploads, forgetLost, lose, onUploads, pendingIn, upload, uploaded, uploading } from "./transfer.ts";
+import { asking, endUploads, forgetLost, leaveUploads, lose, onUploads, pendingIn, upload, uploaded, uploading } from "./transfer.ts";
 import { language, words } from "./words.ts";
 
 const NAME = document.documentElement.dataset["name"] ?? "";
@@ -1255,6 +1255,7 @@ function setUp(): void {
   addEventListener("beforeunload", (event) => {
     if (notThere() > 0 || isTakingBack()) event.preventDefault();
   });
+  addEventListener("pagehide", leaveUploads);
   if (isDemo) addEventListener("pagehide", saveDemo);
   if (isDemo && start.until !== null) watchEnd(start.until * 1000);
 }

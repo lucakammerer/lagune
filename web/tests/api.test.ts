@@ -175,6 +175,8 @@ test("every refusal has a word", () => {
     [422, "", "outdated"],
     [429, "", "too often"],
     [502, "<html>", "offline"],
+    [408, "", "offline"],
+    [524, "<html>", "offline"],
     [507, "", "full"],
     [403, "", "server"],
     [400, '{"error": "short"}', "short"],

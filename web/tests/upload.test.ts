@@ -5,17 +5,18 @@ import { type Item, Queue } from "../src/upload.ts";
 import { browse, newId, ROOT, type Server, start } from "./server.ts";
 
 /** As `api.upload`, which needs a browser. modules.test.ts has the real one. */
-const send: typeof api.upload = async (target, file, signal, progress) => {
-  const headers = { "lagune-file": api.ascii(target) };
+const send: typeof api.upload = async (target, body, signal, progress, part) => {
+  const headers = { "lagune-file": api.ascii(target), ...(part && { "lagune-part": JSON.stringify(part) }) };
   let answer: Response;
   try {
-    progress?.(file.size);
-    answer = await fetch("/web/upload", { method: "POST", headers, body: file, signal });
+    progress?.(body.size);
+    answer = await fetch(part ? "/web/part" : "/web/upload", { method: "POST", headers, body, signal });
   } catch (error) {
     signal.throwIfAborted();
     throw new api.Failed("offline", error);
   }
   if (!answer.ok) throw new api.Failed(api.whyOf(answer.status, await answer.text()));
+  return part ? api.parseArrived(await answer.json()) : body.size;
 };
 
 interface Setup {
@@ -26,7 +27,7 @@ interface Setup {
   rest(): Promise<void>;
 }
 
-async function setUp(t: TestContext, pauses = [1, 1]): Promise<Setup> {
+async function setUp(t: TestContext, pauses = [1, 1], own = send): Promise<Setup> {
   const server = await start();
   const real = globalThis.fetch;
   t.after(() => {
@@ -34,7 +35,7 @@ async function setUp(t: TestContext, pauses = [1, 1]): Promise<Setup> {
     server.close();
   });
   globalThis.fetch = await browse(server.url);
-  const queue = new Queue(() => {}, { send, pauses });
+  const queue = new Queue(() => {}, { send: own, pauses });
   const rest = async () => {
     const isMoving = ({ state }: Item) => state === "waiting" || state === "sending";
     while (queue.items.some(isMoving)) await new Promise((resolve) => setTimeout(resolve, 2));
@@ -211,6 +212,89 @@ test("stopping ends one file or all, and says if one may have arrived", async (t
   queue.retry(a);
   await rest();
   assert.deepEqual(there(server), ["a: a"]);
+});
+
+const MIB = 1024 * 1024;
+
+/** With other bytes in each MiB, so that none of them can be in the place of another. */
+const large = (name: string, size: number) =>
+  new File(Array.from({ length: size }, (_, index) => new Uint8Array(MIB).fill(index + 1)), name);
+
+const isWhole = async (server: Server, name: string, file: File) => {
+  const node = [...server.ada.tree.values()].find((node) => node.name === name);
+  return node?.bytes?.equals(Buffer.from(await file.arrayBuffer())) === true;
+};
+
+const partsOf = (server: Server) => server.log.filter((line) => line === "POST /web/part 200").length;
+
+test("a large file goes on where its connection broke, however often", async (t) => {
+  // Without a part that arrives in between, one more would be too many.
+  const { server, queue, add, rest } = await setUp(t, [1]);
+  const film = large("film", 24);
+  server.lose = "-b--b--b--";
+  await add(film, file("small"));
+  await rest();
+  assert.deepEqual(states(queue), ["film: done", "small: done"]);
+  assert.ok(await isWhole(server, "film", film));
+  // Three times the question where to go on, and 5 MiB four times until the last 4.
+  assert.equal(partsOf(server), 8);
+  assert.equal(server.log.filter((line) => line === "POST /web/upload 200").length, 1);
+});
+
+test("a large file whose last answer was lost is there once", async (t) => {
+  const { server, queue, add, rest } = await setUp(t);
+  put(server, "film", "old");
+  const film = large("film", 6);
+  await add(film);
+  server.lose = "-a";
+  queue.decide(queue.items[0] as Item, "new version");
+  await rest();
+  assert.deepEqual(states(queue), ["film: done"]);
+  assert.ok(await isWhole(server, "film", film));
+  assert.equal(server.ada.journal.length, 2);
+  assert.equal(partsOf(server), 3);
+});
+
+test("under another name, no part has to come again", async (t) => {
+  const starts: number[] = [];
+  const { server, queue, add, rest } = await setUp(t, [], async (...args) => {
+    const arrived = await send(...args);
+    if (starts.length === 0) put(server, "film", "theirs");
+    starts.push(args[4]?.start ?? -1);
+    return arrived;
+  });
+  const film = large("film", 12);
+  await add(film);
+  await rest();
+  assert.deepEqual(states(queue), ["film: asking"]);
+  queue.decide(queue.items[0] as Item, "keep both");
+  await rest();
+  assert.deepEqual(states(queue), ["film (2): done"]);
+  assert.ok(await isWhole(server, "film (2)", film));
+  assert.deepEqual(starts, [0, 5 * MIB, 5 * MIB, 10 * MIB]);
+});
+
+test("a server that has lost the parts gets them again, and one that was stopped has none", async (t) => {
+  let parts = 0;
+  const { server, queue, add, rest } = await setUp(t, [1], async (...args) => {
+    const arrived = await send(...args);
+    parts += 1;
+    if (parts === 1) await api.endParts(args[4]?.upload ?? "");
+    if (parts === 4) queue.stopAll();
+    return arrived;
+  });
+  const film = large("film", 12);
+  await add(film);
+  await rest();
+  assert.deepEqual(states(queue), ["film: stopped"]);
+  const ends = () => server.log.filter((line) => line === "POST /web/part/end 200").length;
+  while (ends() < 2) await new Promise((resolve) => setTimeout(resolve, 2));
+  const [item] = queue.items as [Item];
+  assert.deepEqual([item.arrived, item.upload], [0, undefined]);
+  queue.retry(item);
+  await rest();
+  assert.deepEqual(states(queue), ["film: done"]);
+  assert.ok(await isWhole(server, "film", film));
 });
 
 test("nothing is sent after signing out, not even by the next one to sign in", async (t) => {

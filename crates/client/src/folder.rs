@@ -5,6 +5,7 @@ mod linux;
 
 use std::{
     borrow::Cow,
+    cmp::Reverse,
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fmt::{self, Display, Formatter},
@@ -16,6 +17,8 @@ use std::{
         unix::ffi::OsStrExt,
     },
     path::{Path, PathBuf},
+    sync::atomic::{AtomicUsize, Ordering},
+    thread,
     time::Duration,
 };
 
@@ -44,6 +47,11 @@ const PARTIAL: &str = "partial";
 const COMPLETE: &str = "complete";
 /// Where the user finds what nobody can assign after the process was killed.
 const RECOVERED: &str = "recovered";
+
+/// How many threads read files at once after a restart, see [`Folder::read_ahead`].
+const READERS: usize = 4;
+/// How large such a file may be. For larger ones it is best to read one after the other.
+const SMALL: i64 = 1 << 20;
 
 /// How the key of everything starts that is mounted in the synced folder.
 const MOUNTED: &[u8] = b"other disk";
@@ -554,11 +562,16 @@ impl Folder {
             }
             self.found.is_guess = true;
             self.found.distrust_all();
+            // Otherwise what is in there would be read once more.
+            if self.kept.is_empty() && self.read_before.is_empty() {
+                self.read_ahead(synced);
+            }
         }
         let (now, is_complete) = match self.walk(synced, remote, new_id) {
             Ok(walked) => walked,
             Err(error) => {
-                self.found = before;
+                let failed = mem::replace(&mut self.found, before);
+                self.keep(&failed);
                 return Err(error);
             }
         };
@@ -585,6 +598,73 @@ impl Folder {
         }
         self.kept.clear();
         Ok(())
+    }
+
+    /// Reads the files that are the same as before the restart, several at once. The scan then only looks
+    /// at them, and reads all others itself.
+    fn read_ahead(&mut self, synced: &Synced) {
+        // Whatever changes a file from now on also changes its stamp then.
+        let Some(start) = system::time(&self.root) else {
+            return;
+        };
+        let folders: Vec<_> = self.found.unsettled.iter().copied().collect();
+        let next = AtomicUsize::new(0);
+        let read = || {
+            let mut stamps = Vec::new();
+            while let Some(&id) = folders.get(next.fetch_add(1, Ordering::Relaxed)) {
+                let Ok(Some(folder)) = self.folder(self.local(), id) else {
+                    continue;
+                };
+                for (id, node) in self.local().children(id) {
+                    if synced.get(id) == Some(node)
+                        && let Some(stamp) = self.stamp_if_same(&folder, id, node)
+                        && stamp.changed < start
+                    {
+                        stamps.push((id, stamp));
+                    }
+                }
+            }
+            stamps
+        };
+        let most = thread::available_parallelism().map_or(1, usize::from);
+        let mut stamps = thread::scope(|scope| {
+            // If there cannot be another one, the others do its work.
+            let reader = |_| thread::Builder::new().spawn_scoped(scope, read).ok();
+            let readers: Vec<_> = (1..most.min(READERS)).filter_map(reader).collect();
+            let mut stamps = read();
+            for reader in readers {
+                stamps.extend(reader.join().expect("it does not panic"));
+            }
+            stamps
+        });
+        // Sorted, so that no entry of the map has to make room for another one. The memory for both at once
+        // would be too much.
+        stamps.sort_unstable_by_key(|(id, _)| Reverse(*id));
+        while let Some((id, stamp)) = stamps.pop() {
+            self.found.stamps.insert(id, stamp);
+            if stamps.len().is_multiple_of(1 << 16) {
+                stamps.shrink_to_fit();
+            }
+        }
+    }
+
+    /// How the file `id` looks if it still is `node`, which is in `folder`. `None` also if it is large.
+    fn stamp_if_same(&self, folder: &OwnedFd, id: FileId, node: &Node) -> Option<Stamp> {
+        let Kind::File(content) = node.kind else {
+            return None;
+        };
+        // To open a pipe would already wake up whoever writes to it.
+        let there = look(folder, node.name.as_ref()).ok()??;
+        if FileType::from_raw_mode(there.st_mode) != FileType::RegularFile {
+            return None;
+        }
+        let file = open_file(folder, node.name.as_ref()).ok()??;
+        let stat = fstat(&file).ok()?;
+        let key = self.disk.key(folder, node.name.as_ref(), &stat).ok()??;
+        let is_same = stat.st_size <= SMALL
+            && self.keys.get(id) == Some(&key)
+            && hash(&file).ok()? == content;
+        is_same.then(|| Stamp::of(&stat))
     }
 
     /// Remembers what a scan that `failed` has read.
@@ -1220,6 +1300,11 @@ impl Folder {
             return Ok(Some(folder));
         }
         for name in tree.names(id) {
+            // To open it would mount a disk that is only mounted when somebody needs it.
+            let there = look(&folder, name.as_ref())?;
+            if there.is_none_or(|stat| stat.st_dev != self.disk.device) {
+                return Ok(None);
+            }
             folder = match open_folder(&folder, name) {
                 Ok(folder) => folder,
                 Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),

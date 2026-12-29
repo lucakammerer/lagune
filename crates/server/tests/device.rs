@@ -27,6 +27,8 @@ use std::{
     thread,
     time::{Duration, Instant, SystemTime},
 };
+#[cfg(target_os = "macos")]
+use std::{fs::FileTimes, os::macos::fs::FileTimesExt};
 #[cfg(target_os = "linux")]
 use std::{mem::MaybeUninit, os::fd::OwnedFd};
 
@@ -391,6 +393,12 @@ fn run(program: &str, args: &[&str]) {
 fn set_date(path: &Path, year: u32) {
     let date = format!("{year}01010000");
     run("touch", &["-t", &date, path.to_str().unwrap()]);
+}
+
+#[cfg(target_os = "macos")]
+fn set_created(path: &Path, date: SystemTime) {
+    let file = File::options().write(true).open(path).unwrap();
+    file.set_times(FileTimes::new().set_created(date)).unwrap();
 }
 
 /// Its disk is not mounted, so there is an empty folder in its place, or an old copy of it. All files
@@ -3933,8 +3941,11 @@ fn a_disk_that_went_back_sends_nothing_that_is_ignored() {
     fs::copy(&image, &backup).unwrap();
     mount(&image, &synced);
     first.start();
+    let date = SystemTime::UNIX_EPOCH + Duration::from_secs(1_500_000_000);
     for number in 0..100 {
-        first.write(&format!("notes {number}"), "notes");
+        let name = format!("notes {number}");
+        first.write(&name, "notes");
+        set_created(&first.path(&name), date);
     }
     first.sync();
     first.device = None;
@@ -3942,16 +3953,79 @@ fn a_disk_that_went_back_sends_nothing_that_is_ignored() {
     fs::copy(&backup, &image).unwrap();
     mount(&image, &synced);
     first.start();
-    for number in 0..20 {
+    for number in 0..30 {
         fs::create_dir_all(first.path(&number.to_string())).unwrap();
+        let name = format!("{number}/.env");
+        first.write(&name, "notes");
+        match number % 3 {
+            0 => {}
+            1 => set_created(&first.path(&name), date + Duration::from_millis(1)),
+            _ => set_created(&first.path(&name), date - Duration::from_secs(1)),
+        }
+    }
+    first.sync();
+    // Until now, what is in them would not have shown that they are taken for the old ones.
+    for number in 0..30 {
         first.write(&format!("{number}/.env"), &format!("secret {number}"));
     }
     first.sync();
     first.device = None;
     unmount(&synced);
     let observer = Observer::new(&process);
-    let sent = (0..20).filter(|number| observer.has(&format!("secret {number}")));
-    assert_eq!(sent.count(), 0);
+    let sent = (0..30).filter(|number| observer.has(&format!("secret {number}")));
+    assert_eq!(sent.collect::<Vec<_>>(), []);
+}
+
+/// It was there before the rule, so it stays synced. That does not end if an old copy of its date moves with it.
+#[test]
+fn what_was_synced_before_its_rule_stays_on_the_others() {
+    for bytes in ["secret", "edited"] {
+        let (process, folder) = start("before-its-rule");
+        let [mut first, mut second] =
+            ["first", "second"].map(|name| Computer::new(&process, &folder, name));
+        fs::create_dir(first.path("d")).unwrap();
+        first.write("x.env", "secret");
+        first.sync();
+        first.write(".gitignore", "*.env\n");
+        first.sync();
+        set_date(&first.path("x.env"), 2000);
+        fs::rename(first.path("x.env"), first.path("d/x.env")).unwrap();
+        first.write("d/x.env", bytes);
+        first.sync();
+        second.sync();
+        assert_eq!(second.files()["d/x.env"].as_deref(), Some(bytes));
+    }
+}
+
+/// If that happened before a restart, the disk may also have gone back, so it counts as another file.
+#[cfg(target_os = "macos")]
+#[test]
+fn what_was_synced_before_its_rule_is_still_on_the_server_after_a_restart() {
+    let (process, folder) = start("before-its-rule-and-a-restart");
+    let [mut first, mut second] =
+        ["first", "second"].map(|name| Computer::new(&process, &folder, name));
+    fs::create_dir(first.path("d")).unwrap();
+    first.write("x.env", "secret");
+    first.sync();
+    first.write(".gitignore", "*.env\n");
+    first.sync();
+    second.sync();
+    first.device = None;
+    set_date(&first.path("x.env"), 2000);
+    fs::rename(first.path("x.env"), first.path("d/x.env")).unwrap();
+    first.start();
+    first.sync();
+    second.sync();
+    assert!(first.path("d/x.env").exists());
+    assert!(second.files().keys().eq([".gitignore", "d"]));
+    let server = Remote::new(&process.url(), &second.token);
+    let deleted = server.deleted().unwrap();
+    let [file] = &deleted[..] else {
+        panic!("{deleted:?}");
+    };
+    server.restore(&file.path, file.version).unwrap();
+    second.sync();
+    assert_eq!(second.files()["x.env"].as_deref(), Some("secret"));
 }
 
 /// Programs do that when they unpack or copy something, and then the file was created earlier too.
@@ -3989,12 +4063,14 @@ fn an_older_date_deletes_nothing_on_the_others() {
     let ops = observer.journal().split_off(journal.len());
     assert!(matches!(&ops[..], [Op::Edit { .. }]), "{ops:?}");
 
-    // If it moves at the same time, it may be another one, but it is there.
+    // Also if it moves at the same time.
     touch(&first, 2007);
     fs::rename(first.path("d"), first.path("e")).unwrap();
     fs::rename(first.path("b"), first.path("e/c")).unwrap();
     first.sync();
     second.sync();
+    let is_move = |op: &Op| matches!(op, Op::Move { .. });
+    assert!(observer.journal()[journal.len() + 1..].iter().all(is_move));
     let files = [("a", "new"), ("e/c", "b"), ("e/x", "d/x")];
     let files = files.map(|(path, bytes)| (path.to_string(), Some(bytes.to_string())));
     let mut files = BTreeMap::from(files);

@@ -77,7 +77,7 @@ pub(super) const EVENTS_NAME_PLACES: bool = true;
 /// To hear of the last ones takes about 20 milliseconds. That is too long to do it for every file.
 pub(super) const HAS_LATE_EVENTS: bool = true;
 
-/// See [`has_new_date`].
+/// See [`has_older_date`].
 pub(super) const KEYS_HAVE_DATES: bool = true;
 
 /// How long the clock for the times of files may stand still.
@@ -144,16 +144,30 @@ fn key(stat: &Stat) -> Key {
     key.concat().into()
 }
 
-/// The number in a key. `None` for what is on another disk.
-fn number_in(key: &Key) -> Option<u64> {
-    let number = key.first_chunk().filter(|_| !key.starts_with(MOUNTED))?;
-    Some(u64::from_le_bytes(*number))
+/// The number in a key, and the time of creation. `None` for what is on another disk.
+fn parts_of(key: &Key) -> Option<(u64, [i64; 2])> {
+    let (&[number, seconds, nanoseconds], []) = key.as_chunks() else {
+        return None;
+    };
+    let date = [seconds, nanoseconds].map(i64::from_le_bytes);
+    (!key.starts_with(MOUNTED)).then_some((u64::from_le_bytes(number), date))
 }
 
-/// Whether two keys differ only in the time of creation. That goes back too if a program gives a file an
-/// older date.
-pub(super) fn has_new_date(old: &Key, new: &Key) -> bool {
-    old != new && number_in(old).is_some_and(|number| number_in(new) == Some(number))
+/// Whether two keys differ only in the time of creation, and `new` has the earlier one. That goes back too if
+/// a program gives a file an older date, but never forward.
+pub(crate) fn has_older_date(old: &Key, new: &Key) -> bool {
+    let (Some((number, before)), Some((other, now))) = (parts_of(old), parts_of(new)) else {
+        return false;
+    };
+    number == other && now < before
+}
+
+/// What of a key no program can change.
+pub(crate) fn lasting(key: &Key) -> &[u8] {
+    match parts_of(key) {
+        Some((number, _)) => &key[..size_of_val(&number)],
+        None => key,
+    }
 }
 
 /// Fails if somebody would have to bring back first what is in `folder`.
@@ -439,16 +453,24 @@ pub(super) fn forget_names(folder: &OwnedFd, name: &str, unfinished: &OwnedFd) {
 }
 
 /// In which folder the system has the file with this key now. `None` if it was deleted, or is nowhere where it
-/// would be synced. The event about a move can come any time after the move itself.
-pub(super) fn folder_of(root: &OwnedFd, key: &Key, found: &Found) -> io::Result<Option<FileId>> {
-    let Some(number) = number_in(key) else {
+/// would be synced. The event about a move can come any time after the move itself. With
+/// `may_be_older`, an earlier time of creation is no other file.
+pub(super) fn folder_of(
+    root: &OwnedFd,
+    key: &Key,
+    may_be_older: bool,
+    found: &Found,
+) -> io::Result<Option<FileId>> {
+    let Some((number, _)) = parts_of(key) else {
         return Ok(None);
     };
     let place = PathBuf::from(format!("/.vol/{}/{number}", fstat(root)?.st_dev));
     let path = || {
         let stat = statat(root, &place, AtFlags::SYMLINK_NOFOLLOW)?;
+        let now = self::key(&stat);
+        let is_same = now == *key || may_be_older && has_older_date(key, &now);
         // Another program has taken it out of here if its content is elsewhere.
-        if self::key(&stat) != *key || is_placeholder(&stat) {
+        if !is_same || is_placeholder(&stat) {
             return Ok(None);
         }
         let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;

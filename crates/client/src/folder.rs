@@ -45,7 +45,7 @@ use crate::{
 use linux as system;
 #[cfg(target_os = "macos")]
 use macos as system;
-pub(crate) use system::may_refuse;
+pub(crate) use system::{has_older_date, lasting, may_refuse};
 use system::{Disk, Events, key_of, mark_of};
 
 /// What this program is still making, in [`UNFINISHED`]. Its user has never seen it.
@@ -659,7 +659,7 @@ impl Folder {
                 self.read_ahead(synced);
             }
         }
-        let (now, is_complete) = match self.walk(synced, remote, new_id) {
+        let (now, is_complete) = match self.walk(synced, remote, new_id, &before.local) {
             Ok(walked) => walked,
             Err(error) => {
                 let failed = mem::replace(&mut self.found, before);
@@ -832,7 +832,7 @@ impl Folder {
                 let is_sure = !is_dropped && (missing.is_empty() || is_told);
                 let is_missed = |missed: &BTreeSet<_>| missing.is_subset(missed);
                 if !has_come && (is_sure || missed.as_ref().is_some_and(is_missed)) {
-                    let found = self.search(&missing, &path);
+                    let found = self.search(&missing, before, &path);
                     if found.is_err() {
                         // If a folder hides it that nobody can read, this names the folder.
                         self.check_missing(synced, remote, before)?;
@@ -850,15 +850,16 @@ impl Folder {
             }
             missed = is_complete.then_some(missing);
             (self.has_news, self.has_new_rules) = (false, false);
-            (self.found, is_complete) = self.walk(synced, remote, new_id)?;
+            (self.found, is_complete) = self.walk(synced, remote, new_id, before)?;
         }
     }
 
     /// One of `missing` that the system has in a folder that is synced, if there is any. The next look reads
-    /// that folder. `path` is only for errors.
+    /// that folder. For `before` see [`Folder::follow_date`]. `path` is only for errors.
     fn search(
         &mut self,
         missing: &BTreeSet<FileId>,
+        before: &Tree,
         path: &dyn Fn(FileId) -> Option<String>,
     ) -> io::Result<Option<FileId>> {
         let mut first = None;
@@ -866,7 +867,9 @@ impl Folder {
             let Some(key) = self.keys.get(id) else {
                 continue;
             };
-            let folder = system::folder_of(&self.root, key, &self.found).map_err(|error| {
+            let is_seen = before.get(id).is_some();
+            let folder = system::folder_of(&self.root, key, is_seen, &self.found);
+            let folder = folder.map_err(|error| {
                 let path = path(id).unwrap_or_default();
                 let message = format!("cannot say where {path:?} is now: {error}");
                 io::Error::new(error.kind(), message)
@@ -1123,15 +1126,16 @@ impl Folder {
 
     /// Reads the folders that are not settled, and applies the rules to what is not synced in the others.
     /// Everything else is as it was. Returns what it found, and false if some of the others have to be
-    /// read too.
+    /// read too. `before` is from the last scan of this process.
     fn walk(
         &mut self,
         synced: &Synced,
         remote: &Tree,
         new_id: &mut dyn FnMut(&str) -> FileId,
+        before: &Tree,
     ) -> io::Result<(Found, bool)> {
         let mut now = self.found.clone();
-        match self.walk_into(&mut now, synced, remote, new_id) {
+        match self.walk_into(&mut now, synced, remote, new_id, before) {
             Ok(is_complete) => Ok((now, is_complete)),
             Err(error) => {
                 self.keep(&now);
@@ -1140,13 +1144,14 @@ impl Folder {
         }
     }
 
-    /// `now` is what the last look found, until this one finds something else.
+    /// `now` is what the last look found, until this one finds something else, and `last` is `before`.
     fn walk_into(
         &mut self,
         now: &mut Found,
         synced: &Synced,
         remote: &Tree,
         new_id: &mut dyn FnMut(&str) -> FileId,
+        last: &Tree,
     ) -> io::Result<bool> {
         let scan = Scan::new(synced, remote);
         let everything = Rules::new(IgnoreFiles {
@@ -1285,6 +1290,9 @@ impl Folder {
                     self.events.wait_for_news(&folder);
                     continue;
                 };
+                if system::KEYS_HAVE_DATES {
+                    self.follow_date(&key, (parent, &*name), last);
+                }
                 if before.is_some_and(|id| self.keys.get(id) == Some(&key)) {
                     gone.remove(&*name);
                 }
@@ -1428,6 +1436,23 @@ impl Folder {
         (before == stamp).then_some(*content)
     }
 
+    /// Notes that what is at `place` has this key now, if it is the same file with an older date. Since a restart
+    /// that is only likely in the same place, because the whole disk may have gone back to an older state and
+    /// given the number to another file. That needs another `root`, and what is in `before` was seen in this one.
+    fn follow_date(&mut self, key: &Key, place: (FileId, &OsStr), before: &Tree) {
+        let here = self.local().at(place.0, &place.1.to_string_lossy());
+        let here = here.filter(|&id| self.keys.has_later_date(id, key));
+        let mut ids = Vec::from_iter(here);
+        // Otherwise all names of a hard link have it already.
+        if self.keys.ids(key).next().is_none() {
+            let is_seen = |id: &FileId| before.get(*id).is_some();
+            ids.extend(self.keys.ids_with_later_date(key).filter(is_seen));
+        }
+        for id in ids {
+            self.keys.know(id, key.clone());
+        }
+    }
+
     /// The id of what is at `place`. `None` if that is used elsewhere in `now` already: it was moved
     /// during the scan.
     fn identify(
@@ -1439,16 +1464,6 @@ impl Folder {
         synced: &Synced,
         new_id: &mut dyn FnMut(&str) -> FileId,
     ) -> Option<FileId> {
-        // In the same place, it is still the same file.
-        if system::KEYS_HAVE_DATES
-            && let Some(id) = self.local().at(place.0, &place.1.to_string_lossy())
-            && let Some(old) = self.keys.get(id)
-            && system::has_new_date(old, &key)
-            && !now.is_used(id, place)
-        {
-            self.keys.know(id, key);
-            return Some(id);
-        }
         // There can be thousands of names, and what follows looks at all of them for each one.
         if may_be_twice
             && let Some(id) = self.local().at(place.0, &place.1.to_string_lossy())

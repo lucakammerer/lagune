@@ -8,6 +8,8 @@ use std::{
 
 use engine::{FileId, Map};
 
+use crate::folder::{has_older_date, lasting};
+
 /// What the file system calls a file or folder for as long as it exists. Unlike the inode number,
 /// nothing else ever gets it.
 pub(crate) type Key = Box<[u8]>;
@@ -65,10 +67,25 @@ impl Keys {
 
     /// More than one only for the names of a hard link, and for what is mounted twice.
     pub fn ids(&self, key: &Key) -> impl Iterator<Item = FileId> {
+        let ids = self.with_hash_of(key);
+        ids.filter(move |id| [self.keys.get(id), self.prepared.get(id)].contains(&Some(key)))
+    }
+
+    /// Those that could have this key by now, see [`has_older_date`].
+    pub fn ids_with_later_date(&self, key: &Key) -> impl Iterator<Item = FileId> {
+        let ids = self.with_hash_of(key);
+        ids.filter(move |id| self.has_later_date(*id, key))
+    }
+
+    pub fn has_later_date(&self, id: FileId, key: &Key) -> bool {
+        let old = self.keys.get(&id);
+        old.is_some_and(|old| has_older_date(old, key))
+    }
+
+    fn with_hash_of(&self, key: &Key) -> impl Iterator<Item = FileId> {
         let hash = hash(key);
         let from_first = self.ids.iter_from(&(hash, FileId(0)));
-        let ids = from_first.map_while(move |(&(other, id), ())| (other == hash).then_some(id));
-        ids.filter(move |id| [self.keys.get(id), self.prepared.get(id)].contains(&Some(key)))
+        from_first.map_while(move |(&(other, id), ())| (other == hash).then_some(id))
     }
 
     /// Everything that has a key.
@@ -118,6 +135,6 @@ impl Keys {
 
 fn hash(key: &Key) -> u64 {
     let mut hasher = DefaultHasher::new();
-    key.hash(&mut hasher);
+    lasting(key).hash(&mut hasher);
     hasher.finish()
 }

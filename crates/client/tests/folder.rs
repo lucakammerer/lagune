@@ -280,6 +280,14 @@ fn runs_with(name: &str, variable: &str, value: &str) -> bool {
     true
 }
 
+/// As if it had been created then.
+#[cfg(target_os = "macos")]
+fn set_older_date(path: &Path) {
+    let mut command = Command::new("touch");
+    let status = command.args(["-t", "200001010000"]).arg(path).status();
+    assert!(status.unwrap().success());
+}
+
 /// `ext4` gives a new file the inode of the one that was deleted last, often within the same tick
 /// of the clock. If it passed for the old file, a new `.env` would be sent although a rule matches
 /// it.
@@ -1848,14 +1856,20 @@ fn a_file_that_moves_during_a_scan_without_an_event_never_looks_deleted() {
     if runs_with(NAME, "LAGUNE_SILENT", "x") {
         return;
     }
-    let mut device = Device::with_three_folders("moves-without-event");
-    let synced: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
-    let change = |path: &Path, [first, _, third]: [&str; 3]| {
-        fs::rename(path.join(third).join("x"), path.join(first).join("x moved")).unwrap();
-    };
-    device.scan_during(&change).unwrap();
-    for id in synced {
-        assert!(device.folder.local().get(id).is_some(), "{id:?} is gone");
+    for gets_older_date in [false, true] {
+        let mut device = Device::with_three_folders("moves-without-event");
+        let synced: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
+        let change = |path: &Path, [first, _, third]: [&str; 3]| {
+            let old = path.join(third).join("x");
+            if gets_older_date {
+                set_older_date(&old);
+            }
+            fs::rename(old, path.join(first).join("x moved")).unwrap();
+        };
+        device.scan_during(&change).unwrap();
+        for id in synced {
+            assert!(device.folder.local().get(id).is_some(), "{id:?} is gone");
+        }
     }
 }
 
@@ -3062,10 +3076,7 @@ fn a_file_with_an_older_date_is_the_same_file() {
     device.sync();
     let before = device.folder.local().clone();
     for path in ["d/x", "d", "e/x", "f"] {
-        let mut command = Command::new("touch");
-        command.args(["-t", "200001010000"]);
-        let status = command.arg(device.path.join(path)).status();
-        assert!(status.unwrap().success());
+        set_older_date(&device.path.join(path));
         device.scan();
         assert_eq!(*device.folder.local(), before, "{path}");
     }

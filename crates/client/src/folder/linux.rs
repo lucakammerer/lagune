@@ -232,13 +232,18 @@ pub(super) fn time(root: &OwnedFd) -> Option<Time> {
 pub(super) fn forget_names(_: &OwnedFd, _: &str, _: &OwnedFd) {}
 
 /// In which folder a missing file is now. Nobody has to ask, see [`Events::wait_for_news`].
-pub(super) fn folder_of(_: &OwnedFd, _: &Key, _: &Found) -> io::Result<Option<FileId>> {
+pub(super) fn folder_of(_: &OwnedFd, _: &Key, _: bool, _: &Found) -> io::Result<Option<FileId>> {
     Ok(None)
 }
 
 /// See [`KEYS_HAVE_DATES`].
-pub(super) fn has_new_date(_: &Key, _: &Key) -> bool {
+pub(crate) fn has_older_date(_: &Key, _: &Key) -> bool {
     false
+}
+
+/// What of a key no program can change, here all of it.
+pub(crate) fn lasting(key: &Key) -> &[u8] {
+    key
 }
 
 /// Whether the folder that is open here does not exist any more.

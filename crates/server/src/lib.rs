@@ -27,7 +27,7 @@ use std::{
 
 use blake3::{Hash, Hasher};
 use engine::{Content, FileId, Kind, Op, Tree, is_never_synced};
-use protocol::{Batch, Cursor, Deleted, RESTORED, Refusal, Version};
+use protocol::{Batch, Cursor, Deleted, RESTORED, Refusal, Version, encode};
 use rusqlite::{Connection, OptionalExtension, Row, types::Type};
 use storage::Store;
 use tokio::sync::Semaphore;
@@ -112,10 +112,11 @@ pub struct Server {
     /// See [`web`].
     uploads: Arc<Semaphore>,
     downloads: Arc<Semaphore>,
-    /// Memory for devices and for browsers, so that none of them waits for the other. See
-    /// [`network::ANSWERS_OF_ONE`].
+    /// Memory for lists for devices, for those for browsers and for chunks, so that none of them waits for
+    /// the others. See [`network::ANSWERS_OF_ONE`].
     answers: Arc<Semaphore>,
     lists: Arc<Semaphore>,
+    chunks_on_their_way: Arc<Semaphore>,
     /// One, for making a list of which nobody knows before how long it is. It ends before the list is sent.
     turn: Arc<Semaphore>,
     /// What each device is sending.
@@ -227,6 +228,7 @@ impl Server {
             downloads: Arc::new(Semaphore::new(web::DOWNLOADS_OF_ONE)),
             answers: places::memory(network::ANSWERS_OF_ONE),
             lists: places::memory(network::ANSWERS_OF_ONE),
+            chunks_on_their_way: places::memory(network::CHUNKS_OF_ONE),
             turn: Arc::new(Semaphore::new(1)),
             sent: Mutex::default(),
             unfinished: Uploads::default(),
@@ -377,9 +379,15 @@ impl Server {
     /// undo what it does not know. Nor if a later request was faster, even one that was refused: the
     /// device gave up on this one, and its user may have taken the change back.
     pub fn handle(&self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
+        self.accept(request)?;
+        lock(&self.journal).after(request.cursor)
+    }
+
+    /// The first half of that.
+    fn accept(&self, request: &Request) -> Result<(), Error> {
         // Until the journal names them, only this keeps the chunks from being collected.
         let held = self.hold(&request.batch);
-        let result = self.verify_and_answer(request);
+        let result = self.verify_and_apply(request);
         drop(held);
         if result.is_ok() && !request.batch.is_empty() {
             // It has sent all of it. The next one is another file.
@@ -388,7 +396,7 @@ impl Server {
         self.unless_full(request.device, result)
     }
 
-    fn verify_and_answer(&self, request: &Request) -> Result<Vec<(i64, Op)>, Error> {
+    fn verify_and_apply(&self, request: &Request) -> Result<(), Error> {
         // This can take minutes, so others must not wait for it.
         let verified = self.verify(&request.batch, request.device, request.number);
         if verified.is_ok() && !request.batch.is_empty() {
@@ -398,7 +406,8 @@ impl Server {
         // Before anybody has to wait for the journal, because much may have to go for it.
         let verified = verified.and_then(|sizes| Ok((sizes, self.reserve(&request.batch)?)));
         let mut journal = lock(&self.journal);
-        let result = verified.and_then(|(sizes, _reserved)| journal.answer(request, &sizes));
+        let result = verified
+            .and_then(|(sizes, _reserved)| journal.apply(request, &sizes, Note::Nothing));
         if result.is_err() {
             // What failed took the number back with it.
             is_latest(&journal.database, request.device, request.number)?;
@@ -410,12 +419,27 @@ impl Server {
         result
     }
 
-    /// About what it takes to tell a device what came after `cursor`, in bytes. Each name is there twice
-    /// for a moment.
+    /// The second half, as a device gets it. For a new one that is the whole journal, so it is never there in
+    /// another form too.
+    fn tell_after(&self, cursor: Cursor) -> Result<Vec<u8>, Error> {
+        let journal = lock(&self.journal);
+        let database = &journal.database;
+        let sql = "SELECT count(*) FROM journal WHERE entry > ?1";
+        let count: i64 = database.query_row(sql, [cursor.seen], |row| row.get(0))?;
+        // A list begins with its length.
+        let mut answer = encode(&Ok::<_, Refusal>(count.unsigned_abs()));
+        let mut entries = database.prepare_cached(AFTER)?;
+        for entry in entries.query_map([cursor.seen], read)? {
+            answer.extend(encode(&entry?));
+        }
+        Ok(answer)
+    }
+
+    /// How long [`Server::tell_after`] is at most, in bytes. All of an entry but its name needs up to 84.
     fn size_after(&self, cursor: Cursor) -> Result<usize, Error> {
         let size: i64 = lock(&self.details)
             .prepare_cached(
-                "SELECT 200 * count(*) + 2 * coalesce(sum(octet_length(name)), 0) FROM journal
+                "SELECT 90 * count(*) + coalesce(sum(octet_length(name)), 0) FROM journal
                  WHERE entry > ?1",
             )?
             .query_row([cursor.seen], |row| row.get(0))?;
@@ -605,7 +629,14 @@ impl Journal {
         request: &Request,
         sizes: &[Option<u64>],
     ) -> Result<Vec<(i64, Op)>, Error> {
-        self.apply(request, sizes, Note::Nothing)
+        self.apply(request, sizes, Note::Nothing)?;
+        self.after(request.cursor)
+    }
+
+    fn after(&self, cursor: Cursor) -> Result<Vec<(i64, Op)>, Error> {
+        let mut entries = self.database.prepare_cached(AFTER)?;
+        let entries = entries.query_map([cursor.seen], read)?;
+        Ok(entries.collect::<Result<_, _>>()?)
     }
 
     /// `sizes` is from [`Server::verify`]. A visitor of the demo may undo a deletion when they may do nothing
@@ -615,7 +646,7 @@ impl Journal {
         request: &Request,
         sizes: &[Option<u64>],
         note: Note,
-    ) -> Result<Vec<(i64, Op)>, Error> {
+    ) -> Result<(), Error> {
         let Some(quota) = self.quota.clone() else {
             return self.write(request, sizes, note);
         };
@@ -623,10 +654,10 @@ impl Journal {
             let is_undo = matches!(note, Note::Undo(_));
             quota.take_entries(request.cursor.seen, request.batch.len(), is_undo)?;
         }
-        let entries = self.write(request, sizes, note);
+        let result = self.write(request, sizes, note);
         // Also if it failed, or what was taken for it would be gone.
         quota.measure(self.now()?.end().seen);
-        entries
+        result
     }
 
     fn write(
@@ -634,7 +665,7 @@ impl Journal {
         request: &Request,
         sizes: &[Option<u64>],
         note: Note,
-    ) -> Result<Vec<(i64, Op)>, Error> {
+    ) -> Result<(), Error> {
         let Request {
             device,
             number,
@@ -698,15 +729,13 @@ impl Journal {
         }
         transaction.commit()?;
         self.current = Some((tree, cursors));
-
-        let mut entries = self.database.prepare_cached(
-            "SELECT device, op, id, parent, name, content FROM journal
-             WHERE entry > ?1 ORDER BY entry",
-        )?;
-        let entries = entries.query_map([cursor.seen], read)?;
-        Ok(entries.collect::<Result<_, _>>()?)
+        Ok(())
     }
 }
+
+/// For [`read`].
+const AFTER: &str = "SELECT device, op, id, parent, name, content FROM journal
+    WHERE entry > ?1 ORDER BY entry";
 
 /// What the journal needs to know beside its entries.
 #[derive(Clone, Copy)]

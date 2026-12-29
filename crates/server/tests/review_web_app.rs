@@ -594,10 +594,7 @@ fn one_search_cannot_take_all_memory() {
 fn lists_that_nobody_reads_do_not_take_all_memory() {
     let place = empty_folder("review-lists");
     create_account(&place, "ada");
-    // Otherwise glibc keeps what each thread has given back. The image has musl, which does not.
-    let mut command = Command::new("env");
-    command.env("MALLOC_ARENA_MAX", "1");
-    let process = Process::start_with(command, &place, "127.0.0.1:0", &[]);
+    let process = quiet(&place);
     let browser = Browser::new(&process, "ada");
     let mut laptop = Laptop::new(&process, "ada");
     laptop.remote.put(b"bytes").unwrap();
@@ -888,4 +885,302 @@ fn uploads_of_one_account_do_not_take_all_threads() {
         drop((requests, laptop, journal));
     }
     assert!(held_up.is_empty(), "{held_up:?}");
+}
+
+/// One of many, with an id as devices make them.
+fn id_of(number: u128) -> u128 {
+    let hash = blake3::hash(&number.to_le_bytes());
+    u128::from_le_bytes(hash.as_bytes()[..16].try_into().unwrap())
+}
+
+/// A device that nobody has to hear from again, with its number and its token.
+fn log_in(process: &Process, device: &str) -> (i64, protocol::Token, Remote) {
+    let (number, token) = client::login(&process.url(), "ada", PASSWORD, device).unwrap();
+    (number, token, Remote::new(&process.url(), &token))
+}
+
+/// Otherwise glibc keeps what each thread has given back. The image has musl, which does not.
+fn quiet(place: &Path) -> Process {
+    let mut command = Command::new("env");
+    command.env("MALLOC_ARENA_MAX", "1");
+    Process::start_with(command, place, "127.0.0.1:0", &[])
+}
+
+/// Asks for the whole journal and reads none of it.
+fn asleep(process: &Process, token: &protocol::Token) -> TcpStream {
+    let question = protocol::encode(&(0i64, Cursor::START, Batch::new()));
+    let mut stream = TcpStream::connect(&process.address).unwrap();
+    let (key, len) = (Hash::from_bytes(*token), question.len());
+    let head = "POST /sync HTTP/1.1\r\nhost: cloud\r\nauthorization: Bearer";
+    write!(stream, "{head} {key}\r\ncontent-length: {len}\r\n\r\n").unwrap();
+    stream.write_all(&question).unwrap();
+    stream
+}
+
+/// 200 files with usual names in each folder.
+fn fill(remote: &Remote, files: u128) -> Cursor {
+    let mut cursor = Cursor::START;
+    let numbers: Vec<_> = (0..files).collect();
+    for (request, part) in (1..).zip(numbers.chunks(50_000)) {
+        let one = |&number: &u128| {
+            let first = number - number % 200;
+            if number == first {
+                folder(id_of(number), 0, &format!("folder {number}"))
+            } else {
+                let name = format!("document {number:07} final.pdf");
+                let (op, _) = file(id_of(number), id_of(first), &name, b"");
+                (op, Vec::new())
+            }
+        };
+        let entries = remote.sync(request, cursor, &part.iter().map(one).collect());
+        cursor = cursor_after(cursor, &entries.unwrap());
+    }
+    cursor
+}
+
+/// So many changes with long names that the whole journal needs all the memory of an account.
+fn fill_with_names(remote: &Remote) {
+    let mut cursor = Cursor::START;
+    remote.sync(1, cursor, &vec![folder(7, 0, "first")]).unwrap();
+    cursor = cursor_after(cursor, &remote.sync(0, cursor, &Batch::new()).unwrap());
+    for part in 0..5 {
+        let rename = |number: u32| {
+            let (id, parent) = (FileId(7), FileId::ROOT);
+            let name = format!("{part}{number:0254}");
+            (Op::Move { id, parent, name }, Vec::new())
+        };
+        let entries = remote.sync(part + 2, cursor, &(0..50_000).map(rename).collect());
+        cursor = cursor_after(cursor, &entries.unwrap());
+    }
+    remote.sync(9, cursor, &vec![delete(7)]).unwrap();
+}
+
+/// It keeps the whole journal in memory, and nobody knows for how long.
+#[test]
+fn a_device_that_does_not_read_holds_up_no_other_one() {
+    let place = empty_folder("review-asleep");
+    create_account(&place, "ada");
+    let process = quiet(&place);
+    let (_, token, first) = log_in(&process, "first");
+    let chunk = first.put(&random_bytes(1, 1024 * 1024)).unwrap();
+    // More than a device may have of the memory. It counts as half of it.
+    fill(&first, 700_000);
+    let one = asleep(&process, &token);
+    thread::sleep(Duration::from_secs(5));
+    let (_, _, new) = log_in(&process, "new");
+    let start = Instant::now();
+    let entries = new.sync(1, Cursor::START, &Batch::new()).unwrap();
+    println!("new device: {:?}, {:?} MB", start.elapsed(), memory(&process));
+    assert_eq!(entries.len(), 700_000);
+    drop(entries);
+    let another = asleep(&process, &token);
+    thread::sleep(Duration::from_secs(5));
+    // There is no place for this one, but it is in no line for the chunks.
+    let third = asleep(&process, &token);
+    thread::sleep(Duration::from_millis(500));
+    let start = Instant::now();
+    assert_eq!(first.get(&chunk).unwrap().len(), 1024 * 1024);
+    let waited = start.elapsed();
+    assert!(waited < Duration::from_secs(5), "{waited:?}");
+    let [_, most] = memory(&process);
+    println!("at most {most} MB");
+    assert!(most < LIMIT, "{most} MB");
+    drop([one, another, third]);
+}
+
+/// Whatever makes these lists before there is a place for them needs far more.
+#[test]
+fn syncs_that_nobody_reads_do_not_take_all_memory() {
+    let place = empty_folder("review-unread");
+    create_account(&place, "ada");
+    let process = quiet(&place);
+    let (_, token, first) = log_in(&process, "first");
+    let one = |id| folder(id, 0, &format!("{id:0250}"));
+    first.sync(1, Cursor::START, &(1..=40_000).map(one).collect()).unwrap();
+    println!("before: {:?} MB", memory(&process));
+    let open: Vec<_> = (0..40).map(|_| asleep(&process, &token)).collect();
+    thread::sleep(Duration::from_secs(10));
+    let [now, most] = memory(&process);
+    println!("40 syncs that nobody reads: {now} MB, at most {most}");
+    drop(open);
+    assert!(most < 256, "{most} MB");
+}
+
+/// Programs that save again and again do not fill the trash, because nobody sees any of that there.
+#[test]
+fn saving_hides_nothing_that_was_deleted() {
+    let place = empty_folder("review-saves");
+    create_account(&place, "ada");
+    let process = quiet(&place);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    for bytes in [&b"thesis"[..], b"one", b"two"] {
+        laptop.remote.put(bytes).unwrap();
+    }
+    let depth = 15;
+    let above = (1..=depth).map(|id| folder(id, id - 1, &"d".repeat(250)));
+    let more = [
+        file(100, 0, "thesis.pdf", b"thesis"),
+        file(1_000, depth, "saved", b"one"),
+    ];
+    laptop.change(&above.chain(more).collect());
+    laptop.change(&vec![delete(100)]);
+    let saves = (1_000..11_000).flat_map(|id| {
+        let bytes: &[u8] = if id % 2 == 0 { b"two" } else { b"one" };
+        [delete(id), file(id + 1, depth, "saved", bytes)]
+    });
+    laptop.change(&saves.collect());
+    let list = browser.json("deleted");
+    let names = list["files"].as_array().unwrap().iter();
+    let names: Vec<_> = names.map(|it| it["path"].as_str().unwrap().len()).collect();
+    println!("{} files, left out {}", names.len(), list["left_out"]);
+    println!("the program: {} files", laptop.remote.deleted().unwrap().len());
+    assert_eq!(names, ["thesis.pdf".len()]);
+    assert_eq!(list["left_out"], Value::Null);
+}
+
+/// The oldest ones are not in the list, but the folder is, and brings all of them back.
+#[test]
+fn a_folder_comes_back_whole() {
+    let place = empty_folder("review-whole");
+    create_account(&place, "ada");
+    let process = quiet(&place);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.remote.put(b"bytes").unwrap();
+    let (depth, files) = (15, 12_000);
+    let above = (1..=depth).map(|id| folder(id, id - 1, &"d".repeat(250)));
+    let inside = (0..files).map(|id| file(1_000 + id, depth, &format!("{id:0200}"), b"bytes"));
+    laptop.change(&above.chain(inside).collect());
+    assert_eq!(browser.post("delete", &after(&browser.seen(), 1)), 200);
+    let list = browser.json("deleted");
+    let shown = list["files"].as_array().unwrap().len();
+    let folders = list["folders"].as_array().unwrap();
+    println!("{shown} files, {} left out, {} folders", list["left_out"], folders.len());
+    assert_eq!(folders[0]["files"], json!(files as u64));
+    let head = browser.head("GET /web/deleted");
+    let ask = |_| {
+        let mut stream = TcpStream::connect(&process.address).unwrap();
+        write!(stream, "{head}\r\nhost: cloud\r\n\r\n").unwrap();
+        stream
+    };
+    let open: Vec<_> = (0..40).map(ask).collect();
+    thread::sleep(Duration::from_millis(500));
+    let start = Instant::now();
+    let deletion = json!({ "deletion": folders[0]["deletion"] });
+    let status = browser.post("undelete", &deletion);
+    println!("undelete behind 40 windows: {status} after {:?}", start.elapsed());
+    assert_eq!(status, 200);
+    drop(open);
+    laptop.sync(&Batch::new());
+    let back = laptop.tree.iter().filter(|(_, node)| node.kind != Kind::Folder);
+    assert_eq!(back.count() as u128, files);
+    assert_eq!(browser.post("undelete", &deletion), 200);
+    assert_eq!(laptop.sync(&Batch::new()), 0);
+    let start = Instant::now();
+    assert_eq!(browser.get("deleted").0, 200);
+    println!("the list when all are gone: {:?}", start.elapsed());
+}
+
+/// The server has done it, but has no memory for the answer.
+#[test]
+fn a_change_without_an_answer_is_no_conflict() {
+    let place = empty_folder("review-busy");
+    let [data, state, synced] = ["data", "state", "synced"].map(|name| place.join(name));
+    fs::create_dir(&data).unwrap();
+    fs::create_dir(&synced).unwrap();
+    create_account(&data, "ada");
+    let process = quiet(&data);
+    let (_, token, first) = log_in(&process, "first");
+    fill_with_names(&first);
+    let (number, _, own) = log_in(&process, "own");
+    let mut device = client::Device::open(&state, &synced, own, number).unwrap();
+    let files = 1_000;
+    let at = |number: usize| synced.join(format!("{:0100}", number % files));
+    for number in 0..files {
+        fs::write(at(number), format!("content {number}")).unwrap();
+    }
+    device.sync().unwrap();
+    let before = first.sync(0, Cursor::START, &Batch::new()).unwrap().len();
+    // Each gets the name of the next one, and the last one that of the first.
+    let aside = place.join("aside");
+    fs::rename(at(files - 1), &aside).unwrap();
+    for number in (0..files - 1).rev() {
+        fs::rename(at(number), at(number + 1)).unwrap();
+    }
+    fs::rename(&aside, at(0)).unwrap();
+    let streams = [(); 2].map(|()| asleep(&process, &token));
+    thread::sleep(Duration::from_secs(6));
+    let start = Instant::now();
+    let first_try = device.sync();
+    println!("first try: {first_try:?} after {:?}", start.elapsed());
+    assert!(first_try.is_err());
+    drop(streams);
+    device.sync().unwrap();
+    let after = first.sync(0, Cursor::START, &Batch::new()).unwrap().len();
+    println!("{} new entries", after - before);
+    let names = fs::read_dir(&synced).unwrap();
+    let names = names.map(|it| it.unwrap().file_name().into_string().unwrap());
+    let names: Vec<_> = names.filter(|it| !it.starts_with('.')).collect();
+    assert_eq!(names.len(), files);
+    for number in 0..files {
+        let content = fs::read_to_string(at(number + 1)).unwrap();
+        assert_eq!(content, format!("content {number}"));
+    }
+    assert!(after - before <= files + 1);
+}
+
+#[test]
+fn whoever_signs_out_while_waiting_gets_nothing() {
+    let place = empty_folder("review-signed-out");
+    create_account(&place, "ada");
+    let process = quiet(&place);
+    let (_, token, first) = log_in(&process, "first");
+    fill_with_names(&first);
+    let (number, _, thief) = log_in(&process, "thief");
+    let streams = [(); 2].map(|()| asleep(&process, &token));
+    thread::sleep(Duration::from_secs(6));
+    let same = thief.clone();
+    let waits = thread::spawn(move || same.sync(1, Cursor::START, &Batch::new()));
+    thread::sleep(Duration::from_secs(2));
+    assert!(!waits.is_finished());
+    thief.revoke(number).unwrap();
+    drop(streams);
+    let answer = waits.join().unwrap().map(|it| it.len());
+    println!("{answer:?}");
+    assert!(matches!(
+        answer,
+        Err(client::Error::Refused(protocol::Refusal::Denied))
+    ));
+}
+
+/// Of a file that some program saves all the time. For each version there is a question to the database, so
+/// all of the lists would grow at the same time.
+#[test]
+fn only_one_list_of_versions_is_made_at_a_time() {
+    let place = empty_folder("review-versions");
+    create_account(&place, "ada");
+    let process = quiet(&place);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    let hashes = [b"one", b"two"].map(|bytes| laptop.remote.put(bytes).unwrap());
+    laptop.change(&vec![file(1, 0, "log", b"one")]);
+    let edits = (1..=100_000).map(|number| {
+        let hash = hashes[number % 2];
+        let (id, content) = (FileId(1), Content(hash.into()));
+        (Op::Edit { id, content }, vec![hash])
+    });
+    laptop.change(&edits.collect());
+    let head = browser.head(&format!("GET /web/versions/{:032x}", 1));
+    let ask = |_| {
+        let mut stream = TcpStream::connect(&process.address).unwrap();
+        write!(stream, "{head}\r\nhost: cloud\r\n\r\n").unwrap();
+        stream
+    };
+    let open: Vec<_> = (0..40).map(ask).collect();
+    thread::sleep(Duration::from_secs(15));
+    let [now, most] = memory(&process);
+    println!("40 lists of 100,000 versions: {now} MB, at most {most}");
+    drop(open);
+    assert!(most < 256, "{most} MB");
 }

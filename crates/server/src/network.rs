@@ -55,10 +55,12 @@ pub static LISTS: Semaphore = Semaphore::const_new(64);
 /// waits for the disk or for the journal of the account, however quick it is itself.
 pub const PLACES: usize = 32;
 
-/// Memory for the answers that are more than [`SMALL`], in bytes: for those to the browsers of one account,
-/// as much again for those to its devices, and for all accounts together. A list can be as long as it wants,
+/// Memory for the answers that are more than [`SMALL`], in bytes: for lists for the browsers of one account,
+/// as much again for those for its devices, and for all accounts together. A list can be as long as it wants,
 /// but one that needs more than this is alone, and nothing is made before there is a place for it.
 pub const ANSWERS_OF_ONE: usize = 64 * 1024 * 1024;
+/// For chunks on their way to the devices of one account, so that no list holds up a download.
+pub const CHUNKS_OF_ONE: usize = 32 * 1024 * 1024;
 pub const ANSWERS: usize = 256 * 1024 * 1024;
 
 /// What it takes to make a list is never more than so many times its length. So if a guess says more than
@@ -281,26 +283,30 @@ async fn sync(State(accounts): Shared, question: Question) -> Answer {
     if !protocol::is_plausible(&question.1) {
         return Err(Error::NotUnderstood);
     }
-    let cursor = protocol::cursor_of(&question.1);
+    let Question(token, body) = question;
+    let cursor = protocol::cursor_of(&body);
     let cursor = cursor.map_err(|_| Error::NotUnderstood)?;
-    let size = with_files(accounts.clone(), question.0, None, move |_, server| {
-        server.size_after(cursor)
-    });
-    let size = size.await?;
+    let size = move |_, server: &Server| server.size_after(cursor);
+    let size = with_files(accounts.clone(), token, None, size).await?;
     let same = accounts.clone();
-    let work = move |device, server: &Server, (number, cursor, batch)| {
+    let work = move |device, server: &Server| {
+        let (number, cursor, batch) = decode(&body).map_err(|_| Error::NotUnderstood)?;
         // Nobody needs this, so it must not keep a device from its files.
         if let Err(error) = same.hear(device, Some(cursor)) {
             eprintln!("{error:?}");
         }
-        server.handle(&Request {
+        server.accept(&Request {
             device,
             number,
             cursor,
             batch,
-        })
+        })?;
+        server.tell_after(cursor)
     };
-    answer_device(accounts, question, Some(&HALF), Some(size), work).await
+    let address = None;
+    let who = Who { token, address };
+    let answer = tell(accounts, who, Some(&HALF), for_lists, Some(size), work);
+    Ok(answer.await?.into_response())
 }
 
 /// Before a device sends many chunks, it says how many bytes they are together. Then none of them travels
@@ -385,7 +391,18 @@ async fn sign_out(State(accounts): Shared, Question(token, body): Question) -> A
     .await
 }
 
-/// What a device asks about the files of its account. For the rest see [`tell`].
+/// Two devices can have the whole journal at once, however long it is. One of them may be asleep, and nobody
+/// knows when it reads the rest.
+fn for_lists(server: &Server) -> (Arc<Semaphore>, usize) {
+    (server.answers.clone(), ANSWERS_OF_ONE / 2)
+}
+
+fn for_chunks(server: &Server) -> (Arc<Semaphore>, usize) {
+    (server.chunks_on_their_way.clone(), CHUNKS_OF_ONE)
+}
+
+/// What a device asks about the files of its account. Without a `size` it is a list, and otherwise what a
+/// download or an upload needs. For the rest see [`tell`].
 async fn answer_device<Q, A>(
     accounts: Arc<Accounts>,
     Question(token, body): Question,
@@ -401,7 +418,10 @@ where
         token,
         address: None,
     };
-    let of = |server: &Server| server.answers.clone();
+    let of = match size {
+        None => for_lists,
+        Some(_) => for_chunks,
+    };
     let answer = tell(accounts, who, places, of, size, move |device, server| {
         let question = decode(&body).map_err(|_| Error::NotUnderstood)?;
         Ok(encode(&Ok::<_, Refusal>(work(device, server, question)?)))
@@ -409,14 +429,17 @@ where
     Ok(answer.await?.into_response())
 }
 
-/// [`with_files`] for `work` that makes an answer. That has a place in memory until it is sent, for a
-/// browser or for a device as `of` says. `size` is about how much it takes to make it, in bytes, or `None`
-/// if nobody knows before.
+/// [`with_files`] for `work` that makes an answer. That has a place in memory until it is sent. `of` says
+/// from what, and what one answer counts for at most. `size` is how much it takes to make it, in bytes, and
+/// never too little, or `None` if nobody knows before.
+///
+/// If there is no place for an answer of more than [`SMALL`], `work` runs a second time. So it may only read,
+/// or needs a number like that of a `sync`, which makes the second time do nothing.
 pub async fn tell(
     accounts: Arc<Accounts>,
     who: Who,
     places: Option<&'static Semaphore>,
-    of: fn(&Server) -> Arc<Semaphore>,
+    of: fn(&Server) -> (Arc<Semaphore>, usize),
     size: Option<usize>,
     work: impl Fn(i64, &Server) -> Result<Vec<u8>, Error> + Send + Sync + 'static,
 ) -> Result<Bytes, Error> {
@@ -432,8 +455,8 @@ pub async fn tell(
     let same = accounts.clone();
     let (_, server) = aside(move || same.enter(&token)).await?;
     let memory = |bytes: usize, patience| {
-        let from = [of(&server), accounts.answers.clone()];
-        Place::memory(from, bytes.min(ANSWERS_OF_ONE), patience)
+        let (own, most) = of(&server);
+        Place::memory([own, accounts.answers.clone()], bytes.min(most), patience)
     };
     let mut place = None;
     if let Some(size) = size.filter(|size| *size > GUESS * SMALL) {

@@ -5,7 +5,7 @@ name: image
 
 on:
   push:
-    branches: [main, work/move]
+    branches: [main]
     tags: ["v*"]
   # On another branch it only builds and tries.
   workflow_dispatch:

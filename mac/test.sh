@@ -44,6 +44,7 @@ no_syncs() { ! syncs; }
 is_state() { [ "$("$lagune" status --json | plutil -extract state raw -)" = "$1" ]; }
 # By its name, because what macOS suggests for a password is a window too.
 has_window() { ui "get name of window \"Lagune\""; }
+no_window() { ! has_window; }
 # What the window says to VoiceOver.
 shows() {
   osascript -e 'tell application "System Events" to tell process "Lagune"
@@ -254,7 +255,7 @@ choose "Last changes"
 wait_for "no window" has_window
 sleep 1
 events 'keystroke "w" using command down'
-wait_for "the window does not get the keys" eval '! has_window'
+wait_for "the window does not get the keys" no_window
 
 say "Quit as at the end of a session"
 osascript -e 'tell application "Lagune" to quit'

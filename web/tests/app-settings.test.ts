@@ -4,9 +4,9 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { Page } from "playwright-core";
-import { dialogs, file, heading, openIn, openSettings, PHONE, said, signOut, VIEW } from "./chrome.ts";
-import { browse, codeOf, PASSWORD } from "./server.ts";
-import { turnOnIn } from "./visit.ts";
+import { dialogs, file, heading, openIn, openSettings, PHONE, said, SHOTS, signOut, still, VIEW } from "./chrome.ts";
+import { browse, codeOf, early, PASSWORD } from "./server.ts";
+import { check, turnOnIn } from "./visit.ts";
 
 const press = (page: Page, name: string) => dialogs(page).last().getByRole("button", { name, exact: true }).click();
 const close = async (page: Page) => {
@@ -252,6 +252,64 @@ for (const [language, options] of [["de", {}], ["en", PHONE]] as const) {
     await page.locator(`${VIEW} h1`).waitFor();
   });
 }
+
+async function manageFactor(page: Page): Promise<void> {
+  await press(page, "Zweiten Faktor verwalten");
+  await dialogs(page).last().getByLabel("Passwort", { exact: true }).fill(PASSWORD);
+  await page.keyboard.press("Enter");
+}
+
+test("after many wrong codes their owner hears why one is not enough, and gets in with two", async (t) => {
+  const { page, server } = await openIn(t, "", PHONE);
+  const other = await browse(server.url, "ada", "Edge auf Windows");
+  const ask = async (what: string, body: object) => {
+    const sent = JSON.stringify({ password: PASSWORD, ...body });
+    return Object(await (await other(`/web/second-factor${what}`, { method: "POST", body: sent })).json());
+  };
+  const { key } = await ask("", {});
+  await early();
+  await ask("/on", { key, code: codeOf(key, -1) });
+  for (let tries = 0; tries < 20; tries += 1) await ask("/off", { code: codeOf(key, 9) });
+
+  await signOut(page);
+  await page.getByLabel("Name").fill("ada");
+  await page.getByLabel("Passwort").fill(PASSWORD);
+  await page.keyboard.press("Enter");
+  const code = page.getByLabel("Code aus der App").filter({ visible: true });
+  await code.pressSequentially(codeOf(key));
+  await page.keyboard.press("Enter");
+  await page.getByRole("alert").getByText("Gib zwei nacheinander ein").waitFor();
+  await still(page);
+  await check(page, "two codes");
+  await page.screenshot({ path: `${SHOTS}phone-two-codes.png` });
+  await code.pressSequentially(`${codeOf(key)} ${codeOf(key, 1)}`);
+  await page.keyboard.press("Enter");
+  await heading(page, "Dateien").waitFor();
+  await openSettings(page);
+  await manageFactor(page);
+  await dialogs(page).last().getByText("mindestens 20-mal ein falscher Code").waitFor();
+  await still(page);
+  await check(page, "wrong codes");
+  await page.screenshot({ path: `${SHOTS}phone-wrong-codes.png` });
+});
+
+test("if the answer to turning the second factor on is lost, the app says that it is on", async (t) => {
+  const { page, server } = await openIn(t);
+  await openSettings(page);
+  await manageFactor(page);
+  const start = page.getByRole("dialog", { name: "Zweiten Faktor einschalten" });
+  const key = (await start.locator("pre").innerText()).replaceAll(" ", "");
+  server.lose = "a";
+  await start.getByLabel("Code aus der App").pressSequentially(codeOf(key));
+  await page.keyboard.press("Enter");
+  // Some browsers send it again by themselves.
+  const isOn = page.locator(".toast").getByText("war schon eingeschaltet");
+  const failed = start.getByRole("alert").filter({ hasText: /./ });
+  await isOn.or(failed).first().waitFor();
+  if (await failed.isVisible()) await page.keyboard.press("Enter");
+  await isOn.waitFor();
+  await dialogs(page).last().getByText("noch 10 übrig").waitFor();
+});
 
 test("without a device the settings say how a computer gets the folder, with this server in the commands", async (t) => {
   const { page, server } = await openIn(t);

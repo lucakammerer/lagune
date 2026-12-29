@@ -4,7 +4,7 @@ import * as api from "./api.ts";
 import { failure } from "./folder.ts";
 import { ago } from "./names.ts";
 import { afterwards, ask, button, copyable, create, newName, openDialog, rowOf, say, segments, shown, shut, topOf, windowOf } from "./page.ts";
-import { codeField, secondFactor } from "./second-factor.ts";
+import { codeField, isAboutCode, secondFactor } from "./second-factor.ts";
 import { chosenTheme, chooseTheme, type Theme } from "./theme.ts";
 import { language, website, words } from "./words.ts";
 
@@ -291,7 +291,7 @@ function changePassword(done: () => void): void {
     ],
     action: words.changePassword,
     act: async () => {
-      const bad = (input: HTMLInputElement, why: "password" | "short" | "code" | "code needed") => {
+      const bad = (input: HTMLInputElement, why: api.Why) => {
         // What went wrong says it already.
         rule.hidden = why === "short";
         input.ariaInvalid = "true";
@@ -312,7 +312,7 @@ function changePassword(done: () => void): void {
         // Nothing is wrong yet.
         return "";
       }
-      if (why === "code" || why === "code needed") return bad(code.input, why);
+      if (isAboutCode(why)) return bad(code.input, why);
       if (why) return words.why[why];
       say(words.passwordChanged(devices));
       done();

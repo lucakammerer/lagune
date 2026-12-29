@@ -2,7 +2,7 @@
 import * as api from "./api.js";
 import { failure } from "./folder.js";
 import { create, element, newName } from "./page.js";
-import { codeField } from "./second-factor.js";
+import { codeField, isAboutCode } from "./second-factor.js";
 import { words } from "./words.js";
 const place = element("login", HTMLElement);
 export const isSigningIn = () => !place.hidden;
@@ -53,7 +53,7 @@ export function showLogin(brand, message, enter) {
             code.input.focus();
             return;
         }
-        if (why === "code" || why === "code needed") {
+        if (isAboutCode(why)) {
             wrong.textContent = words.why[why];
             code.input.ariaInvalid = "true";
             code.input.focus();

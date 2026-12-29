@@ -156,6 +156,7 @@ export type Target = Place | { id: string; seen: string };
  * - `short`: the new password is.
  * - `code needed`: the password is right, but the account has a second factor.
  * - `code`: the one of the second factor is wrong, or somebody has used it before.
+ * - `two codes`: there were so many wrong ones that only two in a row count now.
  * - `too often`: the server does not try any more passwords from here for ten minutes, or the demo has
  *   got too many requests.
  * - `busy`: so many files are being loaded, or so many sign in, that the server begins with no other one.
@@ -179,6 +180,7 @@ export type Why =
   | "short"
   | "code needed"
   | "code"
+  | "two codes"
   | "too often"
   | "too many here"
   | "busy"
@@ -341,12 +343,12 @@ export interface NewFactor {
   path: string;
 }
 
-/** If it is on, only how many codes for an emergency are left. */
-export type Factor = NewFactor | { codes: number };
+/** If it is on, only how many codes for an emergency are left, and how many wrong ones came with the password today. */
+export type Factor = NewFactor | { codes: number; wrong: number };
 
 export async function secondFactor(password: string): Promise<Factor> {
-  const { codes, key, size, path } = Object(await jsonOf(await send("web/second-factor", { password })));
-  if (typeof codes === "number") return { codes };
+  const { codes, wrong, key, size, path } = Object(await jsonOf(await send("web/second-factor", { password })));
+  if (typeof codes === "number") return { codes, wrong: Number(wrong) || 0 };
   if (typeof key !== "string" || typeof size !== "number" || typeof path !== "string") throw unknown();
   return { key, size, path };
 }
@@ -683,6 +685,7 @@ export function whyOf(status: number, body: string, isDemo = false): Why {
     case 401:
       return /"demo_over"/.test(body) ? "over" : "signed out";
     case 403:
+      if (/"two_codes"/.test(body)) return "two codes";
       if (/"code"/.test(body)) return "code";
       return /"password"/.test(body) ? "password" : "server";
     case 404:

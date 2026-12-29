@@ -124,9 +124,9 @@ export async function changePassword(old, fresh, devices, code) {
     await send("web/password", { old, new: fresh, devices, code });
 }
 export async function secondFactor(password) {
-    const { codes, key, size, path } = Object(await jsonOf(await send("web/second-factor", { password })));
+    const { codes, wrong, key, size, path } = Object(await jsonOf(await send("web/second-factor", { password })));
     if (typeof codes === "number")
-        return { codes };
+        return { codes, wrong: Number(wrong) || 0 };
     if (typeof key !== "string" || typeof size !== "number" || typeof path !== "string")
         throw unknown();
     return { key, size, path };
@@ -447,6 +447,8 @@ export function whyOf(status, body, isDemo = false) {
         case 401:
             return /"demo_over"/.test(body) ? "over" : "signed out";
         case 403:
+            if (/"two_codes"/.test(body))
+                return "two codes";
             if (/"code"/.test(body))
                 return "code";
             return /"password"/.test(body) ? "password" : "server";

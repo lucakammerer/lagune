@@ -3,7 +3,7 @@ import * as api from "./api.js";
 import { failure } from "./folder.js";
 import { ago } from "./names.js";
 import { afterwards, ask, button, copyable, create, newName, openDialog, rowOf, say, segments, shown, shut, topOf, windowOf } from "./page.js";
-import { codeField, secondFactor } from "./second-factor.js";
+import { codeField, isAboutCode, secondFactor } from "./second-factor.js";
 import { chosenTheme, chooseTheme } from "./theme.js";
 import { language, website, words } from "./words.js";
 /** A new password has at least so many characters. The server counts them too. */
@@ -277,7 +277,7 @@ function changePassword(done) {
                 // Nothing is wrong yet.
                 return "";
             }
-            if (why === "code" || why === "code needed")
+            if (isAboutCode(why))
                 return bad(code.input, why);
             if (why)
                 return words.why[why];

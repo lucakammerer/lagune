@@ -360,6 +360,11 @@ export function codeOf(key: string, later = 0): string {
   return String(number % 1_000_000).padStart(6, "0");
 }
 
+/** Waits until there is time enough to use the code before the one of now too. */
+export async function early(): Promise<void> {
+  while (Date.now() % 30_000 > 15_000) await new Promise((resolve) => setTimeout(resolve, 200));
+}
+
 const stepNow = () => Math.floor(Date.now() / 30_000);
 
 const lettersOf = (length: number) => Array.from(randomBytes(length), (byte) => LETTERS[byte % 32]).join("");
@@ -369,8 +374,8 @@ const newCodes = () => Array.from({ length: 10 }, () => (lettersOf(16).match(/.{
 interface Account {
   files: Files;
   password: string;
-  /** The step of the last code, and the codes for an emergency that are left. */
-  factor?: { key: string; latest: number; codes: string[] } | undefined;
+  /** The step of the last code, the codes for an emergency that are left, and how many wrong ones there were. */
+  factor?: { key: string; latest: number; codes: string[]; wrong: number } | undefined;
 }
 
 interface Session {
@@ -584,16 +589,24 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
 
   const stepOf = (key: string, code: string, latest = 0): number | undefined =>
     [-1, 0, 1].map((later) => ({ later, step: stepNow() + later }))
-      .find(({ later, step }) => step > latest && codeOf(key, later) === code)?.step;
+      .find(({ later, step }) => code.length > 6
+        ? step - 1 > latest && codeOf(key, later - 1) + codeOf(key, later) === code
+        : step > latest && codeOf(key, later) === code)?.step;
 
   /** Whoever comes here knows the password. */
   const checkCode = ({ factor }: Account, typed: unknown) => {
     if (!factor) return;
     const plain = (code: unknown) => String(code ?? "").replace(/[^a-z0-9]/gi, "").toUpperCase();
     if (!plain(typed)) throw new Refusal(422, "code_needed");
+    // In the real one, those of the last day.
+    const isGuessed = factor.wrong >= 20;
+    if (isGuessed && plain(typed).length === 6) throw new Refusal(403, "two_codes");
     const step = stepOf(factor.key, plain(typed), factor.latest);
     const left = factor.codes.filter((code) => plain(code) !== plain(typed));
-    if (step === undefined && left.length === factor.codes.length) throw new Refusal(403, "code");
+    if (step === undefined && left.length === factor.codes.length) {
+      if (!isGuessed) factor.wrong += 1;
+      throw new Refusal(403, "code");
+    }
     if (step === undefined) factor.codes = left;
     else factor.latest = step;
   };
@@ -604,7 +617,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     if (!account || password !== account.password) throw new Refusal(403, "password");
     const { factor } = account;
     if (what === "") {
-      if (factor) return { codes: factor.codes.length };
+      if (factor) return { codes: factor.codes.length, wrong: factor.wrong };
       // No camera can read it.
       const size = 37;
       const dark = Array.from(randomBytes(size * size), (byte, at) => (byte % 2 ? `M${at % size} ${Math.floor(at / size)}h1v1h-1z` : ""));
@@ -615,7 +628,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       if (!/^[A-Z2-7]{32}$/.test(String(key))) throw new Refusal(400);
       const latest = stepOf(String(key), String(code));
       if (latest === undefined) throw new Refusal(403, "code");
-      account.factor = { key: String(key), latest, codes: newCodes() };
+      account.factor = { key: String(key), latest, codes: newCodes(), wrong: 0 };
       return { codes: account.factor.codes };
     }
     if (what === "codes" && !factor) throw new Refusal(409, "changed");
@@ -631,6 +644,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     if (!account || old !== account.password) throw new Refusal(403, "password");
     checkCode(account, code);
     account.password = String(fresh);
+    if (account.factor) account.factor.wrong = 0;
     signOut(own, {});
     if (devices === true) server.devices = [];
   };
@@ -689,7 +703,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       response.writeHead(303, { location: server.elsewhere }).end();
       return;
     }
-    const isChange = request.method === "POST" && !/(log(in|out)|password|second-factor.*|(browsers|devices).out)$/.test(url.pathname);
+    const isChange = request.method === "POST" && !/(log(in|out)|password|second-factor|(browsers|devices).out)$/.test(url.pathname);
     const lost = isChange ? server.lose[0] : undefined;
     if (isChange) server.lose = server.lose.slice(1);
     let status = 200;

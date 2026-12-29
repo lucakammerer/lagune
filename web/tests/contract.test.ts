@@ -5,7 +5,7 @@
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { ascii, type Folder, parseBranches, parseDeleted, parseFolder, parseStart, parseVersions } from "../src/api.ts";
-import { browse, codeOf, newId, PASSWORD, ROOT, start } from "./server.ts";
+import { browse, codeOf, early, newId, PASSWORD, ROOT, start } from "./server.ts";
 
 let url = process.env["LAGUNE_SERVER"] ?? "";
 let close = () => {};
@@ -374,15 +374,17 @@ test("another password signs out all other browsers, and needs the old one", asy
   elsewhere = await browse(url, "ada", "elsewhere");
 });
 
-test("with a second factor nobody signs in without a code, and none of them counts twice", async () => {
-  const send = (what: string, body: object, password = PASSWORD) => post(here, `second-factor${what}`, { password, ...body });
-  const ask = async (what: string, body: object) => {
-    const headers = { "content-type": "application/json" };
-    const sent = JSON.stringify({ password: PASSWORD, ...body });
-    return Object(await (await here(`/web/second-factor${what}`, { method: "POST", headers, body: sent })).json());
-  };
-  const signIn = (code?: string, password = PASSWORD) => post(here, "login", { name: "ada", password, code, device: "phone" });
+const send = (what: string, body: object, password = PASSWORD) => post(here, `second-factor${what}`, { password, ...body });
 
+const ask = async (what: string, body: object) => {
+  const headers = { "content-type": "application/json" };
+  const sent = JSON.stringify({ password: PASSWORD, ...body });
+  return Object(await (await here(`/web/second-factor${what}`, { method: "POST", headers, body: sent })).json());
+};
+
+const signIn = (code?: string, password = PASSWORD) => post(here, "login", { name: "ada", password, code, device: "phone" });
+
+test("with a second factor nobody signs in without a code, and none of them counts twice", async () => {
   const { key, size, path } = await ask("", {});
   assert.match(key, /^[A-Z2-7]{32}$/);
   assert.ok(size > 20 && /^(M\d+ \d+h1v1h-1z)+$/.test(path), path);
@@ -398,7 +400,7 @@ test("with a second factor nobody signs in without a code, and none of them coun
   assert.equal(new Set(codes).size, 10);
   for (const code of codes) assert.match(code, /^[A-Z2-7]{4}(-[A-Z2-7]{4}){3}$/);
   assert.equal(await send("/on", { key, code: codeOf(key, 1) }), "409 changed");
-  assert.deepEqual(await ask("", {}), { codes: 10 });
+  assert.deepEqual(await ask("", {}), { codes: 10, wrong: 0 });
   assert.equal(await signIn(), "422 code_needed");
   assert.equal(await signIn(used), "403 code");
   for (const code of [undefined, codes[0]]) assert.equal(await signIn(code, "wrong"), "401", "a stranger learns nothing");
@@ -407,7 +409,7 @@ test("with a second factor nobody signs in without a code, and none of them coun
   assert.equal(await signIn(next), "403 code");
   assert.equal(await signIn(codes[0].toLowerCase().replaceAll("-", " ")), "200");
   assert.equal(await signIn(codes[0]), "403 code");
-  assert.deepEqual(await ask("", {}), { codes: 9 });
+  assert.deepEqual(await ask("", {}), { codes: 9, wrong: 3 });
 
   const passwords = { old: PASSWORD, new: `another ${PASSWORD}` };
   assert.equal(await post(here, "password", passwords), "422 code_needed");
@@ -422,6 +424,26 @@ test("with a second factor nobody signs in without a code, and none of them coun
   assert.equal(await signIn(codes[2]), "403 code");
   // For the next run.
   assert.equal(await send("/off", { code: fresh[0] }), "200");
+  assert.equal(await signIn(), "200");
+});
+
+test("after many wrong codes only two in a row count, or one for an emergency", async () => {
+  const { key } = await ask("", {});
+  await early();
+  const { codes } = await ask("/on", { key, code: codeOf(key, -1) });
+  for (let tries = 0; tries < 20; tries += 1) assert.equal(await signIn(codeOf(key, 9)), "403 code");
+  for (const code of [codeOf(key), codeOf(key, 9)]) {
+    const passwords = { old: PASSWORD, new: `another ${PASSWORD}`, code };
+    assert.equal(await signIn(code), "403 two_codes", "nobody hears which one would be right");
+    assert.equal(await post(here, "password", passwords), "403 two_codes");
+    for (const what of ["/codes", "/off"]) assert.equal(await send(what, { code }), "403 two_codes", what);
+  }
+  assert.deepEqual(await ask("", {}), { codes: 10, wrong: 20 });
+  const pair = `${codeOf(key)} ${codeOf(key, 1)}`;
+  assert.equal(await signIn(pair), "200");
+  assert.equal(await signIn(pair), "403 code");
+  assert.equal(await signIn(codes[0]), "200");
+  assert.equal(await send("/off", { code: codes[1] }), "200");
   assert.equal(await signIn(), "200");
 });
 

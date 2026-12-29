@@ -3,7 +3,7 @@
 import * as api from "./api.ts";
 import { failure } from "./folder.ts";
 import { create, element, newName } from "./page.ts";
-import { codeField } from "./second-factor.ts";
+import { codeField, isAboutCode } from "./second-factor.ts";
 import { words } from "./words.ts";
 
 const place = element("login", HTMLElement);
@@ -55,7 +55,7 @@ export function showLogin(brand: HTMLElement, message: string, enter: (name: str
       code.input.focus();
       return;
     }
-    if (why === "code" || why === "code needed") {
+    if (isAboutCode(why)) {
       wrong.textContent = words.why[why];
       code.input.ariaInvalid = "true";
       code.input.focus();

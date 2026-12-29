@@ -536,3 +536,4 @@ The simulated device and server do this already. The real ones have to do the sa
 - **`a_password_may_be_tried_ten_times`** asks all routes that take a password, and `a_forgotten_password_is_replaced` also signs out all devices.
 - **The tests of the settings in the web app** type the password before a browser is signed out. A new password signs out the devices there, unless somebody takes the tick away.
 - **`damaged_requests_do_no_harm`** leaves out who signed in and who had a wrong password when it looks for errors, because the server says that now. The same for names without an account, which the damage makes only sometimes, so nobody had noticed.
+- **`an upload says how far it is, and stops at once`** in `web/tests/modules.test.ts` waits with a function and not with a text. The page may not evaluate a text, except in the first moment, so it failed whenever the second file was not there yet. The check is the same.

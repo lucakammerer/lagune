@@ -82,10 +82,13 @@ private struct SignIn: View {
                     TextField("", text: $address, prompt: Text(verbatim: "https://"))
                 }
                 field(words("Konto", "Account"), .account) { TextField("", text: $account) }
-                field(words("Passwort", "Password"), .password) { SecureField("", text: $password) }
+                field(words("Passwort", "Password"), .password) {
+                    // Otherwise macOS suggests to look for a password, and that stays in the way when the field is gone.
+                    SecureField("", text: $password).textContentType(.oneTimeCode)
+                }
                 if needsCode {
                     field(words("Code aus der App oder für den Notfall", "Code from the app, or for an emergency"), .code) {
-                        TextField("", text: $code)
+                        TextField("", text: $code).textContentType(.oneTimeCode)
                     }
                 }
                 field(words("Name dieses Macs in der Liste deiner Geräte", "Name of this Mac in the list of your devices"), .name) {
@@ -253,6 +256,7 @@ private struct Overview: View {
         Button(now == .paused ? words("Weiter", "Resume") : words("Pause", "Pause")) {
             Task { await sync.setPaused(now != .paused) }
         }
+        .disabled(now == .stopping)
     }
 
     /// What helps against that.
@@ -336,8 +340,8 @@ private func askForFolder() -> URL? {
 /// `lagune` would refuse that too, but only when the dialog is gone.
 private final class FolderCheck: NSObject, NSOpenSavePanelDelegate {
     func panel(_: Any, validate url: URL) throws {
-        let state = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/state/lagune/")
-        guard state.path.hasPrefix(url.appending(path: "/").path) else { return }
+        let state = FileManager.default.homeDirectoryForCurrentUser.appending(path: ".local/state/lagune")
+        guard state.pathComponents.starts(with: url.pathComponents) else { return }
         let text = sentence(Why(code: "holds_state", text: ""))
         throw NSError(domain: "Lagune", code: 1, userInfo: [NSLocalizedDescriptionKey: text])
     }

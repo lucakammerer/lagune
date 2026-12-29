@@ -38,7 +38,7 @@ events() { osascript -e "tell application \"System Events\" to $*"; }
 ui() { events "tell process \"Lagune\" to $*"; }
 key() { events "key code $1"; }
 type() { events "keystroke \"$1\""; }
-# The only button there. Return can go to the window in which macOS suggests a password.
+# The only button there, or the first one.
 press() { ui "click button 1 of group 1 of window \"Lagune\""; }
 # Those of the app, and not of the other computer below.
 syncs() { pgrep -f "Helpers/lagune sync $HOME"; }
@@ -48,14 +48,17 @@ is_state() { [ "$("$lagune" status --json | plutil -extract state raw -)" = "$1"
 # By its name, because what macOS suggests for a password is a window too.
 has_window() { ui "get name of window \"Lagune\""; }
 no_window() { ! has_window; }
-# What the window says to VoiceOver.
+is_window_count() { [ "$(ui "count windows")" -eq "$1" ]; }
+# What the windows say to VoiceOver.
 shows() {
   osascript -e 'tell application "System Events" to tell process "Lagune"
     set texts to ""
-    repeat with part in (get entire contents of window "Lagune")
-      try
-        set texts to texts & (value of part as text) & linefeed
-      end try
+    repeat with area in windows
+      repeat with part in (get entire contents of area)
+        try
+          set texts to texts & (value of part as text) & linefeed
+        end try
+      end repeat
     end repeat
     return texts
   end tell' | grep -qF "$1"
@@ -215,18 +218,19 @@ for is_dark in false true; do
   dark $is_dark
   picture "folder-de-$is_dark"
 done
-ui "click button \"Anderer Ordner …\" of group 1 of window \"Lagune\"" > /dev/null 2>&1 || true
-sleep 3
-events 'keystroke "h" using {command down, shift down}' || true
+# The home folder contains what Lagune keeps itself. The dialog refuses it, and stays.
+{ press > /dev/null 2>&1 || true; } &
+wait_for "no dialog" is_window_count 2
+ui "get name of every window"
+events 'keystroke "h" using {command down, shift down}'
 sleep 2
 key 36
-sleep 2
+wait_for "the dialog takes the home folder" shows "was sich Lagune selbst merkt"
 screencapture -x "$shots/home-folder-de.png"
-ui "get entire contents of every window" | cut -c1-3000 || true
 key 36
 sleep 1
 key 53
-sleep 1
+wait_for "the dialog stays" is_window_count 1
 key 36
 sleep 0.7
 picture_of_mark mark-syncing

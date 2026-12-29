@@ -595,7 +595,8 @@ fn other_programs_get_codes_and_the_last_changes() {
         let running = thread::spawn(move || {
             let mut stream = other.accept().unwrap().0;
             let _ = stream.read(&mut [0; 1000]);
-            write!(stream, "HTTP/1.1 {answer}\r\nContent-Length: 5\r\n\r\nhello").unwrap();
+            let answer = format!("HTTP/1.1 {answer}\r\nContent-Length: 5\r\n\r\nhello");
+            stream.write_all(answer.as_bytes()).unwrap();
             // Until it has read that.
             let _ = stream.read(&mut [0]);
         });
@@ -707,7 +708,24 @@ fn the_token_is_in_the_keychain() {
         command.env_remove("LAGUNE_TOKEN_IN_FILE").args(args);
         command
     };
-    assert!(command(&["devices"]).status().unwrap().success());
+
+    // Without a keychain, nobody is left signed in, and the token is nowhere.
+    let refused = Computer::new(&computer.folder, "refused");
+    let rules = "(version 1) (allow default) (deny mach-lookup (global-name-regex #\"[Ss]ecurity\"))";
+    let mut child = Command::new("sandbox-exec");
+    child.args(["-p", rules, env!("CARGO_BIN_EXE_lagune")]);
+    child.args(["login", &url, "ada", "refused", "--json"]);
+    child.env("XDG_STATE_HOME", refused.folder.join("state"));
+    let child = child.stdin(Stdio::piped()).stdout(Stdio::piped());
+    let mut child = child.spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{PASSWORD}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    let why: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(why["code"], "keychain", "{why}");
+    assert_eq!(refused.json()["state"], "signed_out");
+    let devices = command(&["devices"]).output().unwrap();
+    let devices = String::from_utf8(devices.stdout).unwrap();
+    assert_eq!(devices.lines().count(), 1, "{devices}");
     assert!(command(&["sign-out"]).status().unwrap().success());
 
     let mut child = command(&["login", &url, "ada", "a computer"]);

@@ -813,6 +813,8 @@ impl Device {
             return Ok(self.leave_repository(repository, !is_ignored));
         }
         let is_copy = matches!(op, Op::Create { .. });
+        let has_rules = |this: &Self| this.folder.local().get(*id).is_some_and(has_rules);
+        let had_rules = has_rules(self);
         let mut set_aside = || {
             if !is_copy {
                 return apply(
@@ -841,6 +843,8 @@ impl Device {
                     self.moved.insert(*id);
                     self.synced.made_room(op);
                     self.state.set_synced(*id, &self.synced);
+                    // What the last scan says about the rules would count as said without this file.
+                    self.is_outdated |= had_rules || has_rules(self);
                 }
                 Ok(true)
             }

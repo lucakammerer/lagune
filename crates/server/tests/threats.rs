@@ -204,6 +204,25 @@ fn rules_from_another_device_do_not_send_what_was_ignored() {
     }
 }
 
+/// The file with the rules has to make room for a folder of another device.
+#[test]
+fn rules_that_make_room_do_not_send_what_was_ignored() {
+    let (process, stolen, folder) = start("foreign-room");
+    let synced = folder.join("synced");
+    fs::write(synced.join(".gitignore"), ".env\n").unwrap();
+    fs::write(synced.join(".env"), "secret").unwrap();
+    let change = create(&stolen, 1, FileId::ROOT, ".gitignore", None);
+    stolen.sync(1, Cursor::START, &vec![change]).unwrap();
+    for _ in 0..2 {
+        sync(&process, &folder).unwrap();
+    }
+    let (tree, _) = look(&stolen, 2);
+    let made_room = ".gitignore (conflict)";
+    assert!(tree.at(FileId::ROOT, made_room).is_some());
+    assert!(tree.at(FileId::ROOT, ".env").is_none());
+    assert_eq!(read(&folder, ".env").as_deref(), Some("secret"));
+}
+
 /// Git needs no `.git` for a repository, only a few names in a folder. The `config` in there names a
 /// command that `git status` runs.
 #[test]

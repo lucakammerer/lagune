@@ -783,6 +783,24 @@ fn what_made_room_stays_ignored_when_rules_are_replaced() {
     }
 }
 
+/// The file with the rules has to make room for a folder of others. Then no rule is left on the second
+/// device, but its user did not do that.
+#[test]
+fn rules_that_make_room_send_nothing() {
+    let cases = [".gitignore", ".cloudignore", ".laguneignore"];
+    for (name, seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[&format!("{name}/x=1")]);
+        add(&mut world, 1, &[&format!("{name}=.env"), ".env=secret"]);
+        sync(&mut world);
+        let made_room = format!("{name} (conflict)=.env");
+        let mut expected = paths(&[&format!("{name}/"), &format!("{name}/x=1"), &made_room]);
+        assert_eq!(on_server(&world), expected);
+        expected.insert(".env=secret".into());
+        assert_eq!(on_disk(&world, 1), expected);
+    }
+}
+
 /// The first user replaces the rules, but deletes the new ones before the second device has them. Then
 /// the rules in the folder are replaced. These are there again, but the others are still missing.
 #[test]

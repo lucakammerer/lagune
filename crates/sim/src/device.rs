@@ -1168,6 +1168,7 @@ impl Device {
             return self.scan(disk);
         }
         let had_place = self.local.get(aside.id).map(place);
+        let had_rules = self.local.get(aside.id).is_some_and(has_rules);
         self.local
             .apply(&aside.op)
             .map_err(|error| format!("engine refused {aside:?}: {error:?}"))?;
@@ -1202,6 +1203,8 @@ impl Device {
         }
         if id == aside.id {
             self.synced.made_room(&aside.op);
+            // What the last scan says about the rules would count as said without this file.
+            self.is_outdated |= had_rules || self.local.get(id).is_some_and(has_rules);
             // If it only gets its old name back, the rules may decide again.
             if !old_path.contains(DETOUR) {
                 self.note_stays_within(aside, true);

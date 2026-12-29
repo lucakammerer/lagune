@@ -260,8 +260,9 @@ say "Sign out"
 start en
 wait_for "it does not start again" says "Up to date"
 menu
-# This one returns when the question is answered.
-ui "click menu item \"Sign this Mac out…\" of menu 1 of $item" > /dev/null 2>&1 &
+# With the keys, because macOS lets an app come to the front only after a real input.
+type Sign
+key 36
 wait_for "it does not ask" ui "get button \"Sign out\" of window 1"
 sleep 1
 screencapture -x "$shots/sign-out-en.png"

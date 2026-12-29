@@ -587,9 +587,11 @@ proptest! {
         check_conflict(&old, &one, &other, &nodes(&merged));
         check_conflict(&old, &other, &one, &nodes(&merged));
         // Only if there is something new called like the detour of file 1, and that goes on it, see
-        // `what_is_called_like_a_detour_gets_the_name_of_the_file`. No other file has such a name here.
+        // `what_is_called_like_a_detour_gets_the_name_of_the_file`. No other file has such a name here. What
+        // others have deleted is as new as that.
         let is_like_detour = |(id, node): (FileId, &Node)| {
-            id != FileId(1) && !old.contains_key(&id) && node.name == format!(".cloud-{:032x}", 1)
+            let is_new = !old.contains_key(&id) || remote.get(id).is_none();
+            id != FileId(1) && is_new && node.name == format!(".cloud-{:032x}", 1)
         };
         let is_unclear = local.iter().any(is_like_detour)
             && plan(&local, &merged).iter().any(|op| takes_detour(op, FileId(1)));
@@ -806,6 +808,30 @@ fn what_is_called_like_a_detour_gets_the_name_of_the_file() {
     assert_eq!(again, Err(vec![Aside { id, op }]));
 
     exchange(&mut synced, &mut remote, &mut local, &merged, &[], false);
+}
+
+/// The same name, but the user has swapped two folders, so only the server gets that detour. Nothing on this
+/// disk was ever on it, so the new folder keeps its name.
+#[test]
+fn a_detour_that_is_only_sent_changes_no_name() {
+    let old = changed(&Tree::default(), &[folder(1, 0, "a"), folder(3, 0, "b")]);
+    let swap = [
+        move_into(1, 0, "c"),
+        move_into(3, 0, "a"),
+        move_into(1, 0, "b"),
+    ];
+    let swapped = changed(&old, &swap);
+    let uploads = plan(&old, &swapped).into_iter();
+    let mut detours = uploads.filter_map(|op| match op {
+        Op::Move { name, .. } if name.starts_with(".cloud-") => Some(name),
+        _ => None,
+    });
+    let detour = detours.next().expect("one of them needs a detour");
+    let mut local = changed(&swapped, &[folder(2, 3, &detour)]);
+    let mut remote = old.clone();
+    let mut synced = synced_with(&old);
+    let merged = merge(&mut synced, &remote, &local, &NONE, &Held::default()).unwrap();
+    exchange(&mut synced, &mut remote, &mut local, &merged, &[], true);
 }
 
 /// What a device stores of [`Synced`], one record for each file.

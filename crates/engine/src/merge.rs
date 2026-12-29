@@ -372,7 +372,10 @@ impl Synced {
     /// in it.
     pub fn separate(&mut self, old: FileId, new: FileId) {
         self.move_exceptions(old, new);
-        if let Some(name) = self.names.get(&old).cloned() {
+        // As for what is still on the detour: its name is only noted if a `merge` has seen it there.
+        let left = self.get(old).filter(|_| self.left.contains(&old));
+        let name = self.names.get(&old).or(left.map(|node| &node.name));
+        if let Some(name) = name.cloned() {
             self.names.insert(new, name);
             self.left.insert(new);
         }
@@ -628,9 +631,7 @@ impl Synced {
                 }
             }
             Op::Move { id, name, .. } if is_detour(id, &name) => {
-                // Its name too, because it can get out of the sync before the next `merge`.
-                if let Some(node) = self.nodes.get(&id) {
-                    self.names.insert(id, node.name.clone());
+                if self.nodes.contains_key(&id) {
                     self.left.insert(id);
                 }
             }

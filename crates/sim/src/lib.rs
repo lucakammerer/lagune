@@ -526,7 +526,7 @@ impl World {
             let on_detour = names.filter(|name| name.starts_with(DETOUR));
             self.users.names.extend(on_detour.cloned());
             // Out of there, it has its own name again.
-            let is_out = |(id, item): &(&FileId, &Item)| {
+            let is_out = |&(id, item): &(&FileId, &Item)| {
                 let old = old.get(id).filter(|_| ignored.contains(id) && !now.contains(id));
                 old.is_some_and(|old| old.place.0 != item.place.0)
             };

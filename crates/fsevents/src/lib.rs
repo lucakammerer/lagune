@@ -52,7 +52,7 @@ pub enum Kind {
 }
 
 /// The id of the last event on this computer. Whoever stores it, then calls [`Stream::flush`] and handles
-/// what [`Stream::wait`] returns, can start there the next time.
+/// what [`Stream::wait`] returns, can start there the next time. What the flush missed has a higher id.
 pub fn now() -> u64 {
     // SAFETY: It takes nothing and can be called at any time.
     unsafe { sys::FSEventsGetCurrentEventId() }
@@ -176,10 +176,10 @@ impl Stream {
         mem::take(&mut state.events)
     }
 
-    /// Afterwards [`Stream::wait`] has what happened before, with one exception: while any program starts or ends
-    /// a stream, the system can hold back some events, and they come with one of the next flushes. So something
-    /// can have happened although no event says so. Whoever would lose something by that has to look at the disk
-    /// first. A change by another program counts as soon as its system call is over, and others can see it before.
+    /// Afterwards [`Stream::wait`] has what happened before, unless some program starts or ends a stream at the
+    /// same time. Then the system can hold back some events, and in all measurements the next flush had them. So
+    /// if there is no event, something can still have happened. Whoever would lose something by that has to look
+    /// at the disk first. What another program is just doing can be visible before there is an event about it.
     ///
     /// If this fails, nobody knows what is missing, and everything has to be read.
     pub fn flush(&self) -> io::Result<()> {

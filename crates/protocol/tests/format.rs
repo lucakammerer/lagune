@@ -1,6 +1,8 @@
 use blake3::Hash;
 use engine::{Content, FileId, Kind, Op};
-use protocol::{Cursor, Deleted, RESTORED, Refusal, Version, decode, encode};
+use protocol::{
+    Batch, Cursor, Deleted, RESTORED, Refusal, SignedIn, Version, decode, encode, is_plausible,
+};
 
 /// Devices and the server are not updated at the same time. If somebody only changes the order of
 /// the operations, an old device could read a deletion where a new one wrote something else.
@@ -85,4 +87,46 @@ fn what_is_sent_never_changes() {
     assert_eq!(encode(&Refusal::WrongContent), [1]);
     assert_eq!(encode(&Refusal::Ahead), [3]);
     assert_eq!(encode(&Refusal::Denied), [4]);
+}
+
+/// If somebody renames each of 200,000 files to the name of the next one, a device sends all of that at
+/// once. It must not be refused, or that device never syncs again.
+#[test]
+fn a_device_may_send_any_number_of_changes() {
+    // The shortest change there is.
+    fn question(ids: impl Iterator<Item = u128>) -> Vec<u8> {
+        let batch: Batch = ids
+            .map(|id| (Op::Delete { id: FileId(id) }, Vec::new()))
+            .collect();
+        encode(&(1i64, Cursor::START, batch))
+    }
+    let random = |number: u32| {
+        let hash = blake3::hash(&number.to_le_bytes());
+        u128::from_le_bytes(*hash.as_bytes().first_chunk().unwrap())
+    };
+    assert!(is_plausible(&question((0..200_000).map(random))));
+    let made_up = |len: usize| question((0..len).map(|_| 1));
+    assert!(is_plausible(&made_up(100_000)));
+    assert!(!is_plausible(&made_up(100_001)));
+    assert!(!is_plausible(b"nonsense"));
+}
+
+#[test]
+fn signing_out_never_changes() {
+    let device = SignedIn {
+        device: 2,
+        name: "ä".into(),
+        age: Some(5),
+    };
+    assert_eq!(encode(&device), [4, 2, 0xc3, 0xa4, 1, 5]);
+    // The password, and the device or `None` for all others.
+    assert_eq!(encode(&("ä", Some(2_i64))), [2, 0xc3, 0xa4, 1, 4]);
+}
+
+#[test]
+fn signing_in_with_a_code_never_changes() {
+    let login = ("a", "b", "c", Some("d"));
+    assert_eq!(encode(&login), [1, b'a', 1, b'b', 1, b'c', 1, 1, b'd']);
+    assert_eq!(encode(&Refusal::WrongCode), [6]);
+    assert_eq!(encode(&Refusal::TwoCodes), [7]);
 }

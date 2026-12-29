@@ -28,3 +28,8 @@ ureq = { version = "3.6.0", default-features = false, features = ["platform-veri
 
 [dev-dependencies]
 server = { path = "../server" }
+
+# It starts itself again as the server.
+[[test]]
+name = "program_kills"
+harness = false

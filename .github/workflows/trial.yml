@@ -1,0 +1,97 @@
+# Where the time goes after a start, and what has to be red is red. Only for this branch, until it is done.
+name: trial
+
+on:
+  push:
+    branches: [work/gates]
+
+permissions:
+  contents: read
+
+jobs:
+  start:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -qq "linux-tools-$(uname -r)" strace
+          sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+          perf --version
+      - run: |
+          sed -i 's/^ENV CARGO_PROFILE_RELEASE_STRIP=true/ENV CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=line-tables-only/' Dockerfile
+          docker build --target program --output type=local,dest=out .
+          cp out/lagune out/musl
+          cargo build --release --locked -p client && cp target/release/lagune out/glibc
+          cargo bench --locked -p server --bench many_files --no-run
+      - shell: bash
+        env:
+          PROFILE: perf record -q -a -F 499 --call-graph dwarf,4096 -o /tmp/perf-$OTHER.data -- sleep 12 2> /dev/null
+        run: |
+          export PROGRAMS="$PWD/out/musl $PWD/out/glibc"
+          timeout 30m cargo bench --locked -p server --bench many_files -- "$RUNNER_TEMP" "$PWD/out/lagune" 200000
+      - if: always()
+        run: |
+          for name in musl glibc; do
+            file=$(ls /tmp/perf-*_$name-1.data)
+            echo "=== $name flat"; perf report -i "$file" --comm lagune --no-children -g none --percent-limit 0.7 --stdio 2> /dev/null | grep -v '^#' | head -45
+            echo "=== $name with callees"; perf report -i "$file" --comm lagune --children -g none --percent-limit 1.5 --stdio 2> /dev/null | grep -v '^#' | head -90
+          done
+
+  dead:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: |
+          cargo build --release --locked -p client
+          cargo bench --locked -p server --bench many_files --no-run
+      - shell: bash
+        run: |
+          (until grep -q '^start, which' log 2> /dev/null; do sleep 0.1; done; sleep 1; pkill -9 -x lagune) &
+          start=$SECONDS
+          if cargo bench --locked -p server --bench many_files -- "$RUNNER_TEMP" "$PWD/target/release/lagune" 2000 2>&1 | tee log; then exit 1; fi
+          echo "red after $((SECONDS - start)) s"
+          grep 'ended with signal: 9' log
+
+  latest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: What GitHub says about a job that took too long can be read
+        run: gh api "repos/$GITHUB_REPOSITORY/check-runs/162142677852/annotations" --jq '.[].message' | grep 'maximum execution time'
+      - run: |
+          if .github/gated.sh 60dcca4ac716be5b39631328fdda24c3bc57e01e; then exit 1; fi
+          .github/gated.sh 9305a47de96b535ff9f063d394c7f418fee6ccab
+          if GITHUB_REF=refs/tags/v1.0.0 .github/gated.sh "$(git rev-parse origin/main)"; then exit 1; fi
+      - run: |
+          docker run -d -p 5000:5000 registry:2
+          image=localhost:5000/lagune
+          printf 'FROM scratch\nCOPY LICENSE /\n' > /tmp/Dockerfile
+          docker build -q -f /tmp/Dockerfile -t $image:one .
+          docker push -q $image:one
+          be() { docker buildx imagetools create "--tag=$image:latest" ${1:+--annotation "index:org.opencontainers.image.revision=$1"} $image:one; }
+          is() { said=$(.github/latest.sh $image "$2"); echo "$3: '$said'"; [ "$said" = "$1" ]; }
+          main=$(git rev-parse origin/main) old=$(git rev-parse origin/main~1) tip=$(git rev-parse HEAD) before=$(git rev-parse HEAD~2)
+          be ""
+          is latest "$main" "no revision yet, main"
+          is "" "$old" "no revision yet, an old commit of main"
+          be "$main"
+          is latest "$main" "the same again"
+          is latest "$tip" "newer"
+          is "" "$old" "an old commit of main again"
+          be "$tip"
+          is "" "$main" "main, but a release that is not in main yet is latest"
+          is "" "$before" "older than that release, with everything of main"
+          docker buildx imagetools inspect --raw $image:latest

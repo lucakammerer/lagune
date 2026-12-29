@@ -63,7 +63,8 @@ else
   build() {
     docker build --progress plain "$@" . > "$work/build" 2>&1 || { tail -80 "$work/build"; fail "docker build $*"; }
   }
-  build --tag $image
+  # latest.sh asks for it.
+  build --tag $image --label "org.opencontainers.image.revision=$(git rev-parse HEAD)"
   build --target program --output "type=local,dest=$work/bin"
   echo "built after $SECONDS s"
 fi

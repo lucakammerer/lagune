@@ -82,9 +82,7 @@ jobs:
           [[ $GITHUB_REF != refs/tags/v* ]] || names+=("${GITHUB_REF_NAME#v}")
           latest=$(.github/latest.sh "$IMAGE" "$GITHUB_SHA")
           [ -z "$latest" ] || names+=("$latest")
-          docker buildx imagetools create "${names[@]/#/--tag=$IMAGE:}" \
-            --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA" \
-            "$IMAGE:$commit-amd64" "$IMAGE:$commit-arm64"
+          docker buildx imagetools create "${names[@]/#/--tag=$IMAGE:}" "$IMAGE:$commit-amd64" "$IMAGE:$commit-arm64"
           docker buildx imagetools inspect "$IMAGE:$commit"
           docker logout ghcr.io
           printf '    %s\n' "${names[@]/#/$IMAGE:}" >> "$GITHUB_STEP_SUMMARY"

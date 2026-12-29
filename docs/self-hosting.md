@@ -134,7 +134,7 @@ docker pull ghcr.io/lucakammerer/lagune
 docker rm -f lagune
 ```
 
-`latest` is the newest state of `main`. Every image also has the first seven characters of its commit as a tag, and a released one its version, for example `0.1.0`. With compose, `LAGUNE_VERSION` in `.env` chooses one. A version may not be able to read what a newer one has written, so to go back, restore the backup from before.
+`latest` is the newest state of `main` that passed all checks. Every image also has the first seven characters of its commit as a tag, and a released one its version, for example `0.1.0`. With compose, `LAGUNE_VERSION` in `.env` chooses one. A version may not be able to read what a newer one has written, so to go back, restore the backup from before.
 
 ## New password
 

@@ -23,6 +23,7 @@ use engine::Content;
 use protocol::{Batch, Cursor};
 use rusqlite::Connection;
 use rustix::process::{Pid, Signal, kill_process};
+use serde_json::Value;
 use server::Accounts;
 
 const PASSWORD: &str = "Ä password";
@@ -164,6 +165,8 @@ impl Computer {
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_lagune"));
         command.env("XDG_STATE_HOME", self.folder.join("state"));
+        // Only for macOS, and only builds for tests know it. `the_token_is_in_the_keychain` goes without it.
+        command.env("LAGUNE_TOKEN_IN_FILE", "1");
         command
     }
 
@@ -176,6 +179,7 @@ impl Computer {
             .command()
             .args(args)
             .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
@@ -200,6 +204,23 @@ impl Computer {
         let output = self.command().arg("status").output().unwrap();
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
+    }
+
+    /// What it says to other programs.
+    fn json(&self) -> Value {
+        let mut command = self.command();
+        let output = command.args(["status", "--json"]).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice(&output.stdout).unwrap()
+    }
+
+    fn wait_for_json(&self, problem: &str, is_it: impl Fn(&Value) -> bool) -> Value {
+        let mut last = Value::Null;
+        wait_until(problem, || {
+            last = self.json();
+            is_it(&last)
+        });
+        last
     }
 
     fn plan(&self) -> String {
@@ -530,6 +551,107 @@ fn status_names_what_is_not_synced_and_why() {
     desktop.wait_for_status(&["not running"]);
     drop(on_laptop);
     laptop.wait_for_status(&["\"project/.env\"", "a rule"]);
+}
+
+/// The app on a Mac shows this, in the words of its user.
+#[test]
+fn other_programs_get_codes_and_the_last_changes() {
+    let (folder, process, address) = start("cli-json");
+    let url = format!("http://{address}");
+    let [laptop, desktop] = ["laptop", "desktop"].map(|name| Computer::new(&folder, name));
+    assert_eq!(laptop.json()["state"], "signed_out");
+    let output = laptop.with_password(&["login", &url, "ada", "laptop", "--json"], "wrong");
+    assert!(!output.status.success());
+    let why: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(why["code"], "wrong_password");
+    for computer in [&laptop, &desktop] {
+        assert!(computer.login(&url, PASSWORD).status.success());
+    }
+    assert_eq!(laptop.json()["state"], "stopped");
+
+    let is = |state: &'static str| move |json: &Value| json["state"] == state;
+    let last = |path: &'static str, what: &'static str, is_sent: bool| {
+        move |json: &Value| {
+            let last = &json["recent"][0];
+            last["path"] == path && last["what"] == what && last["is_sent"] == is_sent
+        }
+    };
+    fs::create_dir(laptop.path("b")).unwrap();
+    laptop.write("b/a", "1");
+    symlink("b/a", laptop.path("link")).unwrap();
+    let on_laptop = laptop.sync();
+    let json = laptop.wait_for_json("it is not synced", is("synced"));
+    assert!(last("b/a", "created", true)(&json), "{json}");
+    assert_eq!(json["server"], *url);
+    assert_eq!(json["folder"], *laptop.path("").to_str().unwrap());
+    assert_eq!(json["not_synced"][0]["path"], "link");
+    assert_eq!(json["not_synced"][0]["code"], "link");
+    let _on_desktop = desktop.sync();
+    wait_until("it does not arrive", || desktop.path("b/a").exists());
+    fs::remove_file(desktop.path("b/a")).unwrap();
+    laptop.wait_for_json("the deletion is unknown", last("b/a", "deleted", false));
+
+    laptop.run("pause");
+    assert_eq!(laptop.json()["state"], "paused");
+    laptop.run("resume");
+    drop(on_laptop);
+    assert_eq!(laptop.json()["state"], "stopped");
+
+    // It ends with whoever started it, and the next one still knows what the last one did.
+    let mut command = laptop.command();
+    command.arg("sync").arg(laptop.path(""));
+    command.arg("--until-closed").stdin(Stdio::piped());
+    let mut running = Process(command.spawn().unwrap());
+    let json = laptop.wait_for_json("it is not synced", is("synced"));
+    assert!(last("b/a", "deleted", false)(&json), "{json}");
+    drop(process);
+    let json = laptop.wait_for_json("the server is not missed", is("failed"));
+    assert_eq!(json["reason"]["code"], "no_answer");
+    drop(running.0.stdin.take());
+    assert!(running.0.wait().unwrap().success());
+
+    // Version 0.1.0 wrote it like this.
+    let state = fs::read_dir(laptop.folder.join("state/lagune")).unwrap();
+    let mut files = state.map(|entry| entry.unwrap().path());
+    let file = files.find(|path| path.extension().is_some_and(|it| it == "status"));
+    fs::write(file.unwrap(), "Everything is synced.\n").unwrap();
+    laptop.wait_for_status(&["Everything is synced."]);
+    assert_eq!(laptop.json()["state"], "stopped");
+}
+
+/// In the real one of whoever runs the tests, because macOS has none for tests.
+#[cfg(target_os = "macos")]
+#[test]
+fn the_token_is_in_the_keychain() {
+    let (_process, url, computer) = start_one("cli-keychain");
+    let login = computer.folder.join("state/lagune/login");
+    // The one from before is in the file, and still good.
+    let token = |login: &str| login.lines().nth(2).unwrap().to_owned();
+    let before = fs::read_to_string(&login).unwrap();
+    assert_eq!(token(&before).len(), 64);
+    let command = |args: &[&str]| {
+        let mut command = computer.command();
+        command.env_remove("LAGUNE_TOKEN_IN_FILE").args(args);
+        command
+    };
+    assert!(command(&["devices"]).status().unwrap().success());
+    assert!(command(&["sign-out"]).status().unwrap().success());
+
+    let mut child = command(&["login", &url, "ada", "a computer"]);
+    let mut child = child.stdin(Stdio::piped()).spawn().unwrap();
+    writeln!(child.stdin.take().unwrap(), "{PASSWORD}").unwrap();
+    assert!(child.wait().unwrap().success());
+    let now = token(&fs::read_to_string(&login).unwrap());
+    let name = now.strip_prefix("keychain ").unwrap();
+    assert!(command(&["devices"]).status().unwrap().success());
+    let is_there = || {
+        let mut security = Command::new("security");
+        security.args(["find-generic-password", "-s", "Lagune", "-a", name]);
+        security.output().unwrap().status.success()
+    };
+    assert!(is_there());
+    assert!(command(&["sign-out"]).status().unwrap().success());
+    assert!(!is_there());
 }
 
 /// The first sync can take hours.

@@ -15,9 +15,10 @@ use blake3::{Hash, Hasher};
 use engine::{Aside, Content, FileId, Held, Kind, Node, Op, RULE_FILES, Synced, Tree};
 use protocol::{Batch, Cursor, Piece, Refusal};
 use rustix::time::{ClockId, clock_gettime};
+use serde::{Deserialize, Serialize};
 
 use crate::{
-    Error, Folder, Plan, Remote,
+    Error, Folder, Plan, Remote, Why,
     state::{Loaded, State},
 };
 
@@ -28,6 +29,29 @@ const REST: Duration = Duration::from_millis(500);
 /// How many times longer than it takes to look for changes that caused no event the device then does
 /// without that, so it never needs more than a hundredth of a processor for it.
 const PATIENCE: u32 = 100;
+
+/// How many changes the device remembers for its user.
+pub const RECENT: usize = 20;
+
+/// A file that this device has sent or got.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Change {
+    pub path: String,
+    pub what: What,
+    /// It happened in this folder. Otherwise it came from the server.
+    pub is_sent: bool,
+    /// When that was done, in seconds since 1970.
+    pub time: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum What {
+    Created,
+    Edited,
+    Moved,
+    Deleted,
+}
 
 /// Called after every sync and when a pause begins, and without a result before each step of a sync.
 pub type Report<'a> = dyn FnMut(&Device, Option<&Result<(), Error>>) + 'a;
@@ -84,7 +108,9 @@ pub struct Device {
     /// The first reason why something in the current plan was left out.
     problem: Option<Error>,
     /// The path of everything that was, and why.
-    problems: BTreeMap<String, String>,
+    problems: BTreeMap<String, Why>,
+    /// What was done last, the newest first.
+    recent: VecDeque<Change>,
     /// When the last sync began.
     began: SystemTime,
 }
@@ -135,6 +161,7 @@ impl Device {
             interrupted: BTreeSet::new(),
             problem: None,
             problems: BTreeMap::new(),
+            recent: VecDeque::new(),
             began: SystemTime::now(),
         }
     }
@@ -356,8 +383,40 @@ impl Device {
     }
 
     /// The path of everything that the last sync had to leave out, and why.
-    pub fn problems(&self) -> &BTreeMap<String, String> {
+    pub fn problems(&self) -> &BTreeMap<String, Why> {
         &self.problems
+    }
+
+    /// What this process did last, the newest first.
+    pub fn recent(&self) -> impl Iterator<Item = &Change> {
+        self.recent.iter()
+    }
+
+    /// Remembers for the user that `op` was done. `path` is where the file is now, or was. Folders are not
+    /// worth it, unless they have moved.
+    fn remember(&mut self, op: &Op, path: String, is_folder: bool, is_sent: bool) {
+        let what = match op {
+            Op::Move { .. } => What::Moved,
+            _ if is_folder => return,
+            Op::Create { .. } => What::Created,
+            Op::Edit { .. } => What::Edited,
+            Op::Delete { .. } => What::Deleted,
+        };
+        // A program may save the same file all the time.
+        self.recent.retain(|it| it.path != path || it.what != what);
+        let time = SystemTime::now().duration_since(UNIX_EPOCH);
+        self.recent.push_front(Change {
+            path,
+            what,
+            is_sent,
+            time: time.unwrap_or_default().as_secs(),
+        });
+        self.recent.truncate(RECENT);
+    }
+
+    fn is_folder(&self, id: FileId) -> bool {
+        let node = self.folder.local().get(id).or(self.remote.get(id));
+        node.is_some_and(|node| node.kind == Kind::Folder)
     }
 
     pub fn folder(&self) -> &Folder {
@@ -665,13 +724,19 @@ impl Device {
             };
             let cursor = self.cursor.after(&entry);
             let (device, op) = entry;
+            // Before a deletion, because then it is nowhere any more.
+            let id = op.id();
+            let own = (device == self.number).then(|| (self.path(id), self.is_folder(id)));
             follow(&mut self.remote, &op)?;
             self.cursor = cursor;
             self.state.set_remote(op.id(), &self.remote);
             self.state.set_cursor(self.cursor);
             // If it did not ask for that, its state is older, for example because the whole disk was
             // restored from a backup. Then the folder never had it, as if another device had done it.
-            if device == self.number && pending.next().as_ref() == Some(&op) {
+            if let Some((path, is_folder)) = own
+                && pending.next().as_ref() == Some(&op)
+            {
+                self.remember(&op, path, is_folder, true);
                 // Not known yet if the answer to the upload got lost. The folder has or had it, so
                 // from here on only what the user does later counts as a change.
                 self.synced.apply(&op);
@@ -745,7 +810,7 @@ impl Device {
 
     /// Something about `id` is not possible now. Others may still be. Always false.
     fn leave_out(&mut self, id: FileId, mut reason: Error) -> bool {
-        self.problems.insert(self.path(id), reason.to_string());
+        self.problems.insert(self.path(id), Why::from(&reason));
         if let Error::Disk(error) = &mut reason {
             let node = self.folder.local().get(id).or(self.remote.get(id));
             let name = node.map_or("", |node| &node.name);
@@ -757,9 +822,10 @@ impl Device {
 
     /// `op` is not possible now, because something else is not.
     fn let_wait(&mut self, op: &Op) {
-        let reason = "it waits for something else that is not possible now";
+        let text = "it waits for something else that is not possible now";
         let path = self.path(op.id());
-        self.problems.entry(path).or_insert(reason.into());
+        let problem = self.problems.entry(path);
+        problem.or_insert_with(|| Why::new("waits", text));
     }
 
     fn path(&self, id: FileId) -> String {
@@ -983,6 +1049,8 @@ impl Device {
             chunks: &mut chunks,
         };
         let is_sent = !matches!(op, Op::Edit { .. }) || self.is_sent(id);
+        let is_folder = self.is_folder(id);
+        let deleted = matches!(op, Op::Delete { .. }).then(|| self.path(id));
         let result = apply(&mut self.folder, &mut self.state, &op, &mut read, is_sent);
         match (chunks.error, result) {
             // The server lost it, or it is damaged there. Others may still be fine.
@@ -994,6 +1062,8 @@ impl Device {
             (None, Err(error)) => Ok(self.leave_out(id, Error::Disk(error))),
             (None, Ok(false)) => self.scan_again(id),
             (None, Ok(true)) => {
+                let path = deleted.unwrap_or_else(|| self.path(id));
+                self.remember(&op, path, is_folder, false);
                 self.synced.apply(&op);
                 self.state.set_synced(id, &self.synced);
                 if let Op::Move { .. } = op {

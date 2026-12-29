@@ -2505,7 +2505,7 @@ fn what_the_finder_writes_is_left_out_unless_it_is_synced_already() {
     let left_out: BTreeMap<_, _> = device.folder.not_synced().collect();
     assert_eq!(left_out.len(), files.len(), "{left_out:?}");
     for name in files {
-        assert!(left_out[&format!("new/{name}")].contains("Finder"));
+        assert_eq!(left_out[&format!("new/{name}")].code, "finder");
     }
 }
 

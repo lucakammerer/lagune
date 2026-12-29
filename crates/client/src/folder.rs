@@ -35,6 +35,7 @@ use rustix::{
 };
 
 use crate::{
+    Why,
     keys::{Changes, Key, Keys},
     steps::{fsync, mkdirat, renameat, renameat_with, step, unlinkat},
 };
@@ -122,6 +123,20 @@ pub(crate) struct Stamp {
 }
 
 impl Reason {
+    /// See [`crate::Error::code`].
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Name(_) => "not_unicode",
+            Self::Link => "link",
+            Self::Special => "special",
+            Self::OtherDisk => "other_disk",
+            Self::Repository => "repository",
+            Self::Placeholder => "placeholder",
+            Self::Unreadable(ErrorKind::PermissionDenied) => "no_access",
+            Self::Unreadable(_) => "unreadable",
+        }
+    }
+
     /// Whether something synced may still be there behind this. A link or a pipe has taken its place, and
     /// what is only called like it has another one.
     fn is_hiding(&self) -> bool {
@@ -518,26 +533,29 @@ impl Folder {
     }
 
     /// The path of everything that is not synced, and why.
-    pub fn not_synced(&self) -> impl Iterator<Item = (String, String)> {
+    pub fn not_synced(&self) -> impl Iterator<Item = (String, Why)> {
         self.ignored().iter().map(|&id| {
             let names = self.local().names(id);
-            let reason = match self.left_out().get(&id) {
-                Some(reason) => reason.to_string(),
-                None if names.last() == Some(&".git") => {
-                    "Git's own data is never synced, so commits that were not pushed are only here"
-                        .into()
-                }
+            let why = match self.left_out().get(&id) {
+                Some(reason) => Why::new(reason.code(), reason.to_string()),
+                None if names.last() == Some(&".git") => Why::new(
+                    "git",
+                    "Git's own data is never synced, so commits that were not pushed are only here",
+                ),
                 None if names.last().is_some_and(|name| system::FINDER_FILES.contains(name)) => {
-                    "the Finder of macOS writes it anew on every computer".into()
+                    Why::new(
+                        "finder",
+                        "the Finder of macOS writes it anew on every computer",
+                    )
                 }
-                None if self.found.without_rule.contains(&id) => {
+                None if self.found.without_rule.contains(&id) => Why::new(
+                    "left_out_before",
                     "it was left out before and still is, although no rule says so any more. To sync \
-                     it, rename it"
-                        .into()
-                }
-                None => "a rule leaves it out".into(),
+                     it, rename it",
+                ),
+                None => Why::new("rule", "a rule leaves it out"),
             };
-            (names.join("/"), reason)
+            (names.join("/"), why)
         })
     }
 

@@ -17,7 +17,7 @@ use rusqlite::{Connection, ErrorCode, OptionalExtension, types::Value};
 use rustix::{
     fs::{FlockOperation, fcntl_lock},
     io::Errno,
-    process::{Flock, FlockType, fcntl_getlk},
+    process::{Flock, FlockType, Pid, fcntl_getlk},
 };
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -333,12 +333,17 @@ fn lock(folder: &Path) -> io::Result<File> {
     }
 }
 
-/// Whether a process syncs with a state in `folder`. Only looks, so it is never in the way of one that
-/// wants the lock.
-pub fn is_running(folder: &Path) -> io::Result<bool> {
+/// The number of the process that syncs with a state in `folder`, if there is one. Only looks, so it is
+/// never in the way of one that wants the lock.
+pub fn running(folder: &Path) -> io::Result<Option<u32>> {
     match File::open(folder.join(LOCK)) {
-        Ok(file) => Ok(fcntl_getlk(&file, &Flock::from(FlockType::WriteLock))?.is_some()),
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Ok(file) => {
+            let lock = fcntl_getlk(&file, &Flock::from(FlockType::WriteLock))?;
+            let number = |pid: Pid| pid.as_raw_nonzero().get() as u32;
+            // One in another container has no number here.
+            Ok(lock.map(|lock| lock.pid.map_or(0, number)))
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }

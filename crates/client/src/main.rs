@@ -1,4 +1,5 @@
 mod status;
+mod token;
 
 use std::{
     collections::HashMap,
@@ -8,14 +9,17 @@ use std::{
     io::{self, ErrorKind, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
-    process::ExitCode,
+    process::{self, ExitCode},
+    thread,
     time::Duration,
 };
 
 use blake3::Hash;
-use client::{Device, Error, Pace, Remote};
+use client::{Device, Error, Pace, Remote, Why};
 use protocol::{RESTORED, Refusal, SignedIn};
+use serde::Serialize;
 use status::Status;
+use token::Token;
 
 const USAGE: &str = "\
 usage: lagune login <url> <account> <device>
@@ -25,9 +29,12 @@ usage: lagune login <url> <account> <device>
            reads it from the next line.
        lagune sync <folder>
            Keeps the folder the same as the server until it is stopped, which is safe at any time.
-           It has to be the same folder every time, but it may have been moved.
+           It has to be the same folder every time, but it may have been moved. With
+           `--until-closed` it also stops when its standard input ends, so that it never outlives a
+           program that started it.
        lagune status
-           Says what is not synced, and why.
+           Says what is not synced, and why. With `--json` it says that for other programs, and
+           what was synced last.
        lagune plan <folder>
            Says what a sync would do now, on the server and in the folder, but does nothing of it. Asks
            the server what others changed, also during a pause. Reads all files, which can take long.
@@ -54,7 +61,8 @@ usage: lagune login <url> <account> <device>
        lagune sign-out <number>
        lagune sign-out others
            Signs out another one, or all others. Reads the password of the account from the standard
-           input.";
+           input.
+With `--json` at the end, each of these also says for other programs why it has failed.";
 
 const PACE: Pace = Pace {
     scan: Duration::from_secs(10),
@@ -62,16 +70,21 @@ const PACE: Pace = Pace {
 };
 
 fn main() -> ExitCode {
-    let args: Vec<_> = env::args_os().skip(1).collect();
+    let mut args: Vec<_> = env::args_os().skip(1).collect();
+    let is_json = args.pop_if(|arg| *arg == "--json").is_some();
     let texts: Vec<_> = args.iter().map(|arg| arg.to_str().unwrap_or("")).collect();
     let result = match texts[..] {
         ["login", url, account, device] => login(url, account, device),
         ["sync", _] => sync(args[1].as_ref()),
+        ["sync", _, "--until-closed"] => {
+            thread::spawn(stop_when_closed);
+            sync(args[1].as_ref())
+        }
         ["plan", _] => plan(args[1].as_ref()),
         ["versions", path] if !path.is_empty() => versions(path),
         ["deleted"] => deleted(),
         ["restore", path, version] if let Ok(version) = version.parse() => restore(path, version),
-        ["status"] => status().map_err(Error::Disk),
+        ["status"] => status(is_json).map_err(Error::Disk),
         ["pause"] => pause().map_err(Error::Disk),
         ["resume"] => resume().map_err(Error::Disk),
         ["devices"] => devices(),
@@ -86,6 +99,9 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
+            if is_json {
+                let _ = writeln!(io::stdout(), "{}", json(&Why::from(&error)));
+            }
             say(error);
             ExitCode::FAILURE
         }
@@ -96,6 +112,10 @@ fn main() -> ExitCode {
 /// log is full.
 fn say(message: impl Display) {
     let _ = writeln!(io::stderr(), "{message}");
+}
+
+fn json(value: &impl Serialize) -> String {
+    serde_json::to_string(value).expect("it has only texts and numbers")
 }
 
 fn login(url: &str, account: &str, device: &str) -> Result<(), Error> {
@@ -124,7 +144,11 @@ fn login(url: &str, account: &str, device: &str) -> Result<(), Error> {
     }
     let explain = |error| if_denied(error, "the account or the password is wrong");
     let (number, token) = answer.map_err(explain)?;
-    let login = format!("{url}\n{number}\n{}\n", Hash::from_bytes(token));
+    let kept = Token::keep(Hash::from_bytes(token)).inspect_err(|_| {
+        // Nobody can use that login any more.
+        let _ = Remote::new(url, &token).revoke(number);
+    })?;
+    let login = format!("{url}\n{number}\n{kept}\n");
     store(&folder, &path, &login).map_err(Error::Disk)
 }
 
@@ -136,9 +160,9 @@ fn read_line() -> io::Result<String> {
 
 /// Says `reason` if the server denies something because of a password, and not because this computer is
 /// signed out.
-fn if_denied(error: Error, reason: &str) -> Error {
+fn if_denied(error: Error, reason: &'static str) -> Error {
     match error {
-        Error::Refused(Refusal::Denied) => Error::Disk(io::Error::other(reason)),
+        Error::Refused(Refusal::Denied) => Error::WrongPassword(reason),
         error => error,
     }
 }
@@ -158,16 +182,22 @@ fn store(folder: &Path, path: &Path, login: &str) -> io::Result<()> {
     storage::sync_folder(folder)
 }
 
+/// However the program ends that holds the other side, this one does too. That is as safe as `kill -9`.
+fn stop_when_closed() {
+    let _ = io::copy(&mut io::stdin(), &mut io::sink());
+    process::exit(0)
+}
+
 fn sync(folder: &Path) -> Result<(), Error> {
     let state = state_folder().map_err(Error::Disk)?;
     let login = Login::read(&state).map_err(Error::Disk)?;
-    let server = login.server().paused_by(status::pause(&state));
+    let server = login.server()?.paused_by(status::pause(&state));
     let device = Device::open(&login.state(&state), folder, server, login.number);
     let mut device = device.map_err(|error| {
         let message = format!("cannot sync {folder:?}: {error}");
         Error::Disk(io::Error::new(error.kind(), message))
     })?;
-    let mut status = Status::new(&state, login.number);
+    let mut status = Status::new(&state, login.number, folder);
     let mut said = String::new();
     let error = device.keep_synced(&PACE, &mut |device, result| {
         status.update(device, result);
@@ -192,14 +222,14 @@ fn plan(folder: &Path) -> Result<(), Error> {
     let state = state_folder().map_err(Error::Disk)?;
     let login = Login::read(&state).map_err(Error::Disk)?;
     let path = login.state(&state);
-    let plan = Device::plan_only(&path, folder, login.server(), login.number)?;
+    let plan = Device::plan_only(&path, folder, login.server()?, login.number)?;
     let written = io::stdout().write_all(plan.to_string().as_bytes());
     written.map_err(Error::Disk)
 }
 
 fn versions(path: &str) -> Result<(), Error> {
     let state = state_folder().map_err(Error::Disk)?;
-    let server = Login::read(&state).map_err(Error::Disk)?.server();
+    let server = Login::read(&state).map_err(Error::Disk)?.server()?;
     let versions = server.versions(path)?;
     if versions.is_empty() {
         let message = format!("the server never had a file {path:?}");
@@ -222,7 +252,7 @@ fn versions(path: &str) -> Result<(), Error> {
 
 fn deleted() -> Result<(), Error> {
     let state = state_folder().map_err(Error::Disk)?;
-    let server = Login::read(&state).map_err(Error::Disk)?.server();
+    let server = Login::read(&state).map_err(Error::Disk)?.server()?;
     let files = server.deleted()?;
     let devices = server.devices()?.into_iter().collect();
     let mut text = String::new();
@@ -255,7 +285,7 @@ fn origin(age: Option<u64>, device: i64, devices: &HashMap<i64, String>) -> Stri
 fn restore(path: &str, version: i64) -> Result<(), Error> {
     let state = state_folder().map_err(Error::Disk)?;
     let login = Login::read(&state).map_err(Error::Disk)?;
-    let server = login.server().paused_by(status::pause(&state));
+    let server = login.server()?.paused_by(status::pause(&state));
     server.restore(path, version).map_err(|error| {
         let reason = match error {
             Error::Refused(Refusal::Op(engine::Error::NotFound)) => {
@@ -274,9 +304,18 @@ fn restore(path: &str, version: i64) -> Result<(), Error> {
     })
 }
 
-fn status() -> io::Result<()> {
+fn status(is_json: bool) -> io::Result<()> {
     let state = state_folder()?;
-    let status = status::read(&state, Login::read(&state)?.number)?;
+    let status = if is_json {
+        let login = match Login::read(&state) {
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            login => Some(login?),
+        };
+        let login = login.as_ref().map(|login| (login.number, &*login.url));
+        json(&status::read_all(&state, login)?) + "\n"
+    } else {
+        status::read(&state, Login::read(&state)?.number)?
+    };
     io::stdout().write_all(status.as_bytes())
 }
 
@@ -298,7 +337,7 @@ fn devices() -> Result<(), Error> {
     let state = state_folder().map_err(Error::Disk)?;
     let login = Login::read(&state).map_err(Error::Disk)?;
     let mut text = String::new();
-    for SignedIn { device, name, age } in login.server().signed_in()? {
+    for SignedIn { device, name, age } in login.server()?.signed_in()? {
         let here = if device == login.number {
             ", this computer"
         } else {
@@ -314,12 +353,18 @@ fn devices() -> Result<(), Error> {
 fn sign_out() -> Result<(), Error> {
     let state = state_folder().map_err(Error::Disk)?;
     let login = Login::read(&state).map_err(Error::Disk)?;
-    match login.server().revoke(login.number) {
+    match login.server().and_then(|server| server.revoke(login.number)) {
         // Somebody else did it before.
         Ok(()) | Err(Error::Refused(Refusal::Denied)) => {}
+        // Nobody can bring back the token, for example on a new Mac with the files of the old one.
+        Err(Error::Keychain(error)) if error.kind() == ErrorKind::NotFound => say(
+            "the token is not in the keychain any more, so the server still lists this computer. \
+             It can be signed out in the web app",
+        ),
         Err(error) => return Err(error),
     }
     fs::remove_file(state.join("login")).map_err(Error::Disk)?;
+    login.token.forget();
     storage::sync_folder(&state).map_err(Error::Disk)
 }
 
@@ -330,7 +375,7 @@ fn sign_out_others(device: Option<i64>) -> Result<(), Error> {
     if device == Some(login.number) {
         return sign_out();
     }
-    let server = login.server();
+    let server = login.server()?;
     // Before the password, so that whatever is denied after this is about the password.
     let signed_in = server.signed_in()?;
     if let Some(device) = device
@@ -347,7 +392,7 @@ fn sign_out_others(device: Option<i64>) -> Result<(), Error> {
 struct Login {
     url: String,
     number: i64,
-    token: Hash,
+    token: Token,
 }
 
 impl Login {
@@ -365,7 +410,7 @@ impl Login {
         Ok(Self {
             url: url.into(),
             number: number.parse().map_err(|_| damaged())?,
-            token: Hash::from_hex(token).map_err(|_| damaged())?,
+            token: Token::parse(token).ok_or_else(damaged)?,
         })
     }
 
@@ -374,8 +419,8 @@ impl Login {
         folder.join(format!("{}.sqlite", self.number))
     }
 
-    fn server(&self) -> Remote {
-        Remote::new(&self.url, self.token.as_bytes())
+    fn server(&self) -> Result<Remote, Error> {
+        Ok(Remote::new(&self.url, self.token.read()?.as_bytes()))
     }
 }
 

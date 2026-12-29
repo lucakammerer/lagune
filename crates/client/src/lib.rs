@@ -20,14 +20,14 @@ use protocol::{
     Batch, Cursor, Deleted, LIMIT, Piece, Refusal, SignedIn, Token, Version, decode, decode_entries,
     encode,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ureq::{Agent, Body, http::Response};
 
 use connection::agent;
-pub use device::{Device, Pace, Report};
+pub use device::{Change, Device, Pace, RECENT, Report, What};
 pub use folder::{Folder, Reason};
 pub use plan::Plan;
-pub use state::is_running;
+pub use state::running;
 
 /// How many bytes of a journal the device takes at once. The rest it asks for afterwards. So it needs memory
 /// for the files that there are, but not for whatever a server sends.
@@ -46,6 +46,10 @@ pub enum Error {
     Failed(io::Error),
     /// Something on this computer is not possible, for example because the disk is full.
     Disk(io::Error),
+    /// Says which one, because an answer to a login is not about this computer.
+    WrongPassword(&'static str),
+    /// macOS keeps the token, but does not give it or take it now.
+    Keychain(io::Error),
     /// The password is right, but the account has a second factor. For [`login_with_code`].
     CodeNeeded,
     /// The user wants nothing to be sent or changed now, see [`Remote::paused_by`].
@@ -81,12 +85,75 @@ impl Display for Error {
             Self::Refused(refusal) => write!(f, "the server refused: {refusal:?}"),
             Self::Failed(error) => write!(f, "no valid answer from the server: {error}"),
             Self::Disk(error) => write!(f, "{error}"),
+            Self::WrongPassword(message) => write!(f, "{message}"),
+            Self::Keychain(error) => write!(
+                f,
+                "the token of this computer belongs in the keychain of macOS, but that says: {error}. \
+                 If it is locked, `security unlock-keychain` opens it"
+            ),
             Self::CodeNeeded => write!(
                 f,
                 "the account has a second factor, so a code is needed in the line after the password"
             ),
             Self::Paused => write!(f, "the sync is paused"),
         }
+    }
+}
+
+impl Error {
+    /// For programs that say it in their own words. It stays the same if the sentence changes.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Refused(Refusal::Denied) => "signed_out",
+            Self::Refused(Refusal::Full) => "server_full",
+            Self::Refused(Refusal::Missing(_)) => "server_lost_it",
+            Self::Refused(Refusal::WrongCode) => "wrong_code",
+            Self::Refused(Refusal::TwoCodes) => "two_codes",
+            Self::Refused(_) => "refused",
+            Self::Failed(error) => match error.kind() {
+                ErrorKind::InvalidInput => "not_encrypted",
+                ErrorKind::QuotaExceeded => "too_many_tries",
+                _ => "no_answer",
+            },
+            Self::Disk(error) => match error.kind() {
+                ErrorKind::StorageFull | ErrorKind::QuotaExceeded => "disk_full",
+                ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => "no_access",
+                ErrorKind::NotFound => "not_there",
+                ErrorKind::Unsupported => "unfit_folder",
+                ErrorKind::WouldBlock => "runs_already",
+                ErrorKind::AlreadyExists => "name_taken",
+                ErrorKind::ResourceBusy => "changes",
+                _ => "other",
+            },
+            Self::WrongPassword(_) => "wrong_password",
+            Self::Keychain(_) => "keychain",
+            Self::CodeNeeded => "code_needed",
+            Self::Paused => "paused",
+        }
+    }
+}
+
+/// Why something is not synced.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Why {
+    /// For programs, see [`Error::code`].
+    pub code: String,
+    /// For people.
+    pub text: String,
+}
+
+impl Why {
+    fn new(code: &str, text: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            text: text.into(),
+        }
+    }
+}
+
+impl From<&Error> for Why {
+    fn from(error: &Error) -> Self {
+        Self::new(error.code(), error.to_string())
     }
 }
 
@@ -311,8 +378,12 @@ fn post(
             429 => ", too many tries. Wait ten minutes",
             _ => "",
         };
+        let kind = match answer.status().as_u16() {
+            429 => ErrorKind::QuotaExceeded,
+            _ => ErrorKind::InvalidData,
+        };
         let message = format!("status {}{hint}", answer.status());
-        return Err(io::Error::new(ErrorKind::InvalidData, message).into());
+        return Err(io::Error::new(kind, message).into());
     }
     Ok(answer)
 }

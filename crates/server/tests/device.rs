@@ -2445,7 +2445,7 @@ fn a_full_server_gets_what_is_left_when_there_is_space_again() {
     assert_eq!(problems.len(), 2, "{problems:?}");
     for (path, reason) in problems {
         assert!(["b", "folder/a"].contains(&&**path), "{path}");
-        assert!(reason.contains("disk of the server"), "{reason}");
+        assert!(reason.text.contains("disk of the server"), "{reason:?}");
     }
     let done = observer.journal();
     assert_eq!(done.len(), 5, "{done:?}");

@@ -4,7 +4,7 @@ use oorandom::Rand64;
 
 use crate::{
     DETOUR, Engine, World,
-    disk::Disk,
+    disk::{Disk, Entry},
     ignored::{ENV_RULES, Paths, add, on_disk, on_server, paths, remove, with_seeds},
     server::Fault,
 };
@@ -294,6 +294,50 @@ fn a_deletion_of_an_older_version_does_not_count_for_a_later_one() {
         world.disks[0].remove("a");
         let result = world.settle();
         assert!(result.is_err_and(|it| it.ends_with("which a device still had")));
+    }
+}
+
+/// The user of device 0 has replaced version 1. The server forgets that before device 1 hears of it, so device 1
+/// sends version 1 again. The user deletes the file, the server forgets that as well, and nobody has version 1
+/// any more. That is right, but only if a user did all that.
+#[test]
+fn what_a_user_had_replaced_before_a_restore_may_be_gone() {
+    for (by_user, seed) in with_seeds([true, false]) {
+        let mut world = world(Engine::default(), seed, &["x=0"]);
+        add(&mut world, 1, &["a=1"]);
+        sync(&mut world);
+        let change = |world: &mut World, bytes: Option<&[u8]>| {
+            let mut changed = world.disks[0].clone();
+            let id = changed.remove("a").unwrap().id;
+            if bytes.is_some() {
+                let bytes = bytes.map(Vec::from);
+                changed.put("a".into(), Entry { id, bytes });
+            }
+            if by_user {
+                world.change_to(0, changed).unwrap();
+            } else {
+                // Like a mistake of the engine.
+                world.disks[0] = changed;
+            }
+        };
+        change(&mut world, Some(b"2"));
+        world.catch_up(0).unwrap();
+        world.restore();
+        world.catch_up(1).unwrap();
+        assert!(on_server(&world).contains("a=1"));
+        change(&mut world, None);
+        world.catch_up(0).unwrap();
+        world.pull(1, None).unwrap();
+        world.restore();
+        while on_disk(&world, 1).contains("a=1") {
+            assert_eq!(world.step(1, None), Ok(true));
+        }
+        let result = world.settle();
+        if by_user {
+            assert_eq!(result, Ok(()));
+        } else {
+            assert!(result.is_err_and(|it| it.ends_with("which a device still had")));
+        }
     }
 }
 

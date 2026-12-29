@@ -297,6 +297,9 @@ struct World {
     /// What of that a user had replaced or deleted before, and on which device, as long as that one has not
     /// sent it.
     unsent: BTreeSet<(usize, FileId, Vec<u8>)>,
+    /// What users replaced or deleted since the last pause, and on which device. A restored server can forget
+    /// that before the others hear of it, and then they send it again.
+    replaced: BTreeSet<(usize, FileId, Vec<u8>)>,
 }
 
 /// Whether the entry at `index` replaced or deleted the file `id` when it had just these bytes.
@@ -330,6 +333,7 @@ impl World {
             is_restored: false,
             had: BTreeSet::new(),
             unsent: BTreeSet::new(),
+            replaced: BTreeSet::new(),
         }
     }
 
@@ -395,6 +399,7 @@ impl World {
         let unsent = unsent.chain(only_here).collect();
         self.users.go_back(device, known.clone(), unsent, &items);
         self.has_gone_back = true;
+        self.replaced.retain(|(other, ..)| *other != device);
         self.devices[device] = stored.stored(old + self.devices.len());
         self.disks[device] = disk.clone();
         // What was only on this disk is gone.
@@ -510,6 +515,16 @@ impl World {
                     && new.get(id).is_none_or(|now| now.bytes != item.bytes)
                 {
                     self.had.remove(bytes);
+                    self.replaced.insert((device, *id, bytes.clone()));
+                }
+            }
+            for (id, item) in &new {
+                if let Some(bytes) = &item.bytes
+                    && old.get(id).is_none_or(|old| old.bytes != item.bytes)
+                {
+                    // Nobody has replaced this version, even if an older one had the same bytes.
+                    let is_other = |it: &(_, _, _)| it.1 != *id || it.2 != *bytes;
+                    self.replaced.retain(is_other);
                 }
             }
             if let Some(real) = &this.real {
@@ -557,7 +572,9 @@ impl World {
             // also after this one has sent it again.
             let others = self.devices.iter().zip(&self.disks).enumerate();
             let others = others.filter(|(other, (this, disk))| {
-                *other != device && this.has_replaced(id, &bytes, disk)
+                let replaced = (*other, id, bytes.clone());
+                let was_replaced = self.replaced.contains(&replaced) && !disk.has(&bytes);
+                *other != device && (was_replaced || this.has_replaced(id, &bytes, disk))
             });
             let unsent = others.map(|(other, _)| (other, id, bytes.clone()));
             self.unsent.extend(unsent);
@@ -726,6 +743,7 @@ impl World {
         self.users.collided.clear();
         let is_lost = |bytes: &&Vec<u8>| self.server.read(server::hash(bytes)) != Some(bytes);
         self.unsent.clear();
+        self.replaced.clear();
         let had = std::mem::take(&mut self.had);
         let mut had = had.iter().filter(|bytes| !on_disk.contains(bytes));
         if let Some(bytes) = had.find(is_lost) {

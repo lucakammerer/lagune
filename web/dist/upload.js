@@ -263,7 +263,7 @@ export class Queue {
                 const progress = (sent) => {
                     // The bytes of the way around the file count too. And the next part may begin before the end of the
                     // last one, but nobody wants to see that.
-                    item.sent = Math.max(item.sent, start + Math.min(sent, bytes.size));
+                    item.sent = sent === 0 ? start : Math.max(item.sent, start + Math.min(sent, bytes.size));
                     this.#changed();
                 };
                 const arrived = await send(target, bytes, signal, progress, part);
@@ -287,8 +287,6 @@ export class Queue {
             catch (error) {
                 if (!(error instanceof api.Failed))
                     throw error;
-                if (error.why !== "offline")
-                    item.sent = item.arrived;
                 if (!["offline", "busy", "server"].includes(error.why))
                     throw error;
                 if (await this.#hasArrived(item, signal))

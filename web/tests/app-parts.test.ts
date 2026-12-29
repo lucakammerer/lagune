@@ -3,6 +3,9 @@
 
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { file, signIn, visit } from "./chrome.ts";
 import { startProxy } from "./proxy.ts";
@@ -18,16 +21,16 @@ test("a large file arrives over a slow line that breaks off again and again", as
   await page.goto(`${proxy.url}/`);
   await signIn(page);
   proxy.cuts = 1;
+  const folder = await mkdtemp(join(tmpdir(), "lagune-"));
+  t.after(() => rm(folder, { recursive: true }));
   const large = randomBytes(40_000_000);
+  await writeFile(join(folder, "groß.bin"), large);
+  await writeFile(join(folder, "klein.txt"), "klein");
   const [chooser] = await Promise.all([
     page.waitForEvent("filechooser"),
     page.getByRole("button", { name: "Hochladen", exact: true }).click(),
   ]);
-  const mimeType = "application/octet-stream";
-  await chooser.setFiles([
-    { name: "groß.bin", mimeType, buffer: large },
-    { name: "klein.txt", mimeType, buffer: Buffer.from("klein") },
-  ]);
+  await chooser.setFiles(["groß.bin", "klein.txt"].map((name) => join(folder, name)));
   // Never a file before all of it is there.
   await file(page, "groß.bin").waitFor({ timeout: 40_000 });
   await file(page, "klein.txt").waitFor();

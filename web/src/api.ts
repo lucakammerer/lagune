@@ -435,8 +435,11 @@ export function upload(
     request.onload = () => {
       // Behind a redirect, something else has answered, and the file is nowhere.
       if (request.responseURL !== url) reject(new Failed("offline"));
-      else if (request.status !== 200) reject(refusal(request.status, request.responseText));
-      else if (!part) resolve(bytes.size);
+      else if (request.status !== 200) {
+        // The server has kept nothing of it. Whoever is signed out by this counts what is missing at once.
+        progress?.(0);
+        reject(refusal(request.status, request.responseText));
+      } else if (!part) resolve(bytes.size);
       else {
         try {
           resolve(parseArrived(JSON.parse(request.responseText)));

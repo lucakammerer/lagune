@@ -49,7 +49,7 @@ export async function startProxy(to: string, { largest = 100_000_000, time = 60_
     });
     const hangUp = () => {
       onward.destroy();
-      from.socket.destroy();
+      from.destroy();
     };
     const timer = setTimeout(() => {
       proxy.broken += 1;
@@ -74,7 +74,7 @@ export async function startProxy(to: string, { largest = 100_000_000, time = 60_
   };
   const http = createServer((from, response) => {
     // Whoever has asked hung up, or this one did.
-    pass(from, response).catch(() => from.socket.destroy());
+    pass(from, response).catch(() => from.destroy());
   });
   await new Promise<void>((resolve) => http.listen(0, "localhost", resolve));
   const proxy: Proxy = {

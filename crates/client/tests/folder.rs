@@ -1820,6 +1820,31 @@ fn a_file_that_moves_during_a_scan_never_looks_deleted() {
     }
 }
 
+/// If other programs start to listen at that moment, macOS says some things only after others that happened
+/// later.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_that_moves_during_a_scan_never_looks_deleted_if_its_events_are_late() {
+    const NAME: &str = "a_file_that_moves_during_a_scan_never_looks_deleted_if_its_events_are_late";
+    if env::var_os("LAGUNE_LATE").is_none() {
+        let mut command = Command::new(env::current_exe().unwrap());
+        command.args(["--exact", NAME]).env("LAGUNE_LATE", "x");
+        let output = command.output().unwrap();
+        let told = String::from_utf8(output.stdout).unwrap();
+        assert!(told.contains("1 passed; 0 failed"), "{told}");
+        return;
+    }
+    let mut device = Device::with_three_folders("moves-with-late-events");
+    let synced: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
+    let change = |path: &Path, [first, _, third]: [&str; 3]| {
+        fs::rename(path.join(third).join("x"), path.join(first).join("x moved")).unwrap();
+    };
+    device.scan_during(&change).unwrap();
+    for id in synced {
+        assert!(device.folder.local().get(id).is_some(), "{id:?} is gone");
+    }
+}
+
 /// The first look can watch every folder. The second one finds new folders and reaches the limit for that.
 /// Then a file moves to one of them that was read already, and no event says so.
 #[test]

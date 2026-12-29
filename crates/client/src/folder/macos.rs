@@ -1,6 +1,8 @@
 //! What only macOS does in this way: it says which file is which, what happens in the folders, and who
 //! may read a file.
 
+#[cfg(debug_assertions)]
+use std::env;
 use std::{
     cell::Cell,
     collections::BTreeSet,
@@ -203,6 +205,9 @@ pub(super) struct Events {
     flushes: usize,
     /// When a flush failed for the last time.
     failed: Option<Instant>,
+    /// What a test wants to hear only after the next flush.
+    #[cfg(debug_assertions)]
+    late: Vec<fsevents::Event>,
 }
 
 impl Events {
@@ -213,6 +218,8 @@ impl Events {
             is_behind: Cell::new(true),
             flushes: 0,
             failed: None,
+            #[cfg(debug_assertions)]
+            late: Vec::new(),
         }
     }
 
@@ -252,7 +259,8 @@ impl Events {
     pub fn read(&mut self, found: &Found) -> io::Result<Vec<Event>> {
         if let Some(stream) = &self.stream {
             let mut is_lost = false;
-            if self.is_behind.replace(false) {
+            let is_behind = self.is_behind.replace(false);
+            if is_behind {
                 is_lost = self.flushes == FLUSHES;
                 self.flushes += 1;
                 if !is_lost && stream.flush().is_err() {
@@ -260,6 +268,8 @@ impl Events {
                 }
             }
             let heard = stream.wait(Duration::ZERO);
+            #[cfg(debug_assertions)]
+            let heard = if is_behind { self.delay(heard) } else { heard };
             self.note(&heard, found);
             if is_lost {
                 self.lose();
@@ -275,6 +285,22 @@ impl Events {
     /// Something in the folder is gone, but maybe the system does not say so yet.
     pub fn wait_for_news(&self, _: &OwnedFd) {
         self.is_behind.set(true);
+    }
+
+    /// The system is sometimes late with an event. `LAGUNE_LATE` is how the names start for which it is so
+    /// in a test.
+    #[cfg(debug_assertions)]
+    fn delay(&mut self, heard: Vec<fsevents::Event>) -> Vec<fsevents::Event> {
+        let Some(start) = env::var_os("LAGUNE_LATE") else {
+            return heard;
+        };
+        let is_late = |event: &fsevents::Event| {
+            let name = event.path.file_name().unwrap_or_default();
+            name.as_bytes().starts_with(start.as_bytes())
+        };
+        let (late, mut heard): (Vec<_>, Vec<_>) = heard.into_iter().partition(is_late);
+        heard.extend(mem::replace(&mut self.late, late));
+        heard
     }
 
     /// Everything has to be read, and usually the stream starts again with that.

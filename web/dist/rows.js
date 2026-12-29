@@ -28,6 +28,8 @@ export class List {
     /** The name that was typed is on its way. */
     #sending;
     #settling;
+    /** The row that stays where it is in the other view. */
+    #first;
     constructor(label, heads, handlers, sort) {
         this.#handlers = handlers;
         this.element.ariaLabel = label;
@@ -158,17 +160,24 @@ export class List {
     }
     /** The pictures and the names go from where they are to where they are in the other view. */
     setMode(mode, isMoving) {
-        const parts = () => {
-            const seen = [...places(this.elements).keys()];
-            for (const element of seen)
-                element.classList.remove("far");
-            return new Map(seen.map((element) => {
-                const [thumb, name] = [element.querySelector(".th"), element.querySelector(".go .cut")];
-                return [element, { thumb, name, from: thumb?.getBoundingClientRect(), text: name?.getBoundingClientRect() }];
-            }));
-        };
+        // All places before anything moves, because Safari arranges the whole list again for each one that is asked later.
+        const parts = () => new Map(this.#bringSeen().map((element) => {
+            const [thumb, name] = [element.querySelector(".th"), element.querySelector(".go .cut")];
+            const [from, text] = [thumb?.getBoundingClientRect(), name?.getBoundingClientRect()];
+            return [element, { thumb, name, from, text, picture: thumb?.firstElementChild?.getBoundingClientRect() }];
+        }));
         const before = isMoving ? parts() : undefined;
-        const far = this.elements.filter((element) => before && !before.has(element) && !element.contains(document.activeElement));
+        const view = this.element.closest(".view");
+        const edge = (view?.getBoundingClientRect().top ?? 0) - 1;
+        const whole = [...(before?.keys() ?? [])].filter((element) => element.getBoundingClientRect().top >= edge);
+        // A line of tiles has several, so whoever goes back and forth keeps the one of the first time.
+        if (!this.#first || !whole.includes(this.#first))
+            this.#first = whole[0];
+        const hold = this.#hold(view && view.scrollTop > 0 ? this.#first : undefined);
+        // Whoever comes with the keyboard, from above or from below, finds the first one and the last one.
+        const far = this.elements
+            .slice(1, -1)
+            .filter((element) => before && !before.has(element) && !element.contains(document.activeElement));
         if (far.length > PART)
             for (const element of far)
                 element.classList.add("far");
@@ -178,7 +187,10 @@ export class List {
         this.#head.hidden = isTiles;
         if (!before)
             return;
-        for (const [element, { thumb, name, from, text }] of parts()) {
+        hold();
+        this.#bringSeen();
+        hold();
+        for (const [element, { thumb, name, from, text, picture }] of parts()) {
             const old = before.get(element);
             if (!old?.from || !old.text) {
                 enter(element, { opacity: 0 }, { time: 300, easing: "ease-out" });
@@ -186,7 +198,6 @@ export class List {
             }
             // On the way into a list the small picture is out of the way before the name comes.
             const time = isTiles ? 520 : 400;
-            const picture = thumb?.firstElementChild?.getBoundingClientRect();
             if (thumb && from && picture) {
                 enter(thumb, { transform: between(old.from, from, true) }, { time, to: `${toPixels(picture)} scale(1)` });
             }
@@ -205,15 +216,31 @@ export class List {
             const far = [...this.#rows.querySelectorAll(".far")];
             if (far.length === 0)
                 return;
-            const seen = [...places(this.elements).keys()];
-            const top = () => seen[0]?.getBoundingClientRect().top ?? 0;
-            const before = top();
-            for (const element of [...seen, ...far.slice(0, PART)])
+            const hold = this.#hold(places(this.elements).keys().next().value);
+            this.#bringSeen();
+            for (const element of far.slice(0, PART))
                 element.classList.remove("far");
-            // It stays where it is, however high those above it are.
-            this.element.closest(".view")?.scrollBy(0, top() - before);
+            hold();
             this.#settle();
         }, 16);
+    }
+    /** Those that somebody can see are never empty. */
+    #bringSeen() {
+        const seen = [...places(this.elements).keys()];
+        for (const element of seen)
+            element.classList.remove("far");
+        return seen;
+    }
+    /** What this gives back brings `element` to where it is now, however high those above it have become. */
+    #hold(element) {
+        const top = () => element?.getBoundingClientRect().top ?? 0;
+        const before = top();
+        return () => {
+            const by = top() - before;
+            // Safari forgets a turn of the wheel that comes at the same time, so only if it is needed.
+            if (Math.abs(by) >= 1)
+                this.element.closest(".view")?.scrollBy(0, by);
+        };
     }
     /** Its user goes somewhere else, which means the same for a name as doing that in the list. */
     leave() {
@@ -520,6 +547,10 @@ export class List {
     #step(event) {
         const by = event.key === "ArrowDown" ? 1 : event.key === "ArrowUp" ? -1 : 0;
         const { target } = event;
+        // Tab goes there too, and skips a row that is empty.
+        const from = target instanceof Element ? target.closest(".f") : null;
+        for (const one of [from?.previousElementSibling, from?.nextElementSibling])
+            one?.classList.remove("far");
         if (by === 0 || event.metaKey || event.ctrlKey || event.altKey || !(target instanceof HTMLElement))
             return;
         const row = target.closest(".f");

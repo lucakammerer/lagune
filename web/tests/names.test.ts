@@ -135,3 +135,25 @@ test("sizes and dates in both languages", () => {
   // A clock that is a little ahead.
   assert.equal(ago(at(2026, 11, 27, 0, 6), "de", now), "jetzt");
 });
+
+test("the formats are made once, and again after a journey", (t) => {
+  const zone = process.env["TZ"];
+  const { DateTimeFormat } = Intl;
+  t.after(() => {
+    Object.assign(Intl, { DateTimeFormat });
+    if (zone === undefined) delete process.env["TZ"];
+    else process.env["TZ"] = zone;
+  });
+  let made = 0;
+  const count = (...options: ConstructorParameters<typeof DateTimeFormat>) => {
+    made += 1;
+    return new DateTimeFormat(...options);
+  };
+  Object.assign(Intl, { DateTimeFormat: function (...options: Parameters<typeof count>) { return count(...options); } });
+  const now = Date.UTC(2026, 11, 27, 12) / 1000;
+  for (const [place, time] of [["Europe/Berlin", "Heute, 13:00"], ["Asia/Tokyo", "Heute, 21:00"]] as const) {
+    process.env["TZ"] = place;
+    for (let rows = 0; rows < 100; rows += 1) assert.equal(date(now, "de", false, new Date(now * 1000)), time);
+  }
+  assert.ok(made <= 2, `${made} formats`);
+});

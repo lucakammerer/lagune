@@ -1,7 +1,8 @@
 // Finding the way: the sidebar, the search, the history, long lists, broken connections. In Chrome.
 
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
+import type { Page } from "playwright-core";
 import {
   choose, dialogs, file, focused, heading, look, names, open, openIn, openSettings, pick, row, said, signIn, still,
   text, VIEW,
@@ -405,37 +406,80 @@ test("10,000 files in a folder do not freeze the app", async (t) => {
   assert.ok(Math.max(...Object.values(longest)) < 1000, all);
 });
 
-test("in the other view, far rows come later, and what is seen stays where it is", async (t) => {
+/** A folder with 1,500 files, every third one with a name for two lines, and all of its rows are there. */
+async function openLong(t: TestContext): Promise<Page> {
   const { page, server, ids } = await openIn(t);
   const parent = ids["Leer"] ?? "";
-  for (let index = 1; index <= 1000; index += 1) {
+  for (let index = 1; index <= 1500; index += 1) {
     const id = index.toString(16).padStart(32, "0");
-    // With two lines it is higher than expected.
-    const node = { id, parent, name: `file ${index} ${"with a long name ".repeat(3)}.txt`, bytes: text("x"), changed: index };
-    server.ada.tree.set(id, node);
+    const name = `file ${index}${index % 3 ? "" : " with a long name".repeat(3)}.txt`;
+    server.ada.tree.set(id, { id, parent, name, bytes: text("x"), changed: index });
   }
   await file(page, "Leer").click();
   await heading(page, "Leer").waitFor();
-  const { later, tops } = await page.locator(VIEW).evaluate(async (view) => {
-    const wait = (time: number) => new Promise((resolve) => setTimeout(resolve, time));
-    for (let steps = 0; steps < 6; steps += 1) {
+  await page.locator(VIEW).evaluate(async (view) => {
+    while (view.querySelectorAll(".fs .f").length < 1500) {
       view.scrollTop = view.scrollHeight;
-      await wait(100);
+      await new Promise((resolve) => setTimeout(resolve, 20));
     }
+  });
+  return page;
+}
+
+test("in the other view, far rows come later, and what is seen stays where it is, also back and forth", async (t) => {
+  const page = await openLong(t);
+  const { later, tops, first } = await page.locator(VIEW).evaluate(async (view) => {
+    const rows = [...view.querySelectorAll(".fs .f")];
+    const top = (row?: Element) => (row?.getBoundingClientRect().top ?? 0) - view.getBoundingClientRect().top;
+    view.scrollBy(0, top(rows[599]) - 20);
+    const isLater = (row: Element) => !row.querySelector(".cut")?.checkVisibility();
+    const [later, tops, first]: [number[], number[], number[]] = [[], [], []];
+    for (const mode of ["Kacheln", "Liste", "Kacheln", "Liste", "Kacheln", "Liste"]) {
+      document.querySelector<HTMLElement>(`button[aria-label=${mode}]`)?.click();
+      later.push(rows.filter(isLater).length);
+      do {
+        tops.push(top(rows[599]));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      } while (rows.some(isLater));
+      tops.push(top(rows[599]));
+      if (mode === "Liste") first.push(rows.findIndex((row) => top(row) >= 0) + 1);
+    }
+    return { later, tops, first };
+  });
+  assert.ok(Math.min(...later) > 750, `${later} rows`);
+  assert.deepEqual(first, [600, 600, 600]);
+  assert.ok(Math.max(...tops.map((top) => Math.abs(top - 20))) < 6, JSON.stringify(tops));
+});
+
+test("the keyboard goes to the next row, also while that one is still empty", async (t) => {
+  const page = await openLong(t);
+  const at = () =>
+    page.evaluate((view) => {
+      const row = document.activeElement?.closest(".f");
+      return row ? [...document.querySelectorAll(`${view} .fs .f`)].indexOf(row) : -1;
+    }, VIEW);
+  const [first, last] = await page.locator(VIEW).evaluate((view) => {
+    view.scrollTop = view.scrollHeight / 2;
+    // As on a slow computer, nothing else gets its turn.
+    Object.assign(window, { setTimeout: () => 0 });
     document.querySelector<HTMLElement>("button[aria-label=Kacheln]")?.click();
     const rows = [...view.querySelectorAll(".fs .f")];
-    const isLater = (row: Element) => !row.querySelector(".cut")?.checkVisibility();
-    const later = rows.filter(isLater).length;
-    const seen = rows.find((row) => row.getBoundingClientRect().top > 100);
-    const tops = [];
-    do {
-      tops.push(seen?.getBoundingClientRect().top ?? 0);
-      await wait(20);
-    } while (rows.some(isLater));
-    return { later, tops: [...tops, seen?.getBoundingClientRect().top ?? 0] };
+    const seen = rows.flatMap((row, index) => (index > 0 && index < 1499 && row.querySelector(".cut")?.checkVisibility() ? [index] : []));
+    return [seen[0] ?? 0, seen.at(-1) ?? 0];
   });
-  assert.ok(later > 750, `${later} rows`);
-  assert.ok(Math.max(...tops) - Math.min(...tops) < 2, JSON.stringify(tops));
+  const go = async (from: number, ...keys: string[]) => {
+    await page.locator(`${VIEW} .fs .go`).nth(from).evaluate((link: HTMLElement) => link.focus());
+    for (const key of keys) await page.keyboard.press(key);
+    return at();
+  };
+  assert.ok(first > 100 && last < 1400, `${first} to ${last}`);
+  assert.equal(await go(last, "Tab", "Tab", "Tab", "Tab"), last + 2);
+  assert.equal(await go(last + 2, "ArrowDown", "ArrowDown"), last + 4);
+  assert.equal(await go(first, "Shift+Tab", "Shift+Tab", "Shift+Tab"), first - 2);
+  assert.equal(await go(first - 2, "ArrowUp", "ArrowUp"), first - 4);
+  await page.getByRole("button", { name: "Hochladen", exact: true }).focus();
+  for (let presses = 0; presses < 5 && (await at()) < 0; presses += 1) await page.keyboard.press("Tab");
+  assert.equal(await at(), 0, "from the bar");
 });
 
 test("an answer that comes late changes nothing", async (t) => {

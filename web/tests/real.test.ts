@@ -7,6 +7,7 @@ import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { chromium, firefox, webkit } from "playwright-core";
 import { ascii, parseFolder } from "../src/api.ts";
 import { startProxy } from "./proxy.ts";
 import { PDF, PNG } from "./samples.ts";
@@ -14,6 +15,7 @@ import {
   dialogs, field, file, heading, look, openSettings, PHONE, row, said, SHOTS, signIn, signOut, still, visit,
 } from "./chrome.ts";
 import { browse, newId, ROOT } from "./server.ts";
+import { useLink } from "./links.ts";
 import { doAll, keyboard, mouse } from "./tasks.ts";
 
 const url = process.env["LAGUNE_SERVER"];
@@ -114,6 +116,20 @@ test("a file that no proxy lets through at once arrives in parts", { skip: !url 
   const there = await ask(`web/file/${id}`);
   assert.ok(Buffer.from(await there.arrayBuffer()).equals(film));
 });
+
+const browsers = {
+  Chrome: () => chromium.launch({ channel: "chrome" }),
+  Firefox: () => firefox.launch(),
+  WebKit: () => webkit.launch(),
+};
+
+for (const [name, launch] of Object.entries(browsers)) {
+  test(`${name}: a link of the real server, from the first look to its end`, { skip: !url }, async (t) => {
+    const browser = await launch();
+    t.after(() => browser.close());
+    await useLink(t, browser, url ?? "");
+  });
+}
 
 for (const [device, options] of [["desk", {}], ["phone", PHONE]] as const) {
   for (const [way, hand] of [["mouse", mouse], ["keyboard", keyboard]] as const) {

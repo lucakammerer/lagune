@@ -357,6 +357,18 @@ interface Session {
   seen: number;
 }
 
+/** To one file or folder, for people without an account. */
+interface Link {
+  owner: string;
+  files: Files;
+  item: string;
+  token: string;
+  /** What the cookie for it has to be. */
+  pass: string;
+  password: string | undefined;
+  ends: number;
+}
+
 export interface Server {
   url: string;
   ada: Files;
@@ -407,6 +419,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     ["bob", { files: new Files(), password: PASSWORD }],
   ]);
   const sessions = new Map<string, Session>();
+  const links = new Map<string, Link>();
   const filesOf = (name: string) => accounts.get(name)?.files ?? new Files();
   const base = isDemo ? "/demo/" : "/";
   let signedIn = 0;
@@ -600,6 +613,44 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     if (devices === true) server.devices = [];
   };
 
+  const makeLink = ({ name, files }: Session, { id, days, password }: Record<string, unknown>) => {
+    if (typeof days !== "number" || days < 1 || days > 365) throw new Refusal(400);
+    if (password !== undefined && [...String(password)].length < SHORTEST) throw new Refusal(400, "short");
+    const { id: item } = files.get(id);
+    const [link, token, pass] = [8, 32, 32].map((length) => randomBytes(length).toString("hex")) as [string, string, string];
+    const secret = password === undefined ? undefined : String(password);
+    links.set(link, { owner: name, files, item, token, pass, password: secret, ends: seconds() + days * 86_400 });
+    return { id: link, token };
+  };
+
+  const linksOf = ({ name: owner, files }: Session) =>
+    [...links]
+      .filter(([, link]) => link.owner === owner)
+      .map(([id, { item, password, ends }]) => ({ id, name: files.tree.get(item)?.name ?? null, password: !!password, ends }))
+      .sort((a, b) => a.ends - b.ends);
+
+  /** For whoever has a link, and maybe the cookie for it. */
+  const visitLink = (link: string, what: string, id: string, cookies: string, body: Buffer, response: ServerResponse) => {
+    const found = links.get(link);
+    if (!found || found.ends <= seconds() || !found.files.tree.has(found.item)) throw new Refusal(401);
+    const { files, item, token, pass, password } = found;
+    const isIn = cookies.split("; ").includes(`lagune-link=${pass}`);
+    if (what === "open" || what === "password") {
+      const said = json(body.toString());
+      if (said["token"] !== token) throw new Refusal(401);
+      if (password !== undefined && (what === "open" ? !isIn : said["password"] !== password)) throw new Refusal(403, "password");
+      response.setHeader("set-cookie", `lagune-link=${pass}; Path=/share/${link}/; HttpOnly; SameSite=Strict`);
+      const { name, bytes, changed } = files.get(item);
+      return { id: item, name, folder: !bytes, size: bytes?.length ?? null, changed };
+    }
+    if (!isIn) throw new Refusal(401);
+    if (!files.isInside(id, item)) throw new Refusal(404);
+    const answer = look(files, what, id, new URLSearchParams());
+    if (Buffer.isBuffer(answer)) return answer;
+    const { path, entries } = answer as { path: { id: string }[]; entries: object[] };
+    return { path: path.slice(path.findIndex((one) => one.id === item)), entries };
+  };
+
   const handle = async (request: IncomingMessage, response: ServerResponse) => {
     const url = new URL(request.url ?? "/", "http://localhost");
     const headers = {
@@ -646,7 +697,14 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       response.end(type === "text/html" ? bytes.toString().replaceAll("{{name}}", NAME) : bytes);
       return;
     }
-    if (!url.pathname.startsWith(`${base}web/`)) {
+    const [isShared, link = "", shared = "", item = ""] =
+      (!isDemo && /^\/share\/(\w+)\/(?:(open|password|folder|file)(?:\/(\w+))?)?$/.exec(url.pathname)) || [];
+    if (isShared && !shared) {
+      const page = readFileSync(new URL("share.html", WEB), "utf8").replaceAll("{{name}}", NAME);
+      response.writeHead(200, { ...headers, "content-type": "text/html", "content-security-policy": policy }).end(page);
+      return;
+    }
+    if (!isShared && !url.pathname.startsWith(`${base}web/`)) {
       response.writeHead(404, headers).end();
       return;
     }
@@ -654,7 +712,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       response.writeHead(303, { location: server.elsewhere }).end();
       return;
     }
-    const isChange = request.method === "POST" && !/(log(in|out)|password|(browsers|devices|part).(out|end))$/.test(url.pathname);
+    const isChange = request.method === "POST" && !isShared && !/(log(in|out)|password|(browsers|devices|part).(out|end))$/.test(url.pathname);
     const lost = isChange ? server.lose[0] : undefined;
     if (isChange) server.lose = server.lose.slice(1);
     let status = 200;
@@ -662,17 +720,18 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     try {
       const { host, origin, "sec-fetch-site": from } = request.headers;
       // Without TLS, some Safaris say only this.
-      const isOurs = from === undefined && (origin === `http://${host}` || "lagune-account" in request.headers);
+      const isLink = origin === undefined && request.method === "GET" && url.pathname.includes("/file/");
+      const isOurs = from === undefined && (origin === `http://${host}` || "lagune-account" in request.headers || isLink);
       if (from !== "same-origin" && !isOurs) throw new Refusal(403);
-      const [what = "", id = ""] = url.pathname.slice(`${base}web/`.length).split("/");
+      const [what = "", id = ""] = isShared ? [] : url.pathname.slice(`${base}web/`.length).split("/");
       if (isDemo && server.isOver) throw new Refusal(401, "demo_over");
       if (isDemo && ["login", "logout", "devices", "browsers", "password"].includes(what)) throw new Refusal(404);
-      if (what !== "login" && !session) throw new Refusal(401);
+      if (what !== "login" && !session && !isShared) throw new Refusal(401);
       if (session) session.seen = Math.floor(Date.now() / 1000);
       // A link cannot say for whom it is.
       const sender = request.headers["lagune-account"] ?? (request.method === "GET" ? undefined : "");
       const isOther = session && sender !== undefined && sender !== encodeURIComponent(session.name);
-      if (what !== "login" && isOther) throw new Refusal(401, "other_account");
+      if (what !== "login" && isOther && !isShared) throw new Refusal(401, "other_account");
       const parts: Buffer[] = [];
       try {
         for await (const part of request) {
@@ -689,7 +748,8 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
         return;
       }
       if (isChange && server.answer) throw new Refusal(server.answer, server.why);
-      if (what === "login") {
+      if (isShared) answer = visitLink(link, shared, item, request.headers.cookie ?? "", bytes, response);
+      else if (what === "login") {
         const { name, password, device } = json(bytes.toString());
         const account = accounts.get(String(name));
         if (!account || password !== account.password) throw new Refusal(401);
@@ -714,6 +774,11 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
           signOut(session, which);
         } else if (what === "devices" && request.method === "POST") signOutDevices(session, json(bytes.toString()));
         else if (what === "password") changePassword(session, json(bytes.toString()));
+        else if (what === "shares") answer = { links: linksOf(session) };
+        else if (what === "share" && id === "end") {
+          const link = String(json(bytes.toString())["id"]);
+          if (links.get(link)?.owner === session.name) links.delete(link);
+        } else if (what === "share") answer = makeLink(session, json(bytes.toString()));
         else if (what === "upload") upload(files, device, request.headers, bytes);
         else if (what === "part" && id === "end") partials.delete(`${cookie} ${json(bytes.toString())["upload"]}`);
         else if (what === "part") {

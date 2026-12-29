@@ -39,6 +39,18 @@ export function workAs(name, isDemo = false) {
     isForVisitors = isDemo;
     session += 1;
 }
+/** Where the files are. The page of a link has an address of its own, and they are right below that. */
+let place = "web/";
+/** For the page of a link. The server asks for the cookie of the link, and for no account. */
+export function workAsVisitor() {
+    place = "";
+    workAs("");
+}
+/** What the link is for. From then on a cookie lets this browser in, so the token is in no address. */
+export async function openLink(token, password) {
+    const answer = password === undefined ? send("open", { token }) : send("password", { token, password });
+    return parseEntry(await jsonOf(await answer));
+}
 /** `callback` hears that this window is not let in any more, whatever has asked the server. */
 export function onSignedOut(callback) {
     signedOut = callback;
@@ -77,7 +89,7 @@ export async function logout() {
     await ask("web/logout", { method: "POST" });
 }
 export async function folder(id, signal) {
-    return parseFolder(await read(`web/folder/${id}`, signal));
+    return parseFolder(await read(`${place}folder/${id}`, signal));
 }
 /** All versions of a file that is there, newest first, and the path under which they are kept. */
 export async function versions(id, signal) {
@@ -126,6 +138,26 @@ export async function signOutDevice(which, password) {
 export async function changePassword(old, fresh, devices) {
     await send("web/password", { old, new: fresh, devices });
 }
+/** Those that still work, the one that ends first before the others. */
+export async function links(signal) {
+    return list(Object(await read("web/shares", signal)).links).map((value) => {
+        const { id, name, password, ends } = Object(value);
+        if (typeof id !== "string" || typeof password !== "boolean" || typeof ends !== "number")
+            throw unknown();
+        return { id, name: text(name), hasPassword: password, ends };
+    });
+}
+/** The server keeps no copy of the token, so nobody can see it again. */
+export async function makeLink(item, days, password) {
+    const body = { id: item, days, ...(password && { password }) };
+    const { id, token } = Object(await jsonOf(await send("web/share", body)));
+    if (typeof id !== "string" || typeof token !== "string")
+        throw unknown();
+    return { id, token };
+}
+export async function endLink(id) {
+    await send("web/share/end", { id });
+}
 export async function createFolder(place) {
     await send("web/create", place);
 }
@@ -156,7 +188,7 @@ export async function restore(path, version, seen) {
     await send("web/restore", { path, version, seen });
 }
 export function fileUrl(id, version) {
-    return `web/file/${id}${version === undefined ? "" : `?version=${version}`}`;
+    return `${place}file/${id}${version === undefined ? "" : `?version=${version}`}`;
 }
 /** With so many bytes, everybody can tell what kind of file it is. A PDF has the most time for that. */
 export const HEAD = 1024;
@@ -469,6 +501,8 @@ export function whyOf(status, body, isDemo = false) {
         case 404:
             return "gone";
         case 409:
+            if (/"links"/.test(body))
+                return "too many links";
             return /"changed"/.test(body) ? "changed" : "taken";
         case 422:
             return "outdated";

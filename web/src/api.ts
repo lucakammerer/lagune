@@ -124,6 +124,16 @@ export interface Browser {
   current: boolean;
 }
 
+/** For people without an account, to a file or a folder. Its address is only known when it is made. */
+export interface Link {
+  id: string;
+  /** Nothing if the file or folder was deleted. */
+  name: string | null;
+  hasPassword: boolean;
+  /** In seconds since 1970. */
+  ends: number;
+}
+
 /** What the page has in it already, so that its first frame needs no request. */
 export interface Start {
   isDemo: boolean;
@@ -150,6 +160,7 @@ export type Target = Place | { id: string; seen: string };
  * - `inside itself`: a folder should go into itself, or into one of its own.
  * - `taken`: something else has this name.
  * - `changed`: another device was faster. Nothing was done, because nobody has seen that here.
+ * - `too many links`: the account cannot have another one.
  * - `gone`: it is not there any more.
  * - `over`: the copy of the demo is gone, and the page has to make a new one.
  * - `password`: the one that the account has now is wrong.
@@ -170,6 +181,7 @@ export type Why =
   | "inside itself"
   | "taken"
   | "changed"
+  | "too many links"
   | "gone"
   | "signed out"
   | "over"
@@ -234,6 +246,21 @@ export function workAs(name: string | undefined, isDemo = false): void {
   session += 1;
 }
 
+/** Where the files are. The page of a link has an address of its own, and they are right below that. */
+let place = "web/";
+
+/** For the page of a link. The server asks for the cookie of the link, and for no account. */
+export function workAsVisitor(): void {
+  place = "";
+  workAs("");
+}
+
+/** What the link is for. From then on a cookie lets this browser in, so the token is in no address. */
+export async function openLink(token: string, password?: string): Promise<Entry> {
+  const answer = password === undefined ? send("open", { token }) : send("password", { token, password });
+  return parseEntry(await jsonOf(await answer));
+}
+
 /** `callback` hears that this window is not let in any more, whatever has asked the server. */
 export function onSignedOut(callback: (why: Why) => void): void {
   signedOut = callback;
@@ -276,7 +303,7 @@ export async function logout(): Promise<void> {
 }
 
 export async function folder(id: string, signal?: AbortSignal): Promise<Folder> {
-  return parseFolder(await read(`web/folder/${id}`, signal));
+  return parseFolder(await read(`${place}folder/${id}`, signal));
 }
 
 /** All versions of a file that is there, newest first, and the path under which they are kept. */
@@ -338,6 +365,27 @@ export async function changePassword(old: string, fresh: string, devices: boolea
   await send("web/password", { old, new: fresh, devices });
 }
 
+/** Those that still work, the one that ends first before the others. */
+export async function links(signal?: AbortSignal): Promise<Link[]> {
+  return list(Object(await read("web/shares", signal)).links).map((value) => {
+    const { id, name, password, ends } = Object(value);
+    if (typeof id !== "string" || typeof password !== "boolean" || typeof ends !== "number") throw unknown();
+    return { id, name: text(name), hasPassword: password, ends };
+  });
+}
+
+/** The server keeps no copy of the token, so nobody can see it again. */
+export async function makeLink(item: string, days: number, password: string): Promise<{ id: string; token: string }> {
+  const body = { id: item, days, ...(password && { password }) };
+  const { id, token } = Object(await jsonOf(await send("web/share", body)));
+  if (typeof id !== "string" || typeof token !== "string") throw unknown();
+  return { id, token };
+}
+
+export async function endLink(id: string): Promise<void> {
+  await send("web/share/end", { id });
+}
+
 export async function createFolder(place: Place): Promise<void> {
   await send("web/create", place);
 }
@@ -371,7 +419,7 @@ export async function restore(path: string, version: number, seen: string): Prom
 }
 
 export function fileUrl(id: string, version?: number): string {
-  return `web/file/${id}${version === undefined ? "" : `?version=${version}`}`;
+  return `${place}file/${id}${version === undefined ? "" : `?version=${version}`}`;
 }
 
 /** With so many bytes, everybody can tell what kind of file it is. A PDF has the most time for that. */
@@ -702,6 +750,7 @@ export function whyOf(status: number, body: string, isDemo = false): Why {
     case 404:
       return "gone";
     case 409:
+      if (/"links"/.test(body)) return "too many links";
       return /"changed"/.test(body) ? "changed" : "taken";
     case 422:
       return "outdated";

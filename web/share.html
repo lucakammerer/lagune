@@ -9,9 +9,28 @@
     <title>{{name}}</title>
     <link rel="icon" href="../../app/icon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="../../app/style.css" />
+    <script type="module" src="../../app/share.js"></script>
+    <link rel="modulepreload" href="../../app/api.js" />
+    <link rel="modulepreload" href="../../app/folder.js" />
+    <link rel="modulepreload" href="../../app/look.js" />
+    <link rel="modulepreload" href="../../app/motion.js" />
+    <link rel="modulepreload" href="../../app/names.js" />
+    <link rel="modulepreload" href="../../app/page.js" />
+    <link rel="modulepreload" href="../../app/preview.js" />
+    <link rel="modulepreload" href="../../app/rows.js" />
+    <link rel="modulepreload" href="../../app/theme.js" />
+    <link rel="modulepreload" href="../../app/thumbs.js" />
+    <link rel="modulepreload" href="../../app/words.js" />
   </head>
   <body>
     <noscript>Diese Seite braucht JavaScript. This page needs JavaScript.</noscript>
     <main id="login" hidden></main>
+    <div id="app" class="wide" hidden>
+      <div class="main">
+        <header id="bar"><nav id="way" class="cr"></nav></header>
+        <main id="stage"></main>
+      </div>
+    </div>
+    <section id="notes"><p id="said" class="sr" role="status"></p></section>
   </body>
 </html>

@@ -175,6 +175,9 @@ a.brand:hover { background: var(--hover); }
 /* What stands below in large letters does not have to be up here too, until it is scrolled away. */
 .cr > b:only-child { opacity: 0; transform: translateY(6px); transition: opacity 0.22s, transform 0.35s var(--sm); }
 .main.sc .cr > b:only-child { opacity: 1; transform: none; }
+/* The page of a link has no side bar. */
+#app.wide > .main:only-child { grid-column: 2; }
+#bar .mark { margin-left: 8px; }
 #act { display: flex; gap: 6px; align-items: center; }
 .phone { display: none !important; }
 
@@ -285,7 +288,7 @@ dialog.leaving { display: block; z-index: 70; pointer-events: none; }
 .sr-row .s { display: block; }
 .steps { margin: 6px 0 0; padding: 0; list-style: none; }
 .steps li + li { margin-top: 6px; }
-.steps pre { margin: 0; padding: 12px 14px; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 10px; background: var(--soft); font: 12.5px/1.6 ui-monospace, "SF Mono", Menlo, monospace; user-select: text; -webkit-user-select: text; }
+.set pre { margin: 0; padding: 12px 14px; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: 10px; background: var(--soft); font: 12.5px/1.6 ui-monospace, "SF Mono", Menlo, monospace; user-select: text; -webkit-user-select: text; }
 .steps .s { display: block; margin-top: 6px; }
 .sr-row > .m:last-child { flex: none; font-size: 13.5px; }
 .ask > p { margin-top: 8px; color: var(--mute); overflow-wrap: anywhere; }

@@ -176,8 +176,8 @@ impl Stream {
         mem::take(&mut state.events)
     }
 
-    /// Afterwards [`Stream::wait`] has what happened before, unless some program starts or ends a stream at the
-    /// same time. Then the system can hold back some events, and in all measurements the next flush had them. So
+    /// Afterwards [`Stream::wait`] has what happened before, unless another stream starts or ends at the same
+    /// time. Then the system can hold back some events, and in all measurements the next flush had them. So
     /// if there is no event, something can still have happened. Whoever would lose something by that has to look
     /// at the disk first. What another program is just doing can be visible before there is an event about it.
     ///

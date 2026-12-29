@@ -1,7 +1,7 @@
 # Builds the image for both kinds of processors, tries it, and puts it into ghcr.io: `latest` is main, every image has
 # the first seven characters of its commit, and a released one its version. A release that has everything of main is
-# `latest` too, so that it can come before the push to main. `latest` never goes back, see latest.sh. Nothing gets into ghcr.io unless gate.yml was green for the
-# same commit.
+# `latest` too, so that it can come before the push to main, but not one such as v1.0.0-rc1. `latest` never goes back,
+# see latest.sh. Nothing gets into ghcr.io unless gate.yml was green for the same commit.
 name: image
 
 on:
@@ -80,7 +80,8 @@ jobs:
           commit=${GITHUB_SHA::7}
           names=("$commit")
           [[ $GITHUB_REF != refs/tags/v* ]] || names+=("${GITHUB_REF_NAME#v}")
-          latest=$(.github/latest.sh "$IMAGE" "$GITHUB_SHA")
+          latest=
+          [[ $GITHUB_REF == refs/tags/*-* ]] || latest=$(.github/latest.sh "$IMAGE" "$GITHUB_SHA")
           [ -z "$latest" ] || names+=("$latest")
           docker buildx imagetools create "${names[@]/#/--tag=$IMAGE:}" "$IMAGE:$commit-amd64" "$IMAGE:$commit-arm64"
           docker buildx imagetools inspect "$IMAGE:$commit"

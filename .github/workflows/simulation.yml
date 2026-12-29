@@ -45,8 +45,9 @@ jobs:
           for process in 0 1 2 3; do
             seed=$((first + process * 1000000000))
             echo "sim --seed $seed --seconds $LENGTH"
-            # A violation is in the log at once, with its seed and how to repeat it.
-            { time target/release/sim --seed $seed --seconds "$LENGTH" 2>&3 > "histories.$process"; } 3>&2 2> "time.$process" &
+            # A violation is in the log at once, with its seed and how to repeat it. gated.sh looks for its title.
+            { time target/release/sim --seed $seed --seconds "$LENGTH" 2> >(sed -u '1s/^/::error title=violation::/' >&3) \
+              > "histories.$process"; } 3>&2 2> "time.$process" &
             processes+=($!)
           done
           failed=0

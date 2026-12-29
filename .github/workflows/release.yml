@@ -107,11 +107,13 @@ jobs:
         run: |
           cat lagune-linux-*.sha256 > SHA256SUMS
           sha256sum -c SHA256SUMS
-          # README.md installs the latest one, which never goes back.
+          # README.md installs the latest one, which never goes back, and is never one such as v1.0.0-rc1.
           releases=$(gh release list --repo "$GITHUB_REPOSITORY" --limit 1000 --json tagName --jq '.[].tagName')
-          [ "$(sort -V <<< "$releases"$'\n'"$GITHUB_REF_NAME" | tail -1)" = "$GITHUB_REF_NAME" ] && latest=true || latest=false
+          newest=$(grep -v -e - <<< "$releases"$'\n'"$GITHUB_REF_NAME" | sort -V | tail -1)
+          [ "$newest" = "$GITHUB_REF_NAME" ] && latest=true || latest=false
+          [[ $GITHUB_REF_NAME == *-* ]] && early=true || early=false
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
-            --latest=$latest --notes-file notes.md lagune-linux-*.tar.gz SHA256SUMS
+            --prerelease=$early --latest=$latest --notes-file notes.md lagune-linux-*.tar.gz SHA256SUMS
 
   # As somebody who has only read the README.
   try:

@@ -95,10 +95,6 @@ impl Server {
         Ok(Some(answer))
     }
 
-    pub fn show(&self) -> String {
-        show(&self.data.tree)
-    }
-
     pub fn back_up(&self) -> Data {
         self.data.clone()
     }
@@ -262,17 +258,5 @@ pub fn kind(bytes: Option<&[u8]>) -> Kind {
 }
 
 pub fn hash(bytes: &[u8]) -> Content {
-    let content = Content(blake3::hash(bytes).into());
-    crate::trace::hashed(bytes, content);
-    content
-}
-
-pub fn show(tree: &Tree) -> String {
-    let nodes = tree.iter().map(|(id, node)| {
-        let path = crate::path(tree, id);
-        format!("{path:?} {id:?} {:?}", node.kind)
-    });
-    let mut nodes: Vec<_> = nodes.collect();
-    nodes.sort();
-    nodes.join(", ")
+    Content(blake3::hash(bytes).into())
 }

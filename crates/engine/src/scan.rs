@@ -112,13 +112,7 @@ impl<'a> Scan<'a> {
             // The last merge may know the new folder already, but not yet that the old one is gone.
             let mut folders = [parent, old_parent].into_iter();
             let is_there = |it: FileId| self.ignored_places.contains_key(&(it, name));
-            let stays_ignored = folders.any(|it| is_there(it) && !is_allowed(it)) && !crate::makes(66);
-            let mut places = self.ignored_places.keys();
-            let stays_ignored = stays_ignored
-                || places.any(|(folder, other)| {
-                    let is_hidden = *folder != FileId::ROOT && !self.synced.is_shared(*folder);
-                    *other == name && (crate::makes(22) || crate::makes(23) && is_hidden)
-                });
+            let stays_ignored = folders.any(|it| is_there(it) && !is_allowed(it));
             !was_synced
                 && !is_saved_on_detour
                 && (stays_ignored || rules.is_ignored(name, is_folder))

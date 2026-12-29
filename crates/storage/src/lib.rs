@@ -79,19 +79,9 @@ impl Store {
         Ok(hash)
     }
 
-    /// Never returns wrong bytes: fails with [`ErrorKind::InvalidData`] if the chunk is damaged
-    /// and with [`ErrorKind::NotFound`] if there is none.
+    /// See [`read`].
     pub fn get(&self, hash: &Hash) -> io::Result<Vec<u8>> {
-        let (folder, name) = self.place(hash);
-        let damaged = || io::Error::new(ErrorKind::InvalidData, format!("chunk {hash} is damaged"));
-        let bytes = fs::read(folder.join(name)).map_err(|error| match error.raw_os_error() {
-            Some(EIO) => damaged(),
-            _ => error,
-        })?;
-        if blake3::hash(&bytes) != *hash {
-            return Err(damaged());
-        }
-        Ok(bytes)
+        read(&self.folder, hash)
     }
 
     /// Whether there is one, damaged or not.
@@ -134,11 +124,31 @@ impl Store {
         fs::remove_file(folder.join(name))
     }
 
-    /// The folder and the name of a chunk.
     fn place(&self, hash: &Hash) -> (PathBuf, String) {
-        let name = hash.to_string();
-        (self.folder.join(&name[..2]), name)
+        place(&self.folder, hash)
     }
+}
+
+/// The folder and the name of a chunk in the store in `folder`.
+fn place(folder: &Path, hash: &Hash) -> (PathBuf, String) {
+    let name = hash.to_string();
+    (folder.join(&name[..2]), name)
+}
+
+/// A chunk of the store in `folder`, also while another process has it open. Never returns wrong bytes:
+/// fails with [`ErrorKind::InvalidData`] if the chunk is damaged and with [`ErrorKind::NotFound`] if there
+/// is none.
+pub fn read(folder: &Path, hash: &Hash) -> io::Result<Vec<u8>> {
+    let (folder, name) = place(folder, hash);
+    let damaged = || io::Error::new(ErrorKind::InvalidData, format!("chunk {hash} is damaged"));
+    let bytes = fs::read(folder.join(name)).map_err(|error| match error.raw_os_error() {
+        Some(EIO) => damaged(),
+        _ => error,
+    })?;
+    if blake3::hash(&bytes) != *hash {
+        return Err(damaged());
+    }
+    Ok(bytes)
 }
 
 fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {

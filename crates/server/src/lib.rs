@@ -1,6 +1,7 @@
 //! The server: what every device has to know, in the order in which it happened.
 
 mod accounts;
+mod backup;
 mod changes;
 mod connection;
 mod demo;
@@ -11,6 +12,7 @@ mod places;
 mod sign_ins;
 mod space;
 mod trash;
+mod verify;
 mod web;
 
 use std::{
@@ -36,10 +38,12 @@ use history::{History, seconds};
 use space::Reserved;
 
 pub use accounts::{Accounts, SHORTEST_PASSWORD};
+pub use backup::{BackedUp, back_up};
 pub use demo::{Limit, Limits};
 pub use network::{serve, serve_site, serve_the_internet};
 pub use sign_ins::believe;
 pub use space::Space;
+pub use verify::{Verified, verify};
 
 /// Asks what happened since the device had seen the journal up to `cursor`.
 pub struct Request {

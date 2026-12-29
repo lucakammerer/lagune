@@ -4,7 +4,7 @@ use std::{
     env,
     io::{self, Read, Write},
     net::TcpStream,
-    path::Path,
+    path::{Path, PathBuf},
     process::ExitCode,
     time::Duration,
 };
@@ -31,6 +31,13 @@ usage: lagune-server start <folder> <address> [<days>]
            Reads a new password for it from the standard input, and signs out all its browsers. With
            all, it also signs out all computers that sync. Otherwise they stay signed in. The server
            may be running.
+       lagune-server backup <folder> <backup>
+           Copies all accounts with all versions into the folder <backup>, which has to be there. The
+           server may be running. If there is a backup in it already, only what is new is copied. It is
+           whole at any time, also if this is stopped, and nothing is ever deleted there.
+       lagune-server verify <folder>
+           Reads everything in the folder of a server or in a backup, and names every version of a file
+           that is not whole any more. Changes nothing. The server may be running.
        lagune-server serve <folder> <address> [<days>]
            Like start, but it makes no account and does not count how often somebody tries to sign in.
            The accounts are right in this folder, where create puts them.
@@ -51,6 +58,8 @@ fn main() -> ExitCode {
         ["create", folder, name] => create(folder.as_ref(), name),
         ["password", folder, name] => password(folder.as_ref(), name, false),
         ["password", folder, name, "all"] => password(folder.as_ref(), name, true),
+        ["backup", folder, copy] => backup(folder.as_ref(), copy.as_ref()),
+        ["verify", folder] => verify(folder.as_ref()),
         ["serve", folder, address] => serve(folder, address, None),
         ["serve", folder, address, days] if let Ok(days) = days.parse() => {
             serve(folder, address, Some(days))
@@ -127,14 +136,54 @@ fn create(folder: &Path, name: &str) -> Result<(), Error> {
 }
 
 fn password(folder: &Path, name: &str, with_devices: bool) -> Result<(), Error> {
-    let wrong = |message: String| Error::from(io::Error::other(message));
-    let accounts = start::find(folder)?
-        .ok_or_else(|| wrong(format!("there are no accounts in {}", folder.display())))?;
+    let accounts = find(folder)?;
     let password = read_new_password()?;
     match Accounts::open(&accounts)?.set_password(name, &password, with_devices)? {
         true => Ok(()),
         false => Err(wrong(format!("there is no account {name:?}"))),
     }
+}
+
+fn wrong(message: String) -> Error {
+    io::Error::other(message).into()
+}
+
+fn find(folder: &Path) -> Result<PathBuf, Error> {
+    let none = || wrong(format!("there are no accounts in {}", folder.display()));
+    start::find(folder)?.ok_or_else(none)
+}
+
+fn backup(folder: &Path, copy: &Path) -> Result<(), Error> {
+    let accounts = find(folder)?;
+    // In the same place there, so that the backup is a folder for a server too.
+    let place = accounts.strip_prefix(folder).unwrap_or(Path::new(""));
+    let done = server::back_up(&accounts, &copy.join(place))?;
+    let new = megabytes(done.bytes);
+    println!("accounts in the backup: {}, new: {new}", done.accounts);
+    if done.lost == 0 {
+        return Ok(());
+    }
+    let message = format!(
+        "{} files or versions are not whole in {} itself, and were not in the backup before. \
+         `lagune-server verify` names them. Everything else is in the backup",
+        done.lost,
+        folder.display()
+    );
+    Err(wrong(message))
+}
+
+fn verify(folder: &Path) -> Result<(), Error> {
+    let read = server::verify(&find(folder)?, |problem| println!("{problem}"))?;
+    let bytes = megabytes(read.bytes);
+    println!("accounts: {}, read: {bytes}", read.accounts);
+    match read.problems {
+        0 => Ok(()),
+        problems => Err(wrong(format!("problems found: {problems}"))),
+    }
+}
+
+fn megabytes(bytes: u64) -> String {
+    format!("{} MB", bytes.div_ceil(1_000_000))
 }
 
 fn read_new_password() -> io::Result<String> {

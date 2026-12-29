@@ -20,28 +20,50 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -qq "linux-tools-$(uname -r)" strace
           sudo sysctl kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
-          perf --version
+          sudo cp "$(ls /usr/lib/linux-tools*/perf | head -1)" /usr/local/bin/perf 2> /dev/null || true; perf --version; sudo perf record -e cpu-clock -a -g -o /tmp/try.data -- sleep 1; sudo sudo perf report -i /tmp/try.data --stdio -g none | head -20
       - run: |
-          sed -i 's/^ENV CARGO_PROFILE_RELEASE_STRIP=true/ENV CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=line-tables-only/' Dockerfile
+          sed -i 's/^ENV CARGO_PROFILE_RELEASE_STRIP=true/ENV CARGO_PROFILE_RELEASE_STRIP=false CARGO_PROFILE_RELEASE_DEBUG=line-tables-only RUSTFLAGS=-Cforce-frame-pointers=yes/' Dockerfile
           docker build --target program --output type=local,dest=out .
-          cp out/lagune out/musl
+          mv out/lagune out/musl
+          python3 - << 'END'
+          path = "crates/client/src/folder.rs"
+          text = open(path).read()
+          old = "    hasher.update_reader(file)?;\n"
+          new = '''    let mut buffer = [0; 16384];
+              loop {
+                  match (&*file).read(&mut buffer) {
+                      Ok(0) => break,
+                      Ok(len) => drop(hasher.update(&buffer[..len])),
+                      Err(error) if error.kind() == ErrorKind::Interrupted => {}
+                      Err(error) => return Err(error),
+                  }
+              }
+          '''
+          assert text.count(old) == 1
+          open(path, "w").write(text.replace(old, new))
+          END
+          git diff crates/client
+          docker build --target program --output type=local,dest=hash .
+          mv hash/lagune out/hash
+          git checkout crates/client
           cargo build --release --locked -p client && cp target/release/lagune out/glibc
           cargo bench --locked -p server --bench many_files --no-run
       - shell: bash
         env:
-          PROFILE: perf record -q -a -F 499 --call-graph dwarf,4096 -o /tmp/perf-$OTHER.data -- sleep 12 2> /dev/null
+          PROFILE: sudo perf record -q -e cpu-clock -a -F 499 --call-graph fp -o /tmp/perf-$OTHER.data -- sleep 9
         run: |
-          export PROGRAMS="$PWD/out/musl $PWD/out/glibc"
-          timeout 30m cargo bench --locked -p server --bench many_files -- "$RUNNER_TEMP" "$PWD/out/lagune" 200000
+          export PROGRAMS="$PWD/out/musl $PWD/out/hash $PWD/out/glibc"
+          timeout 30m cargo bench --locked -p server --bench many_files -- "$RUNNER_TEMP" "$PWD/out/musl" 200000
       - if: always()
         run: |
-          for name in musl glibc; do
+          for name in musl hash glibc; do
             file=$(ls /tmp/perf-*_$name-1.data)
-            echo "=== $name flat"; perf report -i "$file" --comm lagune --no-children -g none --percent-limit 0.7 --stdio 2> /dev/null | grep -v '^#' | head -45
-            echo "=== $name with callees"; perf report -i "$file" --comm lagune --children -g none --percent-limit 1.5 --stdio 2> /dev/null | grep -v '^#' | head -90
+            echo "=== $name flat"; sudo perf report -i "$file" --comm lagune --no-children -g none --percent-limit 0.7 --stdio | grep -v '^#' | head -45
+            echo "=== $name with callees"; sudo perf report -i "$file" --comm lagune --children -g none --percent-limit 1.5 --stdio | grep -v '^#' | head -90
           done
 
   dead:
+    if: false
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -79,9 +101,13 @@ jobs:
           docker run -d -p 5000:5000 registry:2
           image=localhost:5000/lagune
           printf 'FROM scratch\nCOPY LICENSE /\n' > /tmp/Dockerfile
-          docker build -q -f /tmp/Dockerfile -t $image:one .
-          docker push -q $image:one
-          be() { docker buildx imagetools create "--tag=$image:latest" ${1:+--annotation "index:org.opencontainers.image.revision=$1"} $image:one; }
+          be() {
+            for arch in amd64 arm64; do
+              docker build -q --platform linux/$arch ${1:+--label "org.opencontainers.image.revision=$1"} -f /tmp/Dockerfile -t $image:$arch .
+              docker push -q $image:$arch
+            done
+            docker buildx imagetools create "--tag=$image:latest" $image:amd64 $image:arm64
+          }
           is() { said=$(.github/latest.sh $image "$2"); echo "$3: '$said'"; [ "$said" = "$1" ]; }
           main=$(git rev-parse origin/main) old=$(git rev-parse origin/main~1) tip=$(git rev-parse HEAD) before=$(git rev-parse HEAD~2)
           be ""
@@ -95,3 +121,6 @@ jobs:
           is "" "$main" "main, but a release that is not in main yet is latest"
           is "" "$before" "older than that release, with everything of main"
           docker buildx imagetools inspect --raw $image:latest
+          image=ghcr.io/lucakammerer/lagune
+          is latest "$tip" "the one that is published now, newer"
+          is "" "$old" "the one that is published now, older"

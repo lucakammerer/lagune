@@ -160,14 +160,20 @@ fn measure(synced: &Path, lagune: &str, files: usize) -> bool {
         for other in env::var("PROGRAMS").unwrap().split(' ') {
             for round in 0..3 {
                 let mut watcher = Command::new("sh");
-                watcher.args(["-c", &profile]).env("OTHER", format!("{}-{round}", other.replace('/', "_")));
+                watcher
+                    .args(["-c", &profile])
+                    .env("OTHER", format!("{}-{round}", other.replace('/', "_")));
                 let mut watcher = watcher.spawn().unwrap();
                 thread::sleep(Duration::from_secs(1));
                 let start = Instant::now();
                 let mut program = Command::new(other);
                 program.env("XDG_STATE_HOME", &folder);
                 let device = Running::start(program, synced);
-                println!("start of {other}: {:.2?}, {} MB", start.elapsed(), device.memory() / 1_000_000);
+                println!(
+                    "start of {other}: {:.2?}, {} MB",
+                    start.elapsed(),
+                    device.memory() / 1_000_000
+                );
                 drop(device);
                 watcher.wait().unwrap();
             }

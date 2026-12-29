@@ -23,13 +23,13 @@ use fsevents::Stream;
 use rustix::{
     fs::{
         AtFlags, Dir, Mode, OFlags, Stat, fcntl_fullfsync, fstat, fstatfs, fsync, getpath,
-        getxattr, openat, stat, statat, unlinkat,
+        getxattr, linkat, openat, stat, statat, unlinkat,
     },
     io::Errno,
     time::{ClockId, clock_gettime},
 };
 
-use super::{Event, Found, Reason, Time, entries, mounted_key, open_folder};
+use super::{Event, Found, PARTIAL, Reason, Time, entries, mounted_key, open_folder};
 use crate::keys::Key;
 
 /// The disk takes `a` and `A` for the same name, or at least the two ways to write an `ä`.
@@ -374,6 +374,15 @@ fn start(root: &OwnedFd) -> io::Result<Stream> {
 pub(super) fn time(_: &OwnedFd) -> Option<Time> {
     let now = clock_gettime(ClockId::Realtime);
     Some(super::time(now.tv_sec, now.tv_nsec) - TICK)
+}
+
+/// Makes the system look again where `name` in `folder` is. If two files swap places while another program
+/// renames one, it can be wrong about that, and then nobody can replace the file. A new link ends that.
+pub(super) fn forget_names(folder: &OwnedFd, name: &str, unfinished: &OwnedFd) {
+    if linkat(folder, name, unfinished, PARTIAL, AtFlags::empty()).is_ok() {
+        // Otherwise the next scan does it.
+        let _ = unlinkat(unfinished, PARTIAL, AtFlags::empty());
+    }
 }
 
 /// In which folder the system has the file with this key now. `None` if it was deleted, is nowhere where it

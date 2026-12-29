@@ -527,15 +527,6 @@ fn a_file_that_becomes_unreadable_during_a_download_stays() {
     assert_eq!(device.contents(), BTreeSet::from(["old".into()]));
 }
 
-/// Puts `new` in the place of `path`, as programs do.
-fn save_as(new: &Path, path: &Path) {
-    // If something else happens to `path` at that moment, APFS can say that there is no such file.
-    while let Err(error) = fs::rename(new, path) {
-        let is_known = cfg!(target_os = "macos") && error.kind() == io::ErrorKind::NotFound;
-        assert!(is_known, "{error}");
-    }
-}
-
 /// The user saves at the very moment at which a new version replaces the file. Only once in every second
 /// round, because whoever saves again and again has the last version anyway.
 #[test]
@@ -562,7 +553,7 @@ fn a_new_version_does_not_replace_what_is_saved_at_that_moment() {
                 for save in 0.. {
                     let mine = format!("mine {number} {save}");
                     fs::write(&new, &mine).unwrap();
-                    save_as(&new, &path);
+                    fs::rename(&new, &path).unwrap();
                     if is_once || is_over.load(Ordering::Relaxed) {
                         return mine;
                     }
@@ -658,7 +649,7 @@ fn a_deletion_or_move_does_not_lose_what_is_saved_at_that_moment() {
         thread::scope(|scope| {
             scope.spawn(|| {
                 start.wait();
-                save_as(&new, &path);
+                fs::rename(&new, path).unwrap();
             });
             start.wait();
             device.folder.apply(&op, &mut io::empty()).unwrap();

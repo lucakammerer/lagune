@@ -1562,6 +1562,7 @@ impl Folder {
         if !is_same.unwrap_or(false) || Rights::of(&complete, &name) != Some(rights) {
             // The user saved it during the download, changed the only copy or decided who may read it.
             let _ = exchange();
+            system::forget_names(&complete, &name, &unfinished);
             return Ok(false);
         }
         let is_removed = fsync(&folder).and_then(|()| unlinkat(&complete, &name, AtFlags::empty()));

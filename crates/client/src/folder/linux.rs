@@ -214,6 +214,9 @@ pub(super) fn time(root: &OwnedFd) -> Option<Time> {
     Some(Stamp::of(&fstat(&file).ok()?).changed)
 }
 
+/// Linux never takes the name of one file for that of another one.
+pub(super) fn forget_names(_: &OwnedFd, _: &str, _: &OwnedFd) {}
+
 /// In which folder a missing file is now. Nobody has to ask, see [`Events::wait_for_news`].
 pub(super) fn folder_of(_: &OwnedFd, _: &Key, _: &Found) -> Option<FileId> {
     None

@@ -116,6 +116,7 @@ impl Exception {
         name.is_empty().then_some(Said {
             against: (id.0 >> 32) as u32,
             in_favour: id.0 as u32,
+            is_folder: id.0 >> 64 != 0,
         })
     }
 
@@ -126,7 +127,7 @@ impl Exception {
             name: String::new(),
         };
         let counts = u128::from(said.against) << 32 | u128::from(said.in_favour);
-        self.said = vec![without_name(counts)];
+        self.said = vec![without_name(u128::from(said.is_folder) << 64 | counts)];
         self.changed = vec![without_name(0)];
     }
 }
@@ -822,13 +823,17 @@ impl Synced {
         loop {
             for name in RULE_FILES {
                 let here = local.at(folder, name);
-                // Those that cannot get out of the way still count, and nothing else comes there.
-                if here.is_some_and(|id| held.names.contains(&id)) {
-                    continue;
-                }
-                let there = remote.at(folder, name);
+                // Those that cannot get out of the way still count, and only new content comes there.
+                let is_held = here.is_some_and(|id| held.names.contains(&id));
+                let there = remote.at(folder, name).filter(|_| !is_held);
+                let has_new_content = |id| {
+                    let kind = |node: Option<&Node>| node.map(|node| node.kind);
+                    let new = kind(remote.get(id));
+                    new.is_some() && ![self.get(id), local.get(id)].map(kind).contains(&new)
+                };
+                let is_new = |id| is_on_its_way(id) && (!is_held || has_new_content(id));
                 if let Some(id) = here.or(there)
-                    && here.into_iter().chain(there).any(is_on_its_way)
+                    && here.into_iter().chain(there).any(is_new)
                 {
                     // If its user edits it later, that wins against a deletion, but others may have written
                     // the rest of it.

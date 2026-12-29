@@ -100,12 +100,15 @@ pub struct Said {
     pub(crate) against: u32,
     /// Those with `!`, and one more if Git tracks it.
     pub(crate) in_favour: u32,
+    pub(crate) is_folder: bool,
 }
 
 impl Said {
-    /// Whether that has changed in its favour since `old`. A rule about something else changes nothing.
+    /// Whether that has changed in its favour since `old`. A rule about something else changes nothing. Nor
+    /// does a folder in the place of a file, or the other way round, because some rules only match folders.
     pub(crate) fn allows_more(self, old: Self) -> bool {
-        self.against < old.against || self.in_favour > old.in_favour
+        self.is_folder == old.is_folder
+            && (self.against < old.against || self.in_favour > old.in_favour)
     }
 }
 
@@ -160,6 +163,7 @@ impl Rules {
         let mut said = Said {
             against: 0,
             in_favour: u32::from(self.is_tracked(name, is_folder)),
+            is_folder,
         };
         let path = format!("{}{name}", self.0.path);
         for folder in self.folders() {

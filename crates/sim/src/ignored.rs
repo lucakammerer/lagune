@@ -801,6 +801,60 @@ fn rules_that_make_room_send_nothing() {
     }
 }
 
+/// The same, but the device cannot rename the file with the rules yet. What others write into it still gets
+/// there.
+#[test]
+fn rules_that_cannot_make_room_send_nothing() {
+    let mut world = world(0);
+    add(&mut world, 0, &["rules=.env"]);
+    sync(&mut world);
+    world.disks[1].relocate("rules", ".gitignore");
+    add(&mut world, 1, &[".env=secret"]);
+    add(&mut world, 0, &["rules=other", ".gitignore/"]);
+    world.catch_up(0).unwrap();
+    world.devices[1].scan(&world.disks[1]).unwrap();
+    world.pull(1, None).unwrap();
+    let mut steps = 0;
+    while world.step(1, Some(Fault::NamesFail)).unwrap() {
+        steps += 1;
+        assert!(steps < 10, "no end");
+    }
+    assert!(on_disk(&world, 1).contains(".gitignore=other"));
+    sync(&mut world);
+    let mut expected = paths(&[".gitignore/", ".gitignore (conflict)=other"]);
+    assert_eq!(on_server(&world), expected);
+    expected.insert(".env=secret".into());
+    assert_eq!(on_disk(&world, 1), expected);
+}
+
+/// Others change the rules, and then a folder takes the place of an ignored file, or the other way round.
+/// Some rules only match folders, but nobody here has changed them.
+#[test]
+fn what_others_say_about_folders_does_not_send_what_takes_the_place_of_a_file() {
+    let cases = [
+        (".env=old", ".gitignore=!.env/", ".env/x=secret"),
+        (".env/x=old", ".gitignore=.env/\n!.env/", ".env=secret"),
+    ];
+    for ((old, rules, new), seed) in with_seeds(cases) {
+        let mut world = world(seed);
+        add(&mut world, 0, &[".gitignore=.env"]);
+        sync(&mut world);
+        add(&mut world, 1, &[old]);
+        world.catch_up(1).unwrap();
+        add(&mut world, 0, &[rules]);
+        sync(&mut world);
+        remove(&mut world.disks[1], ".env");
+        add(&mut world, 1, &[new]);
+        sync(&mut world);
+        assert!(!world.kept.contains(&b"secret"[..]), "{new}");
+
+        add(&mut world, 1, &[&format!("{rules}\n!.env")]);
+        sync(&mut world);
+        assert!(world.kept.contains(&b"secret"[..]), "{new}");
+        assert!(!world.kept.contains(&b"old"[..]), "{new}");
+    }
+}
+
 /// The first user replaces the rules, but deletes the new ones before the second device has them. Then
 /// the rules in the folder are replaced. These are there again, but the others are still missing.
 #[test]

@@ -1,6 +1,9 @@
 //! The real program on two computers and the server in a process of its own, each killed again and again
 //! while their users work, and often two or all of them at once. Nobody may lose anything by that.
 //!
+//! On Linux, strace kills them at one of their writes. macOS has no strace, so there a computer ends itself at one
+//! of its steps, see `steps.rs`, and the server at any time.
+//!
 //! `KILL_SEED` chooses what one history is like, but not how fast everybody is. `KILL_SECONDS` says for how
 //! long there are more of them.
 
@@ -30,6 +33,7 @@ use rusqlite::Connection;
 use rustix::{
     fs::{CWD, RenameFlags, renameat_with},
     io::Errno,
+    process::{Signal, getpid, kill_process},
 };
 use server::Accounts;
 
@@ -37,6 +41,10 @@ const PASSWORD: &str = "Ä password";
 /// Set in the process that is the server: its folder and its address.
 const FOLDER: &str = "KILLED_SERVER";
 const ADDRESS: &str = "KILLED_SERVER_ADDRESS";
+/// After how many milliseconds it kills itself, if that is set too. Only on macOS.
+const END: &str = "KILLED_SERVER_END";
+
+const IS_MAC: bool = cfg!(target_os = "macos");
 
 /// How many histories there are without either of them, and how many at the same time.
 const HISTORIES: u64 = 40;
@@ -69,11 +77,24 @@ impl Random {
         all[self.below(all.len())]
     }
 
-    /// The argument for strace that kills a process at one of its first `calls`, or a bit later.
+    /// The argument for strace that kills a process at one of its first `calls`, or a bit later. On macOS it is
+    /// for a computer itself, and `calls` do not count.
     fn kill(&mut self, calls: &[&str]) -> String {
         let call = self.one_of(calls);
         let most = 1 << self.below(8);
-        format!("inject={call}:signal=KILL:when={}", 1 + self.below(most))
+        let step = 1 + self.below(most);
+        match IS_MAC {
+            true => format!("kill {step}"),
+            false => format!("inject={call}:signal=KILL:when={step}"),
+        }
+    }
+
+    /// The same for the server. On macOS it says after how many milliseconds.
+    fn kill_server(&mut self) -> String {
+        match IS_MAC {
+            true => self.below(800).to_string(),
+            false => self.kill(&["write", "pwrite64", "fsync", "rename", "unlink", "writev"]),
+        }
     }
 }
 
@@ -119,10 +140,18 @@ fn log(path: &Path) -> File {
 
 /// `None` if it is killed before it listens.
 fn start_server(folder: &Path, address: &str, kill: Option<&str>) -> Option<Process> {
-    let mut command = traced(kill);
-    // It looks for garbage all the time, and not only every six hours.
-    command.args(["-e", "inject=clock_nanosleep:retval=0:delay_exit=100000"]);
-    command.arg(env::current_exe().unwrap());
+    let program = env::current_exe().unwrap();
+    let mut command = if IS_MAC {
+        let mut command = Command::new(program);
+        command.envs(kill.map(|kill| (END, kill)));
+        command
+    } else {
+        let mut command = traced(kill);
+        // It looks for garbage all the time, and not only every six hours.
+        command.args(["-e", "inject=clock_nanosleep:retval=0:delay_exit=100000"]);
+        command.arg(program);
+        command
+    };
     command.env(FOLDER, folder).env(ADDRESS, address);
     command.stderr(log(&folder.with_extension("said")));
     let mut child = command.stdout(Stdio::piped()).spawn().unwrap();
@@ -172,9 +201,12 @@ impl Computer {
         // The one before has to be gone first.
         self.program = None;
         let mut command = match kill {
-            None => Command::new("env"),
-            Some(_) => traced(kill),
+            Some(_) if !IS_MAC => traced(kill),
+            _ => Command::new("env"),
         };
+        if IS_MAC {
+            command.envs(kill.map(|kill| ("LAGUNE_STEP", kill)));
+        }
         command.args([env!("CARGO_BIN_EXE_lagune"), "sync"]);
         command.arg(self.path(""));
         command.env("XDG_STATE_HOME", self.folder.join("state"));
@@ -466,8 +498,7 @@ impl History {
                 self.computers[who].start(kill.as_deref());
             }
         }
-        let calls = ["write", "pwrite64", "fsync", "rename", "unlink", "writev"];
-        let kill = is_killed(2).then(|| self.random.kill(&calls));
+        let kill = is_killed(2).then(|| self.random.kill_server());
         if kill.is_some() || self.server.is_none() {
             self.start_server(kill.as_deref());
         }
@@ -590,11 +621,14 @@ fn run(folder: &Path, seed: u64) {
 }
 
 fn main() {
-    if !cfg!(target_os = "linux") {
-        println!("skipped, because there is no strace");
-        return;
-    }
     if let Some(folder) = env::var_os(FOLDER) {
+        if let Ok(end) = env::var(END) {
+            let end = Duration::from_millis(end.parse().unwrap());
+            thread::spawn(move || {
+                thread::sleep(end);
+                kill_process(getpid(), Signal::KILL)
+            });
+        }
         let accounts = Accounts::open(folder.as_ref()).unwrap();
         return server::serve(accounts, &env::var(ADDRESS).unwrap(), None).unwrap();
     }

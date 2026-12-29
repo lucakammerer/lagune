@@ -27,6 +27,8 @@ use client::Remote;
 use engine::Content;
 use protocol::{Batch, Cursor};
 use rusqlite::Connection;
+#[cfg(target_os = "macos")]
+use rustix::fs::{XattrFlags, setxattr};
 use rustix::process::{Pid, Signal, kill_process};
 use server::Accounts;
 
@@ -610,18 +612,29 @@ fn check_promises_what_the_sync_does() {
     symlink("project", laptop.path("link")).unwrap();
     let pipe = Command::new("mkfifo").arg(laptop.path("pipe")).status();
     assert!(pipe.unwrap().success());
-    let not_unicode = laptop.path("").join(OsStr::from_bytes(b"\xff.txt"));
-    fs::write(not_unicode, "x").unwrap();
+    let is_mac = cfg!(target_os = "macos");
+    // APFS takes no such name.
+    if !is_mac {
+        let not_unicode = laptop.path("").join(OsStr::from_bytes(b"\xff.txt"));
+        fs::write(not_unicode, "x").unwrap();
+    }
     laptop.write("private", "private");
     laptop.write("one", "1");
     fs::hard_link(laptop.path("one"), laptop.path("one too")).unwrap();
-    let alike = ["Photo.jpg", "photo.JPG", "caf\u{e9}", "cafe\u{301}"];
+    let alike = [["Photo.jpg", "photo.JPG"], ["caf\u{e9}", "cafe\u{301}"]];
     let forbidden = ["what?", "aux.txt", "end."];
     // Nextcloud and a Mac make something like that.
     let clouds = [".sync_1a2b.db", "film.mp4.nextcloud", ".photo.heic.icloud"];
-    for name in alike.iter().chain(&forbidden).chain(&clouds) {
+    for name in alike.concat().iter().chain(&forbidden).chain(&clouds) {
         laptop.write(name, name);
     }
+    // The disk of a Mac takes at least one of these pairs for a single name.
+    let names = fs::read_dir(laptop.path("")).unwrap();
+    let names: BTreeSet<_> = names.map(|entry| entry.unwrap().file_name()).collect();
+    let is_there = |name: &&str| names.contains(OsStr::new(name));
+    let pairs = alike.iter().filter(|pair| pair.iter().all(is_there));
+    let pairs = pairs.count();
+    assert!(if is_mac { pairs < 2 } else { pairs == 2 }, "{names:?}");
     let long = ["long"; 11].concat();
     let deep = [&*long; 4].join("/");
     fs::create_dir_all(laptop.path(&deep)).unwrap();
@@ -634,28 +647,52 @@ fn check_promises_what_the_sync_does() {
     allow("private", 0);
     allow("closed", 0);
 
-    let before = looks_of(&laptop.folder.join("synced"));
-    let check = |options: &[&str]| {
+    let run_check = |options: &[&str]| {
         let mut command = laptop.command();
         command.arg("check").arg(laptop.path("")).args(options);
-        let output = command.output().unwrap();
+        command.output().unwrap()
+    };
+    if is_mac {
+        // There the sync refuses such a folder, so `check` does too.
+        let database = laptop.path(clouds[0]);
+        let dropbox = laptop.folder.join(".dropbox");
+        for (file, program) in [(database, "Nextcloud"), (dropbox, "Dropbox")] {
+            let output = run_check(&[]);
+            let said = String::from_utf8_lossy(&output.stderr);
+            assert!(!output.status.success() && said.contains(program), "{said}");
+            fs::remove_file(file).unwrap();
+        }
+    }
+    let before = looks_of(&laptop.folder.join("synced"));
+    let check = |options: &[&str]| {
+        let output = run_check(options);
         assert!(output.status.success(), "{output:?}");
         String::from_utf8(output.stdout).unwrap()
     };
     let (short, text) = (check(&[]), check(&["--all"]));
     assert!(looks_of(&laptop.folder.join("synced")) == before);
+    let left_out = format!("Left out for another reason: {}", if is_mac { 3 } else { 4 });
+    let alike = match pairs {
+        0 => String::new(),
+        _ => format!("The same name for a Mac or Windows: {pairs}."),
+    };
+    let clouds = [
+        "Nextcloud or ownCloud, because of \".sync_1a2b.db\"",
+        "Dropbox, because of ",
+    ];
+    for expected in clouds {
+        assert_eq!(text.contains(expected), !is_mac, "{expected:?} and {text}");
+    }
     for expected in [
+        &*left_out,
+        &*alike,
         "Files that are not here: 2.",
         "leaves this out: 27, 1.8 KB, files: 27",
         "Git repositories: 1.",
         "Symbolic links: 1.",
-        "Left out for another reason: 4",
         "(hard links): 2.",
-        "The same name for a Mac or Windows: 2.",
         "Names that Windows does not allow: 3",
         "Paths with more than 200 characters: 1.",
-        "Nextcloud or ownCloud, because of \".sync_1a2b.db\"",
-        "Dropbox, because of ",
         "\"link\": to \"project\"",
         "\"project/build\": 1.5 KB, files: 1\n  \"24.iso\": 24 B, files: 1\n",
     ] {
@@ -690,6 +727,38 @@ fn check_promises_what_the_sync_does() {
     assert!(text.starts_with(&first), "{first:?} is not in {text}");
     // The next run has to be able to delete it.
     allow("closed", 0o700);
+}
+
+/// Also after a restart, when the files that are the same are read in another way.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_resource_fork_is_never_kept_quiet() {
+    let (folder, _process, address) = start("cli-fork");
+    let laptop = Computer::new(&folder, "laptop");
+    laptop.write("a", "a");
+    let flags = XattrFlags::empty();
+    setxattr(laptop.path("a"), "com.apple.ResourceFork", b"fork", flags).unwrap();
+    let mut command = laptop.command();
+    let output = command.arg("check").arg(laptop.path("")).output().unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    let is_named = text.contains("resource fork") && text.contains("  \"a\"\n");
+    assert!(is_named, "{text}");
+
+    let login = laptop.login(&format!("http://{address}"), PASSWORD);
+    assert!(login.status.success());
+    let running = laptop.sync();
+    laptop.wait_for_status(&["Everything is synced", "except"]);
+    drop(running);
+    // So that the next one has to say it itself.
+    let state = laptop.folder.join("state/lagune");
+    for entry in fs::read_dir(state).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_some_and(|it| it == "status") {
+            fs::remove_file(path).unwrap();
+        }
+    }
+    let _running = laptop.sync();
+    laptop.wait_for_status(&["\"a\": ", "resource fork"]);
 }
 
 /// The first sync can take hours.

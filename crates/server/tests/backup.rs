@@ -505,7 +505,7 @@ fn a_backup_that_breaks_off_leaves_a_whole_one() {
     for call in ["pwrite64", "fsync", "rename"] {
         assert!(counts.contains_key(call), "no {call} in {counts:?}");
     }
-    strace::try_all(&counts, |thread, fault| {
+    strace::try_all(&strace::faults(&counts), |thread, fault| {
         let copy = rest.join(format!("copy-{thread}"));
         copy_folder(&good, &copy);
         let is_done = back_up_with(&copy, fault);

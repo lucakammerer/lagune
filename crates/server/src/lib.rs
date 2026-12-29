@@ -720,6 +720,7 @@ fn open_database(folder: &Path, name: &str, tables: &str) -> Result<Connection, 
     database.pragma_update(None, "journal_mode", "WAL")?;
     // What a device was told must survive a power failure.
     database.pragma_update(None, "synchronous", "FULL")?;
+    database.execute_batch(backup::REMOVE_CHECKSUM)?;
     database.execute_batch(tables)?;
     // The last commit may be from a process that was killed before it was safe.
     let checkpoint = "PRAGMA wal_checkpoint";

@@ -1,4 +1,4 @@
-//! Looks for what the disk has lost, in the folder of a server or in a backup. Changes nothing.
+//! Looks for what the disk has lost, in the folder of a server or in a backup. Changes nothing in it.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -10,7 +10,13 @@ use blake3::Hash;
 use engine::{Content, FileId, Kind, Op, Tree};
 use rusqlite::{Connection, OpenFlags};
 
-use crate::{Error, hashes, history::path, is_missing, replay};
+use crate::{
+    Error,
+    backup::{checksum, has_journal},
+    hashes,
+    history::path,
+    is_missing, replay,
+};
 
 /// What [`verify`] has read.
 #[derive(Default)]
@@ -36,12 +42,16 @@ pub fn verify(folder: &Path, mut say: impl FnMut(String)) -> Result<Verified, Er
         }
     }
     let accounts = open(&folder.join("accounts.sqlite"))?;
+    let mut problems = 0;
+    if !is_as_written(&accounts)? {
+        problems += 1;
+        say("the list of accounts is not as the backup has written it".into());
+    }
     let accounts: Vec<(String, String)> = accounts
         .prepare("SELECT id, name FROM accounts ORDER BY name")?
         .query_map((), |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<Result<_, _>>()?;
     let mut result = Verified::default();
-    let mut problems = 0;
     for (id, name) in &accounts {
         let mut say = |problem: String| {
             problems += 1;
@@ -58,7 +68,10 @@ pub fn verify(folder: &Path, mut say: impl FnMut(String)) -> Result<Verified, Er
     for place in used {
         if !accounts.iter().any(|(id, _)| place.ends_with(id)) {
             problems += 1;
-            say(format!("nobody knows whose files are in {place:?}"));
+            say(format!(
+                "nobody knows whose files are in {place:?}. A backup that runs or was stopped can leave \
+                 this, and the next one puts it right"
+            ));
         }
     }
     (result.accounts, result.problems) = (accounts.len(), problems);
@@ -67,16 +80,20 @@ pub fn verify(folder: &Path, mut say: impl FnMut(String)) -> Result<Verified, Er
 
 /// How many bytes it has read.
 fn verify_account(folder: &Path, say: &mut dyn FnMut(String)) -> Result<u64, Error> {
-    let place = folder.join("journal.sqlite");
-    if !place.try_exists()? {
-        // Nobody has used the account yet, unless there are chunks.
-        let is_used = folder.join("lock").try_exists()?;
-        if is_used || !folder.try_exists()? {
-            say(format!("{} is missing", place.display()));
+    if !has_journal(folder)? {
+        // The first use makes the lock and then the journal.
+        if folder.join("lock").try_exists()? || !folder.try_exists()? {
+            say(format!(
+                "there is no journal in {folder:?}. That is right only if nobody has ever used the \
+                 account"
+            ));
         }
         return Ok(0);
     }
-    let mut journal = open(&place)?;
+    let mut journal = open(&folder.join("journal.sqlite"))?;
+    if !is_as_written(&journal)? {
+        say("its journal is not as the backup has written it".into());
+    }
     // How long each one is that is whole. Many versions can have the same.
     let mut chunks = HashMap::new();
     let mut broken = Vec::new();
@@ -117,6 +134,18 @@ fn verify_account(folder: &Path, say: &mut dyn FnMut(String)) -> Result<u64, Err
     for content in without_list.query_map((), |row| row.get(0))? {
         lost.insert(content?);
     }
+    // Both are written in one step.
+    let without_entry: i64 = journal.query_row(
+        "SELECT count(*) FROM contents
+         WHERE content NOT IN (SELECT content FROM journal WHERE content IS NOT NULL)",
+        (),
+        |row| row.get(0),
+    )?;
+    if without_entry > 0 {
+        say(format!(
+            "its journal has lost entries: nothing names {without_entry} of the contents"
+        ));
+    }
     name_versions(&journal, &lost, say)?;
     Ok(chunks.into_values().sum())
 }
@@ -136,7 +165,7 @@ fn next_contents(journal: &Connection, last: &[u8]) -> rusqlite::Result<Vec<Row>
 /// `known` has the length of the chunks that are whole, and gets those that this reads.
 fn is_whole(
     folder: &Path,
-    (_, chunks, size): &Row,
+    (content, chunks, size): &Row,
     known: &mut HashMap<Hash, u64>,
 ) -> io::Result<bool> {
     let mut whole = 0;
@@ -153,7 +182,10 @@ fn is_whole(
         known.insert(chunk, len);
         whole += len;
     }
-    Ok(size.is_none_or(|size| size.unsigned_abs() == whole))
+    Ok(match size {
+        Some(size) => size.unsigned_abs() == whole,
+        None => (whole == 0) == (blake3::hash(b"") == *content),
+    })
 }
 
 /// Says which versions have one of the contents in `lost`, the newest first, with the number that
@@ -203,10 +235,21 @@ fn path_of(tree: &Tree, id: FileId) -> String {
     path(tree, id, usize::MAX).0
 }
 
+/// False if something in the database of a backup has changed since. That of a server has no checksum.
+fn is_as_written(database: &Connection) -> Result<bool, Error> {
+    // A server can start with it meanwhile.
+    let unchanged = database.unchecked_transaction()?;
+    let Ok(mut stored) = unchanged.prepare("SELECT hash FROM checksum") else {
+        return Ok(true);
+    };
+    let stored: [u8; 32] = stored.query_row((), |row| row.get(0))?;
+    Ok(checksum(&unchanged)? == stored)
+}
+
 /// Fails if SQLite finds a mistake in it.
 fn open(place: &Path) -> Result<Connection, Error> {
     let database = Connection::open_with_flags(place, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let answer: String = database.query_row("PRAGMA quick_check(1)", (), |row| row.get(0))?;
+    let answer: String = database.query_row("PRAGMA integrity_check(1)", (), |row| row.get(0))?;
     if answer != "ok" {
         let message = format!("{} is damaged: {answer}", place.display());
         return Err(io::Error::other(message).into());

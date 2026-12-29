@@ -6,10 +6,11 @@ use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, ErrorKind},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
-    path::{Path, PathBuf},
+    path::Path,
 };
 
-use rusqlite::{Connection, OpenFlags};
+use blake3::{Hash, Hasher};
+use rusqlite::{Connection, OpenFlags, types::ValueRef};
 use storage::Store;
 
 use crate::{Error, garbage::has_lost_chunks, hashes, is_missing};
@@ -41,16 +42,6 @@ const OTHER_ENTRIES: &str = "SELECT 1 FROM earlier.journal AS old
 /// Fails if the copy knows something that the server does not: it is from another one, or the server has
 /// lost something, and then the copy is what its owner needs.
 pub fn back_up(folder: &Path, copy: &Path) -> Result<BackedUp, Error> {
-    let is_within = |outer: PathBuf| {
-        let mut above = copy.ancestors().map(Path::canonicalize);
-        above
-            .find_map(Result::ok)
-            .is_some_and(|copy| copy.starts_with(outer))
-    };
-    if is_within(folder.canonicalize()?) {
-        let message = format!("{} is in the folder of the server itself", copy.display());
-        return Err(io::Error::other(message).into());
-    }
     make_private(copy)?;
     let lock = File::create(copy.join("lock"))?;
     lock.try_lock().map_err(|error| {
@@ -87,9 +78,9 @@ pub fn back_up(folder: &Path, copy: &Path) -> Result<BackedUp, Error> {
 fn copy_account(folder: &Path, copy: &Path, result: &mut BackedUp) -> Result<(), Error> {
     make_private(copy)?;
     let journal = folder.join("journal.sqlite");
-    if !journal.try_exists()? {
-        // Nobody has used the account yet.
-        return match copy.join("journal.sqlite").try_exists()? {
+    if !has_journal(folder)? {
+        // Nobody has used the account yet, or it is lost.
+        return match copy.join("journal.sqlite").try_exists()? || has_chunks(folder)? {
             true => Err(io::Error::other(format!("{} is missing", journal.display())).into()),
             false => Ok(()),
         };
@@ -115,6 +106,28 @@ fn copy_account(folder: &Path, copy: &Path, result: &mut BackedUp) -> Result<(),
         lost = missing;
     }
     replace(&unfinished, copy, "journal.sqlite")
+}
+
+/// Whether somebody has used the account in `folder`. The server makes all tables in one step.
+pub fn has_journal(folder: &Path) -> Result<bool, Error> {
+    let place = folder.join("journal.sqlite");
+    if !place.try_exists()? {
+        return Ok(false);
+    }
+    let journal = Connection::open_with_flags(place, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut table = journal.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'journal'")?;
+    Ok(table.exists(())?)
+}
+
+fn has_chunks(folder: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(folder)? {
+        let entry = entry?;
+        let is_for_chunks = entry.file_name().len() == 2;
+        if is_for_chunks && fs::read_dir(entry.path())?.next().is_some() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Returns the contents that are not whole, neither in `folder` nor in the copy.
@@ -155,7 +168,56 @@ fn make_private(folder: &Path) -> io::Result<()> {
     }
 }
 
-/// Writes how the database `from` is now to the file `to`, while others change it.
+/// What only a backup has, see [`checksum`]. A server that starts with it removes this, because it changes
+/// the rest.
+pub const REMOVE_CHECKSUM: &str = "DROP TABLE IF EXISTS checksum";
+
+/// Over everything in the database but itself. SQLite does not notice if the disk has changed a name, or if
+/// the last entries are missing.
+pub fn checksum(database: &Connection) -> rusqlite::Result<Hash> {
+    let schema = "SELECT type, name, sql FROM sqlite_schema WHERE name != 'checksum' ORDER BY name";
+    let mut questions = vec![schema.to_owned()];
+    let mut objects = database.prepare(schema)?;
+    for object in objects.query_map((), |row| Ok((row.get(0)?, row.get(1)?)))? {
+        let (kind, name): (String, String) = object?;
+        if kind == "table" {
+            // An index could have another order.
+            questions.push(format!("SELECT * FROM {name} NOT INDEXED"));
+        }
+    }
+    let mut hasher = Hasher::new();
+    for question in questions {
+        let mut question = database.prepare(&question)?;
+        let columns = question.column_count();
+        let mut rows = question.query(())?;
+        while let Some(row) = rows.next()? {
+            for column in 0..columns {
+                let number: [u8; 8];
+                let (kind, bytes) = match row.get_ref(column)? {
+                    ValueRef::Null => (0, &[][..]),
+                    ValueRef::Integer(value) => {
+                        number = value.to_le_bytes();
+                        (1, &number[..])
+                    }
+                    ValueRef::Real(value) => {
+                        number = value.to_le_bytes();
+                        (2, &number[..])
+                    }
+                    ValueRef::Text(bytes) => (3, bytes),
+                    ValueRef::Blob(bytes) => (4, bytes),
+                };
+                let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                hasher.update(&[kind]).update(&len.to_le_bytes());
+                hasher.update(bytes);
+            }
+        }
+        // The end of the table.
+        hasher.update(&[5]);
+    }
+    Ok(hasher.finalize())
+}
+
+/// Writes how the database `from` is now to the file `to`, while others change it, and its [`checksum`].
 fn snapshot(from: &Path, to: &Path) -> Result<Connection, Error> {
     match fs::remove_file(to) {
         Err(error) if error.kind() != ErrorKind::NotFound => return Err(error.into()),
@@ -167,8 +229,15 @@ fn snapshot(from: &Path, to: &Path) -> Result<Connection, Error> {
     let file = only_ours.open(to)?;
     Connection::open_with_flags(from, OpenFlags::SQLITE_OPEN_READ_ONLY)?
         .execute("VACUUM INTO ?1", [text(to)?])?;
+    let copy = Connection::open(to)?;
+    // Nobody uses the file if this breaks off.
+    copy.pragma_update(None, "journal_mode", "OFF")?;
+    copy.execute_batch(REMOVE_CHECKSUM)?;
+    let hash = checksum(&copy)?;
+    copy.execute_batch("CREATE TABLE checksum (hash BLOB NOT NULL) STRICT")?;
+    copy.execute("INSERT INTO checksum VALUES (?1)", [hash.as_bytes()])?;
     file.sync_all()?;
-    Ok(Connection::open(to)?)
+    Ok(copy)
 }
 
 /// Fails if `question` finds something in the database `old`, which is `earlier` there.

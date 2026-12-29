@@ -32,12 +32,12 @@ usage: lagune-server start <folder> <address> [<days>]
            all, it also signs out all computers that sync. Otherwise they stay signed in. The server
            may be running.
        lagune-server backup <folder> <backup>
-           Copies all accounts with all versions into the folder <backup>, which has to be there. The
-           server may be running. If there is a backup in it already, only what is new is copied. It is
-           whole at any time, also if this is stopped, and nothing is ever deleted there.
+           Copies all accounts into the folder <backup>, which has to be there, with every version that
+           the server still has. It may be running. If there is a backup in it already, only what is new
+           is copied, and it is of now after that. It is whole at any time, also if this is stopped.
        lagune-server verify <folder>
            Reads everything in the folder of a server or in a backup, and names every version of a file
-           that is not whole any more. Changes nothing. The server may be running.
+           that is not whole any more. Changes nothing in them. The server may be running.
        lagune-server serve <folder> <address> [<days>]
            Like start, but it makes no account and does not count how often somebody tries to sign in.
            The accounts are right in this folder, where create puts them.
@@ -155,6 +155,16 @@ fn find(folder: &Path) -> Result<PathBuf, Error> {
 
 fn backup(folder: &Path, copy: &Path) -> Result<(), Error> {
     let accounts = find(folder)?;
+    let whole_path = |path: &Path| {
+        let result = path.canonicalize();
+        result.map_err(|error| wrong(format!("{}: {error}", path.display())))
+    };
+    let (from, to) = (whole_path(folder)?, whole_path(copy)?);
+    if from.starts_with(&to) || to.starts_with(&from) {
+        let (from, to) = (from.display(), to.display());
+        let message = format!("{from} and {to} are not apart from each other");
+        return Err(wrong(message));
+    }
     // In the same place there, so that the backup is a folder for a server too.
     let place = accounts.strip_prefix(folder).unwrap_or(Path::new(""));
     let done = server::back_up(&accounts, &copy.join(place))?;

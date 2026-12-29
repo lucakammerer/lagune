@@ -12,6 +12,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashSet},
     fs::{self, File},
     io::Write,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::{Command, Output},
     sync::atomic::{AtomicBool, AtomicI64, Ordering},
@@ -26,7 +27,7 @@ use engine::{Content, FileId, Kind, Op, Tree};
 use lock::wait_for_lock;
 use oorandom::Rand64;
 use protocol::{Batch, Cursor, Refusal};
-use rusqlite::Connection;
+use rusqlite::{Connection, OpenFlags, types::Value};
 use server::{Accounts, Error, Request, Server};
 
 /// In seconds. Longer than any garbage stays.
@@ -78,10 +79,16 @@ fn start(test: &str) -> (PathBuf, PathBuf, PathBuf) {
     (server, copy, folder)
 }
 
-/// The folder of the only account.
+/// The folder of `ada`.
 fn account(server: &Path) -> PathBuf {
-    let entries = fs::read_dir(server).unwrap().map(|it| it.unwrap().path());
-    entries.into_iter().find(|path| path.is_dir()).unwrap()
+    folder_of(server, "ada")
+}
+
+fn folder_of(server: &Path, name: &str) -> PathBuf {
+    let accounts = Connection::open(server.join("accounts.sqlite")).unwrap();
+    let id = "SELECT id FROM accounts WHERE name = ?1";
+    let id: String = accounts.query_row(id, [name], |row| row.get(0)).unwrap();
+    server.join(id)
 }
 
 fn content(chunks: &[&[u8]]) -> Content {
@@ -261,44 +268,61 @@ fn a_backup_is_whole_whatever_the_server_does_meanwhile() {
     assert!(gone > 0, "no old version went");
 }
 
-/// The backup has read which versions there are, and then the server lets one of them go.
+/// Both read the contents in the order of their hashes, and wait at the second one until the server has let
+/// the third one go and has got the first one back.
 #[test]
-fn a_version_that_goes_during_a_backup_does_not_stop_it() {
-    let (folder, copy, _) = start("backup-goes");
-    let account = account(&folder);
-    let server = Server::open(&account).unwrap();
-    // The backup reads the contents in the order of their hashes.
-    let mut chunks = [&b"one"[..], b"other"];
-    chunks.sort_by_key(|chunk| *blake3::hash(chunk).as_bytes());
-    let [slow, old] = chunks;
-    let mut sender = Sender::new(&server, 1);
-    for (id, chunk) in [(1, slow), (2, old)] {
-        let kind = Kind::File(content(&[chunk]));
-        sender.send(create(id, FileId::ROOT, &id.to_string(), kind), &[chunk]);
-    }
-    let edit = Op::Edit {
-        id: FileId(2),
-        content: content(&[slow]),
-    };
-    sender.send(edit, &[slow]);
-    server.collect(now() + LATER, Some(0)).unwrap();
+fn what_changes_meanwhile_is_not_lost() {
+    for what in ["backup", "verify"] {
+        let (folder, copy, _) = start(&format!("changes-during-{what}"));
+        let accounts = Accounts::open(&folder).unwrap();
+        let token = accounts.login("ada", PASSWORD, "laptop").unwrap();
+        let (device, server) = accounts.enter(&token).unwrap();
+        let mut chunks = [&b"one"[..], b"two", b"three"];
+        chunks.sort_by_key(|chunk| *blake3::hash(chunk).as_bytes());
+        let [again, slow, old] = chunks;
+        let mut sender = Sender::new(&server, device);
+        for (id, chunk) in [(1, again), (2, slow), (3, old)] {
+            let kind = Kind::File(content(&[chunk]));
+            sender.send(create(id, FileId::ROOT, &id.to_string(), kind), &[chunk]);
+        }
+        let edit = Op::Edit {
+            id: FileId(3),
+            content: content(&[slow]),
+        };
+        sender.send(edit, &[slow]);
+        server.collect(now() + LATER, Some(0)).unwrap();
 
-    // The backup waits for its bytes until somebody writes them.
-    let name = blake3::hash(slow).to_string();
-    let place = account.join(&name[..2]).join(&name);
-    fs::remove_file(&place).unwrap();
-    let made = Command::new("mkfifo").arg(&place).status().unwrap();
-    assert!(made.success());
-    thread::scope(|scope| {
-        let backup = scope.spawn(|| back_up(&folder, &copy));
-        let mut place = File::options().write(true).open(&place).unwrap();
-        server.collect(now() + 2 * LATER, Some(0)).unwrap();
-        assert!(server.store.get(&blake3::hash(old)).is_err());
-        place.write_all(slow).unwrap();
-        drop(place);
-        backup.join().unwrap();
-    });
-    assert_whole(&copy);
+        let place = |chunk: &[u8]| {
+            let name = blake3::hash(chunk).to_string();
+            account(&folder).join(&name[..2]).join(name)
+        };
+        fs::remove_file(place(again)).unwrap();
+        // Whoever reads it waits until somebody writes it.
+        fs::remove_file(place(slow)).unwrap();
+        let made = Command::new("mkfifo").arg(place(slow)).status().unwrap();
+        assert!(made.success());
+        thread::scope(|scope| {
+            let reader = scope.spawn(|| match what {
+                "backup" => back_up(&folder, &copy),
+                _ => assert_whole(&folder),
+            });
+            let mut place = File::options().write(true).open(place(slow)).unwrap();
+            server.collect(now() + 2 * LATER, Some(0)).unwrap();
+            assert!(server.store.get(&blake3::hash(old)).is_err());
+            server.store.put(again).unwrap();
+            accounts.create("bob", PASSWORD).unwrap();
+            accounts.set_password("ada", PASSWORD, true).unwrap();
+            place.write_all(slow).unwrap();
+            drop(place);
+            reader.join().unwrap();
+        });
+        if what == "backup" {
+            assert_whole(&copy);
+            let accounts = Accounts::open(&copy).unwrap();
+            assert!(accounts.enter(&token).is_err(), "it is signed in again");
+            accounts.login("bob", PASSWORD, "phone").unwrap();
+        }
+    }
 }
 
 /// The files in the synced folder itself.
@@ -433,7 +457,7 @@ fn a_backup_that_breaks_off_leaves_a_whole_one() {
     let (folder, good, rest) = start("backup-kills");
     // As with a running server. Otherwise the first of several backups at once would write more than the
     // others.
-    let _accounts = Accounts::open(&folder).unwrap();
+    let accounts = Accounts::open(&folder).unwrap();
     let server = Server::open(&account(&folder)).unwrap();
     let mut sender = Sender::new(&server, 1);
     let first = [&b"some "[..], b"bytes"];
@@ -453,6 +477,11 @@ fn a_backup_that_breaks_off_leaves_a_whole_one() {
     assert!(back_up_with(&good, no_fault));
     check_order(&fs::read_to_string(good.with_extension("trace")).unwrap());
     let old = entries_in(&good);
+    let mode = |path: PathBuf| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    let ada = account(&good);
+    let databases = [good.join("accounts.sqlite"), ada.join("journal.sqlite")];
+    assert_eq!(databases.map(mode), [0o600; 2]);
+    assert_eq!(mode(ada), 0o700);
 
     let second = [&b"other "[..], b"bytes"];
     let edit = Op::Edit {
@@ -460,6 +489,10 @@ fn a_backup_that_breaks_off_leaves_a_whole_one() {
         content: content(&second),
     };
     sender.send(edit, &second);
+    accounts.create("bob", PASSWORD).unwrap();
+    let bob = Server::open(&folder_of(&folder, "bob")).unwrap();
+    let kind = Kind::File(content(&second));
+    Sender::new(&bob, 1).send(create(1, FileId::ROOT, "b", kind), &second);
     let traced = rest.join("traced");
     copy_folder(&good, &traced);
     assert!(back_up_with(&traced, no_fault));
@@ -477,7 +510,11 @@ fn a_backup_that_breaks_off_leaves_a_whole_one() {
         copy_folder(&good, &copy);
         let is_done = back_up_with(&copy, fault);
         assert!(!(is_done && fault.contains("KILL")), "not killed");
-        assert_whole(&copy);
+        // The files of an account come before its name.
+        let is_bob = |it: &String| it.starts_with("nobody knows") && it.contains("was stopped");
+        let mut problems = verify(&copy);
+        problems.retain(|it| is_done || !is_bob(it));
+        assert_eq!(problems, [""; 0]);
         let entries = entries_in(&copy);
         assert!(entries == new || entries == old && !is_done, "{entries}");
         back_up(&folder, &copy);
@@ -486,7 +523,7 @@ fn a_backup_that_breaks_off_leaves_a_whole_one() {
     });
 }
 
-/// Every file in `folder` with its bytes, but not what SQLite needs beside a database to read it.
+/// Every file in `folder` with its bytes, but not what SQLite makes beside the database of a server.
 fn everything_in(folder: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
     let mut found = BTreeMap::new();
     for entry in fs::read_dir(folder).unwrap().map(Result::unwrap) {
@@ -555,8 +592,14 @@ fn verify_names_every_version_that_is_not_whole() {
     let old = content(&[b"old"]).0;
     let deleted = journal.execute("DELETE FROM contents WHERE content = ?1", [old]);
     assert_eq!(deleted.unwrap(), 1);
+    // Only the first of its two chunks.
+    let shorter = "UPDATE contents SET chunks = substr(chunks, 1, 32) WHERE content = ?1";
+    let better = content(&[b"a ", b"better cat"]).0;
+    assert_eq!(journal.execute(shorter, [better]).unwrap(), 1);
     drop(journal);
     expected.insert(0, "\"ada\": \"old\", version 6 is not whole any more");
+    let better = "\"ada\": \"photos/cat.jpg\", version 3, as it is now, is not whole any more";
+    expected.insert(2, better);
     let before = everything_in(&folder);
     assert_eq!(verify(&folder), expected);
     assert!(everything_in(&folder) == before);
@@ -610,15 +653,119 @@ fn a_backup_of_something_else_is_never_replaced() {
     let (another, ..) = start("backup-another");
     is_refused(&another);
 
+    // As if a server ran on the backup. SQLite would take its WAL for a part of the new database.
+    let other = Connection::open(&databases[0]).unwrap();
+    other.pragma_update(None, "journal_mode", "WAL").unwrap();
+    other.execute("DELETE FROM devices", ()).unwrap();
+    let output = run("backup", &[&folder, &copy]);
+    let message = String::from_utf8(output.stderr).unwrap();
+    assert!(message.contains("another program uses"), "{message}");
+    drop(other);
+    back_up(&folder, &copy);
+    assert_whole(&copy);
+
     let journal = path.join("journal.sqlite");
     fs::remove_file(journal).unwrap();
     assert!(!run("backup", &[&folder, &copy]).status.success());
     assert!(!verify(&folder).is_empty());
     assert_whole(&copy);
-    // It would take the chunks of the server for its own.
-    for within in [&folder, &path] {
-        let output = run("backup", &[&folder, within]);
+
+    // It would be lost with the server.
+    let data = rest.join("data");
+    let within = data.join("backup");
+    fs::create_dir_all(&within).unwrap();
+    copy_folder(&old, &data.join("lagune"));
+    for (from, to) in [(&data, &within), (&data, &rest), (&data, &data)] {
+        let output = run("backup", &[from, to]);
         let message = String::from_utf8(output.stderr).unwrap();
-        assert!(message.contains("in the folder of the server"), "{message}");
+        assert!(message.contains("not apart"), "{message}");
     }
+}
+
+/// What a server leaves that is killed when somebody uses an account for the first time.
+#[test]
+fn an_account_that_nobody_has_used_does_not_stop_a_backup() {
+    let (folder, copy, _) = start("backup-first-use");
+    let account = account(&folder);
+    drop(storage::Store::open(&account).unwrap());
+    back_up(&folder, &copy);
+    let journal = Connection::open(account.join("journal.sqlite")).unwrap();
+    journal.pragma_update(None, "journal_mode", "WAL").unwrap();
+    drop(journal);
+    back_up(&folder, &copy);
+    assert_whole(&copy);
+    // Then somebody has used it, and the journal is lost.
+    let chunk = blake3::hash(b"a").to_string();
+    fs::write(account.join(&chunk[..2]).join(&chunk), "a").unwrap();
+    assert!(!run("backup", &[&folder, &copy]).status.success());
+}
+
+/// Every row in these tables, or an error if one cannot be read.
+fn rows_in(database: &Path, tables: &[&str]) -> rusqlite::Result<Vec<Vec<Value>>> {
+    let database = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut rows = Vec::new();
+    for table in tables {
+        let mut table = database.prepare(&format!("SELECT * FROM {table} NOT INDEXED"))?;
+        let columns = table.column_count();
+        let read = |row: &rusqlite::Row| (0..columns).map(|column| row.get(column)).collect();
+        for row in table.query_map((), read)? {
+            rows.push(row?);
+        }
+    }
+    Ok(rows)
+}
+
+/// SQLite alone takes another name or time for the right one.
+#[test]
+fn verify_notices_every_change_in_the_databases_of_a_backup() {
+    let (folder, copy, _) = start("backup-bits");
+    let accounts = Accounts::open(&folder).unwrap();
+    let token = accounts.login("ada", PASSWORD, "laptop").unwrap();
+    let (device, server) = accounts.enter(&token).unwrap();
+    let mut sender = Sender::new(&server, device);
+    for id in 1..=40 {
+        let bytes = format!("bytes {id}");
+        let kind = Kind::File(content(&[bytes.as_bytes()]));
+        let op = create(id, FileId::ROOT, &format!("file {id}"), kind);
+        sender.send(op, &[bytes.as_bytes()]);
+    }
+    back_up(&folder, &copy);
+    let is_noticed = || {
+        let mut said = Vec::new();
+        let result = server::verify(&copy, |problem| said.push(problem));
+        result.is_err() || !said.is_empty()
+    };
+    assert!(!is_noticed());
+    let of_accounts = ["accounts", "devices", "signed_out"];
+    let of_journal = ["journal", "contents", "gone", "devices"];
+    let journal = account(&copy).join("journal.sqlite");
+    for (database, tables) in [
+        (copy.join("accounts.sqlite"), &of_accounts[..]),
+        (journal, &of_journal[..]),
+    ] {
+        let good = fs::read(&database).unwrap();
+        let rows = rows_in(&database, tables).unwrap();
+        let mut changed = 0;
+        for place in (100..good.len()).step_by(13) {
+            let mut bytes = good.clone();
+            bytes[place] ^= 1;
+            fs::write(&database, bytes).unwrap();
+            let is_same = rows_in(&database, tables).is_ok_and(|now| now == rows);
+            changed += usize::from(!is_same);
+            assert!(is_same || is_noticed(), "byte {place} of {database:?}");
+        }
+        assert!(changed > 10, "{changed}");
+        fs::write(&database, good).unwrap();
+    }
+
+    // A server has no checksum, but its contents still know of the entries that are gone.
+    let journal = Connection::open(account(&folder).join("journal.sqlite")).unwrap();
+    let last = journal.execute("DELETE FROM journal WHERE entry > 30", ());
+    assert_eq!(last.unwrap(), 10);
+    let said = verify(&folder);
+    assert!(said[0].contains("names 10 of the contents"), "{said:?}");
+    // From before the sizes were noted.
+    let empty = "UPDATE contents SET size = NULL, chunks = x''";
+    assert_eq!(journal.execute(empty, ()).unwrap(), 40);
+    assert_eq!(verify(&folder).len(), 31);
 }

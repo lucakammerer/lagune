@@ -131,6 +131,26 @@ async function sumOf(file: File, signal: AbortSignal): Promise<Sum> {
   return sum;
 }
 
+/**
+ * WebKit says nothing at all if a file has changed just before it reads it for a request, and the request does
+ * not end. Reading it from here fails, so then this ends it.
+ */
+async function whileReadable<T>(
+  file: File,
+  start: number,
+  signal: AbortSignal,
+  work: (signal: AbortSignal) => Promise<T>,
+): Promise<T> {
+  const changed = new AbortController();
+  const look = () => read(file, signal, start, start + 1).catch((error) => changed.abort(error));
+  const looking = setInterval(look, 1000);
+  try {
+    return await work(AbortSignal.any([signal, changed.signal]));
+  } finally {
+    clearInterval(looking);
+  }
+}
+
 /** A disk that does not answer keeps nobody from stopping. */
 function unlessStopped<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
   return new Promise((resolve, reject) => {
@@ -391,6 +411,7 @@ export class Queue {
     while (true) {
       const start = item.arrived;
       let bytes = new Blob();
+      let isInMemory = true;
       let part: api.Part | undefined;
       if (file.size > SMALL) {
         item.upload ??= api.newId();
@@ -404,6 +425,7 @@ export class Queue {
         // Where a changed file cannot be read any more, the request would look as if the connection broke.
         await read(file, signal, start, start + 1);
         bytes = file.slice(start, stop);
+        isInMemory = false;
         // Already for the next part while this one is on its way.
         void item.sum.read(file, Math.min(stop + 2 * length, file.size), signal);
         // It is to be checked with this part too, also if the server had more of the file before.
@@ -423,7 +445,8 @@ export class Queue {
           item.sent = sent === 0 ? start : Math.max(item.sent, start + Math.min(sent, bytes.size));
           this.#changed();
         };
-        const arrived = await send(target, bytes, signal, progress, part);
+        const sendWith = (signal: AbortSignal) => send(target, bytes, signal, progress, part);
+        const arrived = await (isInMemory ? sendWith(signal) : whileReadable(file, start, signal, sendWith));
         if (arrived >= file.size) return;
         item.arrived = arrived;
         if (isUnsure) {

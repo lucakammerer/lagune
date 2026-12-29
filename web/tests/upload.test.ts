@@ -499,6 +499,28 @@ test("the next part is read while the one before is on its way", async (t) => {
   assert.deepEqual(states(queue), ["film: done"]);
 });
 
+test("a request that does not end because its file has changed keeps no other file waiting", async (t) => {
+  let hasChanged = false;
+  const { server, queue, add, rest } = await setUp(t, [], (...args) => {
+    const [, , signal, , part] = args;
+    if (!part?.start) return send(...args);
+    // As in WebKit.
+    hasChanged = true;
+    return new Promise<number>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason)));
+  });
+  const film = large("film", 12);
+  const { slice } = film;
+  const refuse = () => Promise.reject(new DOMException("no", "NotFoundError"));
+  film.slice = (...range) => {
+    const part = slice.apply(film, range);
+    return hasChanged ? Object.assign(part, { arrayBuffer: refuse }) : part;
+  };
+  await add(film, file("a"));
+  await rest();
+  assert.deepEqual(states(queue), ["film: failed, edited", "a: done"]);
+  assert.deepEqual(there(server), ["a: a"]);
+});
+
 test("a disk that does not answer keeps nobody from stopping", async (t) => {
   asFirefox(t);
   const { queue, add, rest } = await setUp(t);

@@ -525,6 +525,16 @@ impl World {
             let names = now.iter().filter_map(|id| Some(&new.get(id)?.place.1));
             let on_detour = names.filter(|name| name.starts_with(DETOUR));
             self.users.names.extend(on_detour.cloned());
+            // Out of there, it has its own name again.
+            let is_out = |&(id, item): &(&FileId, &Item)| {
+                let has_moved = old.get(id).is_some_and(|old| old.place.0 != item.place.0);
+                has_moved && ignored.contains(id) && !now.contains(id)
+            };
+            for (_, item) in new.iter().filter(is_out) {
+                if disk::is_on_detour(&item.place.1) {
+                    self.users.names.remove(&item.place.1);
+                }
+            }
             for (id, item) in &old {
                 if let Some(bytes) = &item.bytes
                     && new.get(id).is_none_or(|now| now.bytes != item.bytes)

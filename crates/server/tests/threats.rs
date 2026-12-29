@@ -363,7 +363,6 @@ fn a_repository_of_another_device_does_not_come_in_pieces() {
 /// The program of a thief can look for new devices all the time. It does not know the password, so
 /// whoever does must still be able to lock it out.
 #[test]
-#[ignore = "any device can revoke any other one, and who may do that is for the owner to decide"]
 fn a_thief_does_not_keep_the_owner_out() {
     let (process, stolen, _) = start("thief");
     let (thief, _) = stolen.devices().unwrap().remove(0);
@@ -372,10 +371,13 @@ fn a_thief_does_not_keep_the_owner_out() {
     for (device, _) in stolen.devices().unwrap() {
         if device != thief {
             let _ = stolen.revoke(device);
+            let _ = stolen.sign_out("a guess", Some(device));
         }
     }
+    let _ = stolen.sign_out("a guess", None);
     let laptop = Remote::new(&process.url(), &token);
-    laptop.revoke(thief).unwrap();
+    laptop.sign_out(PASSWORD, Some(thief)).unwrap();
+    stolen.devices().unwrap_err();
 }
 
 /// A device may send as much as it wants. If it is a stolen one, its owner has to be able to lock it out
@@ -403,7 +405,7 @@ fn a_device_can_be_revoked_on_a_full_disk() {
     let process = Process::spawn(command);
     let [phone, laptop] = [phone, token].map(|token| Remote::new(&process.url(), &token));
     laptop.devices().unwrap();
-    let revoked = phone.revoke(stolen);
+    let revoked = phone.sign_out(PASSWORD, Some(stolen));
     let is_locked_out = laptop.devices().is_err();
     assert!(
         is_locked_out,

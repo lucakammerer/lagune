@@ -337,14 +337,27 @@ test("a browser that is signed out gets nothing more", async () => {
   assert.deepEqual(all.filter(({ current }) => current).map(({ name }) => name), ["here"]);
   for (const name of ["elsewhere", "other", "third"]) assert.ok(all.some((one) => one.name === name), name);
   const id = all.find(({ name }) => name === "other")?.id;
-  assert.equal(await post(here, "browsers/out", { id }), "200");
+  assert.equal(await post(here, "browsers/out", { id }), "422");
+  assert.equal(await post(here, "browsers/out", { id, password: "wrong" }), "403 password");
+  assert.equal(await post(here, "browsers/out", { others: true, password: "wrong" }), "403 password");
+  assert.equal((await other("/web/browsers")).status, 200, "nothing has happened yet");
+  assert.equal(await post(here, "browsers/out", { id, password: PASSWORD }), "200");
   assert.equal((await other("/web/browsers")).status, 401);
   assert.equal((await third("/web/browsers")).status, 200);
   assert.ok(!(await browsers(here)).some(({ name }) => name === "other"));
-  assert.equal(await post(here, "browsers/out", { others: true }), "200");
+  assert.equal(await post(here, "browsers/out", { others: true, password: PASSWORD }), "200");
   assert.equal((await third("/web/browsers")).status, 401);
   assert.deepEqual((await browsers(here)).map(({ name }) => name), ["here"]);
   elsewhere = await browse(url, "ada", "elsewhere");
+});
+
+test("devices are signed out only with the password, and no browser with them", async () => {
+  assert.equal(await post(here, "devices/out", { others: true }), "422");
+  assert.equal(await post(here, "devices/out", { others: true, password: "wrong" }), "403 password");
+  assert.equal(await post(here, "devices/out", { password: PASSWORD }), "400");
+  assert.equal(await post(here, "devices/out", { id: "nobody", password: PASSWORD }), "200");
+  assert.equal(await post(here, "devices/out", { others: true, password: PASSWORD }), "200");
+  assert.equal((await elsewhere("/web/recent")).status, 200);
 });
 
 test("another password signs out all other browsers, and needs the old one", async () => {
@@ -352,7 +365,7 @@ test("another password signs out all other browsers, and needs the old one", asy
   assert.equal(await post(here, "password", { old: "wrong", new: fresh }), "403 password");
   assert.equal(await post(here, "password", { old: PASSWORD, new: "eleven byte" }), "400 short");
   assert.equal((await elsewhere("/web/recent")).status, 200, "nothing has happened yet");
-  assert.equal(await post(here, "password", { old: PASSWORD, new: fresh }), "200");
+  assert.equal(await post(here, "password", { old: PASSWORD, new: fresh, devices: true }), "200");
   assert.equal((await elsewhere("/web/recent")).status, 401);
   assert.equal((await here("/web/recent")).status, 200);
   await assert.rejects(browse(url, "ada", "elsewhere"), /401/);
@@ -374,7 +387,8 @@ test("nothing happens to an account that is not the one of the cookie", async ()
     assert.equal(await post(as(account), "create", { id, parent: folder, name: "b" }), refused);
     assert.equal(await post(as(account), "move", { id: folder, parent: ROOT, name: "c", seen }), refused);
     assert.equal(await post(as(account), "delete", { id: folder, seen }), refused);
-    assert.equal(await post(as(account), "browsers/out", { others: true }), refused);
+    assert.equal(await post(as(account), "browsers/out", { others: true, password: PASSWORD }), refused);
+    assert.equal(await post(as(account), "devices/out", { others: true, password: PASSWORD }), refused);
     assert.equal(await post(as(account), "password", { old: PASSWORD, new: `x${PASSWORD}` }), refused);
     assert.equal(await post(as(account), "logout", {}), refused);
     for (const what of [`folder/${folder}`, "folders", "recent", "deleted", "devices", "browsers", "search?q=a"]) {
@@ -393,7 +407,8 @@ test("nobody gets an answer without a login, or from another page", async () => 
     assert.equal((await fetch(`${url}/web/${what}`, { headers })).status, 401, what);
     assert.equal((await here(`/web/${what}`, { headers: cross })).status, 403, what);
   }
-  for (const what of ["upload", "create", "move", "delete", "undelete", "restore", "logout", "browsers/out", "password"]) {
+  const changes = ["upload", "create", "move", "delete", "undelete", "restore"];
+  for (const what of [...changes, "logout", "browsers/out", "devices/out", "password"]) {
     const answer = await fetch(`${url}/web/${what}`, { method: "POST", headers, body: "{}" });
     assert.equal(answer.status, 401, what);
     const from = await here(`/web/${what}`, { method: "POST", headers: cross, body: "{}" });

@@ -30,7 +30,11 @@ usage: lagune-server start <folder> <address> [<days>]
        lagune-server password <folder> <account> [all]
            Reads a new password for it from the standard input, and signs out all its browsers. With
            all, it also signs out all computers that sync. Otherwise they stay signed in. The server
-           may be running.
+           may be running. A second factor stays on, and then it says so.
+       lagune-server second-factor-off <folder> <account>
+           Turns off its second factor without a code, for somebody who has lost the phone and the
+           codes for an emergency, or if somebody else has turned it on. Then the password is enough
+           again, and stays as it is. The server may be running.
        lagune-server backup <folder> <backup>
            Copies all accounts into the folder <backup>, which has to be there, with every version that
            the server still has. It may be running. If there is a backup in it already, only what is new
@@ -58,6 +62,7 @@ fn main() -> ExitCode {
         ["create", folder, name] => create(folder.as_ref(), name),
         ["password", folder, name] => password(folder.as_ref(), name, false),
         ["password", folder, name, "all"] => password(folder.as_ref(), name, true),
+        ["second-factor-off", folder, name] => second_factor_off(folder.as_ref(), name),
         ["backup", folder, copy] => backup(folder.as_ref(), copy.as_ref()),
         ["verify", folder] => verify(folder.as_ref()),
         ["serve", folder, address] => serve(folder, address, None),
@@ -138,9 +143,36 @@ fn create(folder: &Path, name: &str) -> Result<(), Error> {
 fn password(folder: &Path, name: &str, with_devices: bool) -> Result<(), Error> {
     let accounts = find(folder)?;
     let password = read_new_password()?;
-    match Accounts::open(&accounts)?.set_password(name, &password, with_devices)? {
+    let accounts = Accounts::open(&accounts)?;
+    if_there(accounts.set_password(name, &password, with_devices)?, name)?;
+    if accounts.has_second_factor(name)? {
+        let quote = if name.contains(' ') { "\"" } else { "" };
+        eprintln!(
+            "The new password is set. {name:?} also has a second factor, which is still on. If its phone \
+             is lost, or if somebody else has turned it on, turn it off with\n\
+             lagune-server second-factor-off {} {quote}{name}{quote}",
+            folder.display()
+        );
+    }
+    Ok(())
+}
+
+fn second_factor_off(folder: &Path, name: &str) -> Result<(), Error> {
+    let is_there = Accounts::open(&find(folder)?)?.reset_second_factor(name)?;
+    if_there(is_there, name)
+}
+
+fn find(folder: &Path) -> io::Result<PathBuf> {
+    start::find(folder)?.ok_or_else(|| {
+        let folder = folder.display();
+        io::Error::other(format!("there are no accounts in {folder}"))
+    })
+}
+
+fn if_there(is_there: bool, name: &str) -> Result<(), Error> {
+    match is_there {
         true => Ok(()),
-        false => Err(wrong(format!("there is no account {name:?}"))),
+        false => Err(io::Error::other(format!("there is no account {name:?}")).into()),
     }
 }
 

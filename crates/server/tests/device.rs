@@ -14,8 +14,12 @@ use std::{
     fs::{self, File, Permissions},
     io::{self, ErrorKind, Read, Write},
     iter,
+    mem::MaybeUninit,
     net::{Shutdown, TcpListener, TcpStream},
-    os::unix::{ffi::OsStrExt, fs::PermissionsExt},
+    os::{
+        fd::OwnedFd,
+        unix::{ffi::OsStrExt, fs::PermissionsExt},
+    },
     panic::{self, AssertUnwindSafe},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -37,6 +41,7 @@ use lock::wait_for_lock;
 use oorandom::Rand64;
 use protocol::{Batch, Cursor, Refusal, encode};
 use rusqlite::Connection;
+use rustix::fs::inotify::{self, CreateFlags, WatchFlags};
 use server::{Accounts, Server, Space};
 
 /// Nothing takes this long, unless it never happens.
@@ -941,6 +946,7 @@ fn a_device_that_starts_again_recognises_its_files() {
     let mut first = Computer::new(&process, &folder, "first");
     let mut second = Computer::new(&process, &folder, "second");
     first.write("own", "1");
+    first.write("in its place", "3");
     second.write("from the other one", "2");
     first.sync();
     second.sync();
@@ -948,21 +954,79 @@ fn a_device_that_starts_again_recognises_its_files() {
     second.sync();
     first.sync();
     let observer = Observer::new(&process);
-    assert_eq!(observer.journal().len(), 3);
+    assert_eq!(observer.journal().len(), 4);
 
     first.device = None;
+    first.write("in its place", "4");
     fs::rename(first.path("own"), first.path("moved")).unwrap();
     fs::rename(first.path("from the other one"), first.path("moved too")).unwrap();
     first.write("moved", "edited again");
     first.write("moved too", "edited");
     first.start();
     first.sync();
-    let later = &observer.journal()[3..];
+    let later = &observer.journal()[4..];
     let is_move = |op: &&Op| matches!(op, Op::Move { .. });
     let is_edit = |op: &&Op| matches!(op, Op::Edit { .. });
     assert_eq!(later.iter().filter(is_move).count(), 2, "{later:?}");
-    assert_eq!(later.iter().filter(is_edit).count(), 2, "{later:?}");
-    assert_eq!(later.len(), 4, "{later:?}");
+    assert_eq!(later.iter().filter(is_edit).count(), 3, "{later:?}");
+    assert_eq!(later.len(), 5, "{later:?}");
+}
+
+/// Tells when somebody opens the file.
+struct Opened(OwnedFd);
+
+impl Opened {
+    fn new(path: &Path) -> Self {
+        let events = inotify::init(CreateFlags::NONBLOCK).unwrap();
+        inotify::add_watch(&events, path, WatchFlags::OPEN).unwrap();
+        Self(events)
+    }
+
+    fn has_come(&self) -> bool {
+        let mut buffer = [MaybeUninit::uninit(); 4096];
+        inotify::Reader::new(&self.0, &mut buffer).next().is_ok()
+    }
+}
+
+/// Nothing is synced until the user does something about a file that nobody can read, and the device tries
+/// it again every few seconds until then.
+#[test]
+fn a_first_scan_that_fails_again_does_not_read_everything_again() {
+    let (process, folder) = start("unreadable-at-start");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("closed", "1");
+    first.write("open", "2");
+    first.sync();
+    let closed = first.path("closed");
+    let set_mode = |mode| fs::set_permissions(&closed, Permissions::from_mode(mode)).unwrap();
+    let open = first.path("open");
+    set_mode(0o000);
+    first.start();
+    let device = first.device.as_mut().unwrap();
+    device.sync().unwrap_err();
+    let opened = Opened::new(&open);
+    device.sync().unwrap_err();
+    assert!(!opened.has_come());
+    set_mode(0o600);
+    first.sync();
+}
+
+/// Whoever writes to a pipe waits until somebody opens it, and what they write is lost if that is the
+/// device.
+#[test]
+fn a_pipe_in_the_place_of_a_file_is_not_opened_after_a_restart() {
+    let (process, folder) = start("pipe-at-start");
+    let mut first = Computer::new(&process, &folder, "first");
+    first.write("pipe", "1");
+    first.sync();
+    first.device = None;
+    let pipe = first.path("pipe");
+    fs::remove_file(&pipe).unwrap();
+    run("mkfifo", &[pipe.to_str().unwrap()]);
+    let opened = Opened::new(&pipe);
+    first.start();
+    first.sync();
+    assert!(!opened.has_come());
 }
 
 /// No other platform can have all of these beside each other. On Linux they are names like any other.

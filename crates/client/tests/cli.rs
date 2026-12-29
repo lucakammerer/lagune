@@ -26,6 +26,7 @@ use std::{
 use client::Remote;
 use engine::Content;
 use protocol::{Batch, Cursor};
+use rusqlite::Connection;
 use rustix::process::{Pid, Signal, kill_process};
 use server::Accounts;
 
@@ -1368,6 +1369,41 @@ fn a_deleted_file_and_every_earlier_version_can_be_restored() {
     laptop.restore("a", first).unwrap();
     let _on_laptop = laptop.sync();
     wait_for(both, &[("a", "1"), ("a (conflict)", "not sent yet")]);
+}
+
+/// Whoever types it sees the question for the code. A script gives both at once, as here.
+#[test]
+fn an_account_with_a_second_factor_asks_for_a_code() {
+    let (folder, _process, address) = start("cli-second-factor");
+    let url = format!("http://{address}");
+    let accounts = Connection::open(folder.join("server/accounts.sqlite")).unwrap();
+    let turn_on = "INSERT INTO second_factors SELECT id, zeroblob(20), 0 FROM accounts";
+    accounts.execute(turn_on, ()).unwrap();
+    let code = blake3::hash(b"AAAABBBBCCCCDDDD");
+    let add = "INSERT INTO emergency_codes SELECT id, ?1 FROM accounts";
+    accounts.execute(add, [code.as_bytes()]).unwrap();
+
+    let laptop = Computer::new(&folder, "laptop");
+    let login = |code: &str| {
+        let output = laptop.login(&url, &format!("{PASSWORD}{code}"));
+        let said = String::from_utf8(output.stderr).unwrap();
+        (output.status.success(), said)
+    };
+    for (code, reason) in [("", "in the line after"), ("\nwrong", "clock")] {
+        let (is_done, said) = login(code);
+        let lines: Vec<_> = said.lines().collect();
+        assert!(!is_done && lines.len() == 2, "{said}");
+        assert!(lines[0].starts_with("code from"), "{said}");
+        assert!(lines[1].contains(reason), "{said}");
+    }
+    let add = "INSERT INTO wrong_codes SELECT id, unixepoch() FROM accounts";
+    for _ in 0..20 {
+        accounts.execute(add, ()).unwrap();
+    }
+    let (is_done, said) = login("\n123456");
+    assert!(!is_done && said.contains("two in a row"), "{said}");
+    let (is_done, said) = login("\naaaa-bbbb-cccc-dddd");
+    assert!(is_done, "{said}");
 }
 
 /// A laptop is lost, and its owner has only the desktop.

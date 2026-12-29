@@ -1,4 +1,4 @@
-use alloc::{string::String, vec::Vec};
+use alloc::{collections::BTreeSet, string::String, vec::Vec};
 use core::iter;
 
 use serde::{Deserialize, Serialize};
@@ -123,7 +123,52 @@ fn place_key(id: FileId, node: &Node) -> (FileId, NameKey, FileId) {
     (node.parent, name_key(&node.name), id)
 }
 
+fn is_name(name: &str) -> bool {
+    !matches!(name, "" | "." | "..") && !name.contains(['/', '\0'])
+}
+
 impl Tree {
+    /// All of `nodes`, which is much faster than one [`Op::Create`] after the other. `None` if they are no
+    /// tree.
+    pub fn new(nodes: Map<FileId, Node>) -> Option<Self> {
+        // Sorted, so that no entry of the map has to make room for another one.
+        let keys = nodes.iter().map(|(&id, node)| place_key(id, node));
+        let mut keys: Vec<_> = keys.collect();
+        keys.sort_unstable();
+        if nodes.contains_key(&FileId::ROOT) || !nodes.iter().all(|(_, node)| is_name(&node.name)) {
+            return None;
+        }
+        let is_unique = |same: &[(FileId, NameKey, FileId)]| {
+            let names = same.iter().filter_map(|(_, _, id)| nodes.get(id));
+            let names: BTreeSet<_> = names.map(|node| &node.name).collect();
+            names.len() == same.len()
+        };
+        let mut same = keys.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1));
+        if !same.all(|same| same.len() == 1 || is_unique(same)) {
+            return None;
+        }
+        let children = keys.chunk_by(|a, b| a.0 == b.0);
+        let parents: Vec<_> = children.map(|children| children[0].0).collect();
+        let mut reachable = BTreeSet::from([FileId::ROOT]);
+        for &parent in &parents {
+            let mut way = Vec::new();
+            let mut above = parent;
+            while !reachable.contains(&above) {
+                let node = nodes.get(&above)?;
+                // On a longer way, one of them is there twice.
+                if node.kind != Kind::Folder || way.len() == parents.len() {
+                    return None;
+                }
+                way.push(above);
+                above = node.parent;
+            }
+            reachable.extend(way);
+        }
+        let mut places = Map::default();
+        keys.into_iter().for_each(|key| places.insert(key, ()));
+        Some(Self { nodes, places })
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (FileId, &Node)> {
         self.nodes.iter().map(|(&id, node)| (id, node))
     }
@@ -260,7 +305,7 @@ impl Tree {
 
     /// Whether `id` can be called `name` in `parent`.
     fn check_place(&self, id: FileId, parent: FileId, name: &str) -> Result<(), Error> {
-        if matches!(name, "" | "." | "..") || name.contains(['/', '\0']) {
+        if !is_name(name) {
             return Err(Error::InvalidName);
         }
         if parent != FileId::ROOT {

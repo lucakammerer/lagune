@@ -16,12 +16,16 @@ use argon2::{
     password_hash::{self, PasswordHasher, PasswordVerifier, phc::PasswordHash},
 };
 use protocol::{Cursor, Refusal, Token};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior};
 use tokio::sync::Semaphore;
 
 use crate::{
-    Error, Server, Space, demo::Demo, history::seconds, lock, network, open_database, places,
-    random, web,
+    Error, Server, Space,
+    demo::Demo,
+    history::seconds,
+    lock, network, open_database, places, random,
+    second_factor::{self, Factor},
+    shares, web,
 };
 
 /// In characters, for everybody who chooses one in the app or for the first start.
@@ -29,7 +33,7 @@ pub const SHORTEST_PASSWORD: usize = 12;
 
 pub struct Accounts {
     folder: PathBuf,
-    database: Mutex<Connection>,
+    pub(crate) database: Mutex<Connection>,
     /// The accounts that were used since the start.
     servers: Mutex<HashMap<String, Arc<Server>>>,
     /// What every device has said since the start.
@@ -45,6 +49,8 @@ pub struct Accounts {
     /// them.
     pub(crate) downloads: Arc<Semaphore>,
     pub(crate) answers: Arc<Semaphore>,
+    /// For whoever has a link and no account.
+    pub(crate) visits: shares::Places,
 }
 
 /// From the last `sync` of a device, or the last request of a browser.
@@ -117,6 +123,26 @@ const TABLES: &str = "
     CREATE TRIGGER IF NOT EXISTS sign_out AFTER DELETE ON devices BEGIN
         INSERT OR IGNORE INTO signed_out VALUES (old.device, old.account);
     END;
+    -- Whoever signs in to one of these accounts needs a code too. An older server knows nothing of it.
+    CREATE TABLE IF NOT EXISTS second_factors (
+        account TEXT PRIMARY KEY REFERENCES accounts,
+        -- As it is, because without it nobody could say whether a code is right.
+        secret BLOB NOT NULL,
+        -- The step of the last code that was used, so that nobody can use it again, or one before it.
+        latest INTEGER NOT NULL
+    ) STRICT;
+    -- The hash of each code for an emergency that was not used yet.
+    CREATE TABLE IF NOT EXISTS emergency_codes (
+        account TEXT NOT NULL REFERENCES accounts,
+        code BLOB NOT NULL,
+        PRIMARY KEY (account, code)
+    ) STRICT, WITHOUT ROWID;
+    -- When somebody had the right password and a wrong code, in seconds since 1970. In here, so that a
+    -- restart does not forget it.
+    CREATE TABLE IF NOT EXISTS wrong_codes (
+        account TEXT NOT NULL REFERENCES accounts,
+        time INTEGER NOT NULL
+    ) STRICT;
     COMMIT;
 ";
 
@@ -157,6 +183,7 @@ impl Accounts {
             )?;
             change.commit()?;
         }
+        database.execute_batch(shares::TABLE)?;
         for id in database
             .prepare("SELECT id FROM accounts")?
             .query_map((), |row| row.get::<_, String>(0))?
@@ -189,6 +216,7 @@ impl Accounts {
             uploads: Arc::new(Semaphore::new(web::UPLOADS)),
             downloads: Arc::new(Semaphore::new(web::DOWNLOADS)),
             answers: places::memory(network::ANSWERS),
+            visits: shares::Places::default(),
         }
     }
 
@@ -235,23 +263,15 @@ impl Accounts {
 
     /// Adds a device to the account. Its user knows it by the name `device`.
     pub fn login(&self, name: &str, password: &str, device: &str) -> Result<Token, Error> {
-        self.add(name, password, device, false)
+        self.add(name, password, None, device, false)
     }
 
-    /// The same for a browser.
-    pub(crate) fn login_browser(
+    /// The same for a device or a browser, with a `code` if the account has a second factor.
+    pub(crate) fn add(
         &self,
         name: &str,
         password: &str,
-        device: &str,
-    ) -> Result<Token, Error> {
-        self.add(name, password, device, true)
-    }
-
-    fn add(
-        &self,
-        name: &str,
-        password: &str,
+        code: Option<&str>,
         device: &str,
         is_browser: bool,
     ) -> Result<Token, Error> {
@@ -262,25 +282,19 @@ impl Accounts {
         // Random and not the next one: the journal still knows the number of a revoked device, and
         // that of one that a restored backup of the accounts has forgotten.
         let number = i64::from_ne_bytes(random()?);
-        let now = is_browser.then(seconds);
-        // Not if somebody has changed the password since it was looked at.
-        let added = lock(&self.database).execute(
-            "INSERT INTO devices SELECT ?1, id, ?3, ?4, ?5, ?6, ?6 FROM accounts
-             WHERE id = ?2 AND password = ?7",
-            (
-                number,
-                account,
-                device,
-                key(&token),
-                is_browser,
-                now,
-                expected,
-            ),
-        )?;
-        match added {
-            1 => Ok(token),
-            _ => Err(Refusal::Denied.into()),
+        let mut database = lock(&self.database);
+        let change = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !is_still(&change, &account, &expected)? {
+            return Err(Refusal::Denied.into());
         }
+        let change = with_code(change, &account, code)?;
+        let began = is_browser.then(seconds);
+        change.execute(
+            "INSERT INTO devices VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)",
+            (number, account, device, key(&token), is_browser, began),
+        )?;
+        change.commit()?;
+        Ok(token)
     }
 
     /// The id of the account and what is stored of its password. `None` if one of the two is wrong.
@@ -297,14 +311,7 @@ impl Accounts {
             hash(password)?;
             return Ok(None);
         };
-        let expected = PasswordHash::new(&stored).map_err(io::Error::other)?;
-        match Argon2::default().verify_password(password.as_bytes(), &expected) {
-            Err(password_hash::Error::PasswordInvalid) => Ok(None),
-            result => {
-                result.map_err(io::Error::other)?;
-                Ok(Some((account, stored)))
-            }
-        }
+        Ok(is_right(password, &stored)?.then_some((account, stored)))
     }
 
     /// For whoever runs the server and has forgotten it. All browsers are signed out, and `with_devices`
@@ -314,30 +321,28 @@ impl Accounts {
         let new = hash(new)?.to_string();
         let mut database = lock(&self.database);
         let change = database.transaction()?;
-        let account: Option<String> = change
-            .query_row("SELECT id FROM accounts WHERE name = ?1", [name], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        let Some(account) = account else {
+        let Some(account) = id_of(&change, name)? else {
             return Ok(false);
         };
         change.execute(
             "UPDATE accounts SET password = ?2 WHERE id = ?1",
             (&account, new),
         )?;
+        second_factor::forget_wrong_codes(&change, &account)?;
         delete(&change, &account, browsers_or_all(with_devices), None, None)?;
         change.commit()?;
         Ok(true)
     }
 
-    /// The same for somebody who is signed in with `token` and knows the old one. This browser stays.
-    /// False if the old password is wrong. `turn` ends when both are hashed, because everybody who signs
-    /// in waits for it, and nobody should wait for the journal of somebody else.
+    /// The same for somebody who is signed in with `token` and knows the old one, with a `code` if the
+    /// account has a second factor. This browser stays. False if the old password is wrong. `turn` ends
+    /// when both are hashed, because everybody who signs in waits for it, and nobody should wait for the
+    /// journal of somebody else.
     pub(crate) fn change_password(
         &self,
         token: &Token,
         old: &str,
+        code: Option<&str>,
         new: &str,
         with_devices: bool,
         turn: impl Send,
@@ -352,22 +357,129 @@ impl Accounts {
         let (device, server) = self.enter(token)?;
         {
             let mut database = lock(&self.database);
-            let change = database.transaction()?;
+            let change = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
             // That took a while, and somebody may have signed out this one, or changed the password too.
             find(&change, token)?;
-            let changed = change.execute(
-                "UPDATE accounts SET password = ?2 WHERE id = ?1 AND password = ?3",
-                (&account, new, stored),
-            )?;
-            if changed == 0 {
+            if !is_still(&change, &account, &stored)? {
                 return Ok(false);
             }
+            let change = with_code(change, &account, code)?;
+            change.execute(
+                "UPDATE accounts SET password = ?2 WHERE id = ?1",
+                (&account, new),
+            )?;
+            second_factor::forget_wrong_codes(&change, &account)?;
             let kind = browsers_or_all(with_devices);
             delete(&change, &account, kind, None, Some(device))?;
             change.commit()?;
         }
         self.forget(&account, Some(&server))?;
         Ok(true)
+    }
+
+    /// What there is to say about the second factor of the account of `token`. Here and for whatever
+    /// changes it, `None` means that the password is wrong. For `turn` see [`Self::change_password`].
+    pub(crate) fn second_factor(
+        &self,
+        token: &Token,
+        password: &str,
+        turn: impl Send,
+    ) -> Result<Option<Factor>, Error> {
+        let name = self.name(token)?;
+        self.with_password(token, password, turn, |database, account| {
+            second_factor::look(&database, account, &name, seconds())
+        })
+    }
+
+    /// The codes for an emergency, which nobody can see again. `key` is from [`Self::second_factor`].
+    pub(crate) fn turn_on_second_factor(
+        &self,
+        token: &Token,
+        password: &str,
+        key: &str,
+        code: &str,
+        turn: impl Send,
+    ) -> Result<Option<Vec<String>>, Error> {
+        self.with_password(token, password, turn, |change, account| {
+            let codes = second_factor::turn_on(&change, account, key, code, seconds())?;
+            change.commit()?;
+            Ok(codes)
+        })
+    }
+
+    /// New codes for an emergency instead of those from before.
+    pub(crate) fn renew_codes(
+        &self,
+        token: &Token,
+        password: &str,
+        code: Option<&str>,
+        turn: impl Send,
+    ) -> Result<Option<Vec<String>>, Error> {
+        self.with_password(token, password, turn, |change, account| {
+            let change = with_code(change, account, code)?;
+            let codes = second_factor::renew_codes(&change, account)?;
+            change.commit()?;
+            Ok(codes)
+        })
+    }
+
+    pub(crate) fn turn_off_second_factor(
+        &self,
+        token: &Token,
+        password: &str,
+        code: Option<&str>,
+        turn: impl Send,
+    ) -> Result<Option<()>, Error> {
+        self.with_password(token, password, turn, |change, account| {
+            let change = with_code(change, account, code)?;
+            second_factor::turn_off(&change, account)?;
+            Ok(change.commit()?)
+        })
+    }
+
+    /// Whether the account with this name has a second factor.
+    pub fn has_second_factor(&self, name: &str) -> Result<bool, Error> {
+        let factor = "SELECT 1 FROM second_factors JOIN accounts ON id = account WHERE name = ?1";
+        Ok(lock(&self.database).prepare(factor)?.exists([name])?)
+    }
+
+    /// The same without a code, for whoever runs the server. A server that runs meanwhile notices it at
+    /// once. False if there is no such account.
+    pub fn reset_second_factor(&self, name: &str) -> Result<bool, Error> {
+        let mut database = lock(&self.database);
+        let change = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let Some(account) = id_of(&change, name)? else {
+            return Ok(false);
+        };
+        second_factor::turn_off(&change, &account)?;
+        change.commit()?;
+        Ok(true)
+    }
+
+    /// Does `work` with the account of `token`, while nobody else changes anything. It has to commit what it
+    /// changes.
+    fn with_password<T>(
+        &self,
+        token: &Token,
+        password: &str,
+        turn: impl Send,
+        work: impl FnOnce(Transaction, &str) -> Result<T, Error>,
+    ) -> Result<Option<T>, Error> {
+        let verified = {
+            let _turn = turn;
+            self.verify(&self.name(token)?, password)?
+        };
+        let Some((account, stored)) = verified else {
+            return Ok(None);
+        };
+        let mut database = lock(&self.database);
+        let change = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        // As in `sign_out`.
+        find(&change, token)?;
+        if !is_still(&change, &account, &stored)? {
+            return Ok(None);
+        }
+        Ok(Some(work(change, &account)?))
     }
 
     /// Every browser of the account, the one that was used last first.
@@ -422,10 +534,7 @@ impl Accounts {
             // token and the password count as they are now.
             let change = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
             let (current, _) = find(&change, token)?;
-            let is_the_same = change
-                .prepare_cached("SELECT 1 FROM accounts WHERE id = ?1 AND password = ?2")?
-                .exists((&account, stored))?;
-            if !is_the_same {
+            if !is_still(&change, &account, &stored)? {
                 return Ok(false);
             }
             let kept = one.is_none().then_some(current);
@@ -503,21 +612,29 @@ impl Accounts {
             return demo.enter(token);
         }
         let (device, account) = self.find(token)?;
-        let server = match lock(&self.servers).entry(account) {
+        Ok((device, self.server(account)?))
+    }
+
+    /// The files of the account with this id.
+    pub(crate) fn server(&self, account: String) -> Result<Arc<Server>, Error> {
+        Ok(match lock(&self.servers).entry(account) {
             Entry::Occupied(entry) => entry.get().clone(),
             Entry::Vacant(entry) => {
                 let folder = self.folder.join(entry.key());
-                let server = Server::open_with(&folder, self.space.clone(), None)?;
-                entry.insert(server.into()).clone()
+                let server = Arc::new(Server::open_with(&folder, self.space.clone(), None)?);
+                self.space.share(&server);
+                entry.insert(server).clone()
             }
-        };
-        Ok((device, server))
+        })
     }
 
     /// [`Server::collect`] for every account that was used since the start. The others do not grow. Also
-    /// removes the browsers whose time is over.
+    /// removes the browsers and the links whose time is over.
     pub(crate) fn collect(&self, days: Option<u32>) {
         self.expire(None);
+        if let Err(error) = shares::delete_expired(&lock(&self.database)) {
+            eprintln!("{error:?}");
+        }
         let servers: Vec<_> = lock(&self.servers).values().cloned().collect();
         for server in servers {
             if let Err(error) = server.collect(seconds(), days) {
@@ -642,7 +759,7 @@ impl Accounts {
     }
 
     /// The name of the account that a device belongs to.
-    fn name(&self, token: &Token) -> Result<String, Error> {
+    pub(crate) fn name(&self, token: &Token) -> Result<String, Error> {
         let sql =
             "SELECT accounts.name FROM devices JOIN accounts ON id = account WHERE token = ?1";
         lock(&self.database)
@@ -651,6 +768,35 @@ impl Accounts {
             .optional()?
             .ok_or(Refusal::Denied.into())
     }
+}
+
+fn id_of(database: &Connection, name: &str) -> Result<Option<String>, Error> {
+    let account = "SELECT id FROM accounts WHERE name = ?1";
+    let id = database.query_row(account, [name], |row| row.get(0));
+    Ok(id.optional()?)
+}
+
+/// `change` again if the account needs no code or `code` is right. Nothing else can be in it before that,
+/// because a wrong one counts and is written although the rest does not happen.
+fn with_code<'a>(
+    change: Transaction<'a>,
+    account: &str,
+    code: Option<&str>,
+) -> Result<Transaction<'a>, Error> {
+    match second_factor::check(&change, account, code, seconds()) {
+        Ok(()) => Ok(change),
+        Err(error) => {
+            change.commit()?;
+            Err(error)
+        }
+    }
+}
+
+/// False if somebody has changed the password since it was looked at. `stored` is from
+/// [`Accounts::verify`].
+fn is_still(change: &Connection, account: &str, stored: &str) -> Result<bool, Error> {
+    let same = "SELECT 1 FROM accounts WHERE id = ?1 AND password = ?2";
+    Ok(change.prepare_cached(same)?.exists((account, stored))?)
 }
 
 /// Which ones a new password signs out, for [`delete`].
@@ -691,7 +837,7 @@ fn close_to_others(path: &Path) -> io::Result<()> {
     }
 }
 
-fn find(database: &Connection, token: &Token) -> Result<(i64, String), Error> {
+pub fn find(database: &Connection, token: &Token) -> Result<(i64, String), Error> {
     let (device, account, _) = look_up(database, token)?;
     Ok((device, account))
 }
@@ -710,12 +856,21 @@ fn look_up(database: &Connection, token: &Token) -> Result<(i64, String, bool), 
 }
 
 /// What the database knows of a token. It is random, so unlike a password it needs no slow hash.
-fn key(token: &Token) -> [u8; 32] {
+pub fn key(token: &Token) -> [u8; 32] {
     blake3::hash(token).into()
 }
 
 /// The parameters and the salt are in the result, so other ones later do not lock anyone out.
-fn hash(password: &str) -> io::Result<PasswordHash> {
+pub fn hash(password: &str) -> io::Result<PasswordHash> {
     let hash = Argon2::default().hash_password(password.as_bytes());
     hash.map_err(io::Error::other)
+}
+
+/// Whether `stored` is a [`hash`] of it.
+pub fn is_right(password: &str, stored: &str) -> io::Result<bool> {
+    let expected = PasswordHash::new(stored).map_err(io::Error::other)?;
+    match Argon2::default().verify_password(password.as_bytes(), &expected) {
+        Err(password_hash::Error::PasswordInvalid) => Ok(false),
+        result => result.map(|()| true).map_err(io::Error::other),
+    }
 }

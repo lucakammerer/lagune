@@ -31,6 +31,7 @@ const ICONS = {
   file: "M6 3.5h8.5L18.5 7.5V20.5H6zM9.5 11.5h5.5M9.5 15.5h5.5",
   folder: "M3.5 6h6l2 2.5h9V19h-17z",
   grid: "M5 5h5.5v5.5H5zM13.5 5H19v5.5h-5.5zM5 13.5h5.5V19H5zM13.5 13.5H19V19h-5.5z",
+  link: "M10 14a4 4 0 005.7 0l3-3A4 4 0 0013 5.3l-1 1M14 10a4 4 0 00-5.7 0l-3 3a4 4 0 005.7 5.7l1-1",
   list: "M9 7h11M9 12h11M9 17h11M4.5 7h.01M4.5 12h.01M4.5 17h.01",
   more: "M6 12h.01M12 12h.01M18 12h.01",
   move: "M3.5 6h6l2 2.5h9V19h-17zM9 13.75h6M12.5 11.25l2.5 2.5-2.5 2.5",
@@ -572,6 +573,30 @@ export interface Action {
   isDangerous?: boolean;
   /** One of several, and the one that counts now. */
   isOn?: boolean;
+}
+
+/** Something to do as soon as `dialog` is gone, because the next window has the focus only then. */
+export function afterwards(dialog: HTMLDialogElement, act: () => void): void {
+  if (dialog.open) dialog.addEventListener("close", act, { once: true });
+  else act();
+}
+
+/** One line in a window. */
+export function rowOf(label: Node | string, ...rest: (Node | string)[]): HTMLElement {
+  return create("div", { className: "sr-row" }, create("div", {}, label), ...rest);
+}
+
+/** A text to take elsewhere, below a line with a button for that. `label` is what a screen reader says of it. */
+export function copyable(title: string, text: string, label: string): HTMLElement[] {
+  const copy = button("link", words.copy, async () => {
+    // Without TLS the browser does not have it.
+    const isCopied = await (async () => navigator.clipboard.writeText(text))().then(() => true, () => false);
+    if (isCopied) say(words.copied);
+    else warn(words.notCopied);
+  });
+  copy.ariaLabel = label;
+  const row = create("div", { className: "sr-row" }, create("b", { textContent: title }), copy);
+  return [row, create("pre", { tabIndex: 0, textContent: text })];
 }
 
 /** Where a menu belongs: a button, or the place that was pressed. */

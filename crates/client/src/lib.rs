@@ -36,6 +36,8 @@ pub enum Error {
     Failed(io::Error),
     /// Something on this computer is not possible, for example because the disk is full.
     Disk(io::Error),
+    /// The password is right, but the account has a second factor. For [`login_with_code`].
+    CodeNeeded,
     /// The user wants nothing to be sent or changed now, see [`Remote::paused_by`].
     Paused,
 }
@@ -54,9 +56,25 @@ impl Display for Error {
                 "the disk of the server is almost full, so it takes nothing new. It stays here and is \
                  sent as soon as there is space again"
             ),
+            Self::Refused(Refusal::WrongCode) => write!(
+                f,
+                "the code is wrong, or it was used before. If it is the one that your phone shows \
+                 now, its clock or that of the server may be wrong. One for an emergency works anyway"
+            ),
+            Self::Refused(Refusal::TwoCodes) => write!(
+                f,
+                "there were many wrong codes with the right password, so one is not enough now. Sign \
+                 in again and type two in a row, for example 123456 654321: the one that your phone \
+                 shows now, and then the next one. One for an emergency works too. If the wrong ones \
+                 were not yours, somebody knows your password, so change it"
+            ),
             Self::Refused(refusal) => write!(f, "the server refused: {refusal:?}"),
             Self::Failed(error) => write!(f, "no valid answer from the server: {error}"),
             Self::Disk(error) => write!(f, "{error}"),
+            Self::CodeNeeded => write!(
+                f,
+                "the account has a second factor, so a code is needed in the line after the password"
+            ),
             Self::Paused => write!(f, "the sync is paused"),
         }
     }
@@ -78,6 +96,19 @@ impl From<ureq::Error> for Error {
 /// as for [`Remote::new`].
 pub fn login(url: &str, name: &str, password: &str, device: &str) -> Result<(i64, Token), Error> {
     ask(&agent(), url, "login", "", &(name, password, device))
+}
+
+/// The same with a code of the second factor, or one for an emergency. An older server does not
+/// understand that, but only a newer one asks for it.
+pub fn login_with_code(
+    url: &str,
+    name: &str,
+    password: &str,
+    device: &str,
+    code: &str,
+) -> Result<(i64, Token), Error> {
+    let question = (name, password, device, Some(code));
+    ask(&agent(), url, "login", "", &question)
 }
 
 /// The connection of a device that is logged in.
@@ -216,6 +247,10 @@ fn ask<T: DeserializeOwned>(
     let mut answer = request
         .header("Authorization", authorization)
         .send(encode(question))?;
+    // From anywhere else it is not from the server.
+    if what == "login" && answer.status() == 426 {
+        return Err(Error::CodeNeeded);
+    }
     if answer.status() != 200 {
         let hint = match answer.status().as_u16() {
             404 => ". It may be older than this program",

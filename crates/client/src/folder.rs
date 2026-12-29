@@ -1658,7 +1658,11 @@ impl Folder {
         };
         // What is about to be there may be the only version of its user, unlike what is `PARTIAL`.
         let complete = make_folder(&unfinished, COMPLETE)?;
-        relocate(&unfinished, PARTIAL, &complete, &name)?;
+        if let Err(error) = relocate(&unfinished, PARTIAL, &complete, &name) {
+            // Its rights are those of the old version, and that one may be protected.
+            clear(&unfinished)?;
+            return Err(error.into());
+        }
         let exchange = || renameat_with(&complete, &name, &folder, &name, RenameFlags::EXCHANGE);
         if let Err(error) = exchange() {
             unlinkat(&complete, &name, AtFlags::empty())?;
@@ -2351,16 +2355,24 @@ fn download(
 }
 
 /// Deletes [`PARTIAL`] in `unfinished`, whatever it is.
-fn clear(unfinished: &OwnedFd) -> Result<(), Errno> {
+fn clear(unfinished: &OwnedFd) -> io::Result<()> {
     let clear = |flags| match unlinkat(unfinished, PARTIAL, flags) {
         Err(Errno::NOENT) => Ok(()),
         result => result,
     };
-    match clear(AtFlags::empty()) {
+    let result = match clear(AtFlags::empty()) {
         // The second one is what macOS says about a folder.
         Err(error @ (Errno::ISDIR | Errno::PERM)) => clear(AtFlags::REMOVEDIR).map_err(|_| error),
+        // It has the list of a file that nobody may delete.
+        Err(Errno::ACCESS) if system::unprotect(unfinished, PARTIAL).is_ok() => {
+            clear(AtFlags::empty())
+        }
         result => result,
-    }
+    };
+    result.map_err(|error| {
+        let message = format!("cannot delete \"{UNFINISHED}/{PARTIAL}\": {error}");
+        io::Error::new(error.kind(), message)
+    })
 }
 
 /// Never replaces anything.

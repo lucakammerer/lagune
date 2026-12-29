@@ -537,3 +537,10 @@ fn place(file: impl AsFd) -> Result<PathBuf, Errno> {
 pub(super) fn make_private(folder: &OwnedFd) -> io::Result<()> {
     set_acl(folder, &[])
 }
+
+/// Makes it possible to delete `name` in `folder`, whatever its access control list says.
+pub(super) fn unprotect(folder: &OwnedFd, name: &str) -> io::Result<()> {
+    let stat = statat(folder, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let place = format!("/.vol/{}/{}", stat.st_dev, stat.st_ino);
+    exacl::setfacl(&[place], &[], None)
+}

@@ -2910,6 +2910,34 @@ fn a_file_that_moves_after_many_folders_left_does_not_look_deleted() {
     assert!(device.paths().contains("b/x"), "{:?}", device.paths());
 }
 
+/// Its user has protected a file, and then a new version of it arrives.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_protected_file_does_not_stop_the_others() {
+    let mut device = Device::new("protected");
+    device.write("a", "old");
+    device.sync();
+    let path = device.path.join("a");
+    let change = |args: &[&str]| {
+        let status = Command::new("chmod").args(args).arg(&path).status();
+        assert!(status.unwrap().success(), "{args:?}");
+    };
+    change(&["+a", "everyone deny delete"]);
+    device.scan();
+    let (id, content) = (device.id("a"), content("new"));
+    let op = Op::Edit { id, content };
+    let error = device.folder.apply(&op, &mut &b"new"[..]).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    device.write("b", "b");
+    device.scan();
+    assert!(device.paths().contains("b"));
+    assert_eq!(device.read("a"), "old");
+    change(&["-N"]);
+    device.scan();
+    assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
+    assert_eq!(device.read("a"), "new");
+}
+
 /// Only its other name is still where it was, and there is no event about the move.
 #[cfg(target_os = "macos")]
 #[test]

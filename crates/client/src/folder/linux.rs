@@ -299,3 +299,8 @@ pub(super) fn composed(text: &str) -> String {
 pub(super) fn make_private(_: &OwnedFd) -> io::Result<()> {
     Ok(())
 }
+
+/// Whoever may change a folder may delete what is in it.
+pub(super) fn unprotect(_: &OwnedFd, _: &str) -> io::Result<()> {
+    Err(Errno::ACCESS.into())
+}

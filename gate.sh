@@ -30,9 +30,10 @@ seeds() { cargo run --release --locked -p sim -- --seconds 60; }
 crates() { cargo test --workspace --exclude server --exclude sim --locked; }
 # What works on macOS too. All of it is also in `crates`. The Git of Apple, because Homebrew's is too new.
 mac() { PATH=/usr/bin:$PATH cargo test --locked -p engine -p protocol -p storage; }
-# The app and the website, in the installed Google Chrome.
+# The app and the website, in the installed Google Chrome. What browsers do with files, in the others too.
 web() {
   [ -e web/node_modules ] || npm --prefix web ci --ignore-scripts
+  (cd web && npx playwright-core install firefox webkit)
   npm --prefix web test
 }
 # The app with the server itself. `web` has one that is only for the tests.

@@ -343,6 +343,8 @@ export class Files {
   }
 }
 
+const MIB = 1024 * 1024;
+
 export function newId(): string {
   return randomBytes(16).toString("hex");
 }
@@ -383,6 +385,8 @@ export interface Server {
   policy: string;
   /** No upload is read to its end before that. */
   hold: Promise<void> | undefined;
+  /** No file that came in parts is there before that. The real server reads all of it again. */
+  end: Promise<void> | undefined;
   /** Changes are done at once, but nobody hears of it before that. */
   late: Promise<void> | undefined;
   revokeAll(): void;
@@ -424,6 +428,37 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     const place = files.place(parent, name);
     if (old) throw new Refusal(409, "taken");
     files.put(device, { id, ...place, bytes });
+  };
+
+  /** Of files that come in parts, by the cookie and what the browser calls the upload. */
+  const partials = new Map<string, { bytes: Buffer; isDone: boolean; end?: Promise<void> | undefined }>();
+
+  const part = async (session: Session, key: string, headers: IncomingMessage["headers"], bytes: Buffer) => {
+    const { files, device } = session;
+    const { id, parent, name, seen } = json(String(headers["lagune-file"]));
+    const { start, size } = json(String(headers["lagune-part"]));
+    if (typeof start !== "number" || typeof size !== "number") throw new Refusal(400);
+    const partial = partials.get(key) ?? { bytes: Buffer.of(), isDone: false };
+    partials.set(key, partial);
+    // One after the other, whoever has hung up meanwhile.
+    await partial.end;
+    if (partial.isDone) return { arrived: size };
+    // Before anything of it counts. If it is as large as what is there, it may be the same.
+    const there = [...files.tree.values()].find((node) => node.parent === parent && node.name === name);
+    if (seen !== undefined) files.get(id);
+    else if (there?.bytes?.length !== size) files.place(parent, name);
+    if (start === partial.bytes.length) {
+      const all = Buffer.concat([partial.bytes, bytes]);
+      // The real one keeps whole chunks, wherever they end.
+      partial.bytes = all.subarray(0, all.length < size ? all.length - (all.length % MIB) : size);
+    }
+    if (partial.bytes.length === size) {
+      partial.end = server.end;
+      await server.end;
+      upload(files, device, headers, partial.bytes);
+      partial.isDone = true;
+    }
+    return { arrived: partial.bytes.length };
   };
 
   const change = (files: Files, device: string, what: string, body: Record<string, unknown>) => {
@@ -582,7 +617,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       return;
     }
     const policy = isDemo ? DEMO_POLICY : PAGE_POLICY;
-    const cookie = /(?:^|; )__Host-token=(\w+)/.exec(request.headers.cookie ?? "")?.[1] ?? "";
+    const cookie = /(?:^|; )(?:__Host-|lagune-)token=(\w+)/.exec(request.headers.cookie ?? "")?.[1] ?? "";
     const visitor = { id: "", name: "demo", files: filesOf("ada"), device: "visitor", seen: 0 };
     const session = isDemo ? visitor : sessions.get(cookie);
     if (url.pathname === base) {
@@ -619,13 +654,16 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       response.writeHead(303, { location: server.elsewhere }).end();
       return;
     }
-    const isChange = request.method === "POST" && !/(log(in|out)|password|(browsers|devices).out)$/.test(url.pathname);
+    const isChange = request.method === "POST" && !/(log(in|out)|password|(browsers|devices|part).(out|end))$/.test(url.pathname);
     const lost = isChange ? server.lose[0] : undefined;
     if (isChange) server.lose = server.lose.slice(1);
     let status = 200;
     let answer: object | Buffer = {};
     try {
-      if (request.headers["sec-fetch-site"] !== "same-origin") throw new Refusal(403);
+      const { host, origin, "sec-fetch-site": from } = request.headers;
+      // Without TLS, some Safaris say only this.
+      const isOurs = from === undefined && (origin === `http://${host}` || "lagune-account" in request.headers);
+      if (from !== "same-origin" && !isOurs) throw new Refusal(403);
       const [what = "", id = ""] = url.pathname.slice(`${base}web/`.length).split("/");
       if (isDemo && server.isOver) throw new Refusal(401, "demo_over");
       if (isDemo && ["login", "logout", "devices", "browsers", "password"].includes(what)) throw new Refusal(404);
@@ -636,9 +674,14 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       const isOther = session && sender !== undefined && sender !== encodeURIComponent(session.name);
       if (what !== "login" && isOther) throw new Refusal(401, "other_account");
       const parts: Buffer[] = [];
-      for await (const part of request) {
-        parts.push(part);
-        if (what === "upload") await server.hold;
+      try {
+        for await (const part of request) {
+          parts.push(part);
+          if (what === "upload" || what === "part") await server.hold;
+        }
+      } catch (error) {
+        // What has arrived of a part counts.
+        if (what !== "part") throw error;
       }
       const bytes = Buffer.concat(parts);
       if (lost === "b") {
@@ -656,8 +699,11 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
         signedIn += 1;
         const { files } = account;
         sessions.set(token, { id: String(signedIn), name: String(name), files, device: String(device), seen });
-        const rules = "Path=/; Secure; HttpOnly; SameSite=Strict";
-        response.setHeader("set-cookie", `__Host-token=${token}; ${rules}`);
+        const rules = "Path=/; HttpOnly; SameSite=Strict";
+        // Without TLS it takes no other one. The real server gives this one to all browsers there.
+        const isSafari = /AppleWebKit(?!.*Chrome)/.test(request.headers["user-agent"] ?? "");
+        const own = isSafari ? `lagune-token=${token}` : `__Host-token=${token}; Secure`;
+        response.setHeader("set-cookie", `${own}; ${rules}`);
       } else if (session) {
         const { files, device } = session;
         if (what === "logout") sessions.delete(cookie);
@@ -669,6 +715,11 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
         } else if (what === "devices" && request.method === "POST") signOutDevices(session, json(bytes.toString()));
         else if (what === "password") changePassword(session, json(bytes.toString()));
         else if (what === "upload") upload(files, device, request.headers, bytes);
+        else if (what === "part" && id === "end") partials.delete(`${cookie} ${json(bytes.toString())["upload"]}`);
+        else if (what === "part") {
+          const { upload } = json(String(request.headers["lagune-part"]));
+          answer = await part(session, `${cookie} ${upload}`, request.headers, bytes);
+        }
         else if (request.method === "POST") answer = change(files, device, what, json(bytes.toString()));
         else answer = look(files, what, id, url.searchParams);
       }
@@ -715,6 +766,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     devices: [],
     policy: PAGE_POLICY,
     hold: undefined,
+    end: undefined,
     late: undefined,
     revokeAll: () => sessions.clear(),
     close: () => {

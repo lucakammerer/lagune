@@ -1005,6 +1005,31 @@ fn an_upload_that_fails_leaves_its_space_to_others() {
     assert!(second.get(&format!("file/{:032x}", 3)).body == bytes);
 }
 
+/// Whoever leaves in the middle keeps no space from the others.
+#[test]
+fn a_visitor_sends_a_file_in_parts() {
+    const FREE: u64 = 17_000_000;
+    let space = Space::measured(1, || Ok(FREE));
+    let (address, _) = start("site-parts", Limits::default(), space);
+    let [one, other] = [7, 8].map(|it| Visitor::new(&address, &format!("203.0.113.{it}")));
+    let send = |start: usize, size: usize, bytes: &[u8]| {
+        let place = at(1, "in parts").to_string();
+        let part = json!({ "upload": "1", "start": start, "size": size }).to_string();
+        let headers = [("lagune-file", &*place), ("lagune-part", &*part)];
+        one.ask("POST /demo/web/part", &headers, bytes)
+    };
+    let bytes = random_bytes("in parts", 16_000_000);
+    let much = send(0, 50_000_000, &bytes[..5_000_000]);
+    assert_eq!(much.outcome(), refused(507, "demo_full"));
+    let answer = send(0, bytes.len(), &bytes[..5_000_000]).json();
+    let next = usize::try_from(answer["arrived"].as_u64().unwrap()).unwrap();
+    assert!(next > 0);
+    assert_eq!(other.upload(2, "whole", &bytes[..12_000_000]), done());
+    let answer = send(next, bytes.len(), &bytes[next..]).json();
+    assert_eq!(answer, json!({ "arrived": bytes.len() }));
+    assert!(one.get(&format!("file/{:032x}", 1)).body == bytes);
+}
+
 /// Each of them needs a little memory, also if it only waits.
 #[test]
 fn an_address_has_only_so_many_requests_at_once() {

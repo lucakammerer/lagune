@@ -145,6 +145,7 @@ const de = {
     // Uploading
     uploads: "Uploads",
     sending: "Wird hochgeladen",
+    checking: "Wird geprüft",
     uploadingNow: (number) => number === 1 ? "1 Datei lädt hoch" : `${count(number)} Dateien laden hoch`,
     uploading: (number, all) => `${count(number)} von ${count(all)} hochgeladen`,
     uploaded: (number) => number === 1 ? "1 Datei hochgeladen." : `${count(number)} Dateien hochgeladen.`,
@@ -242,6 +243,7 @@ const de = {
         server: "Der Server hat ein Problem.",
     },
     unreadable: "Das ist ein Ordner oder eine Datei, die sich nicht lesen lässt.",
+    edited: "Die Datei hat sich beim Hochladen geändert oder ist nicht mehr da.",
     problem: {
         empty: "Gib einen Namen ein.",
         sign: "Ein Name darf keinen Schrägstrich enthalten.",
@@ -384,6 +386,7 @@ const en = {
     unknownDate: "Date unknown",
     uploads: "Uploads",
     sending: "Uploading",
+    checking: "Checking",
     uploadingNow: (number) => (number === 1 ? "Uploading 1 file" : `Uploading ${count(number)} files`),
     uploading: (number, all) => `${count(number)} of ${count(all)} uploaded`,
     uploaded: (number) => (number === 1 ? "1 file uploaded." : `${count(number)} files uploaded.`),
@@ -478,6 +481,7 @@ const en = {
         server: "The server has a problem.",
     },
     unreadable: "This is a folder, or a file that cannot be read.",
+    edited: "The file has changed during the upload or is not there any more.",
     problem: {
         empty: "Enter a name.",
         sign: "A name cannot have a slash in it.",

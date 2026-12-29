@@ -11,6 +11,7 @@ mod places;
 mod sign_ins;
 mod space;
 mod trash;
+mod uploads;
 mod web;
 
 use std::{
@@ -34,6 +35,7 @@ use demo::Quota;
 use garbage::{Sending, Uses};
 use history::{History, seconds};
 use space::Reserved;
+use uploads::Uploads;
 
 pub use accounts::{Accounts, SHORTEST_PASSWORD};
 pub use demo::{Limit, Limits};
@@ -109,6 +111,8 @@ pub struct Server {
     answers: Arc<Semaphore>,
     /// What each device is sending.
     sent: Mutex<HashMap<i64, Arc<Mutex<Sending>>>>,
+    /// What browsers are sending in parts.
+    unfinished: Uploads,
     space: Arc<Space>,
     /// Only for a visitor of the demo.
     quota: Option<Arc<Quota>>,
@@ -214,6 +218,7 @@ impl Server {
             downloads: Arc::new(Semaphore::new(web::DOWNLOADS_OF_ONE)),
             answers: places::memory(network::ANSWERS_OF_ONE),
             sent: Mutex::default(),
+            unfinished: Uploads::default(),
             space,
             quota,
         })
@@ -232,15 +237,15 @@ impl Server {
         Ok(journal.database.query_row(shorter, (), |_| Ok(()))?)
     }
 
-    /// For a file of `len` bytes that comes with one request, if somebody knows that. Nobody else gets its
-    /// space meanwhile.
+    /// For a file of `len` bytes from a browser, if somebody knows that. Nobody else gets its space
+    /// meanwhile.
     fn begin(&self, len: Option<u64>) -> Result<Sending, Error> {
         if let (Some(quota), Some(len)) = (&self.quota, len) {
             quota.check(len)?;
         }
         Ok(Sending {
             held: Some(self.hold(&Batch::new())),
-            reserved: len.map(|len| self.space.reserve_file(len)).transpose()?,
+            reserved: len.map(|len| self.reserve_file(len)).transpose()?,
             new: Vec::new(),
         })
     }
@@ -248,6 +253,11 @@ impl Server {
     /// Keeps a chunk like [`Store::put`], but not if too little space would be left for others. One that is
     /// there already needs none.
     fn put(&self, bytes: &[u8], sending: &mut Sending) -> Result<Hash, Error> {
+        let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+        self.with_room(len, || self.try_to_put(bytes, sending))
+    }
+
+    fn try_to_put(&self, bytes: &[u8], sending: &mut Sending) -> Result<Hash, Error> {
         let hash = blake3::hash(bytes);
         if let Some(held) = &sending.held {
             self.hold_too(held, iter::once(&hash));
@@ -301,7 +311,7 @@ impl Server {
             let mut sent = lock(&sent);
             // What it has asked for before.
             sent.reserved = None;
-            self.space.reserve_file(len).map(|reserved| {
+            self.reserve_file(len).map(|reserved| {
                 reserved.end_after(ROOM);
                 sent.reserved = Some(reserved);
             })
@@ -345,7 +355,9 @@ impl Server {
             .map(|(_, chunks)| 1024 + chunks.len() * blake3::OUT_LEN)
             .sum();
         let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
-        (bytes > 0).then(|| self.space.reserve(bytes)).transpose()
+        (bytes > 0)
+            .then(|| self.with_room(bytes, || self.space.reserve(bytes)))
+            .transpose()
     }
 
     /// Everything that happened after the cursor of the request, and which device did it.
@@ -372,11 +384,10 @@ impl Server {
             // All of it is there, and what is left of its space is for the journal.
             lock(&self.sent(request.device)).reserved = None;
         }
+        // Before anybody has to wait for the journal, because much may have to go for it.
+        let verified = verified.and_then(|sizes| Ok((sizes, self.reserve(&request.batch)?)));
         let mut journal = lock(&self.journal);
-        let result = verified.and_then(|sizes| {
-            let _reserved = self.reserve(&request.batch)?;
-            journal.answer(request, &sizes)
-        });
+        let result = verified.and_then(|(sizes, _reserved)| journal.answer(request, &sizes));
         if result.is_err() {
             // What failed took the number back with it.
             is_latest(&journal.database, request.device, request.number)?;
@@ -479,7 +490,9 @@ impl Server {
     /// From now on this device changes nothing, not even with a request that is under way.
     fn retire(&self, device: i64) -> rusqlite::Result<bool> {
         lock(&self.sent).remove(&device);
-        is_latest(&lock(&self.journal).database, device, i64::MAX)
+        let result = is_latest(&lock(&self.journal).database, device, i64::MAX);
+        self.forget_uploads(device, None);
+        result
     }
 
     /// The chunks of a content, in order. `None` if no file ever had it, or if it is gone.

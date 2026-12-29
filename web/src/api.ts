@@ -191,13 +191,22 @@ export class Failed extends Error {
   readonly missing: number;
   /** What is in the way. */
   readonly path: string | undefined;
+  /** The number of the answer, if there was one. */
+  readonly status: number | undefined;
 
-  constructor(why: Why, cause?: unknown, { missing = 0, path }: { missing?: number; path?: string | undefined } = {}) {
+  constructor(why: Why, cause?: unknown, { missing = 0, path, status }: Details = {}) {
     super(why, { cause });
     this.why = why;
     this.missing = missing;
     this.path = path;
+    this.status = status;
   }
+}
+
+interface Details {
+  missing?: number;
+  path?: string | undefined;
+  status?: number;
 }
 
 /**
@@ -398,41 +407,86 @@ export async function start(
   return { bytes: bytes.subarray(0, limit), whole: length <= limit };
 }
 
+/** Says which part of a file some bytes are. */
+export interface Part {
+  /** A new id, the same for all of them. */
+  upload: string;
+  /** How many bytes come before it. */
+  start: number;
+  /** That of the whole file. */
+  size: number;
+}
+
 /**
+ * In milliseconds. If no byte leaves for so long and no answer comes, the connection is gone, also if the
+ * browser has not noticed. The server may need longer for the end of a very large file, but then the app only
+ * asks again.
+ */
+const STILL = 5 * 60_000;
+
+/**
+ * Sends a whole file, or a `part` of it. Says how much of the file has arrived, and there the next part
+ * begins: the server may keep less than it got. When it has all of them, the file is where it should be.
+ *
  * Never replaces anything that its user has not seen. With the same target it can be sent again, also
  * if the first try has arrived. Only this old way tells how much was sent; `fetch` does not.
  */
 export function upload(
   target: Target,
-  file: Blob,
+  bytes: Blob,
   signal: AbortSignal,
   progress?: (sent: number) => void,
-): Promise<void> {
+  part?: Part,
+): Promise<number> {
   return new Promise((resolve, reject) => {
     signal.throwIfAborted();
-    const url = new URL("web/upload", location.href).href;
+    const url = new URL(part ? "web/part" : "web/upload", location.href).href;
     const request = new XMLHttpRequest();
     const stop = () => request.abort();
+    const begin = performance.now();
     request.open("POST", url);
+    request.timeout = STILL;
     for (const [name, value] of Object.entries(sender())) request.setRequestHeader(name, value);
     request.setRequestHeader("lagune-file", ascii(target));
-    request.upload.onprogress = ({ loaded }) => progress?.(loaded);
+    if (part) request.setRequestHeader("lagune-part", JSON.stringify(part));
+    request.upload.onprogress = ({ loaded }) => {
+      request.timeout = performance.now() - begin + STILL;
+      progress?.(loaded);
+    };
     request.onload = () => {
       // Behind a redirect, something else has answered, and the file is nowhere.
       if (request.responseURL !== url) reject(new Failed("offline"));
-      else if (request.status === 200) resolve();
-      else {
-        // The server has kept nothing of it.
-        progress?.(0);
+      else if (request.status !== 200) {
+        // The server has kept nothing of it, unless it is a proxy that says so. Whoever is signed out by this
+        // counts what is missing at once.
+        if (request.status < 500) progress?.(0);
         reject(refusal(request.status, request.responseText));
+      } else if (!part) resolve(bytes.size);
+      else {
+        try {
+          resolve(parseArrived(JSON.parse(request.responseText)));
+        } catch (error) {
+          reject(new Failed("server", error));
+        }
       }
     };
-    request.onerror = () => reject(new Failed("offline"));
+    request.onerror = request.ontimeout = () => reject(new Failed("offline"));
     request.onabort = () => reject(signal.reason);
     request.onloadend = () => signal.removeEventListener("abort", stop);
     signal.addEventListener("abort", stop);
-    request.send(file);
+    request.send(bytes);
   });
+}
+
+export function parseArrived(value: unknown): number {
+  const arrived = count(Object(value).arrived);
+  if (arrived === null) throw unknown();
+  return arrived;
+}
+
+/** The server forgets the parts that it has. Also while the page closes. */
+export async function endParts(upload: string): Promise<void> {
+  await send("web/part/end", { upload }, true);
 }
 
 /** A header can only have ASCII. */
@@ -561,9 +615,9 @@ export function newId(): string {
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-async function send(url: string, body: object): Promise<Response> {
+async function send(url: string, body: object, keepalive = false): Promise<Response> {
   const headers = { "content-type": "application/json" };
-  return ask(url, { method: "POST", headers, body: JSON.stringify(body) });
+  return ask(url, { method: "POST", headers, body: JSON.stringify(body), keepalive });
 }
 
 async function read(url: string, signal: AbortSignal | undefined): Promise<unknown> {
@@ -627,10 +681,11 @@ function refusal(status: number, body: string): Failed {
   if (isOut(why) && account !== undefined) signedOut(why);
   try {
     const { missing, path } = Object(JSON.parse(body));
-    return new Failed(why, undefined, { missing: count(missing) ?? 0, path: typeof path === "string" ? path : undefined });
+    const inTheWay = typeof path === "string" ? path : undefined;
+    return new Failed(why, undefined, { missing: count(missing) ?? 0, path: inTheWay, status });
   } catch {
     // Most of them say no more than that.
-    return new Failed(why);
+    return new Failed(why, undefined, { status });
   }
 }
 
@@ -655,13 +710,15 @@ export function whyOf(status: number, body: string, isDemo = false): Why {
     case 503:
       if (/"demo_busy"/.test(body)) return "crowded";
       return /"busy"/.test(body) ? "busy" : "offline";
-    // A proxy says that it has got no answer, with the one above too.
+    // A proxy says that it has got no answer, or that it took too long, with the one above too.
+    case 408:
     case 502:
     case 504:
       return "offline";
     case 507:
       return /"demo_full"/.test(body) ? "demo full" : "full";
     default:
-      return "server";
+      // Cloudflare says all of these if it does not reach the server.
+      return status >= 520 && status <= 530 ? "offline" : "server";
   }
 }

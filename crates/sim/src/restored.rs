@@ -954,3 +954,31 @@ fn what_left_the_sync_on_a_detour_has_its_name_back_after_a_restore() {
     }
     assert!(detours > 0);
 }
+
+/// Others give the rules another name. They are on a detour here when the server is restored to before that, and
+/// for a while nothing here can get a new name. Then others send the same again. What was ignored here stays so.
+#[test]
+fn what_is_ignored_stays_so_while_its_rules_are_stuck_on_a_detour_after_a_restore() {
+    let mut detours = 0;
+    for ((), seed) in with_seeds([()]) {
+        let mut world = world(Engine::default(), seed, &[".gitignore=.env", "a=0"]);
+        add(&mut world, 1, &[".env=secret"]);
+        sync(&mut world);
+        world.disks[0].swap(".gitignore", "a");
+        world.catch_up(0).unwrap();
+        world.devices[1].scan(&world.disks[1]).unwrap();
+        world.pull(1, None).unwrap();
+        world.step(1, None).unwrap();
+        if world.disks[1].get(".gitignore").is_some() {
+            continue;
+        }
+        detours += 1;
+        world.restore();
+        while world.step(1, Some(Fault::NamesFail)).unwrap() {}
+        sync(&mut world);
+        assert_eq!(on_server(&world), paths(&[".gitignore=0", "a=.env"]));
+        assert!(!world.kept.contains(&b"secret"[..]));
+        assert!(world.disks[1].has(b"secret"));
+    }
+    assert!(detours > 0);
+}

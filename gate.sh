@@ -36,7 +36,7 @@ mac() {
 }
 # The same for what depends on the disk with the files of the tests.
 mac_client() { PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p client -p sim; }
-mac_device() { PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p server --test device --test device_kills; }
+mac_device() { LOAD=streams cargo test --locked -p client --test measure -- --nocapture; }
 # The app and the website, in the installed Google Chrome.
 web() {
   [ -e web/node_modules ] || npm --prefix web ci --ignore-scripts

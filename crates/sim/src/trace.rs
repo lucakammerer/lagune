@@ -33,7 +33,9 @@ pub fn skips(step: usize, generators: &mut [&mut Rand64]) -> bool {
         return false;
     };
     if !script.is_replay {
-        script.saved.push(generators.iter().map(|it| **it).collect());
+        script
+            .saved
+            .push(generators.iter().map(|it| **it).collect());
         return false;
     }
     // The whole history failed before this one.
@@ -145,7 +147,8 @@ pub fn shrink(seed: u64) {
         }
         crate::check(seed, crate::Engine::default()).err()
     };
-    let fails = |skipped: &BTreeSet<usize>| run(skipped, false).is_some_and(|it| kind(&it) == wanted);
+    let fails =
+        |skipped: &BTreeSet<usize>| run(skipped, false).is_some_and(|it| kind(&it) == wanted);
     let mut skipped = BTreeSet::new();
     assert!(fails(&skipped));
     let mut size = steps.div_ceil(2);
@@ -169,7 +172,9 @@ pub fn shrink(seed: u64) {
     // One step may only be possible to leave out together with another one.
     while std::env::var_os("FULL").is_none() {
         let left: Vec<_> = (0..steps).filter(|it| !skipped.contains(it)).collect();
-        let pairs = left.iter().flat_map(|one| left.iter().map(move |other| (*one, *other)));
+        let pairs = left
+            .iter()
+            .flat_map(|one| left.iter().map(move |other| (*one, *other)));
         let with = |(one, other)| {
             let mut more = skipped.clone();
             more.extend([one, other]);

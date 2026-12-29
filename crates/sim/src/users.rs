@@ -246,7 +246,12 @@ impl Users {
         self.log.extend(touches);
         for (id, item) in new.iter().filter(|(_, item)| item.bytes.is_none()) {
             if let Some(old) = old.get(id).filter(|old| old.place != item.place) {
-                let places = self.moves.entry(*id).or_default().entry(device).or_default();
+                let places = self
+                    .moves
+                    .entry(*id)
+                    .or_default()
+                    .entry(device)
+                    .or_default();
                 places.extend([old.place.clone(), item.place.clone()]);
             }
         }
@@ -331,7 +336,9 @@ impl Users {
                 item.place.0 == *parent && (item.place.1 == *name || made_room)
             })
         };
-        let circle = above(id).into_iter().filter(|&other| above(other).contains(&id));
+        let circle = above(id)
+            .into_iter()
+            .filter(|&other| above(other).contains(&id));
         let circle: Ids = circle.collect();
         let mut others = circle.iter().filter(|&&other| other != id);
         let moves = self.moves.get(&id).into_iter().flat_map(BTreeMap::values);

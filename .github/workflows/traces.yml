@@ -1,0 +1,40 @@
+# Only while rare seeds are looked into.
+name: traces
+on:
+  push:
+    branches: [work/engine-seeds]
+    paths: [seeds]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: 0
+jobs:
+  trace:
+    strategy:
+      fail-fast: false
+      matrix:
+        engine: [new, old]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - if: matrix.engine == 'old'
+        run: git fetch -q --depth=1 origin main && git checkout -q FETCH_HEAD -- crates/engine/src
+      - run: cargo build --release --locked -p sim
+      - shell: bash
+        run: |
+          mkdir histories
+          trace() {
+            SHRINK=1 EXACT=1 timeout 600 target/release/sim --seed $1 > histories/$1.txt 2>&1 || true
+            SHRINK=1 FULL=1 timeout 60 target/release/sim --seed $1 > histories/$1.full.txt 2>&1 || true
+            head -2 histories/$1.txt | cut -c1-400
+          }
+          for seed in $(cat seeds); do trace $seed & done
+          wait
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: traces-${{ matrix.engine }}
+          path: histories
+          retention-days: 5

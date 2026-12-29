@@ -101,15 +101,13 @@ test("for a name that is taken, its user decides, and the others go on", async (
   ]);
 });
 
-test("two files with the same name in one go do not replace each other", async (t) => {
+test("two files with the same name in one go are both kept, and only another go asks", async (t) => {
   const { server, queue, add, rest } = await setUp(t);
-  await add(file("a", "first"), file("a", "second"));
+  await add(file("a", "first"), file("a", "second"), file("a", "third"), file("a (2)", "own"));
+  await add(file("a", "later"));
   await rest();
-  assert.deepEqual(states(queue), ["a: done", "a: asking"]);
-  assert.equal(queue.items[1]?.there?.size, 5);
-  queue.decide(queue.items[1] as Item, "keep both");
-  await rest();
-  assert.deepEqual(there(server), ["a (2): second", "a: first"]);
+  assert.deepEqual(states(queue), ["a: done", "a (3): done", "a (4): done", "a (2): done", "a: asking"]);
+  assert.deepEqual(there(server), ["a (2): own", "a (3): second", "a (4): third", "a: first"]);
 });
 
 test("a folder gets no version, and a name that only looks the same asks too", async (t) => {
@@ -176,6 +174,52 @@ test("after a lost answer the file is there once", async (t) => {
       assert.equal(versions.length, 3, "one for each file and one for the new version");
     });
   }
+});
+
+test("nothing fails for good while nobody sees the app, and all goes on when somebody does", async (t) => {
+  let isDown = false;
+  let tries = 0;
+  const { server, queue, add, rest } = await setUp(t, [1, 1], async (...args) => {
+    tries += 1;
+    if (isDown) throw new api.Failed("offline");
+    const arrived = await send(...args);
+    if (tries === 1) {
+      queue.see(false);
+      isDown = true;
+    }
+    return arrived;
+  });
+  const film = large("film", 12);
+  await add(film, file("photo"));
+  while (tries < 4) await new Promise((resolve) => setTimeout(resolve, 2));
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  assert.equal(tries, 4, "it goes on trying");
+  assert.deepEqual(states(queue), ["film: sending", "photo: waiting"]);
+  isDown = false;
+  queue.see(true);
+  await rest();
+  assert.deepEqual(states(queue), ["film: done", "photo: done"]);
+  assert.ok(await isWhole(server, "film", film));
+  assert.equal(server.log.filter((line) => line === "POST /web/part 200").length, 4, "a part came twice");
+});
+
+test("a request that hangs since the app was in the background is sent again", async (t) => {
+  let tries = 0;
+  const { server, queue, add, rest } = await setUp(t, [1], (...args) => {
+    tries += 1;
+    if (tries > 1) return send(...args);
+    return new Promise((_, reject) => args[2].addEventListener("abort", () => reject(args[2].reason)));
+  });
+  await add(file("photo"));
+  while (tries === 0) await new Promise((resolve) => setTimeout(resolve, 2));
+  queue.see(false);
+  queue.see(true);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(tries, 1, "it was only a moment");
+  t.mock.method(Date, "now", () => performance.timeOrigin + performance.now() + 60_000);
+  queue.see(true);
+  await rest();
+  assert.deepEqual(there(server), ["photo: photo"]);
 });
 
 test("trying again sends the same file, also if it has arrived long ago", async (t) => {

@@ -14,6 +14,8 @@ export interface Proxy {
   refused: number;
   /** How many have broken off, for one of the two reasons. */
   broken: number;
+  /** Nothing comes through any more, also of what is on its way. */
+  isDown: boolean;
   close(): void;
 }
 
@@ -30,6 +32,11 @@ const LARGE = 1_000_000;
 
 export async function startProxy(to: string, { largest = 100_000_000, time = 60_000, speed }: Rules = {}): Promise<Proxy> {
   const pass = async (from: IncomingMessage, response: ServerResponse) => {
+    if (proxy.isDown) {
+      proxy.broken += 1;
+      from.destroy();
+      return;
+    }
     const size = Number(from.headers["content-length"] ?? 0);
     if (size > largest) {
       proxy.refused += 1;
@@ -65,7 +72,7 @@ export async function startProxy(to: string, { largest = 100_000_000, time = 60_
     let sent = 0;
     for await (const bytes of from) {
       sent += bytes.length;
-      if (sent > end) {
+      if (sent > end || proxy.isDown) {
         proxy.broken += 1;
         return hangUp();
       }
@@ -84,6 +91,7 @@ export async function startProxy(to: string, { largest = 100_000_000, time = 60_
     cuts: 0,
     refused: 0,
     broken: 0,
+    isDown: false,
     close: () => {
       http.close();
       http.closeAllConnections();

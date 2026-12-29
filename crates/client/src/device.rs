@@ -724,7 +724,7 @@ impl Device {
         self.problems.insert(self.path(id), reason.to_string());
         if let Error::Disk(error) = &mut reason {
             let node = self.folder.local().get(id).or(self.remote.get(id));
-            let name = node.map_or("", |node| &node.name);
+            let name = node.map_or(".", |node| &node.name);
             *error = io::Error::new(error.kind(), format!("{name:?}: {error}"));
         }
         self.problem.get_or_insert(reason);
@@ -737,26 +737,39 @@ impl Device {
         self.held.repositories.changed_by(op, remote, local)
     }
 
-    /// Always false. One reason for each of them is enough, and a deletion matters most: what did not change
-    /// here is never sent again.
-    fn leave_repository(&mut self, repository: FileId, op: &Op) -> bool {
-        let id = match repository {
-            FileId::ROOT => op.id(),
-            _ => repository,
-        };
-        let is_deletion = matches!(op, Op::Delete { .. });
-        if !is_deletion && self.problems.contains_key(&self.path(id)) {
+    /// Always false. One reason for each of them is enough, and it matters most if something may be only
+    /// here, because nothing sends that later.
+    fn leave_repository(&mut self, repository: FileId, is_only_here: bool) -> bool {
+        if !is_only_here && self.problems.contains_key(&self.path(repository)) {
             return false;
         }
-        let reason = if is_deletion {
-            "it is a repository for Git, and others have deleted it or something in it. It stays \
-             here as it is, and what they deleted may be nowhere else any more"
+        let reason = if is_only_here {
+            "it is a repository for Git, so what others do in it does not come here. Something in \
+             it may be only here now, because others have deleted it or have something else in \
+             its place. A copy of the whole folder with another name would be sent"
         } else {
             "it is a repository for Git, or would be with what others put there, and Git runs \
              what a repository says. So that does not come here"
         };
         let error = io::Error::new(ErrorKind::PermissionDenied, reason);
-        self.leave_out(id, Error::Disk(error))
+        self.leave_out(repository, Error::Disk(error))
+    }
+
+    /// Whether the server has something else in the place of `id`, which others deleted. Git saves nearly
+    /// every file as a new one.
+    fn is_replaced(&self, id: FileId) -> bool {
+        let local = self.folder.local();
+        let mut names = Vec::new();
+        let mut above = id;
+        while self.remote.get(above).is_none()
+            && let Some(node) = local.get(above)
+        {
+            names.push(&node.name);
+            above = node.parent;
+        }
+        let mut names = names.into_iter().rev();
+        let found = names.try_fold(above, |folder, name| self.remote.at(folder, name));
+        found.is_some()
     }
 
     /// `op` is not possible now, because something else is not.
@@ -772,7 +785,10 @@ impl Device {
             Some(_) => local,
             None => &self.remote,
         };
-        tree.names(id).join("/")
+        match id {
+            FileId::ROOT => ".".into(),
+            _ => tree.names(id).join("/"),
+        }
     }
 
     /// Copies or renames something in the folder only, as if the user had done it. False if that is not
@@ -793,7 +809,8 @@ impl Device {
             return Ok(true);
         }
         if let Some(repository) = self.repository(op) {
-            return Ok(self.leave_repository(repository, op));
+            let is_ignored = self.folder.ignored().contains(id);
+            return Ok(self.leave_repository(repository, !is_ignored));
         }
         let is_copy = matches!(op, Op::Create { .. });
         let mut set_aside = || {
@@ -948,7 +965,8 @@ impl Device {
         };
         let id = op.id();
         if let Some(repository) = self.repository(&op) {
-            return Ok(self.leave_repository(repository, &op));
+            let is_only_here = matches!(op, Op::Delete { .. }) && !self.is_replaced(id);
+            return Ok(self.leave_repository(repository, is_only_here));
         }
         // Something further back may make room.
         if !self.held.allows_local(&op) || self.left_out && self.folder.local().check(&op).is_err()

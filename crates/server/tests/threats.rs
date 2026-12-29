@@ -297,6 +297,71 @@ fn another_device_changes_nothing_in_a_repository_without_git_folder() {
     assert!(reason.contains("others have deleted"), "{reason}");
 }
 
+/// Git saves a file as a new one, which is a deletion too for the server. That is no reason to warn, but a new
+/// file that cannot be sent is. The copy that `lagune status` advises has it.
+#[test]
+fn status_says_when_something_in_a_repository_may_be_only_here() {
+    let (process, stolen, folder) = start("only-here");
+    let own = folder.join("synced/own.git");
+    for path in ["objects", "refs"] {
+        fs::create_dir_all(own.join(path)).unwrap();
+    }
+    for path in ["HEAD", "config"] {
+        fs::write(own.join(path), "own").unwrap();
+    }
+    sync(&process, &folder).unwrap();
+
+    let (tree, cursor) = look(&stolen, 1);
+    let parent = tree.at(FileId::ROOT, "own.git").unwrap();
+    let id = tree.at(parent, "config").unwrap();
+    let batch = vec![
+        (Op::Delete { id }, Vec::new()),
+        create(&stolen, 1, parent, "config", Some("others")),
+    ];
+    stolen.sync(2, cursor, &batch).unwrap();
+    let reason = problems(&process, &folder).remove("own.git").unwrap();
+    assert!(!reason.contains("only here"), "{reason}");
+
+    let (_, cursor) = look(&stolen, 3);
+    let refs = create(&stolen, 2, parent, "packed-refs", Some("others"));
+    stolen.sync(4, cursor, &vec![refs]).unwrap();
+    fs::write(own.join("packed-refs"), "own").unwrap();
+    let reason = problems(&process, &folder).remove("own.git").unwrap();
+    assert!(reason.contains("only here"), "{reason}");
+
+    let copy = folder.join("synced/copy.git");
+    let copied = Command::new("cp").arg("-r").args([&own, &copy]).status();
+    assert!(copied.unwrap().success());
+    sync(&process, &folder).unwrap_err();
+    let (tree, _) = look(&stolen, 5);
+    let copy = tree.at(FileId::ROOT, "copy.git").unwrap();
+    let refs = tree.at(copy, "packed-refs").unwrap();
+    let content = Content(blake3::hash(b"own").into());
+    assert_eq!(tree.get(refs).unwrap().kind, Kind::File(content));
+}
+
+/// Then one line stands for all of it, as for any other.
+#[test]
+fn the_synced_folder_itself_can_be_a_repository() {
+    let (process, stolen, folder) = start("folder-is-repository");
+    let synced = folder.join("synced");
+    for path in ["objects", "refs"] {
+        fs::create_dir(synced.join(path)).unwrap();
+    }
+    fs::write(synced.join("HEAD"), "own").unwrap();
+    sync(&process, &folder).unwrap();
+
+    let (tree, cursor) = look(&stolen, 1);
+    let objects = tree.at(FileId::ROOT, "objects").unwrap();
+    let batch = vec![
+        create(&stolen, 1, FileId::ROOT, "config", Some("stolen")),
+        create(&stolen, 2, objects, "x", Some("stolen")),
+    ];
+    stolen.sync(2, cursor, &batch).unwrap();
+    let problems = problems(&process, &folder);
+    assert_eq!(problems.keys().collect::<Vec<_>>(), ["."]);
+}
+
 /// The rules of others and the new names that they give do not get into it, so nothing waits for them.
 #[test]
 fn what_its_user_adds_to_a_repository_waits_for_nobody() {

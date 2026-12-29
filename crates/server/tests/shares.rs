@@ -58,6 +58,16 @@ impl Answer {
 
 /// `what` is for example `GET /share/…`.
 fn ask(process: &Process, what: &str, headers: &[(&str, &str)], body: &[u8]) -> Answer {
+    try_ask(process, what, headers, body).unwrap()
+}
+
+/// Fails if the connection breaks off.
+fn try_ask(
+    process: &Process,
+    what: &str,
+    headers: &[(&str, &str)],
+    body: &[u8],
+) -> Result<Answer, ureq::Error> {
     let (method, path) = what.split_once(' ').unwrap();
     let mut request = Request::builder()
         .method(method)
@@ -71,18 +81,18 @@ fn ask(process: &Process, what: &str, headers: &[(&str, &str)], body: &[u8]) -> 
         .build()
         .into();
     let mut answer = if method == "GET" {
-        agent.run(request.body(()).unwrap()).unwrap()
+        agent.run(request.body(()).unwrap())?
     } else {
-        agent.run(request.body(body).unwrap()).unwrap()
+        agent.run(request.body(body).unwrap())?
     };
     let headers = answer.headers().iter();
-    Answer {
+    Ok(Answer {
         status: answer.status().into(),
         headers: headers
             .map(|(name, value)| (name.to_string(), value.to_str().unwrap().into()))
             .collect(),
-        body: answer.body_mut().read_to_vec().unwrap(),
-    }
+        body: answer.body_mut().read_to_vec()?,
+    })
 }
 
 fn id(id: u128) -> String {
@@ -224,10 +234,14 @@ struct Guest<'a> {
 impl Guest<'_> {
     /// `path` is for example `file/…`.
     fn get(&self, path: &str) -> Answer {
+        self.try_get(path).unwrap()
+    }
+
+    fn try_get(&self, path: &str) -> Result<Answer, ureq::Error> {
         let cookie = ("cookie", &*self.cookie);
         let headers = [APP, cookie, ("x-forwarded-for", self.from)];
         let what = format!("GET /share/{}/{path}", self.link);
-        ask(self.process, &what, &headers, b"")
+        try_ask(self.process, &what, &headers, b"")
     }
 
     fn file(&self, what: u128) -> Answer {
@@ -466,19 +480,23 @@ fn nobody_gets_out_while_files_are_moved() {
             scope.spawn(move || {
                 while !is_done.load(Ordering::SeqCst) {
                     let before = moves.load(Ordering::SeqCst);
-                    let answers = [guest.file(7), guest.folder(6), guest.file(5)];
+                    let diary = guest.try_get(&format!("file/{}", id(7)));
+                    let (private, secret) = (guest.folder(6), guest.file(5));
                     let list = guest.folder(1);
                     let is_same = moves.load(Ordering::SeqCst) == before;
-                    assert_eq!(answers[2].status, 404);
+                    assert_eq!(secret.status, 404);
+                    assert_eq!(list.status, 200);
                     if is_same && before.is_multiple_of(2) {
-                        assert_eq!(answers[0].status, 404);
-                        assert_eq!(answers[1].status, 404);
+                        assert_eq!(diary.unwrap().status, 404);
+                        assert_eq!(private.status, 404);
                         assert!(!list.json().to_string().contains("Private"));
                         seen_outside.fetch_add(1, Ordering::SeqCst);
-                    }
-                    assert_eq!(list.status, 200);
-                    if answers[0].status == 200 {
-                        assert_eq!(answers[0].body, b"diary");
+                    } else if let Ok(diary) = diary {
+                        // Otherwise it was moved out after its download had begun, which ends that.
+                        match diary.status {
+                            200 => assert_eq!(diary.body, b"diary"),
+                            status => assert_eq!(status, 404),
+                        }
                     }
                 }
             });

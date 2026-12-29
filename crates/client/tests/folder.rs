@@ -531,7 +531,20 @@ fn a_file_that_becomes_unreadable_during_a_download_stays() {
 /// round, because whoever saves again and again has the last version anyway.
 #[test]
 fn a_new_version_does_not_replace_what_is_saved_at_that_moment() {
-    let mut device = Device::new("moment-of-edit");
+    thread::scope(|scope| {
+        for number in 0..8 {
+            scope.spawn(move || {
+                for round in 0..40 {
+                    a_new_version_does_not_replace_what_is_saved_at_that_moment_2(number);
+                    println!("ROUND {number} {round}");
+                }
+            });
+        }
+    });
+}
+
+fn a_new_version_does_not_replace_what_is_saved_at_that_moment_2(number: usize) {
+    let mut device = Device::new(&format!("moment-of-edit-{number}"));
     let new = device.path.join("../outside/new");
     let path = device.path.join("a");
     let mut time = Duration::ZERO;
@@ -628,7 +641,20 @@ fn nothing_is_downloaded_that_cannot_get_its_place() {
 /// The user saves at the very moment at which the file is deleted or moved.
 #[test]
 fn a_deletion_or_move_does_not_lose_what_is_saved_at_that_moment() {
-    let mut device = Device::new("moment");
+    thread::scope(|scope| {
+        for number in 0..8 {
+            scope.spawn(move || {
+                for round in 0..2 {
+                    a_deletion_or_move_does_not_lose_what_is_saved_at_that_moment_2(number);
+                    println!("ROUND {number} {round}");
+                }
+            });
+        }
+    });
+}
+
+fn a_deletion_or_move_does_not_lose_what_is_saved_at_that_moment_2(number: usize) {
+    let mut device = Device::new(&format!("moment-{number}"));
     let new = device.path.join("../outside/new");
     for number in 0..1000 {
         device.write("a", "old");

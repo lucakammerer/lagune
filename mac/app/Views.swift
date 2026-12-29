@@ -215,28 +215,26 @@ private struct Overview: View {
             let items = sync.status?.notSynced ?? []
             List {
                 if !items.isEmpty {
-                    Section(words("Nicht synchronisiert", "Not synced") + ": " + number(items.count)) {
-                        ForEach(items, id: \.self) { row($0.path, sentence($0)) }
-                    }
+                    heading(words("Nicht synchronisiert", "Not synced") + ": " + number(items.count))
+                    ForEach(items, id: \.self) { row($0.path, sentence($0)) }
                 }
-                Section(words("Letzte Änderungen", "Last changes")) {
-                    let changes = sync.status?.recent ?? []
-                    if changes.isEmpty {
-                        Text(words("Noch keine.", "None yet.")).foregroundStyle(.secondary)
-                    }
-                    ForEach(changes, id: \.self) { change in
-                        row(change.path, [
-                            Self.changes[change.what] ?? change.what,
-                            change.isSent ? words("von diesem Mac", "from this Mac") : words("vom Server", "from the server"),
-                            date(change.time),
-                        ].joined(separator: ", "))
-                    }
+                heading(words("Letzte Änderungen", "Last changes"))
+                let changes = sync.status?.recent ?? []
+                if changes.isEmpty {
+                    Text(words("Noch keine.", "None yet.")).foregroundStyle(.secondary)
+                }
+                ForEach(changes, id: \.self) { change in
+                    row(change.path, [
+                        Self.changes[change.what] ?? change.what,
+                        change.isSent ? words("von diesem Mac", "from this Mac") : words("vom Server", "from the server"),
+                        date(change.time),
+                    ].joined(separator: ", "))
                 }
             }
             .listStyle(.inset).scrollContentBackground(.hidden)
             // Under the title.
             .padding(.leading, 12)
-            // A section that appears above the others would be scrolled halfway out of sight.
+            // What appears above the rest would be scrolled halfway out of sight.
             .id(items.isEmpty)
         }
     }
@@ -267,6 +265,13 @@ private struct Overview: View {
         } else {
             pause
         }
+    }
+
+    /// Not that of a `Section`, which has a background of its own.
+    private func heading(_ text: String) -> some View {
+        Text(text).font(.callout.bold()).foregroundStyle(.secondary)
+            .padding(.top, 8)
+            .accessibilityAddTraits(.isHeader)
     }
 
     private func row(_ path: String, _ detail: String) -> some View {

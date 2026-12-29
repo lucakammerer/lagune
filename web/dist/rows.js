@@ -586,7 +586,9 @@ export class List {
         next?.querySelector(target.matches("button") ? ".mo button" : ".go")?.focus();
     }
 }
-const isSamePicture = (a, b) => a.entry.folder === b.entry.folder &&
+/** What has just arrived was another entry before, and nobody has asked for a picture of that. */
+const isSamePicture = (a, b) => a.entry.id === b.entry.id &&
+    a.entry.folder === b.entry.folder &&
     isImage(a.entry) === isImage(b.entry) &&
     a.sent === undefined &&
     a.entry.size === b.entry.size &&

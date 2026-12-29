@@ -626,7 +626,9 @@ export class List {
   }
 }
 
+/** What has just arrived was another entry before, and nobody has asked for a picture of that. */
 const isSamePicture = (a: Row, b: Row) =>
+  a.entry.id === b.entry.id &&
   a.entry.folder === b.entry.folder &&
   isImage(a.entry) === isImage(b.entry) &&
   a.sent === undefined &&

@@ -237,6 +237,38 @@ fn a_repository_that_is_not_here_stays_out_as_a_whole() {
     assert_eq!(found.collect::<Vec<_>>(), [0, 3, 3, 3, 3, 9, 9, 9]);
 }
 
+/// Others swapped something in it with something outside. Neither moves here, so nothing may make room for the
+/// other one with a temporary name that it would keep.
+#[test]
+fn nothing_starts_a_detour_that_ends_in_a_repository() {
+    for (outside, inside) in [(6, 7), (7, 6)] {
+        let local = [
+            create(1, 0, "own.git", Kind::Folder),
+            create(2, 1, "HEAD", file(2)),
+            create(3, 1, "refs", Kind::Folder),
+            create(4, 1, "objects", Kind::Folder),
+            create(5, 0, "p", Kind::Folder),
+            create(outside, 5, "a", Kind::Folder),
+            create(inside, 1, "b", Kind::Folder),
+        ];
+        let local = changed(&Tree::default(), &local);
+        let swap = [(outside, 5, "x"), (inside, 5, "a"), (outside, 1, "b")];
+        let swap = swap.map(|(id, parent, name)| Op::Move {
+            id: FileId(id),
+            parent: FileId(parent),
+            name: name.into(),
+        });
+        let remote = changed(&local, &swap);
+        let repositories = Repositories::new(&remote, &local);
+        let ops = plan(&local, &remote);
+        assert_eq!(ops.len(), 3);
+        for op in &ops {
+            let found = repositories.changed_by(op, &remote, &local);
+            assert_eq!(found, Some(FileId(1)), "{op:?}");
+        }
+    }
+}
+
 /// What others change about the rules and the places in a repository does not get here. So nothing waits for
 /// that, and its user can allow there what was ignored.
 #[test]

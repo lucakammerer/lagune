@@ -7,6 +7,7 @@ use core::iter;
 use crate::{
     FileId, Node, Op, Tree,
     ignore::{is_called, is_git_folder},
+    plan::is_detour,
 };
 
 /// What has no place yet on a device, or was just taken out of it, is in this folder. It is in the
@@ -86,6 +87,10 @@ impl Repositories {
             _ => above(op.id()),
         };
         let to = match op {
+            // It would not end if what comes after it is left out.
+            Op::Move { id, name, .. } if is_detour(*id, name) => {
+                remote.get(*id).map(|node| (node.parent, &node.name))
+            }
             Op::Create { parent, name, .. } | Op::Move { parent, name, .. } => {
                 Some((*parent, name))
             }

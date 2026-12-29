@@ -1,4 +1,4 @@
-# A tag such as v0.1.0 makes a release with the program `lagune` for Linux. image.yml makes the image of the same tag.
+# A tag such as v0.1.0 makes a release with the program `lagune` for Linux and the app for macOS. image.yml makes the image of the same tag.
 name: release
 
 on:
@@ -78,8 +78,31 @@ jobs:
           path: lagune-linux-*
           retention-days: 5
 
+  app:
+    if: github.event.repository.private == false
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: ./licences.sh
+      # Without these secrets it is not signed by anybody, and everything else is the same.
+      - run: mac/build.sh
+        env:
+          MAC_CERTIFICATE: ${{ secrets.MAC_CERTIFICATE }}
+          MAC_CERTIFICATE_PASSWORD: ${{ secrets.MAC_CERTIFICATE_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM: ${{ secrets.APPLE_TEAM }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: app
+          path: target/mac/Lagune.dmg*
+          retention-days: 5
+
   release:
-    needs: [notes, program]
+    needs: [notes, program, app]
     if: github.event.repository.private == false && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -92,10 +115,10 @@ jobs:
       - env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cat lagune-linux-*.sha256 > SHA256SUMS
+          cat ./*.sha256 > SHA256SUMS
           sha256sum -c SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --title "$GITHUB_REF_NAME" \
-            --notes-file notes.md lagune-linux-*.tar.gz SHA256SUMS
+            --notes-file notes.md lagune-linux-*.tar.gz Lagune.dmg SHA256SUMS
 
   # As somebody who has only read the README.
   try:

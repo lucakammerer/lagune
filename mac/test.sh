@@ -1,0 +1,232 @@
+#!/bin/bash
+# Uses target/mac/Lagune.dmg like somebody who has just downloaded it: with the keyboard and the menu, a
+# server on this computer, and the real keychain and home folder. Only for a runner, because it replaces
+# ~/Lagune and the login of whoever runs it. The pictures are in target/mac/shots.
+# usage: mac/test.sh <lagune-server>
+set -euo pipefail
+[ -n "${CI:-}" ] || { echo "only for a runner" >&2; exit 1; }
+server=$(realpath "$1")
+cd "$(dirname "$0")/../target/mac"
+shots=$PWD/shots
+work=$(mktemp -d)
+mkdir -p shots
+app=/Applications/Lagune.app
+lagune=$app/Contents/Helpers/lagune
+password="correct horse battery"
+
+say() { echo "== $*"; }
+fail() {
+  echo "::error::$*"
+  screencapture -x "$shots/failed.png" || true
+  "$lagune" status --json || true
+  ps -axo pid,ppid,etime,command | grep -i lagune || true
+  exit 1
+}
+# Until a command succeeds.
+wait_for() {
+  local problem=$1 end=$((SECONDS + 60))
+  shift
+  until "$@" > /dev/null 2>&1; do
+    [ $SECONDS -lt $end ] || fail "$problem"
+    sleep 0.3
+  done
+}
+events() { osascript -e "tell application \"System Events\" to $*"; }
+ui() { events "tell process \"Lagune\" to $*"; }
+key() { events "key code $1"; }
+type() { events "keystroke \"$1\""; }
+syncs() { pgrep -f "Helpers/lagune sync"; }
+no_syncs() { ! syncs; }
+is_state() { [ "$("$lagune" status --json | plutil -extract state raw -)" = "$1" ]; }
+has_window() { ui "get name of window 1"; }
+# What the status item says to VoiceOver.
+item="menu bar item 1 of menu bar 2"
+says() { ui "get description of $item" | grep -qF "$1"; }
+menu() {
+  # It only returns when the menu is closed.
+  ui "click $item" > /dev/null 2>&1 &
+  wait_for "the menu does not open" ui "get menu 1 of $item"
+}
+choose() {
+  menu
+  ui "click menu item \"$1\" of menu 1 of $item"
+  wait
+}
+picture() {
+  local place
+  sleep 1
+  place=$(ui "get {position, size} of window 1" | tr -d ' ')
+  screencapture -x -R "$place" "$shots/$1.png"
+}
+picture_of_menu() {
+  menu
+  sleep 1
+  screencapture -x "$shots/$1.png"
+  key 53
+  wait
+}
+start() { open "$app" --args -AppleLanguages "($1)"; }
+quit() {
+  choose "$1"
+  wait_for "the app does not end" eval '! pgrep -x Lagune'
+  no_syncs || fail "lagune outlives the app"
+}
+dark() { events "tell appearance preferences to set dark mode to $1"; }
+
+say "The image, and the app in it"
+shasum -a 256 -c Lagune.dmg.sha256
+volume=$work/volume
+hdiutil attach -nobrowse -readonly -mountpoint "$volume" Lagune.dmg
+codesign --verify --deep --strict --verbose=2 "$volume/Lagune.app"
+for program in MacOS/Lagune Helpers/lagune; do
+  lipo "$volume/Lagune.app/Contents/$program" -verify_arch arm64 x86_64
+done
+grep -q security-framework "$volume/Lagune.app/Contents/Resources/THIRD_PARTY.txt"
+open "$volume/Lagune.app"
+wait_for "it does not start from the image" has_window
+pkill -x Lagune
+wait_for "it does not end" eval '! pgrep -x Lagune'
+cp -R "$volume/Lagune.app" /Applications
+hdiutil detach "$volume"
+
+say "A server with an account that has a second factor"
+echo "$password" | "$server" create "$work/server" ada
+sqlite3 "$work/server/accounts.sqlite" "INSERT INTO second_factors SELECT id, zeroblob(20), 0 FROM accounts"
+"$server" serve "$work/server" 127.0.0.1:4850 > "$work/server.log" 2>&1 &
+trap 'kill %1' EXIT
+wait_for "the server does not start" "$server" health 127.0.0.1:4850
+code() {
+  python3 -c '
+import hashlib, hmac, time
+digest = hmac.digest(bytes(20), (int(time.time()) // 30).to_bytes(8, "big"), "sha1")
+start = digest[-1] & 15
+print(f"{(int.from_bytes(digest[start:start + 4], "big") & 0x7fffffff) % 10**6:06}")'
+}
+# Another computer, which sees what arrives.
+other() { XDG_STATE_HOME=$work/other "$lagune" "$@"; }
+printf '%s\n%s\n' "$password" "$(code)" | other login http://127.0.0.1:4850 ada other
+mkdir "$work/there"
+other sync "$work/there" 2> /dev/null &
+wait_for "the other computer does not sync" pgrep -f "sync $work/there"
+syncs() { pgrep -f "Helpers/lagune sync $HOME"; }
+
+say "Sign in with the keyboard, in both languages"
+rm -rf ~/Lagune
+mkdir -p ~/Lagune/letters
+for number in $(seq 300); do echo "letter $number" > ~/Lagune/letters/"$number.txt"; done
+head -c 20000000 /dev/urandom > ~/Lagune/film.bin
+ln -s letters ~/Lagune/link
+for language in en de; do
+  start $language
+  wait_for "no window" has_window
+  for is_dark in false true; do
+    dark $is_dark
+    picture "sign-in-$language-$is_dark"
+  done
+  [ $language = de ] || { pkill -x Lagune; wait_for "it does not end" eval '! pgrep -x Lagune'; }
+done
+dark false
+ui "set frontmost to true"
+type "localhost:4850"
+key 48
+type ada
+key 48
+type "a wrong one"
+key 36
+wait_for "a wrong password is not named" eval 'ui "get value of static texts of group 1 of window 1" | grep -q "Passwort ist falsch"'
+picture sign-in-wrong-password
+type "$password"
+key 36
+wait_for "nobody asks for the code" eval 'ui "get value of static texts of group 1 of window 1" | grep -q "auch den Code"'
+picture sign-in-code
+# Each counts once, and the other computer has had this one.
+sleep $((31 - $(date +%s) % 30))
+type "$(code)"
+key 36
+wait_for "it does not sign in" is_state stopped
+grep -q '^keychain ' ~/.local/state/lagune/login || fail "the token is in the file"
+! grep -rq "$password" ~/.local/state/lagune || fail "the password is on the disk"
+
+say "Choose the folder, and sync it"
+sleep 2
+for is_dark in false true; do
+  dark $is_dark
+  picture "folder-de-$is_dark"
+done
+key 36
+wait_for "it does not sync" is_state synced
+is_same() { diff -r -x .cloud-unfinished -x link ~/Lagune "$work/there"; }
+wait_for "the files do not arrive" is_same
+wait_for "the menu bar does not say so" says "Alles synchronisiert"
+sfltool dumpbtm 2> /dev/null | grep -i lagune || true
+
+say "Pause"
+choose Pause
+wait_for "it does not pause" says Pause
+echo paused > ~/Lagune/paused.txt
+picture paused-de
+picture_of_menu menu-paused-de
+sleep 12
+[ ! -e "$work/there/paused.txt" ] || fail "it sends something during a pause"
+choose Weiter
+wait_for "it does not go on" is_same
+
+say "lagune crashes"
+for _ in 1 2; do
+  old=$(syncs)
+  kill -9 "$old"
+  wait_for "nobody sees the crash" says "braucht dich"
+  picture crashed-de
+  wait_for "it does not start again" syncs
+  [ "$(syncs)" != "$old" ] || fail "it is the old one"
+done
+echo crashed > ~/Lagune/crashed.txt
+wait_for "it does not go on after a crash" is_same
+[ "$(syncs | wc -l)" -eq 1 ] || fail "two of them run"
+
+say "The Mac sleeps, or at least both stand still"
+kill -STOP "$(syncs)" "$(pgrep -x Lagune)"
+echo asleep > "$work/there/asleep.txt"
+sleep 35
+kill -CONT "$(syncs)" "$(pgrep -x Lagune)"
+wait_for "it does not wake up" is_same
+[ "$(find ~/Lagune -name '*.txt' | wc -l)" -eq 303 ] || fail "something is gone"
+
+say "The folder is away for a while"
+mv ~/Lagune ~/elsewhere
+wait_for "nobody misses the folder" says "braucht dich"
+picture away-de
+sleep 12
+[ "$(find "$work/there" -name '*.txt' | wc -l)" -eq 303 ] || fail "it deletes what it does not see"
+mv ~/elsewhere ~/Lagune
+wait_for "it does not find the folder again" says "Alles synchronisiert"
+
+say "All pictures, and no process is left"
+for language in de en; do
+  for is_dark in false true; do
+    dark $is_dark
+    picture_of_menu "menu-$language-$is_dark"
+    ui "click $item" > /dev/null 2>&1 & sleep 1; key 53; wait
+    open "$app"
+    wait_for "no window" has_window
+    picture "overview-$language-$is_dark"
+  done
+  if [ $language = de ]; then
+    quit "Lagune beenden"
+    start en
+    wait_for "it does not sync after a start" says "Everything is synced"
+  fi
+done
+echo last > ~/Lagune/last.txt
+wait_for "it does not sync after a start" is_same
+# As by the system, or a crash of the app.
+pkill -9 -x Lagune
+wait_for "lagune outlives the app" no_syncs
+start en
+wait_for "it does not start again" says "Everything is synced"
+
+say "Log in again, and quit as at the end of a session"
+osascript -e 'tell application "Lagune" to quit'
+wait_for "the app does not end" eval '! pgrep -x Lagune'
+no_syncs || fail "lagune outlives the app"
+say "Everything works"

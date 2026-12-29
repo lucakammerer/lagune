@@ -1,4 +1,4 @@
-# The server for a Mac with an Apple processor, to try it there, and the tests of the program that syncs.
+# The server for a Mac with an Apple processor, to try it there, the tests of the program that syncs, and the app.
 name: mac
 
 on:
@@ -80,3 +80,33 @@ jobs:
       - run: .github/mac-disk.sh '${{ matrix.disk }}'
       - run: ./gate.sh ${{ matrix.part }}
       - run: cargo clean --workspace
+
+  app:
+    if: github.event.repository.private == false
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            target/*-apple-darwin/release
+          key: mac-app-${{ hashFiles('.github/workflows/mac.yml', 'rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
+          restore-keys: mac-app-${{ hashFiles('.github/workflows/mac.yml', 'rust-toolchain.toml') }}-
+      - run: ./licences.sh
+      - run: mac/build.sh
+      - run: cargo build --release --locked -p server --target aarch64-apple-darwin
+      - run: mac/test.sh target/aarch64-apple-darwin/release/lagune-server
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: success() || failure()
+        with:
+          name: lagune-app
+          path: |
+            target/mac/Lagune.dmg*
+            target/mac/shots
+          retention-days: 5
+      - run: cargo clean --workspace --release --target aarch64-apple-darwin && cargo clean --workspace --release --target x86_64-apple-darwin

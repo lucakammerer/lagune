@@ -353,7 +353,10 @@ fn devices() -> Result<(), Error> {
 fn sign_out() -> Result<(), Error> {
     let state = state_folder().map_err(Error::Disk)?;
     let login = Login::read(&state).map_err(Error::Disk)?;
-    match login.server().and_then(|server| server.revoke(login.number)) {
+    match login
+        .server()
+        .and_then(|server| server.revoke(login.number))
+    {
         // Somebody else did it before.
         Ok(()) | Err(Error::Refused(Refusal::Denied)) => {}
         // Nobody can bring back the token, for example on a new Mac with the files of the old one.

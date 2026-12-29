@@ -17,8 +17,8 @@ use std::{
 use blake3::Hash;
 use engine::{Content, Op};
 use protocol::{
-    Batch, Cursor, Deleted, LIMIT, Piece, Refusal, SignedIn, Token, Version, decode, decode_entries,
-    encode,
+    Batch, Cursor, Deleted, LIMIT, Piece, Refusal, SignedIn, Token, Version, decode,
+    decode_entries, encode,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ureq::{Agent, Body, http::Response};

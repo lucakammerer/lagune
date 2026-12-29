@@ -1,0 +1,219 @@
+import Combine
+import ServiceManagement
+import SwiftUI
+
+@main
+@MainActor
+final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    private let sync = Sync()
+    private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+    private var window: NSWindow?
+    private var changes: AnyCancellable?
+
+    static func main() {
+        // `lagune` may have ended before it has read all that it gets.
+        signal(SIGPIPE, SIG_IGN)
+        let delegate = App()
+        NSApplication.shared.delegate = delegate
+        withExtendedLifetime(delegate) { NSApplication.shared.run() }
+    }
+
+    func applicationDidFinishLaunching(_: Notification) {
+        let id = Bundle.main.bundleIdentifier ?? ""
+        let others = NSRunningApplication.runningApplications(withBundleIdentifier: id).filter { $0 != .current }
+        // For example the one in the disk image beside the one in the applications. It shows its window.
+        if let other = others.first?.bundleURL {
+            NSWorkspace.shared.openApplication(at: other, configuration: .init()) { _, _ in exit(0) }
+            return
+        }
+        NSApp.mainMenu = mainMenu()
+        let menu = NSMenu()
+        menu.delegate = self
+        item.menu = menu
+        show()
+        changes = sync.objectWillChange.receive(on: DispatchQueue.main).sink { [weak self] in self?.show() }
+        let center = NSWorkspace.shared.notificationCenter
+        center.addObserver(self, selector: #selector(wake), name: NSWorkspace.didWakeNotification, object: nil)
+        Task { await sync.watch() }
+    }
+
+    /// Before the first look at the state, nobody knows whether the window is needed.
+    private func openIfNeeded() {
+        guard window == nil, let now = sync.now else { return }
+        if now == .signedOut || now == .noFolder { openWindow() }
+    }
+
+    /// Whoever starts it again, for example because the menu bar is full, wants to see something.
+    func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+        openWindow()
+        return false
+    }
+
+    /// Also when the user logs out or switches the Mac off. If this app is killed, `lagune` ends by itself.
+    func applicationShouldTerminate(_ app: NSApplication) -> NSApplication.TerminateReply {
+        Task {
+            await sync.stop()
+            app.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    @objc private func wake() { sync.start() }
+
+    // The menu bar
+
+    private func show() {
+        openIfNeeded()
+        let title = sync.now?.title ?? "Lagune"
+        item.button?.image = mark(sync.now)
+        item.button?.toolTip = title
+        item.button?.setAccessibilityLabel("Lagune, \(title)")
+        // If the menu is open, nothing else in it may change under the hand of its user.
+        item.menu?.items.first?.title = title
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        func add(_ title: String, _ action: Selector?, _ key: String = "") {
+            menu.addItem(withTitle: title, action: action, keyEquivalent: key).target = self
+        }
+        add(sync.now?.title ?? "Lagune", #selector(openWindow))
+        let left = sync.status?.notSynced.count ?? 0
+        if left > 0 {
+            add(words("Nicht synchronisiert: \(number(left))", "Not synced: \(number(left))"), #selector(openWindow))
+        }
+        menu.addItem(.separator())
+        switch sync.now {
+        case nil: break
+        case .signedOut: add(words("Anmelden …", "Sign in…"), #selector(openWindow))
+        case .noFolder: add(words("Ordner wählen …", "Choose folder…"), #selector(openWindow))
+        case .some(let now):
+            add(now == .paused ? words("Weiter", "Resume") : words("Pause", "Pause"), #selector(togglePause))
+            add(words("Letzte Änderungen", "Last changes"), #selector(openWindow))
+            add(words("Ordner im Finder zeigen", "Show folder in Finder"), #selector(openFolder))
+            add(words("Web-App öffnen", "Open web app"), #selector(openWeb))
+        }
+        if let now = sync.now, now != .signedOut {
+            menu.addItem(.separator())
+            add(words("Bei der Anmeldung am Mac starten", "Start when you log in to this Mac"), canStartAtLogin ? #selector(toggleLogin) : nil)
+            menu.items.last?.state = SMAppService.mainApp.status == .enabled ? .on : .off
+            add(words("Diesen Mac abmelden …", "Sign this Mac out…"), #selector(signOut))
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: words("Lagune beenden", "Quit Lagune"), action: #selector(NSApplication.terminate), keyEquivalent: "q")
+    }
+
+    @objc private func openWindow() {
+        if window == nil {
+            let new = NSWindow(contentViewController: NSHostingController(rootView: Content(sync: sync)))
+            new.title = "Lagune"
+            new.styleMask = [.titled, .closable, .miniaturizable]
+            new.isReleasedWhenClosed = false
+            new.center()
+            window = new
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
+    @objc private func togglePause() {
+        Task { await sync.setPaused(sync.now != .paused) }
+    }
+
+    @objc private func openFolder() {
+        if let folder = sync.folder { NSWorkspace.shared.open(URL(filePath: folder)) }
+    }
+
+    @objc private func openWeb() {
+        if let server = sync.status?.server, let url = URL(string: server) { NSWorkspace.shared.open(url) }
+    }
+
+    @objc private func toggleLogin() {
+        do {
+            let service = SMAppService.mainApp
+            if service.status == .enabled { try service.unregister() } else { try service.register() }
+            // The user has switched it off there, and only they can switch it on again.
+            if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+        } catch {
+            tell(words("Das hat nicht geklappt", "That did not work"), error.localizedDescription)
+        }
+    }
+
+    @objc private func signOut() {
+        let alert = NSAlert()
+        alert.messageText = words("Diesen Mac abmelden?", "Sign this Mac out?")
+        alert.informativeText = words(
+            "Deine Dateien bleiben hier und auf dem Server, werden aber nicht mehr synchronisiert. Meldest du dich später mit demselben Ordner wieder an, liegt danach jede Datei doppelt darin.",
+            "Your files stay here and on the server, but are not synced any more. If you sign in again later with the same folder, every file is there twice after that.")
+        alert.addButton(withTitle: words("Abmelden", "Sign out"))
+        alert.addButton(withTitle: words("Abbrechen", "Cancel"))
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        Task {
+            if let why = await sync.signOut() {
+                tell(words("Dieser Mac ist noch angemeldet", "This Mac is still signed in"), sentence(why))
+            }
+        }
+    }
+
+    private func tell(_ title: String, _ text: String) {
+        let alert = NSAlert()
+        (alert.messageText, alert.informativeText) = (title, text)
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
+    }
+
+    /// Nobody sees it, but without it no text can be copied or pasted, and no window closed.
+    private func mainMenu() -> NSMenu {
+        let main = NSMenu()
+        func add(_ title: String, _ items: [(String, Selector, String)]) {
+            let menu = NSMenu(title: title)
+            for (title, action, key) in items { menu.addItem(withTitle: title, action: action, keyEquivalent: key) }
+            main.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = menu
+        }
+        add("Lagune", [(words("Lagune beenden", "Quit Lagune"), #selector(NSApplication.terminate), "q")])
+        add(words("Bearbeiten", "Edit"), [
+            (words("Widerrufen", "Undo"), Selector(("undo:")), "z"),
+            (words("Ausschneiden", "Cut"), #selector(NSText.cut), "x"),
+            (words("Kopieren", "Copy"), #selector(NSText.copy(_:)), "c"),
+            (words("Einsetzen", "Paste"), #selector(NSText.paste), "v"),
+            (words("Alles auswählen", "Select All"), #selector(NSText.selectAll), "a"),
+        ])
+        add(words("Fenster", "Window"), [
+            (words("Schließen", "Close"), #selector(NSWindow.performClose), "w")
+        ])
+        return main
+    }
+}
+
+/// The mark of the web app in one colour. What needs a look has another shape, because the menu bar has no
+/// colours.
+private func mark(_ now: Sync.Now?) -> NSImage {
+    let badge: String?
+    switch now {
+    case nil, .synced: badge = nil
+    case .syncing, .waiting: badge = "arrow.triangle.2.circlepath"
+    case .paused: badge = "pause.fill"
+    case .signedOut, .noFolder, .needsYou: badge = "exclamationmark"
+    }
+    let image = NSImage(size: NSSize(width: 20, height: 18), flipped: false) { _ in
+        folder?.draw(in: NSRect(x: 0, y: 0, width: 18, height: 18))
+        guard let badge else { return true }
+        let style = NSImage.SymbolConfiguration(pointSize: 8, weight: .black)
+        guard let symbol = NSImage(systemSymbolName: badge, accessibilityDescription: nil)?.withSymbolConfiguration(style)
+        else { return true }
+        let center = NSPoint(x: 15, y: 5)
+        NSGraphicsContext.current?.compositingOperation = .clear
+        NSBezierPath(ovalIn: NSRect(x: center.x - 6, y: center.y - 6, width: 12, height: 12)).fill()
+        let size = symbol.size
+        symbol.draw(in: NSRect(x: center.x - size.width / 2, y: center.y - size.height / 2, width: size.width, height: size.height))
+        return true
+    }
+    image.isTemplate = true
+    return image
+}
+
+/// From `web/icons/icon.svg`.
+private let folder = NSImage(data: Data(#"""
+    <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="7 7 34 34"><path d="M8 13.2A3.2 3.2 0 0111.2 10h6.9c.9 0 1.7.4 2.3 1l2.5 2.7h13.9A3.2 3.2 0 0140 16.9v5.3c-8 0-8-4.5-16-4.5S16 22.2 8 22.2zM8 26.2c8 0 8-4.5 16-4.5s8 4.5 16 4.5v8.6a3.2 3.2 0 01-3.2 3.2H11.2A3.2 3.2 0 018 34.8z"/></svg>
+    """#.utf8))

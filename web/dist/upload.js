@@ -24,9 +24,11 @@ class Sum {
                 this.add(await read(file, signal, this.length, this.length + STEP));
         };
         this.#reading = this.#reading.then(work, work);
+        // The one before may still wait for the disk, and does not hear of this signal.
+        const done = unlessStopped(signal, this.#reading);
         // Whoever does not wait for it hears of it the next time.
-        this.#reading.catch(() => { });
-        return this.#reading;
+        done.catch(() => { });
+        return done;
     }
     /** The result does not depend on where the pieces end. */
     add(bytes) {
@@ -63,6 +65,11 @@ async function read(file, signal, start = 0, end) {
 /** Of all that is in the file now, or of a little more than it should have. */
 async function sumOf(file, signal) {
     const sum = new Sum();
+    // Only there a `slice` can be too short, see `read`. WebKit would put all of a stream into memory.
+    if (!navigator.userAgent.includes("Firefox/")) {
+        await sum.read(file, file.size, signal);
+        return sum;
+    }
     const reader = file.stream().getReader();
     try {
         while (sum.length <= file.size) {
@@ -166,6 +173,8 @@ export class Queue {
             return;
         if (item.why === "name")
             return;
+        if (item.target)
+            item.old = item.target;
         this.#wait(item, "waiting");
     }
     /** Forgets what is over. */
@@ -330,10 +339,8 @@ export class Queue {
         let length = SMALL;
         /** Since the last part that arrived. */
         let tries = 0;
-        /** How often the server had less than before. */
-        let losses = 0;
-        /** Before the last pause. */
-        let failure;
+        /** How many bytes the server had and then not any more. */
+        let lost = 0;
         // Then the server says first where to go on, and sees whether it needs anything more at all.
         let isUnsure = item.upload !== undefined;
         /** Read only once, so whatever is sent again is the same. */
@@ -383,11 +390,10 @@ export class Queue {
                     item.sent = arrived;
                     delete item.mayBeThere;
                 }
-                if (arrived < start)
-                    losses += 1;
-                // One that loses everything again would never have all of it.
-                if (losses > 1)
-                    throw failure ?? new api.Failed("server");
+                lost += Math.max(0, start - arrived);
+                // It can restart now and then, but one that fails at the end would get all of it for ever.
+                if (lost > file.size)
+                    throw new api.Failed("server");
                 if (arrived > start)
                     tries = 0;
                 else if (!isUnsure)
@@ -401,9 +407,8 @@ export class Queue {
                     length = Math.min(2 * length, LARGE);
             }
             catch (error) {
-                if (!(error instanceof api.Failed) || !mayPass(error) || losses > 1)
+                if (!(error instanceof api.Failed) || !mayPass(error))
                     throw error;
-                failure = error;
                 if (item.sent >= file.size)
                     item.mayBeThere = true;
                 if (await this.#hasArrived(item, signal))
@@ -446,9 +451,9 @@ export class Queue {
             this.#changed();
         }
     }
-    /** A new file has a new id, so if that is there, it is this one. */
-    async #hasArrived({ target, parent }, signal) {
-        if (!target || !("parent" in target))
+    /** A new file has a new id, so if that is there, it is this one. Otherwise only sending it again shows that. */
+    async #hasArrived({ target, old, parent }, signal) {
+        if (!target || !("parent" in target) || target === old)
             return false;
         try {
             const { entries } = await this.#look(parent, signal);

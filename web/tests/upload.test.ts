@@ -310,7 +310,6 @@ test("a file that changes on the way is never there with a half of each", async 
   // Firefox reads whatever is there now, and Safari too if the time of the file is the same.
   const film = large("film", 12);
   film.slice = (...range) => now.slice(...range);
-  film.stream = () => now.stream();
   await add(film);
   await rest();
   assert.deepEqual(states(queue), ["film: failed, edited"]);
@@ -371,11 +370,77 @@ test("a server that loses the parts again and again does not get them for ever",
   await add(large("film", 12));
   await rest();
   assert.deepEqual(states(queue), ["film: failed, server"]);
-  // Once more after the first time, and then no more.
-  assert.equal(parts, 4);
+  // Of 12 MiB, 5 were lost three times.
+  assert.equal(parts, 6);
 });
 
+test("a server that always fails at the end gets a file twice, and then the others", async (t) => {
+  let ends = 0;
+  const { queue, add, rest } = await setUp(t, [1, 1], async (...args) => {
+    const [, body, , , part] = args;
+    if (!part || body.size === 0 || part.start + body.size < part.size) return send(...args);
+    ends += 1;
+    await api.endParts(part.upload);
+    throw refusal(500);
+  });
+  await add(large("film", 12), file("a"));
+  await rest();
+  assert.deepEqual(states(queue), ["film: failed, server", "a: done"]);
+  assert.equal(ends, 2);
+});
+
+test("a server that restarts twice still gets everything", async (t) => {
+  let parts = 0;
+  const { server, queue, add, rest } = await setUp(t, [1, 1], async (...args) => {
+    const [, body, , , part] = args;
+    if (body.size > 0) parts += 1;
+    if (body.size === 0 || (parts !== 3 && parts !== 5)) return send(...args);
+    await api.endParts(part?.upload ?? "");
+    throw new api.Failed("offline");
+  });
+  const film = large("film", 40);
+  await add(film, file("a"), file("b"));
+  await rest();
+  assert.deepEqual(states(queue), ["film: done", "a: done", "b: done"]);
+  assert.ok(await isWhole(server, "film", film));
+});
+
+test("after a button, what arrived before does not pass for the file as it is now", async (t) => {
+  let sent = 0;
+  const { server, queue, add, rest } = await setUp(t, [1], async (...args) => {
+    sent += 1;
+    if (sent > 3) return send(...args);
+    if (sent === 1) await send(...args);
+    if (sent < 3) {
+      // Nor can the app look whether it is there.
+      const { fetch } = globalThis;
+      globalThis.fetch = () => {
+        globalThis.fetch = fetch;
+        return Promise.reject(new TypeError("offline"));
+      };
+    }
+    throw new api.Failed("offline");
+  });
+  const note = file("a", "old");
+  await add(note);
+  await rest();
+  assert.deepEqual(states(queue), ["a: failed, offline"]);
+  note.arrayBuffer = () => file("a", "new").arrayBuffer();
+  const [item] = queue.items as [Item];
+  queue.retry(item);
+  await rest();
+  assert.deepEqual(states(queue), ["a: asking"]);
+  queue.decide(item, "new version");
+  await rest();
+  assert.deepEqual(states(queue), ["a: done"]);
+  assert.deepEqual(there(server), ["a: new"]);
+});
+
+/** Where the app reads a file as a stream the second time. */
+const asFirefox = (t: TestContext) => t.mock.getter(navigator, "userAgent", () => "Firefox/1");
+
 test("while a file is read once more, the app says so, and the server hears that somebody is there", async (t) => {
+  asFirefox(t);
   let questions = 0;
   const { server, queue, add, rest } = await setUp(
     t,
@@ -426,12 +491,16 @@ test("the next part is read while the one before is on its way", async (t) => {
     end = Math.max(end, range[1] ?? 0);
     return slice.apply(film, range);
   };
+  film.stream = () => {
+    throw new Error("WebKit would put all of it into memory");
+  };
   await add(film);
   await rest();
   assert.deepEqual(states(queue), ["film: done"]);
 });
 
 test("a disk that does not answer keeps nobody from stopping", async (t) => {
+  asFirefox(t);
   const { queue, add, rest } = await setUp(t);
   let reads = 0;
   const never = <T>() => {
@@ -449,6 +518,32 @@ test("a disk that does not answer keeps nobody from stopping", async (t) => {
   }
   await rest();
   assert.deepEqual(states(queue), ["small: stopped", "first: stopped", "last: stopped", "a: done"]);
+});
+
+test("a disk that has not answered since before a question keeps nobody from stopping either", async (t) => {
+  let isAsked = false;
+  const { server, queue, add, rest } = await setUp(t, [], (...args) => {
+    if (!isAsked) put(server, "film", "theirs");
+    isAsked = true;
+    return send(...args);
+  });
+  const film = large("film", 12);
+  const { slice } = film;
+  film.slice = (...range) => {
+    const part = slice.apply(film, range);
+    if ((range[0] ?? 0) < 5 * MIB) return part;
+    return Object.assign(part, { arrayBuffer: () => new Promise<ArrayBuffer>(() => {}) });
+  };
+  await add(film);
+  await rest();
+  assert.deepEqual(states(queue), ["film: asking"]);
+  const [item] = queue.items as [Item];
+  queue.decide(item, "keep both");
+  // Now it waits for the disk, too.
+  await new Promise((resolve) => setTimeout(resolve, 100));
+  queue.stop(item);
+  await rest();
+  assert.deepEqual(states(queue), ["film (2): stopped"]);
 });
 
 test("whoever stops a file whose end the server is still checking learns that it may be there", async (t) => {

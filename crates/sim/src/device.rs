@@ -185,7 +185,15 @@ impl Device {
         let records = nothing
             .iter()
             .fold(records, |records, nothing| records.replace(nothing, ""));
-        format!("cursor {}\n            {records}", self.cursors.len())
+        let stays = self.all_stays();
+        let stays = stays.map(|(id, stay)| format!("{id:?} {:?} {}", stay.place, stay.must_stay));
+        let stays = stays.collect::<Vec<_>>().join(", ");
+        format!(
+            "cursor {}\n            {records}\n            stays {stays}\n            shared {:?}\n            exempt {:?}",
+            self.cursors.len(),
+            self.shared,
+            self.exempt
+        )
     }
 
     /// What it has stored, for a process that starts later, after a new login with the number `id`.

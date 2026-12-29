@@ -479,7 +479,9 @@ impl World {
         };
         let now = this.ignored_on(&changed, stays_synced, |_, place| this.stays(place))?;
         let switched = &now ^ &ignored;
-        let is_deleted = |id: &FileId| server.had(*id) && !server.has(*id) && !ignored.contains(id);
+        // A folder that was left there comes back with the one around it, also if a rule matches it.
+        let is_ignored = |id| ignored.contains(&id) && !this.has_left_folder(id);
+        let is_deleted = |id: &FileId| server.had(*id) && !server.has(*id) && !is_ignored(*id);
         let deleted = old.keys().copied().filter(is_deleted).collect();
         if self.users.change(device, &old, &new, &switched, &deleted) {
             // It may have been the reason why a deleted folder came back.

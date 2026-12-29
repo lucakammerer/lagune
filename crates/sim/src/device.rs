@@ -403,6 +403,15 @@ impl Device {
         self.ignored_on(disk, |id, _| server.has(id), |_, place| self.stays(place))
     }
 
+    /// Whether `id` was synced and is still on the disk, but only as a folder with something ignored.
+    pub fn has_left_folder(&self, id: FileId) -> bool {
+        let node = self.local.get(id);
+        node.is_some_and(|node| node.kind == Kind::Folder)
+            && self.synced.get(id).is_some()
+            && self.remote.get(id).is_none()
+            && !self.ignored.contains(&id)
+    }
+
     /// Whether `id` was synced last when it was in this place.
     pub fn has_synced(&self, id: FileId, place: &Place) -> bool {
         let node = self.synced.get(id);

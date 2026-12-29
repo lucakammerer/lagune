@@ -2,7 +2,7 @@
 
 Bugs and ideas belong in the [issues](https://github.com/lucakammerer/lagune/issues), security problems do not: see [SECURITY.md](SECURITY.md). For something large, please open an issue before you write it.
 
-You need Linux, Rust through `rustup`, a C compiler, `strace`, Python, Git older than 2.52, Node 24 and Google Chrome. `./gate.sh web` also downloads Firefox and WebKit for Playwright. If they do not start, `npx playwright-core install-deps firefox webkit` in `web` installs what they need.
+You need Linux, Rust through `rustup`, a C compiler, `strace`, Python, Git older than 2.52, Node 24 and Google Chrome.
 
 - `./gate.sh` runs every check that a commit must pass, `./gate.sh web` or another part only that one. GitHub runs the same for every pull request.
 - `cargo run --release -p sim -- --seed N` repeats a history of the simulator. If you find a seed that fails, that alone is a good issue.

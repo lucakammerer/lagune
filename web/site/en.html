@@ -51,167 +51,119 @@
   </head>
   <body>
     <a class="skip" href="#main">Skip to content</a>
-    <header class="top">
+    <header class="w top">
       <a class="name" href="/en">
         <span class="mark"><svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 13.2A3.2 3.2 0 0111.2 10h6.9c.9 0 1.7.4 2.3 1l2.5 2.7h13.9A3.2 3.2 0 0140 16.9v5.3c-8 0-8-4.5-16-4.5S16 22.2 8 22.2zM8 26.2c8 0 8-4.5 16-4.5s8 4.5 16 4.5v8.6a3.2 3.2 0 01-3.2 3.2H11.2A3.2 3.2 0 018 34.8z" /></svg></span>
         Lagune
       </a>
       <nav aria-label="Main menu">
-        <a class="wide" href="#features">Features</a>
         <a class="wide" href="#install">Install</a>
         <a href="https://github.com/lucakammerer/lagune">GitHub</a>
-        <a class="try" data-open href="/demo/?lang=en">Demo</a>
+        <a data-open href="/demo/?lang=en">Demo</a>
       </nav>
     </header>
     <main id="main" tabindex="-1">
-      <section class="scene">
-        <div class="view"></div>
-        <div class="lead">
-          <h1>Files on your own server</h1>
+      <section class="w lead">
+        <h1>Files on your own server</h1>
+        <div>
           <p>
-            Lagune keeps a folder in sync across your Linux computers and keeps older versions. Everywhere else you open it in the browser.
+            Lagune keeps a folder in sync across your Linux computers, even if they were offline in between, and keeps older versions. Everywhere else you open it in the browser.
           </p>
           <div class="go">
-            <a class="btn" data-open href="/demo/?lang=en">Open the demo</a>
-            <a class="btn quiet" href="#install">Host it yourself</a>
+            <a class="btn big" data-open href="/demo/?lang=en">Open the demo</a>
+            <a class="btn big quiet" href="#install">Host it yourself</a>
           </div>
         </div>
-        <div class="stage" role="group" aria-label="Demo">
+      </section>
+      <section class="stage" aria-label="Demo">
+        <div class="hold">
           <div class="window" id="window">
             <iframe title="Lagune, a demo to try"></iframe>
             <a class="cover" data-open href="/demo/?lang=en" tabindex="-1" aria-hidden="true"></a>
           </div>
-          <p class="cap">
+          <div class="cap">
             <span class="mouse">This is the real app with sample files. Click into it.</span>
             <span class="touch">This is the real app with sample files. A tap opens it.</span>
-          </p>
-        </div>
-      </section>
-
-      <section class="w part" id="features">
-        <div class="head">
-          <h2>What Lagune does for you</h2>
-          <p>The server, the web app and the program for Linux work together. Everything here works already.</p>
-        </div>
-        <div class="cards">
-          <article class="card c4 strong play" data-play>
-            <div class="art sync" aria-hidden="true">
-              <div class="pc"><b>PC</b><span class="file"><i></i>Klausur 2025.pdf</span></div>
-              <span class="way"><i></i></span>
-              <span class="mark"><svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 13.2A3.2 3.2 0 0111.2 10h6.9c.9 0 1.7.4 2.3 1l2.5 2.7h13.9A3.2 3.2 0 0140 16.9v5.3c-8 0-8-4.5-16-4.5S16 22.2 8 22.2zM8 26.2c8 0 8-4.5 16-4.5s8 4.5 16 4.5v8.6a3.2 3.2 0 01-3.2 3.2H11.2A3.2 3.2 0 018 34.8z" /></svg></span>
-              <span class="way second"><i></i></span>
-              <div class="pc late"><b>Laptop <em>offline</em></b><span class="file"><i></i>Klausur 2025.pdf</span></div>
-            </div>
-            <h3>The same folder on every Linux computer</h3>
-            <p>You save on the PC, and the file is on the laptop too. If it was offline, it catches up later.</p>
-          </article>
-          <article class="card c2 play" data-play>
-            <div class="art undo" aria-hidden="true">
-              <span class="file"><svg viewBox="0 0 24 24"><path d="M3.5 7.2A1.7 1.7 0 015.2 5.5h4l2 2.2h7.6a1.7 1.7 0 011.7 1.7v7.9a1.7 1.7 0 01-1.7 1.7H5.2a1.7 1.7 0 01-1.7-1.7z" /></svg>Fotos</span>
-              <span class="file gone"><svg viewBox="0 0 24 24"><path d="M3.5 7.2A1.7 1.7 0 015.2 5.5h4l2 2.2h7.6a1.7 1.7 0 011.7 1.7v7.9a1.7 1.7 0 01-1.7 1.7H5.2a1.7 1.7 0 01-1.7-1.7z" /></svg>Studium</span>
-              <span class="toast">Studium deleted <b>Undo</b></span>
-            </div>
-            <h3>Deleted is not gone</h3>
-            <p>Single files and whole folders come back from the trash.</p>
-          </article>
-
-          <article class="card c3">
-            <div class="art">
-              <div class="sheet" id="versions" data-now="Just now" data-current="Current">
-                <div class="path">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h8.5l4 4v13H6z" /></svg>
-                  Studium / Zusammenfassung.pdf
-                  <button class="again script" type="button" hidden>Start over</button>
-                </div>
-                <ol class="versions" aria-live="polite">
-                  <li><b>Today</b><span>Chapters 1 to 5</span><em>Current</em></li>
-                  <li><b>Yesterday</b><span>Chapters 1 to 4</span><button class="script" type="button">Bring back</button></li>
-                  <li><b>6 days ago</b><span>Chapters 1 and 2</span><button class="script" type="button">Bring back</button></li>
-                </ol>
-              </div>
-            </div>
-            <h3>Older versions stay</h3>
-            <p>Overwritten? Bring back the one from yesterday. The newer one is still kept.</p>
-          </article>
-          <article class="card c3" id="conflict" data-again="Start over">
-            <div class="art">
-              <div class="two" aria-live="polite">
-                <div class="device">
-                  <b>PC</b>
-                  <ul>
-                    <li><i></i><span>Mitschrift Woche 8.md<small>with an example</small></span></li>
-                    <li class="late"><i></i><span>Mitschrift Woche 8 (conflict).md<small>with an explanation</small></span></li>
-                  </ul>
-                </div>
-                <div class="device">
-                  <b>Laptop</b>
-                  <ul>
-                    <li class="late"><i></i><span>Mitschrift Woche 8.md<small>with an example</small></span></li>
-                    <li><i></i><span><span data-before="Mitschrift Woche 8.md">Mitschrift Woche 8 (conflict).md</span><small>with an explanation</small></span></li>
-                  </ul>
-                </div>
-              </div>
-              <button class="btn small script" type="button">Sync</button>
-            </div>
-            <h3>Two changes, two files</h3>
-            <p>The same file changed on two devices? Lagune overwrites neither and puts the second one beside it.</p>
-          </article>
-
-          <article class="card c2 play" data-play>
-            <div class="art parts" aria-hidden="true">
-              <span class="grid"><i></i><i></i><i></i><i></i><i></i><i class="new"></i><i></i><i></i><i></i><i></i><i class="new"></i><i></i><i></i><i></i><i></i><i></i></span><span class="way"><i></i></span><span class="grid"><i></i><i></i><i></i><i></i><i></i><i class="new"></i><i></i><i></i><i></i><i></i><i class="new"></i><i></i><i></i><i></i><i></i><i></i></span>
-            </div>
-            <h3>Only what is new travels</h3>
-            <p>Lagune cuts files into chunks and transfers only those that have changed.</p>
-          </article>
-          <article class="card c2 play" data-play>
-            <div class="art find" aria-hidden="true">
-              <span class="field"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" /><path d="M16 16l4 4" /></svg><u>blatt</u></span>
-              <span class="hit"><i></i><span><mark>Blatt</mark> 8.pdf</span></span>
-              <span class="hit"><i></i><span><mark>Blatt</mark> 9.pdf</span></span>
-            </div>
-            <h3>Search by name</h3>
-            <p>A few letters of the name are enough, whatever folder the file is in.</p>
-          </article>
-          <article class="card c2 play" data-play>
-            <div class="art look" aria-hidden="true">
-              <span class="page"><u></u><u></u><u></u><u></u><u></u></span>
-              <span class="photo"></span>
-            </div>
-            <h3>Look without a download</h3>
-            <p>Photos and texts open in the browser, also on a phone. So do PDFs, if the browser can show them.</p>
-          </article>
-
-          <article class="card c2 play" data-play>
-            <div class="art ignore" aria-hidden="true">
-              <span class="file"><i></i>main.rs</span>
-              <span class="file"><i></i>README.md</span>
-              <span class="file skipped"><i></i>target/ <em>.gitignore</em></span>
-            </div>
-            <h3>Respects .gitignore</h3>
-            <p>What a .gitignore or .laguneignore names stays on the computer. What Git already tracks travels despite a .gitignore. Global Git rules and .git/info/exclude do not count.</p>
-          </article>
-          <article class="card c4 play" data-play>
-            <div class="art proof" aria-hidden="true">
-              <span>Crash</span><span>No network</span><span>Disk full</span><span>Lost message</span>
-              <span class="good"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>Everything still there</span>
-            </div>
-            <h3>Tested with crashes</h3>
-            <p>A test runs through random histories with crashes, full disks and lost messages, and checks that no byte is missing.</p>
-          </article>
-        </div>
-      </section>
-
-      <section class="w part" id="install">
-        <div class="panel">
-          <div>
-            <h2>Started with one command</h2>
-            <ol class="steps">
-              <li><b>Start the server</b> You need Docker. Put in your name and a password of your own with at least 12 characters.</li>
-              <li><b>Open it in the browser</b> Lagune then runs at <code>localhost:8000</code>.</li>
-              <li><b>Connect your Linux computers</b> For other computers to reach it, the server needs <a href="https://github.com/lucakammerer/lagune/blob/main/docs/self-hosting.md#proxy-with-tls">a proxy with TLS</a>. Then come <a href="https://github.com/lucakammerer/lagune#sync-a-folder">the commands to connect</a>.</li>
-            </ol>
+            <a data-open href="/demo/?lang=en">Open full screen</a>
           </div>
+        </div>
+      </section>
+      <div class="w">
+        <section class="row">
+          <div>
+            <h2>Older versions stay</h2>
+            <p>
+              Overwritten or deleted? You choose the version from before and bring it back. The newer one is still kept.
+            </p>
+          </div>
+          <div class="box tall">
+            <div class="sheet" id="versions" data-now="Just now" data-current="Current">
+              <div class="path">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h8.5l4 4v13H6z" /></svg>
+                Studium / Zusammenfassung.pdf
+                <button class="again script" type="button" hidden>Start over</button>
+              </div>
+              <ol class="versions" aria-live="polite">
+                <li><b>Today</b><span>Chapters 1 to 5</span><em>Current</em></li>
+                <li><b>Yesterday</b><span>Chapters 1 to 4</span><button class="script" type="button">Bring back</button></li>
+                <li><b>6 days ago</b><span>Chapters 1 and 2</span><button class="script" type="button">Bring back</button></li>
+              </ol>
+            </div>
+          </div>
+        </section>
+        <section class="row">
+          <div>
+            <h2>Two changes, two files</h2>
+            <p>
+              You change the same file on two devices before they could sync. Lagune overwrites neither of them and keeps the second one next to the first.
+            </p>
+          </div>
+          <div class="box" id="conflict" data-again="Start over">
+            <div class="two" aria-live="polite">
+              <div class="device">
+                <h3>PC</h3>
+                <ul>
+                  <li><i></i><span>Mitschrift Woche 8.md<small>with an example</small></span></li>
+                  <li class="late"><i></i><span>Mitschrift Woche 8 (conflict).md<small>with an explanation</small></span></li>
+                </ul>
+              </div>
+              <div class="device">
+                <h3>Laptop</h3>
+                <ul>
+                  <li class="late"><i></i><span>Mitschrift Woche 8.md<small>with an example</small></span></li>
+                  <li><i></i><span><span data-before="Mitschrift Woche 8.md">Mitschrift Woche 8 (conflict).md</span><small>with an explanation</small></span></li>
+                </ul>
+              </div>
+            </div>
+            <button class="btn quiet script" type="button">Sync</button>
+          </div>
+        </section>
+        <section class="row">
+          <div>
+            <h2>What works today</h2>
+            <p>
+              Lagune is young. The server, the web app and the program for the command line work. The apps for the other systems are planned.
+            </p>
+          </div>
+          <table>
+            <tbody>
+              <tr><th scope="row">Server</th><td>ready</td></tr>
+              <tr><th scope="row">Web app</th><td>ready</td></tr>
+              <tr><th scope="row">Command line for Linux</th><td>ready</td></tr>
+              <tr><th scope="row">Older versions</th><td>ready</td></tr>
+              <tr><th scope="row">Trash, also for whole folders</th><td>ready</td></tr>
+              <tr><th scope="row">Share links</th><td>planned</td></tr>
+              <tr><th scope="row">macOS, Windows</th><td>planned</td></tr>
+              <tr><th scope="row">iPhone, Android</th><td>planned</td></tr>
+            </tbody>
+          </table>
+        </section>
+        <section class="install" id="install">
+          <h2>Start it on your own server</h2>
+          <p>
+            You need Docker. Put in your name and a password of your own with at least 12 characters. Lagune then runs at
+            <code>localhost:8000</code>.
+          </p>
           <div class="command">
             <button class="script" type="button" data-copy="Copied" data-failed="Please select it">Copy</button>
             <pre tabindex="0" aria-label="Command to install">docker run -d --name lagune -p 127.0.0.1:8000:8000 \
@@ -220,65 +172,12 @@
   -e LAGUNE_PASSWORD=your-password \
   ghcr.io/lucakammerer/lagune</pre>
           </div>
-        </div>
-      </section>
-
-      <section class="w part state">
-        <div class="head">
-          <h2>What works today</h2>
-          <p>Lagune is young. Keep a backup of everything you put in it.</p>
-        </div>
-        <div class="lists">
-          <div>
-            <h3>Ready</h3>
-            <ul class="done">
-              <li>Server</li>
-              <li>Web app</li>
-              <li>Command line for Linux</li>
-              <li>Older versions</li>
-              <li>Trash, also for whole folders</li>
-            </ul>
-          </div>
-          <div>
-            <h3>Planned</h3>
-            <ul>
-              <li>Share links</li>
-              <li>Signing out a lost computer</li>
-              <li>Programs for macOS and Windows</li>
-              <li>Apps for iPhone and Android</li>
-            </ul>
-          </div>
-        </div>
-      </section>
-
-      <section class="w part ask">
-        <h2>Before you start</h2>
-        <div>
-          <details name="ask" open>
-            <summary>What does Lagune cost?</summary>
-            <p>Nothing. Lagune is open source under the MIT licence. You only need a computer that runs Docker.</p>
-          </details>
-          <details name="ask">
-            <summary>Does it work with Windows, Mac or a phone?</summary>
-            <p>In the browser, yes: upload, download, look and move. So far only the program for Linux keeps a folder in sync by itself.</p>
-          </details>
-          <details name="ask">
-            <summary>Who can read my files?</summary>
-            <p>You, and whoever has access to your server. Lagune has no end-to-end encryption. For access from outside it needs a proxy with TLS in front of it, and there is a guide for that.</p>
-          </details>
-          <details name="ask">
-            <summary>What if the server fails?</summary>
-            <p>Your Linux computers have ordinary files that you can go on working with. As soon as the server is back, they sync.</p>
-          </details>
-        </div>
-      </section>
-
-      <section class="scene end">
-        <div class="view"></div>
-        <h2>Just have a look around</h2>
-        <p>Without an account. For an hour the demo is yours alone.</p>
-        <a class="btn" data-open href="/demo/?lang=en">Open the demo</a>
-      </section>
+          <p>
+            Then you connect your Linux computers.
+            <a href="https://github.com/lucakammerer/lagune#sync-a-folder">The commands for that are on GitHub</a>.
+          </p>
+        </section>
+      </div>
     </main>
     <footer>
       <div class="w">
@@ -291,7 +190,6 @@
       </div>
     </footer>
     <script src="/site/site.js"></script>
-    <script src="/site/water.js" defer></script>
     <i id="end" hidden></i>
   </body>
 </html>

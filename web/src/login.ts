@@ -3,7 +3,6 @@
 import * as api from "./api.ts";
 import { failure } from "./folder.ts";
 import { create, element, newName } from "./page.ts";
-import { codeField, isAboutCode } from "./second-factor.ts";
 import { words } from "./words.ts";
 
 const place = element("login", HTMLElement);
@@ -23,14 +22,11 @@ export function showLogin(brand: HTMLElement, message: string, enter: (name: str
   };
   const user = field(words.user, "text", "username");
   const password = field(words.password, "password", "current-password");
-  // Only for whoever knows the password, or anybody could learn who has a second factor.
-  const code = codeField();
-  code.place.hidden = true;
   const wrong = create("p", { className: "wrong bad", id: newName(), role: "alert" });
   password.input.setAttribute("aria-describedby", wrong.id);
   const submit = create("button", { className: "btn", textContent: words.signIn });
   const title = create("h1", { textContent: words.signIn });
-  const form = create("form", {}, title, user.label, password.label, code.place, wrong, submit);
+  const form = create("form", {}, title, user.label, password.label, wrong, submit);
   let isRunning = false;
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
@@ -40,9 +36,8 @@ export function showLogin(brand: HTMLElement, message: string, enter: (name: str
     submit.ariaDisabled = "true";
     wrong.textContent = "";
     password.input.ariaInvalid = null;
-    code.input.ariaInvalid = null;
     const name = user.input.value;
-    const why = await failure(() => api.login(name, password.input.value, code.input.value));
+    const why = await failure(() => api.login(name, password.input.value));
     if (!why) {
       const hasEntered = await enter(name);
       if (!hasEntered) wrong.textContent = words.notKept;
@@ -50,18 +45,6 @@ export function showLogin(brand: HTMLElement, message: string, enter: (name: str
     isRunning = false;
     submit.ariaDisabled = null;
     if (!why) return;
-    if (why === "code needed" && code.place.hidden) {
-      code.place.hidden = false;
-      code.input.focus();
-      return;
-    }
-    if (isAboutCode(why)) {
-      wrong.textContent = words.why[why];
-      code.input.ariaInvalid = "true";
-      code.input.focus();
-      code.input.select();
-      return;
-    }
     const isWrong = why === "signed out";
     const reason = why === "too often" ? words.why[why] : `${words.notSignedIn} ${words.why[why]}`;
     wrong.textContent = isWrong ? words.wrongPassword : reason;

@@ -1,9 +1,9 @@
 [workspace]
-members = ["crates/client", "crates/engine", "crates/fsevents", "crates/protocol", "crates/server", "crates/sim", "crates/storage"]
+members = ["crates/client", "crates/engine", "crates/protocol", "crates/server", "crates/sim", "crates/storage"]
 resolver = "3"
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/lucakammerer/lagune"

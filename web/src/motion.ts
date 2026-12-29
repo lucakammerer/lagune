@@ -54,21 +54,12 @@ export function enter(element: Element, from: Look, options: Options = {}): Anim
   return element.animate([{ ...from }, to], { duration: time, delay, easing: easing(name), fill: "backwards" });
 }
 
-/** How it is at this moment, also in the middle of something else. */
-export function lookOf(element: Element): { opacity: string; transform: string } {
-  const { opacity, transform } = getComputedStyle(element);
-  return { opacity, transform };
-}
-
 /**
- * From how it is at this moment to `to`. Then it is taken away. Whoever lets several go asks for the `look` of all
- * of them before, or the browser arranges the page again for each one.
+ * From how it is at this moment, also in the middle of something else, to `to`. Then it is taken away.
  * With `isSolid` it is only seen through on the last part of its way.
  */
-export function leave(
-  element: HTMLElement, to: Look, time = 170, gone = () => element.remove(), isSolid = false, look = lookOf(element),
-): void {
-  const { opacity, transform } = look;
+export function leave(element: HTMLElement, to: Look, time = 170, gone = () => element.remove(), isSolid = false): void {
+  const { opacity, transform } = getComputedStyle(element);
   element.classList.add("gone");
   element.inert = true;
   // Nobody would see it, and the browser does not say when it is over.

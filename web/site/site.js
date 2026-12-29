@@ -12,7 +12,6 @@ demo(document.querySelector(".window"));
 versions(document.querySelector("#versions"));
 conflict(document.querySelector("#conflict"));
 copy(document.querySelector("[data-copy]"));
-scenes(document.querySelectorAll("[data-play]"));
 for (const link of document.querySelectorAll("a[lang]")) {
   // Then the app is in this one too.
   link.addEventListener("click", () => attempt(() => localStorage.setItem("language", link.lang)));
@@ -169,28 +168,6 @@ function conflict(box) {
     glide(own.closest("li"), show(isSynced));
     if (isSynced) for (const row of late) glide(row, -14, true);
   });
-}
-
-/** The small scenes play once, when they come into view, and again for whoever points at them. */
-function scenes(cards) {
-  const play = (card) => {
-    if (calm.matches || card.getAnimations({ subtree: true }).length) return;
-    card.classList.remove("run");
-    // So that they begin again.
-    void card.offsetWidth;
-    card.classList.add("run");
-  };
-  const seen = new IntersectionObserver((entries) => {
-    for (const { isIntersecting, target } of entries) {
-      if (!isIntersecting) continue;
-      seen.unobserve(target);
-      play(target);
-    }
-  }, { threshold: 0.6 });
-  for (const card of cards) {
-    seen.observe(card);
-    card.addEventListener("pointerenter", () => play(card));
-  }
 }
 
 function copy(button) {

@@ -142,13 +142,12 @@ export class Look {
         this.#title.textContent = shown(name);
         this.#arrows();
         this.#showFacts();
-        const { owner } = this.#handlers;
         const parts = [this.#facts, this.#download()];
-        if (owner && deleted) {
-            parts.push(button("btn q", words.putBack, () => owner.putBack(this.#item), "undo"));
+        if (deleted) {
+            parts.push(button("btn q", words.putBack, () => this.#handlers.putBack(this.#item), "undo"));
         }
-        else if (owner) {
-            const remove = button("btn q r", words.remove, () => owner.remove(this.#item), "trash");
+        else {
+            const remove = button("btn q r", words.remove, () => this.#handlers.remove(this.#item), "trash");
             parts.push(remove, create("h3", { textContent: words.versions }), this.#list);
             this.#showVersions();
         }
@@ -171,17 +170,16 @@ export class Look {
         const facts = [
             [deleted ? words.deleted : words.changed, changed === null ? words.unknown : date(changed, language)],
             [words.size, bytes === null ? words.unknown : size(bytes, language)],
+            // The server does not say who has brought a version back. The line keeps its place, so that nothing jumps.
+            [words.device, from || ""],
         ];
-        // The server does not say who has brought a version back. The line keeps its place, so that nothing jumps.
-        if (this.#handlers.owner)
-            facts.push([words.device, from || ""]);
         this.#facts.replaceChildren(...facts.flatMap(([term, text]) => {
             const className = text ? "" : "unseen";
             return [create("dt", { className, textContent: term }), create("dd", { className, textContent: text || "\u00a0" })];
         }));
     }
     async #loadVersions() {
-        if (this.#item.deleted || !this.#handlers.owner)
+        if (this.#item.deleted)
             return;
         const { signal } = this.#loading;
         let found;
@@ -246,14 +244,13 @@ export class Look {
         }
         if (old)
             return;
-        const { owner } = this.#handlers;
         const back = button("btn back", words.bringBack, async () => {
             const [versions, version] = [this.#versions, this.#version];
-            if (!owner || !versions || version === undefined)
+            if (!versions || version === undefined)
                 return;
             const changed = versions.versions.find((one) => one.version === version)?.changed ?? null;
             const time = changed === null ? words.unknownDate : date(changed, language, true);
-            const why = await owner.bringBack(this.#item, versions, version, time);
+            const why = await this.#handlers.bringBack(this.#item, versions, version, time);
             if (!this.isOpen)
                 return;
             // Whether it worked or not, what is there now is something else than what is shown.

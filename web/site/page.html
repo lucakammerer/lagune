@@ -51,167 +51,119 @@
   </head>
   <body>
     <a class="skip" href="#main">[[Zum Inhalt||Skip to content]]</a>
-    <header class="top">
+    <header class="w top">
       <a class="name" href="[[/||/en]]">
         <span class="mark"><svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 13.2A3.2 3.2 0 0111.2 10h6.9c.9 0 1.7.4 2.3 1l2.5 2.7h13.9A3.2 3.2 0 0140 16.9v5.3c-8 0-8-4.5-16-4.5S16 22.2 8 22.2zM8 26.2c8 0 8-4.5 16-4.5s8 4.5 16 4.5v8.6a3.2 3.2 0 01-3.2 3.2H11.2A3.2 3.2 0 018 34.8z" /></svg></span>
         Lagune
       </a>
       <nav aria-label="[[Hauptmenü||Main menu]]">
-        <a class="wide" href="#[[funktionen||features]]">[[Funktionen||Features]]</a>
         <a class="wide" href="#[[installieren||install]]">[[Installieren||Install]]</a>
         <a href="https://github.com/lucakammerer/lagune">GitHub</a>
-        <a class="try" data-open href="/demo/[[||?lang=en]]">Demo</a>
+        <a data-open href="/demo/[[||?lang=en]]">Demo</a>
       </nav>
     </header>
     <main id="main" tabindex="-1">
-      <section class="scene">
-        <div class="view"></div>
-        <div class="lead">
-          <h1>[[Dateien auf dem eigenen Server||Files on your own server]]</h1>
+      <section class="w lead">
+        <h1>[[Dateien auf dem eigenen Server||Files on your own server]]</h1>
+        <div>
           <p>
-            [[Lagune hält einen Ordner auf deinen Linux-Rechnern gleich und hebt ältere Versionen auf. Überall sonst öffnest du ihn im Browser.||Lagune keeps a folder in sync across your Linux computers and keeps older versions. Everywhere else you open it in the browser.]]
+            [[Lagune hält einen Ordner auf deinen Linux-Rechnern gleich, auch wenn sie zwischendurch offline waren, und hebt ältere Versionen auf. Überall sonst öffnest du ihn im Browser.||Lagune keeps a folder in sync across your Linux computers, even if they were offline in between, and keeps older versions. Everywhere else you open it in the browser.]]
           </p>
           <div class="go">
-            <a class="btn" data-open href="/demo/[[||?lang=en]]">[[Demo öffnen||Open the demo]]</a>
-            <a class="btn quiet" href="#[[installieren||install]]">[[Selbst hosten||Host it yourself]]</a>
+            <a class="btn big" data-open href="/demo/[[||?lang=en]]">[[Demo öffnen||Open the demo]]</a>
+            <a class="btn big quiet" href="#[[installieren||install]]">[[Selbst hosten||Host it yourself]]</a>
           </div>
         </div>
-        <div class="stage" role="group" aria-label="Demo">
+      </section>
+      <section class="stage" aria-label="Demo">
+        <div class="hold">
           <div class="window" id="window">
             <iframe title="[[Lagune, Demo zum Ausprobieren||Lagune, a demo to try]]"></iframe>
             <a class="cover" data-open href="/demo/[[||?lang=en]]" tabindex="-1" aria-hidden="true"></a>
           </div>
-          <p class="cap">
+          <div class="cap">
             <span class="mouse">[[Das ist die echte App mit Beispieldaten. Klick hinein.||This is the real app with sample files. Click into it.]]</span>
             <span class="touch">[[Das ist die echte App mit Beispieldaten. Tippen öffnet sie.||This is the real app with sample files. A tap opens it.]]</span>
-          </p>
-        </div>
-      </section>
-
-      <section class="w part" id="[[funktionen||features]]">
-        <div class="head">
-          <h2>[[Was Lagune für dich macht||What Lagune does for you]]</h2>
-          <p>[[Der Server, die Web-App und das Programm für Linux arbeiten zusammen. Alles hier läuft schon.||The server, the web app and the program for Linux work together. Everything here works already.]]</p>
-        </div>
-        <div class="cards">
-          <article class="card c4 strong play" data-play>
-            <div class="art sync" aria-hidden="true">
-              <div class="pc"><b>PC</b><span class="file"><i></i>Klausur 2025.pdf</span></div>
-              <span class="way"><i></i></span>
-              <span class="mark"><svg viewBox="0 0 48 48" aria-hidden="true"><path d="M8 13.2A3.2 3.2 0 0111.2 10h6.9c.9 0 1.7.4 2.3 1l2.5 2.7h13.9A3.2 3.2 0 0140 16.9v5.3c-8 0-8-4.5-16-4.5S16 22.2 8 22.2zM8 26.2c8 0 8-4.5 16-4.5s8 4.5 16 4.5v8.6a3.2 3.2 0 01-3.2 3.2H11.2A3.2 3.2 0 018 34.8z" /></svg></span>
-              <span class="way second"><i></i></span>
-              <div class="pc late"><b>Laptop <em>offline</em></b><span class="file"><i></i>Klausur 2025.pdf</span></div>
-            </div>
-            <h3>[[Derselbe Ordner auf jedem Linux-Rechner||The same folder on every Linux computer]]</h3>
-            <p>[[Du speicherst am PC, und die Datei liegt auch auf dem Laptop. War er offline, holt er es später nach.||You save on the PC, and the file is on the laptop too. If it was offline, it catches up later.]]</p>
-          </article>
-          <article class="card c2 play" data-play>
-            <div class="art undo" aria-hidden="true">
-              <span class="file"><svg viewBox="0 0 24 24"><path d="M3.5 7.2A1.7 1.7 0 015.2 5.5h4l2 2.2h7.6a1.7 1.7 0 011.7 1.7v7.9a1.7 1.7 0 01-1.7 1.7H5.2a1.7 1.7 0 01-1.7-1.7z" /></svg>Fotos</span>
-              <span class="file gone"><svg viewBox="0 0 24 24"><path d="M3.5 7.2A1.7 1.7 0 015.2 5.5h4l2 2.2h7.6a1.7 1.7 0 011.7 1.7v7.9a1.7 1.7 0 01-1.7 1.7H5.2a1.7 1.7 0 01-1.7-1.7z" /></svg>Studium</span>
-              <span class="toast">[[Studium gelöscht||Studium deleted]] <b>[[Rückgängig||Undo]]</b></span>
-            </div>
-            <h3>[[Gelöscht ist nicht weg||Deleted is not gone]]</h3>
-            <p>[[Aus dem Papierkorb kommen einzelne Dateien und ganze Ordner zurück.||Single files and whole folders come back from the trash.]]</p>
-          </article>
-
-          <article class="card c3">
-            <div class="art">
-              <div class="sheet" id="versions" data-now="[[Gerade eben||Just now]]" data-current="[[Aktuell||Current]]">
-                <div class="path">
-                  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h8.5l4 4v13H6z" /></svg>
-                  Studium / Zusammenfassung.pdf
-                  <button class="again script" type="button" hidden>[[Von vorn||Start over]]</button>
-                </div>
-                <ol class="versions" aria-live="polite">
-                  <li><b>[[Heute||Today]]</b><span>[[Kapitel 1 bis 5||Chapters 1 to 5]]</span><em>[[Aktuell||Current]]</em></li>
-                  <li><b>[[Gestern||Yesterday]]</b><span>[[Kapitel 1 bis 4||Chapters 1 to 4]]</span><button class="script" type="button">[[Zurückholen||Bring back]]</button></li>
-                  <li><b>[[Vor 6 Tagen||6 days ago]]</b><span>[[Kapitel 1 und 2||Chapters 1 and 2]]</span><button class="script" type="button">[[Zurückholen||Bring back]]</button></li>
-                </ol>
-              </div>
-            </div>
-            <h3>[[Ältere Versionen bleiben||Older versions stay]]</h3>
-            <p>[[Überschrieben? Hol dir die Fassung von gestern zurück. Die neuere bleibt trotzdem erhalten.||Overwritten? Bring back the one from yesterday. The newer one is still kept.]]</p>
-          </article>
-          <article class="card c3" id="conflict" data-again="[[Nochmal von vorn||Start over]]">
-            <div class="art">
-              <div class="two" aria-live="polite">
-                <div class="device">
-                  <b>PC</b>
-                  <ul>
-                    <li><i></i><span>Mitschrift Woche 8.md<small>[[mit Beispiel||with an example]]</small></span></li>
-                    <li class="late"><i></i><span>Mitschrift Woche 8 (conflict).md<small>[[mit Erklärung||with an explanation]]</small></span></li>
-                  </ul>
-                </div>
-                <div class="device">
-                  <b>Laptop</b>
-                  <ul>
-                    <li class="late"><i></i><span>Mitschrift Woche 8.md<small>[[mit Beispiel||with an example]]</small></span></li>
-                    <li><i></i><span><span data-before="Mitschrift Woche 8.md">Mitschrift Woche 8 (conflict).md</span><small>[[mit Erklärung||with an explanation]]</small></span></li>
-                  </ul>
-                </div>
-              </div>
-              <button class="btn small script" type="button">[[Abgleichen||Sync]]</button>
-            </div>
-            <h3>[[Zwei Änderungen, zwei Dateien||Two changes, two files]]</h3>
-            <p>[[Auf zwei Geräten dieselbe Datei geändert? Lagune überschreibt keine und legt die zweite daneben.||The same file changed on two devices? Lagune overwrites neither and puts the second one beside it.]]</p>
-          </article>
-
-          <article class="card c2 play" data-play>
-            <div class="art parts" aria-hidden="true">
-              <span class="grid"><i></i><i></i><i></i><i></i><i></i><i class="new"></i><i></i><i></i><i></i><i></i><i class="new"></i><i></i><i></i><i></i><i></i><i></i></span><span class="way"><i></i></span><span class="grid"><i></i><i></i><i></i><i></i><i></i><i class="new"></i><i></i><i></i><i></i><i></i><i class="new"></i><i></i><i></i><i></i><i></i><i></i></span>
-            </div>
-            <h3>[[Nur was neu ist, reist||Only what is new travels]]</h3>
-            <p>[[Lagune zerlegt Dateien in Stücke und überträgt nur die, die sich geändert haben.||Lagune cuts files into chunks and transfers only those that have changed.]]</p>
-          </article>
-          <article class="card c2 play" data-play>
-            <div class="art find" aria-hidden="true">
-              <span class="field"><svg viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5" /><path d="M16 16l4 4" /></svg><u>blatt</u></span>
-              <span class="hit"><i></i><span><mark>Blatt</mark> 8.pdf</span></span>
-              <span class="hit"><i></i><span><mark>Blatt</mark> 9.pdf</span></span>
-            </div>
-            <h3>[[Suche nach Namen||Search by name]]</h3>
-            <p>[[Ein paar Buchstaben vom Namen reichen, egal in welchem Ordner die Datei liegt.||A few letters of the name are enough, whatever folder the file is in.]]</p>
-          </article>
-          <article class="card c2 play" data-play>
-            <div class="art look" aria-hidden="true">
-              <span class="page"><u></u><u></u><u></u><u></u><u></u></span>
-              <span class="photo"></span>
-            </div>
-            <h3>[[Ansehen ohne Herunterladen||Look without a download]]</h3>
-            <p>[[Fotos und Texte öffnen sich im Browser, auch auf dem Handy. PDFs auch, wenn der Browser sie anzeigen kann.||Photos and texts open in the browser, also on a phone. So do PDFs, if the browser can show them.]]</p>
-          </article>
-
-          <article class="card c2 play" data-play>
-            <div class="art ignore" aria-hidden="true">
-              <span class="file"><i></i>main.rs</span>
-              <span class="file"><i></i>README.md</span>
-              <span class="file skipped"><i></i>target/ <em>.gitignore</em></span>
-            </div>
-            <h3>[[Achtet auf .gitignore||Respects .gitignore]]</h3>
-            <p>[[Was in einer .gitignore oder .laguneignore steht, bleibt auf dem Rechner. Was Git schon verfolgt, reist trotz .gitignore mit. Globale Git-Regeln und .git/info/exclude zählen nicht.||What a .gitignore or .laguneignore names stays on the computer. What Git already tracks travels despite a .gitignore. Global Git rules and .git/info/exclude do not count.]]</p>
-          </article>
-          <article class="card c4 play" data-play>
-            <div class="art proof" aria-hidden="true">
-              <span>[[Absturz||Crash]]</span><span>[[Netz weg||No network]]</span><span>[[Platte voll||Disk full]]</span><span>[[Nachricht verloren||Lost message]]</span>
-              <span class="good"><svg viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5" /></svg>[[Alles noch da||Everything still there]]</span>
-            </div>
-            <h3>[[Mit Abstürzen getestet||Tested with crashes]]</h3>
-            <p>[[Ein Test spielt zufällige Abläufe mit Abstürzen, vollen Platten und verlorenen Nachrichten durch und prüft, dass kein Byte fehlt.||A test runs through random histories with crashes, full disks and lost messages, and checks that no byte is missing.]]</p>
-          </article>
-        </div>
-      </section>
-
-      <section class="w part" id="[[installieren||install]]">
-        <div class="panel">
-          <div>
-            <h2>[[Mit einem Befehl gestartet||Started with one command]]</h2>
-            <ol class="steps">
-              <li><b>[[Server starten||Start the server]]</b> [[Du brauchst Docker. Setz deinen Namen und ein eigenes Passwort mit mindestens 12 Zeichen ein.||You need Docker. Put in your name and a password of your own with at least 12 characters.]]</li>
-              <li><b>[[Im Browser öffnen||Open it in the browser]]</b> [[Lagune läuft dann unter||Lagune then runs at]] <code>localhost:8000</code>.</li>
-              <li><b>[[Linux-Rechner verbinden||Connect your Linux computers]]</b> [[Damit andere Rechner den Server erreichen, braucht er||For other computers to reach it, the server needs]] <a href="https://github.com/lucakammerer/lagune/blob/main/docs/self-hosting.md#proxy-with-tls">[[einen Proxy mit TLS||a proxy with TLS]]</a>. [[Dann folgen||Then come]] <a href="https://github.com/lucakammerer/lagune#sync-a-folder">[[die Befehle zum Verbinden||the commands to connect]]</a>.</li>
-            </ol>
+            <a data-open href="/demo/[[||?lang=en]]">[[Im Vollbild öffnen||Open full screen]]</a>
           </div>
+        </div>
+      </section>
+      <div class="w">
+        <section class="row">
+          <div>
+            <h2>[[Ältere Versionen bleiben||Older versions stay]]</h2>
+            <p>
+              [[Überschrieben oder gelöscht? Du wählst die Version von vorhin und holst sie zurück. Die neuere bleibt trotzdem erhalten.||Overwritten or deleted? You choose the version from before and bring it back. The newer one is still kept.]]
+            </p>
+          </div>
+          <div class="box tall">
+            <div class="sheet" id="versions" data-now="[[Gerade eben||Just now]]" data-current="[[Aktuell||Current]]">
+              <div class="path">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3.5h8.5l4 4v13H6z" /></svg>
+                Studium / Zusammenfassung.pdf
+                <button class="again script" type="button" hidden>[[Von vorn||Start over]]</button>
+              </div>
+              <ol class="versions" aria-live="polite">
+                <li><b>[[Heute||Today]]</b><span>[[Kapitel 1 bis 5||Chapters 1 to 5]]</span><em>[[Aktuell||Current]]</em></li>
+                <li><b>[[Gestern||Yesterday]]</b><span>[[Kapitel 1 bis 4||Chapters 1 to 4]]</span><button class="script" type="button">[[Zurückholen||Bring back]]</button></li>
+                <li><b>[[Vor 6 Tagen||6 days ago]]</b><span>[[Kapitel 1 und 2||Chapters 1 and 2]]</span><button class="script" type="button">[[Zurückholen||Bring back]]</button></li>
+              </ol>
+            </div>
+          </div>
+        </section>
+        <section class="row">
+          <div>
+            <h2>[[Zwei Änderungen, zwei Dateien||Two changes, two files]]</h2>
+            <p>
+              [[Du änderst dieselbe Datei auf zwei Geräten, bevor sie sich abgleichen konnten. Lagune überschreibt keine der beiden und legt die zweite daneben.||You change the same file on two devices before they could sync. Lagune overwrites neither of them and keeps the second one next to the first.]]
+            </p>
+          </div>
+          <div class="box" id="conflict" data-again="[[Nochmal von vorn||Start over]]">
+            <div class="two" aria-live="polite">
+              <div class="device">
+                <h3>PC</h3>
+                <ul>
+                  <li><i></i><span>Mitschrift Woche 8.md<small>[[mit Beispiel||with an example]]</small></span></li>
+                  <li class="late"><i></i><span>Mitschrift Woche 8 (conflict).md<small>[[mit Erklärung||with an explanation]]</small></span></li>
+                </ul>
+              </div>
+              <div class="device">
+                <h3>Laptop</h3>
+                <ul>
+                  <li class="late"><i></i><span>Mitschrift Woche 8.md<small>[[mit Beispiel||with an example]]</small></span></li>
+                  <li><i></i><span><span data-before="Mitschrift Woche 8.md">Mitschrift Woche 8 (conflict).md</span><small>[[mit Erklärung||with an explanation]]</small></span></li>
+                </ul>
+              </div>
+            </div>
+            <button class="btn quiet script" type="button">[[Abgleichen||Sync]]</button>
+          </div>
+        </section>
+        <section class="row">
+          <div>
+            <h2>[[Was es schon gibt||What works today]]</h2>
+            <p>
+              [[Lagune ist jung. Der Server, die Web-App und das Programm für die Kommandozeile laufen. Die Apps für die einzelnen Systeme sind geplant.||Lagune is young. The server, the web app and the program for the command line work. The apps for the other systems are planned.]]
+            </p>
+          </div>
+          <table>
+            <tbody>
+              <tr><th scope="row">Server</th><td>[[fertig||ready]]</td></tr>
+              <tr><th scope="row">[[Web-App||Web app]]</th><td>[[fertig||ready]]</td></tr>
+              <tr><th scope="row">[[Kommandozeile für Linux||Command line for Linux]]</th><td>[[fertig||ready]]</td></tr>
+              <tr><th scope="row">[[Ältere Versionen||Older versions]]</th><td>[[fertig||ready]]</td></tr>
+              <tr><th scope="row">[[Papierkorb, auch für ganze Ordner||Trash, also for whole folders]]</th><td>[[fertig||ready]]</td></tr>
+              <tr><th scope="row">[[Freigabelinks||Share links]]</th><td>[[geplant||planned]]</td></tr>
+              <tr><th scope="row">macOS, Windows</th><td>[[geplant||planned]]</td></tr>
+              <tr><th scope="row">iPhone, Android</th><td>[[geplant||planned]]</td></tr>
+            </tbody>
+          </table>
+        </section>
+        <section class="install" id="[[installieren||install]]">
+          <h2>[[Auf dem eigenen Server starten||Start it on your own server]]</h2>
+          <p>
+            [[Du brauchst Docker. Setz deinen Namen und ein eigenes Passwort mit mindestens 12 Zeichen ein. Danach läuft Lagune unter||You need Docker. Put in your name and a password of your own with at least 12 characters. Lagune then runs at]]
+            <code>localhost:8000</code>.
+          </p>
           <div class="command">
             <button class="script" type="button" data-copy="[[Kopiert||Copied]]" data-failed="[[Bitte markieren||Please select it]]">[[Kopieren||Copy]]</button>
             <pre tabindex="0" aria-label="[[Befehl zum Installieren||Command to install]]">docker run -d --name lagune -p 127.0.0.1:8000:8000 \
@@ -220,65 +172,12 @@
   -e LAGUNE_PASSWORD=[[dein-passwort||your-password]] \
   ghcr.io/lucakammerer/lagune</pre>
           </div>
-        </div>
-      </section>
-
-      <section class="w part state">
-        <div class="head">
-          <h2>[[Was es schon gibt||What works today]]</h2>
-          <p>[[Lagune ist jung. Behalte von allem, was du hineinlegst, eine Sicherung.||Lagune is young. Keep a backup of everything you put in it.]]</p>
-        </div>
-        <div class="lists">
-          <div>
-            <h3>[[Fertig||Ready]]</h3>
-            <ul class="done">
-              <li>Server</li>
-              <li>[[Web-App||Web app]]</li>
-              <li>[[Kommandozeile für Linux||Command line for Linux]]</li>
-              <li>[[Ältere Versionen||Older versions]]</li>
-              <li>[[Papierkorb, auch für ganze Ordner||Trash, also for whole folders]]</li>
-            </ul>
-          </div>
-          <div>
-            <h3>[[Geplant||Planned]]</h3>
-            <ul>
-              <li>[[Freigabelinks||Share links]]</li>
-              <li>[[Einen verlorenen Rechner abmelden||Signing out a lost computer]]</li>
-              <li>[[Programme für macOS und Windows||Programs for macOS and Windows]]</li>
-              <li>[[Apps für iPhone und Android||Apps for iPhone and Android]]</li>
-            </ul>
-          </div>
-        </div>
-      </section>
-
-      <section class="w part ask">
-        <h2>[[Vorher noch fragen||Before you start]]</h2>
-        <div>
-          <details name="ask" open>
-            <summary>[[Was kostet Lagune?||What does Lagune cost?]]</summary>
-            <p>[[Nichts. Lagune ist quelloffen unter der MIT-Lizenz. Du brauchst nur einen Rechner, auf dem Docker läuft.||Nothing. Lagune is open source under the MIT licence. You only need a computer that runs Docker.]]</p>
-          </details>
-          <details name="ask">
-            <summary>[[Geht es auch mit Windows, Mac oder Handy?||Does it work with Windows, Mac or a phone?]]</summary>
-            <p>[[Im Browser ja: hochladen, herunterladen, ansehen und verschieben. Einen Ordner von selbst gleich halten kann bisher nur das Programm für Linux.||In the browser, yes: upload, download, look and move. So far only the program for Linux keeps a folder in sync by itself.]]</p>
-          </details>
-          <details name="ask">
-            <summary>[[Wer kann meine Dateien lesen?||Who can read my files?]]</summary>
-            <p>[[Du, und wer Zugriff auf deinen Server hat. Lagune verschlüsselt nicht Ende zu Ende. Für den Zugriff von außen gehört ein Proxy mit TLS davor, die Anleitung liegt bei.||You, and whoever has access to your server. Lagune has no end-to-end encryption. For access from outside it needs a proxy with TLS in front of it, and there is a guide for that.]]</p>
-          </details>
-          <details name="ask">
-            <summary>[[Was passiert, wenn der Server ausfällt?||What if the server fails?]]</summary>
-            <p>[[Auf deinen Linux-Rechnern liegen ganz normale Dateien, mit denen du weiterarbeitest. Sobald der Server wieder da ist, gleichen sie sich ab.||Your Linux computers have ordinary files that you can go on working with. As soon as the server is back, they sync.]]</p>
-          </details>
-        </div>
-      </section>
-
-      <section class="scene end">
-        <div class="view"></div>
-        <h2>[[Schau dich einfach um||Just have a look around]]</h2>
-        <p>[[Ohne Konto. Die Demo gehört eine Stunde lang nur dir.||Without an account. For an hour the demo is yours alone.]]</p>
-        <a class="btn" data-open href="/demo/[[||?lang=en]]">[[Demo öffnen||Open the demo]]</a>
-      </section>
+          <p>
+            [[Danach verbindest du deine Linux-Rechner.||Then you connect your Linux computers.]]
+            <a href="https://github.com/lucakammerer/lagune#sync-a-folder">[[Die Befehle dafür stehen auf GitHub||The commands for that are on GitHub]]</a>.
+          </p>
+        </section>
+      </div>
     </main>
     <footer>
       <div class="w">
@@ -291,7 +190,6 @@
       </div>
     </footer>
     <script src="/site/site.js"></script>
-    <script src="/site/water.js" defer></script>
     <i id="end" hidden></i>
   </body>
 </html>

@@ -1,7 +1,7 @@
 // A small server that answers the app like the real one, refusals included, for tests that change
 // something. contract.test.ts asks it and the real one the same things, so that it stays honest.
 
-import { createHmac, randomBytes } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -343,41 +343,8 @@ export class Files {
   }
 }
 
-const MIB = 1024 * 1024;
-
 export function newId(): string {
   return randomBytes(16).toString("hex");
-}
-
-const LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-
-/** What an app on a phone shows for this key, or what it shows so many steps of 30 seconds `later`. */
-export function codeOf(key: string, later = 0): string {
-  const bits = [...key].map((letter) => LETTERS.indexOf(letter).toString(2).padStart(5, "0")).join("");
-  const step = Buffer.alloc(8);
-  step.writeBigInt64BE(BigInt(stepNow() + later));
-  const secret = Buffer.from((bits.match(/.{8}/g) ?? []).map((byte) => Number.parseInt(byte, 2)));
-  const hash = createHmac("sha1", secret).update(step).digest();
-  const number = hash.readUInt32BE((hash.at(-1) ?? 0) & 15) & 0x7fffffff;
-  return String(number % 1_000_000).padStart(6, "0");
-}
-
-/** Waits until there is time enough to use the code before the one of now too. */
-export async function early(): Promise<void> {
-  while (Date.now() % 30_000 > 15_000) await new Promise((resolve) => setTimeout(resolve, 200));
-}
-
-const stepNow = () => Math.floor(Date.now() / 30_000);
-
-const lettersOf = (length: number) => Array.from(randomBytes(length), (byte) => LETTERS[byte % 32]).join("");
-
-const newCodes = () => Array.from({ length: 10 }, () => (lettersOf(16).match(/.{4}/g) ?? []).join("-"));
-
-interface Account {
-  files: Files;
-  password: string;
-  /** The step of the last code, the codes for an emergency that are left, and how many wrong ones there were. */
-  factor?: { key: string; latest: number; codes: string[]; wrong: number } | undefined;
 }
 
 interface Session {
@@ -386,18 +353,6 @@ interface Session {
   files: Files;
   device: string;
   seen: number;
-}
-
-/** To one file or folder, for people without an account. */
-interface Link {
-  owner: string;
-  files: Files;
-  item: string;
-  token: string;
-  /** What the cookie for it has to be. */
-  pass: string;
-  password: string | undefined;
-  ends: number;
 }
 
 export interface Server {
@@ -428,8 +383,6 @@ export interface Server {
   policy: string;
   /** No upload is read to its end before that. */
   hold: Promise<void> | undefined;
-  /** No file that came in parts is there before that. The real server reads all of it again. */
-  end: Promise<void> | undefined;
   /** Changes are done at once, but nobody hears of it before that. */
   late: Promise<void> | undefined;
   revokeAll(): void;
@@ -445,12 +398,11 @@ interface Options {
 }
 
 export async function start({ isDemo = false, port = 0, site = new URL("site/", WEB) }: Options = {}): Promise<Server> {
-  const accounts = new Map<string, Account>([
+  const accounts = new Map([
     ["ada", { files: new Files(), password: PASSWORD }],
     ["bob", { files: new Files(), password: PASSWORD }],
   ]);
   const sessions = new Map<string, Session>();
-  const links = new Map<string, Link>();
   const filesOf = (name: string) => accounts.get(name)?.files ?? new Files();
   const base = isDemo ? "/demo/" : "/";
   let signedIn = 0;
@@ -472,37 +424,6 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     const place = files.place(parent, name);
     if (old) throw new Refusal(409, "taken");
     files.put(device, { id, ...place, bytes });
-  };
-
-  /** Of files that come in parts, by the cookie and what the browser calls the upload. */
-  const partials = new Map<string, { bytes: Buffer; isDone: boolean; end?: Promise<void> | undefined }>();
-
-  const part = async (session: Session, key: string, headers: IncomingMessage["headers"], bytes: Buffer) => {
-    const { files, device } = session;
-    const { id, parent, name, seen } = json(String(headers["lagune-file"]));
-    const { start, size } = json(String(headers["lagune-part"]));
-    if (typeof start !== "number" || typeof size !== "number") throw new Refusal(400);
-    const partial = partials.get(key) ?? { bytes: Buffer.of(), isDone: false };
-    partials.set(key, partial);
-    // One after the other, whoever has hung up meanwhile.
-    await partial.end;
-    if (partial.isDone) return { arrived: size };
-    // Before anything of it counts. If it is as large as what is there, it may be the same.
-    const there = [...files.tree.values()].find((node) => node.parent === parent && node.name === name);
-    if (seen !== undefined) files.get(id);
-    else if (there?.bytes?.length !== size) files.place(parent, name);
-    if (start === partial.bytes.length) {
-      const all = Buffer.concat([partial.bytes, bytes]);
-      // The real one keeps whole chunks, wherever they end.
-      partial.bytes = all.subarray(0, all.length < size ? all.length - (all.length % MIB) : size);
-    }
-    if (partial.bytes.length === size) {
-      partial.end = server.end;
-      await server.end;
-      upload(files, device, headers, partial.bytes);
-      partial.isDone = true;
-    }
-    return { arrived: partial.bytes.length };
   };
 
   const change = (files: Files, device: string, what: string, body: Record<string, unknown>) => {
@@ -590,7 +511,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       const all = [...files.tree.values()].filter(({ name }) => plain(name).includes(plain(text)));
       return { found: all.slice(0, 50).map(found) };
     }
-    if (what === "devices") return { devices: server.devices.map((device) => ({ id: device.name, ...device })) };
+    if (what === "devices") return { devices: server.devices };
     // The version alone says which file it is, so a deleted one can be looked at too.
     if (what === "file" && version !== null) {
       const old = files.journal.find(({ number }) => number === Number(version));
@@ -616,123 +537,20 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       .filter(({ name }) => name === own.name)
       .map(({ id, device, seen }) => ({ id, name: device, seen, current: id === own.id }));
 
-  const mayAsk = (own: Session, { id, others, password }: Record<string, unknown>) => {
-    if (typeof password !== "string") throw new Refusal(422);
+  const signOut = (own: Session, { id, others }: Record<string, unknown>) => {
     if (id === undefined && others !== true) throw new Refusal(400);
-    if (password !== accounts.get(own.name)?.password) throw new Refusal(403, "password");
-  };
-
-  /** Here the name of a device is its id. Unlike in the real one, they are those of everybody. */
-  const signOutDevices = (own: Session, which: Record<string, unknown>) => {
-    mayAsk(own, which);
-    server.devices = server.devices.filter(({ name }) => which["id"] !== undefined && which["id"] !== name);
-  };
-
-  const signOut = (own: Session, { id }: Record<string, unknown>) => {
     for (const [token, session] of sessions) {
       if (session.name !== own.name) continue;
       if (id === undefined ? session.id !== own.id : session.id === id) sessions.delete(token);
     }
   };
 
-  const stepOf = (key: string, code: string, latest = 0): number | undefined =>
-    [-1, 0, 1].map((later) => ({ later, step: stepNow() + later }))
-      .find(({ later, step }) => code.length > 6
-        ? step - 1 > latest && codeOf(key, later - 1) + codeOf(key, later) === code
-        : step > latest && codeOf(key, later) === code)?.step;
-
-  /** Whoever comes here knows the password. */
-  const checkCode = ({ factor }: Account, typed: unknown) => {
-    if (!factor) return;
-    const plain = (code: unknown) => String(code ?? "").replace(/[^a-z0-9]/gi, "").toUpperCase();
-    if (!plain(typed)) throw new Refusal(422, "code_needed");
-    // In the real one, those of the last day.
-    const isGuessed = factor.wrong >= 20;
-    if (isGuessed && plain(typed).length === 6) throw new Refusal(403, "two_codes");
-    const step = stepOf(factor.key, plain(typed), factor.latest);
-    const left = factor.codes.filter((code) => plain(code) !== plain(typed));
-    if (step === undefined && left.length === factor.codes.length) {
-      if (!isGuessed) factor.wrong += 1;
-      throw new Refusal(403, "code");
-    }
-    if (step === undefined) factor.codes = left;
-    else factor.latest = step;
-  };
-
-  const secondFactor = (own: Session, what: string, { password, key, code }: Record<string, unknown>): object => {
-    if (typeof password !== "string") throw new Refusal(422);
-    const account = accounts.get(own.name);
-    if (!account || password !== account.password) throw new Refusal(403, "password");
-    const { factor } = account;
-    if (what === "") {
-      if (factor) return { codes: factor.codes.length, wrong: factor.wrong };
-      // No camera can read it.
-      const size = 37;
-      const dark = Array.from(randomBytes(size * size), (byte, at) => (byte % 2 ? `M${at % size} ${Math.floor(at / size)}h1v1h-1z` : ""));
-      return { key: lettersOf(32), size, path: dark.join("") };
-    }
-    if (what === "on") {
-      if (factor) throw new Refusal(409, "changed");
-      if (!/^[A-Z2-7]{32}$/.test(String(key))) throw new Refusal(400);
-      const latest = stepOf(String(key), String(code));
-      if (latest === undefined) throw new Refusal(403, "code");
-      account.factor = { key: String(key), latest, codes: newCodes(), wrong: 0 };
-      return { codes: account.factor.codes };
-    }
-    if (what === "codes" && !factor) throw new Refusal(409, "changed");
-    checkCode(account, code);
-    if (what === "off") account.factor = undefined;
-    else if (factor) return { codes: (factor.codes = newCodes()) };
-    return {};
-  };
-
-  const changePassword = (own: Session, { old, new: fresh, devices, code }: Record<string, unknown>) => {
+  const changePassword = (own: Session, { old, new: fresh }: Record<string, unknown>) => {
     if ([...String(fresh)].length < SHORTEST) throw new Refusal(400, "short");
     const account = accounts.get(own.name);
     if (!account || old !== account.password) throw new Refusal(403, "password");
-    checkCode(account, code);
     account.password = String(fresh);
-    if (account.factor) account.factor.wrong = 0;
-    signOut(own, {});
-    if (devices === true) server.devices = [];
-  };
-
-  const makeLink = ({ name, files }: Session, { id, days, password }: Record<string, unknown>) => {
-    if (typeof days !== "number" || days < 1 || days > 365) throw new Refusal(400);
-    if (password !== undefined && [...String(password)].length < SHORTEST) throw new Refusal(400, "short");
-    const { id: item } = files.get(id);
-    const [link, token, pass] = [8, 32, 32].map((length) => randomBytes(length).toString("hex")) as [string, string, string];
-    const secret = password === undefined ? undefined : String(password);
-    links.set(link, { owner: name, files, item, token, pass, password: secret, ends: seconds() + days * 86_400 });
-    return { id: link, token };
-  };
-
-  const linksOf = ({ name: owner, files }: Session) =>
-    [...links]
-      .filter(([, link]) => link.owner === owner)
-      .map(([id, { item, password, ends }]) => ({ id, path: files.tree.has(item) ? files.path(item) : null, password: !!password, ends }))
-      .sort((a, b) => a.ends - b.ends);
-
-  /** For whoever has a link, and maybe the cookie for it. */
-  const visitLink = (link: string, what: string, id: string, cookies: string, body: Buffer, response: ServerResponse) => {
-    const found = links.get(link);
-    if (!found || found.ends <= seconds() || !found.files.tree.has(found.item)) throw new Refusal(401);
-    const { files, item, token, pass, password } = found;
-    const isIn = cookies.split("; ").includes(`lagune-link=${pass}`);
-    if (what === "open" || what === "password") {
-      const said = json(body.toString());
-      if (said["token"] !== token) throw new Refusal(401);
-      if (password !== undefined && (what === "open" ? !isIn : said["password"] !== password)) throw new Refusal(403, "password");
-      response.setHeader("set-cookie", `lagune-link=${pass}; Path=/share/${link}/; HttpOnly; SameSite=Strict`);
-      const { name, bytes, changed } = files.get(item);
-      return { id: item, name, folder: !bytes, size: bytes?.length ?? null, changed };
-    }
-    if (!isIn) throw new Refusal(401);
-    if (!files.isInside(id, item)) throw new Refusal(404);
-    const answer = look(files, what, id, new URLSearchParams());
-    if (Buffer.isBuffer(answer)) return answer;
-    const { path, entries } = answer as { path: { id: string }[]; entries: object[] };
-    return { path: path.slice(path.findIndex((one) => one.id === item)), entries };
+    signOut(own, { others: true });
   };
 
   const handle = async (request: IncomingMessage, response: ServerResponse) => {
@@ -752,7 +570,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       return;
     }
     const policy = isDemo ? DEMO_POLICY : PAGE_POLICY;
-    const cookie = /(?:^|; )(?:__Host-|lagune-)token=(\w+)/.exec(request.headers.cookie ?? "")?.[1] ?? "";
+    const cookie = /(?:^|; )__Host-token=(\w+)/.exec(request.headers.cookie ?? "")?.[1] ?? "";
     const visitor = { id: "", name: "demo", files: filesOf("ada"), device: "visitor", seen: 0 };
     const session = isDemo ? visitor : sessions.get(cookie);
     if (url.pathname === base) {
@@ -781,14 +599,7 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       response.end(type === "text/html" ? bytes.toString().replaceAll("{{name}}", NAME) : bytes);
       return;
     }
-    const [isShared, link = "", shared = "", item = ""] =
-      (!isDemo && /^\/share\/(\w+)\/(?:(open|password|folder|file)(?:\/(\w+))?)?$/.exec(url.pathname)) || [];
-    if (isShared && !shared) {
-      const page = readFileSync(new URL("share.html", WEB), "utf8").replaceAll("{{name}}", NAME);
-      response.writeHead(200, { ...headers, "content-type": "text/html", "content-security-policy": policy }).end(page);
-      return;
-    }
-    if (!isShared && !url.pathname.startsWith(`${base}web/`)) {
+    if (!url.pathname.startsWith(`${base}web/`)) {
       response.writeHead(404, headers).end();
       return;
     }
@@ -796,35 +607,26 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
       response.writeHead(303, { location: server.elsewhere }).end();
       return;
     }
-    const isChange = request.method === "POST" && !isShared && !/(log(in|out)|password|second-factor|(browsers|devices|part).(out|end))$/.test(url.pathname);
+    const isChange = request.method === "POST" && !/(log(in|out)|password|browsers.out)$/.test(url.pathname);
     const lost = isChange ? server.lose[0] : undefined;
     if (isChange) server.lose = server.lose.slice(1);
     let status = 200;
     let answer: object | Buffer = {};
     try {
-      const { host, origin, "sec-fetch-site": from } = request.headers;
-      // Without TLS, some Safaris say only this.
-      const isLink = origin === undefined && request.method === "GET" && url.pathname.includes("/file/");
-      const isOurs = from === undefined && (origin === `http://${host}` || "lagune-account" in request.headers || isLink);
-      if (from !== "same-origin" && !isOurs) throw new Refusal(403);
-      const [what = "", id = ""] = isShared ? [] : url.pathname.slice(`${base}web/`.length).split("/");
+      if (request.headers["sec-fetch-site"] !== "same-origin") throw new Refusal(403);
+      const [what = "", id = ""] = url.pathname.slice(`${base}web/`.length).split("/");
       if (isDemo && server.isOver) throw new Refusal(401, "demo_over");
-      if (isDemo && ["login", "logout", "devices", "browsers", "password", "second-factor"].includes(what)) throw new Refusal(404);
-      if (what !== "login" && !session && !isShared) throw new Refusal(401);
+      if (isDemo && ["login", "logout", "devices", "browsers", "password"].includes(what)) throw new Refusal(404);
+      if (what !== "login" && !session) throw new Refusal(401);
       if (session) session.seen = Math.floor(Date.now() / 1000);
       // A link cannot say for whom it is.
       const sender = request.headers["lagune-account"] ?? (request.method === "GET" ? undefined : "");
       const isOther = session && sender !== undefined && sender !== encodeURIComponent(session.name);
-      if (what !== "login" && isOther && !isShared) throw new Refusal(401, "other_account");
+      if (what !== "login" && isOther) throw new Refusal(401, "other_account");
       const parts: Buffer[] = [];
-      try {
-        for await (const part of request) {
-          parts.push(part);
-          if (what === "upload" || what === "part") await server.hold;
-        }
-      } catch (error) {
-        // What has arrived of a part counts.
-        if (what !== "part") throw error;
+      for await (const part of request) {
+        parts.push(part);
+        if (what === "upload") await server.hold;
       }
       const bytes = Buffer.concat(parts);
       if (lost === "b") {
@@ -832,45 +634,25 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
         return;
       }
       if (isChange && server.answer) throw new Refusal(server.answer, server.why);
-      if (isShared) answer = visitLink(link, shared, item, request.headers.cookie ?? "", bytes, response);
-      else if (what === "login") {
-        const { name, password, code, device, stays } = json(bytes.toString());
+      if (what === "login") {
+        const { name, password, device } = json(bytes.toString());
         const account = accounts.get(String(name));
         if (!account || password !== account.password) throw new Refusal(401);
-        checkCode(account, code);
         const token = randomBytes(32).toString("hex");
         // Here the name is the device, so two browsers in a test need two names.
         const seen = Math.floor(Date.now() / 1000);
         signedIn += 1;
         const { files } = account;
         sessions.set(token, { id: String(signedIn), name: String(name), files, device: String(device), seen });
-        const rules = `Path=/; HttpOnly; SameSite=Strict${stays ? "; Max-Age=15552000" : ""}`;
-        // Without TLS it takes no other one. The real server gives this one to all browsers there.
-        const isSafari = /AppleWebKit(?!.*Chrome)/.test(request.headers["user-agent"] ?? "");
-        const own = isSafari ? `lagune-token=${token}` : `__Host-token=${token}; Secure`;
-        response.setHeader("set-cookie", `${own}; ${rules}`);
+        const rules = "Path=/; Secure; HttpOnly; SameSite=Strict";
+        response.setHeader("set-cookie", `__Host-token=${token}; ${rules}`);
       } else if (session) {
         const { files, device } = session;
         if (what === "logout") sessions.delete(cookie);
         else if (what === "browsers" && request.method === "GET") answer = { browsers: browsersOf(session) };
-        else if (what === "browsers") {
-          const which = json(bytes.toString());
-          mayAsk(session, which);
-          signOut(session, which);
-        } else if (what === "devices" && request.method === "POST") signOutDevices(session, json(bytes.toString()));
+        else if (what === "browsers") signOut(session, json(bytes.toString()));
         else if (what === "password") changePassword(session, json(bytes.toString()));
-        else if (what === "shares") answer = { links: linksOf(session) };
-        else if (what === "share" && id === "end") {
-          const link = String(json(bytes.toString())["id"]);
-          if (links.get(link)?.owner === session.name) links.delete(link);
-        } else if (what === "share") answer = makeLink(session, json(bytes.toString()));
-        else if (what === "second-factor") answer = secondFactor(session, id, json(bytes.toString()));
         else if (what === "upload") upload(files, device, request.headers, bytes);
-        else if (what === "part" && id === "end") partials.delete(`${cookie} ${json(bytes.toString())["upload"]}`);
-        else if (what === "part") {
-          const { upload } = json(String(request.headers["lagune-part"]));
-          answer = await part(session, `${cookie} ${upload}`, request.headers, bytes);
-        }
         else if (request.method === "POST") answer = change(files, device, what, json(bytes.toString()));
         else answer = look(files, what, id, url.searchParams);
       }
@@ -917,7 +699,6 @@ export async function start({ isDemo = false, port = 0, site = new URL("site/", 
     devices: [],
     policy: PAGE_POLICY,
     hold: undefined,
-    end: undefined,
     late: undefined,
     revokeAll: () => sessions.clear(),
     close: () => {

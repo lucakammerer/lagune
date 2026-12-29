@@ -8,7 +8,7 @@ lint() {
   cargo clippy --workspace --all-targets --locked -- -D warnings
 }
 # All tests are in one of these. A new crate is in `crates` and a new file of the server in `server` without a word here.
-kills="device_kills hostile kills server_kills"
+kills="device_kills hostile kills"
 network="network review_web_app"
 kills() { only $kills; }
 network() { only $network; }
@@ -20,46 +20,24 @@ server() {
   set --
   for file in crates/server/tests/*.rs; do
     test=$(basename "$file" .rs)
-    case " $kills $network update " in *" $test "*) ;; *) set -- "$@" --test "$test" ;; esac
+    case " $kills $network " in *" $test "*) ;; *) set -- "$@" --test "$test" ;; esac
   done
   cargo test -p server --locked --no-fail-fast --lib --bins "$@"
   cargo test -p server --locked --doc
 }
-# The program of the first release with this server.
-update() {
-  name=lagune-linux-$(uname -m).tar.gz
-  case $(uname -m) in
-    x86_64) hash=5a50bb7f8644f7ef10063b158384a0ddbb94c9049e21fe69ae2d37e01f473a22 ;;
-    aarch64) hash=d7e4b066eaa37225dbb2767020e41a11327f1734295b287784971b5b2fdab398 ;;
-  esac
-  mkdir -p target/0.1.0
-  curl -fsSL --retry 5 --retry-all-errors -o "target/0.1.0/$name" "https://github.com/lucakammerer/lagune/releases/download/v0.1.0/$name"
-  echo "$hash  target/0.1.0/$name" | sha256sum -c -
-  tar xzf "target/0.1.0/$name" -C target/0.1.0 lagune
-  export LAGUNE_0_1_0="$PWD/target/0.1.0/lagune"
-  only update
-}
 sim() { cargo test -p sim --locked; }
 seeds() { cargo run --release --locked -p sim -- --seconds 60; }
 crates() { cargo test --workspace --exclude server --exclude sim --locked; }
-# What works on macOS too. All of it is also in `lint` and `crates`, except `fsevents`, which is empty on Linux.
-# The Git of Apple, because Homebrew's is too new.
-mac() {
-  cargo clippy -p fsevents --all-targets --locked -- -D warnings
-  PATH=/usr/bin:$PATH cargo test --locked --no-fail-fast -p engine -p fsevents -p protocol -p storage
-}
-# The app and the website, in the installed Google Chrome. What browsers do with files, in the others too.
+# What works on macOS too. All of it is also in `crates`. The Git of Apple, because Homebrew's is too new.
+mac() { PATH=/usr/bin:$PATH cargo test --locked -p engine -p protocol -p storage; }
+# The app and the website, in the installed Google Chrome.
 web() {
-  browsers
-  npm --prefix web test
-}
-browsers() {
   [ -e web/node_modules ] || npm --prefix web ci --ignore-scripts
-  (cd web && npx playwright-core install firefox webkit)
+  npm --prefix web test
 }
 # The app with the server itself. `web` has one that is only for the tests.
 real() {
-  browsers
+  [ -e web/node_modules ] || npm --prefix web ci --ignore-scripts
   cargo build --release --locked -p server
   folder=$(mktemp -d)
   password=$(sed -n 's/^export const PASSWORD = "\(.*\)";$/\1/p' web/tests/server.ts)
@@ -75,7 +53,7 @@ real() {
 }
 
 case ${1:-all} in
-  all) lint; crates; server; kills; network; update; sim; seeds; web; real ;;
-  lint | crates | server | kills | network | update | sim | seeds | web | real | mac) "$1" ;;
-  *) echo "usage: ./gate.sh [lint | crates | server | kills | network | update | sim | seeds | web | real | mac]" >&2; exit 1 ;;
+  all) lint; crates; server; kills; network; sim; seeds; web; real ;;
+  lint | crates | server | kills | network | sim | seeds | web | real | mac) "$1" ;;
+  *) echo "usage: ./gate.sh [lint | crates | server | kills | network | sim | seeds | web | real | mac]" >&2; exit 1 ;;
 esac

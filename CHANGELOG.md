@@ -1,19 +1,5 @@
 # Changelog
 
-## 0.1.1
-
-Please update the server, and change the password once if a computer was lost or somebody else may know it.
-
-- **Sign out computers that sync**, one or all others, in the settings of the app or with `lagune devices` and `lagune sign-out`. That needs the password. A new password can sign out all of them too, also with `lagune-server password`.
-- **A browser is signed out** after 30 days without use, and after 180 days in any case. Those that are signed in now count from the update on.
-- **What a browser keeps works only for the app**, and what a computer keeps only for the program.
-- **More limits for strangers**: networks with IPv6 share their tries to sign in, only a few can wait for that at once, and there are at most 600 connections.
-- The log says who signed in, and who had a wrong password.
-- `lagune-server create` wants at least 12 characters. The password from the first start does not have to stay in `.env`.
-- The guide for backups makes a file that only its owner can read. Older ones may be readable for others on that computer: `chmod 600` changes that.
-
-To go back to 0.1.0, restore the backup from before the update.
-
 ## 0.1.0
 
 The first version.

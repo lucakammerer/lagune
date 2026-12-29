@@ -157,7 +157,7 @@
       "text": ""
     },
     "ask": "POST /web/login",
-    "body": "{\"name\":\"ada\",\"password\":\"Ä long password\",\"device\":\"Web browser, 2026-12-25 21:40\"}",
+    "body": "{\"name\":\"ada\",\"password\":\"Ä password\",\"device\":\"Web browser, 2026-12-25 21:40\"}",
     "headers": {
       "content-type": "application/json",
       "sec-fetch-site": "same-origin"

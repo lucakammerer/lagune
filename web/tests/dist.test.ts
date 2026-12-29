@@ -21,24 +21,17 @@ test("dist is up to date, otherwise run `npm run build`", (t) => {
   }
 });
 
-test("each page asks for all parts of its script at once, and for no others", () => {
+test("the page asks for all parts of the script at once", () => {
   const web = new URL("..", import.meta.url);
-  for (const [page, script] of [["index.html", "app.js"], ["share.html", "share.js"]] as const) {
-    const needed = new Set<string>([script]);
-    for (const part of needed) {
-      const text = readFileSync(new URL(`dist/${part}`, web), "utf8");
-      for (const [, name = ""] of text.matchAll(/^(?:import|\}) .*"\.\/(.+)";$/gm)) needed.add(name);
-    }
-    const text = readFileSync(new URL(page, web), "utf8");
-    const asked = [...text.matchAll(/(?:modulepreload" href|module" src)="(?:\.\.\/\.\.\/)?app\/([^"]+)"/g)].map(([, name]) => name);
-    assert.deepEqual(asked.sort(), [...needed].sort(), page);
-  }
+  const page = readFileSync(new URL("index.html", web), "utf8");
+  const asked = [...page.matchAll(/(?:modulepreload" href|module" src)="app\/([^"]+)"/g)].map(([, name]) => name);
+  assert.deepEqual(asked.sort(), readdirSync(new URL("dist/", web)).sort());
 });
 
 test("the name of the app stands in one place", () => {
   const web = fileURLToPath(new URL("..", import.meta.url));
   const name = readFileSync(join(web, "name.txt"), "utf8").trim();
-  const files = ["index.html", "share.html", "style.css", ...["src", "tests"].flatMap((folder) =>
+  const files = ["index.html", "style.css", ...["src", "tests"].flatMap((folder) =>
     readdirSync(join(web, folder)).map((file) => join(folder, file)))];
   assert.deepEqual(files.filter((file) => readFileSync(join(web, file), "utf8").includes(name)), []);
 });

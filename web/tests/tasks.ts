@@ -126,8 +126,6 @@ export async function doAll(page: Page, hand: Hand, see: (what: string) => Promi
   await send("Klausur.txt", "zwei");
   await dialogs(page).locator("button:enabled", { hasText: "Neue Version" }).waitFor();
   await see("question");
-  // It still says the same of the first one.
-  await page.evaluate(() => document.getElementById("said")?.replaceChildren());
   await press("button", "Neue Version");
   await gone();
   await said(page, "1 Datei hochgeladen.");

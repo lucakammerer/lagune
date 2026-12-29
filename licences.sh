@@ -16,6 +16,4 @@ curl -fsSL -o "$work/archive" "https://github.com/EmbarkStudios/cargo-about/rele
 echo "$hash  $work/archive" | sha256sum -c --quiet
 tar xzf "$work/archive" -C "$work" --strip-components 1
 "$work/cargo-about" generate --locked --workspace --fail about.hbs -o THIRD_PARTY.txt
-# If its code has changed, cargo-about only warns, and takes a text without a name.
-grep -q "Copyright (c) Project Nayuki" THIRD_PARTY.txt || { echo "qrcodegen in about.toml is out of date" >&2; exit 1; }
 echo "$(wc -l < THIRD_PARTY.txt) lines in THIRD_PARTY.txt"

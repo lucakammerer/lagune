@@ -2090,7 +2090,17 @@ fn a_folder_that_leaves_an_ignored_one_during_a_scan_is_not_empty() {
 /// The event about a move comes a moment after the move itself.
 #[test]
 fn a_file_that_never_stays_where_it_is_never_looks_deleted() {
-    let mut device = Device::with_three_folders("always-moving");
+    // On macOS every scan waits for the system, so several devices do that at the same time.
+    let devices = if cfg!(target_os = "macos") { 10 } else { 1 };
+    thread::scope(|scope| {
+        for number in 0..devices {
+            scope.spawn(move || scan_what_always_moves(number, 10_000 / devices));
+        }
+    });
+}
+
+fn scan_what_always_moves(number: usize, scans: usize) {
+    let mut device = Device::with_three_folders(&format!("always-moving-{number}"));
     let synced: Vec<_> = device.folder.local().iter().map(|(id, _)| id).collect();
     let path = device.path.clone();
     let is_done = AtomicBool::new(false);
@@ -2106,7 +2116,7 @@ fn a_file_that_never_stays_where_it_is_never_looks_deleted() {
                 fs::rename(&places[1], &places[0]).unwrap();
             }
         });
-        let missing = (0..10_000).find_map(|number| {
+        let missing = (0..scans).find_map(|number| {
             device.scan();
             let is_missing = |id: &&FileId| device.folder.local().get(**id).is_none();
             synced.iter().find(is_missing).map(|id| (number, *id))

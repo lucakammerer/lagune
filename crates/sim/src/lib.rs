@@ -77,7 +77,8 @@ impl Default for Engine {
     }
 }
 
-/// A history takes milliseconds at most, so this is a hang even on a busy machine.
+/// A history takes milliseconds at most, so this is a hang even on a busy machine. With real folders each of
+/// its events has this time, because on macOS a scan waits for what the system says.
 const HANG: Duration = Duration::from_secs(10);
 /// The most that one file can need: an edit, a detour and the move to its place.
 const OPERATIONS_PER_FILE: usize = 3;
@@ -107,28 +108,51 @@ pub fn check_on_disk(seed: u64, folder: &Path) -> Result<(), String> {
 
 fn check_with(seed: u64, engine: Engine, folder: Option<PathBuf>) -> Result<(), String> {
     let (sender, receiver) = mpsc::channel();
-    thread::spawn(move || sender.send(history(seed, engine, folder)));
-    match receiver.recv_timeout(HANG) {
-        Ok(result) => result,
-        Err(RecvTimeoutError::Disconnected) => Err("panicked".into()),
-        Err(RecvTimeoutError::Timeout) => Err("hangs".into()),
-    }
-    .map_err(|violation| format!("seed {seed}: {violation}"))
+    thread::spawn(move || {
+        let is_real = folder.is_some();
+        let go_on = || {
+            if is_real {
+                let _ = sender.send(None);
+            }
+        };
+        let result = history(seed, engine, folder, &go_on);
+        sender.send(Some(result))
+    });
+    let result = loop {
+        match receiver.recv_timeout(HANG) {
+            Ok(None) => {}
+            Ok(Some(result)) => break result,
+            Err(RecvTimeoutError::Disconnected) => break Err("panicked".into()),
+            Err(RecvTimeoutError::Timeout) => break Err("hangs".into()),
+        }
+    };
+    result.map_err(|violation| format!("seed {seed}: {violation}"))
 }
 
-fn history(seed: u64, engine: Engine, folder: Option<PathBuf>) -> Result<(), String> {
+/// Calls `go_on` before each event.
+fn history(
+    seed: u64,
+    engine: Engine,
+    folder: Option<PathBuf>,
+    go_on: &dyn Fn(),
+) -> Result<(), String> {
     // Smaller seeds are in tests and in DECISIONS.md, so they keep their histories.
     let run = if seed >= 1 << 32 && seed / 2 % 4 == 2 {
         wide_history
     } else {
         usual_history
     };
-    run(seed, engine, folder.as_deref())?;
+    run(seed, engine, folder.as_deref(), go_on)?;
     let removed = folder.map_or(Ok(()), fs::remove_dir_all);
     removed.map_err(|error| format!("cannot clear up: {error}"))
 }
 
-fn usual_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(), String> {
+fn usual_history(
+    seed: u64,
+    engine: Engine,
+    folder: Option<&Path>,
+    go_on: &dyn Fn(),
+) -> Result<(), String> {
     let mut rng = Rand64::new(seed.into());
     let devices = rng.rand_range(1..4) as usize;
     let events = rng.rand_range(1..100 * devices as u64);
@@ -158,6 +182,7 @@ fn usual_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(),
     let is_hasty = seed >= 1 << 32 && seed / 2 % 8 == 3;
     let mut plans = Rand64::new(!(u128::from(seed) << 64));
     for _ in 0..events {
+        go_on();
         if may_restore {
             match restores.rand_range(0..20) {
                 0 | 1 => world.backup = world.server.back_up(),
@@ -212,7 +237,12 @@ fn usual_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(),
 /// What [`usual_history`] has never or hardly ever: up to six devices, some of them offline for long,
 /// pauses that are far apart, names like those of conflict copies, deep folders, a disk that stays
 /// full, and kills before anything of a plan is done or while the device starts again.
-fn wide_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(), String> {
+fn wide_history(
+    seed: u64,
+    engine: Engine,
+    folder: Option<&Path>,
+    go_on: &dyn Fn(),
+) -> Result<(), String> {
     let mut rng = Rand64::new(seed.into());
     let devices = rng.rand_range(2..7) as usize;
     let events = rng.rand_range(1..50 * devices as u64);
@@ -226,6 +256,7 @@ fn wide_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(), 
     let may_fail = seed % 2 == 1;
     let mut is_offline = vec![false; devices];
     for _ in 0..events {
+        go_on();
         if world.rng.rand_range(0..pause) == 0 {
             world.settle()?;
         }

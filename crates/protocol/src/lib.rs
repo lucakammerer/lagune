@@ -121,6 +121,14 @@ pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> io::Result<T> {
     }
 }
 
+/// How much of the journal somebody has seen who asks this in `sync`, whatever comes after it.
+pub fn cursor_of(question: &[u8]) -> io::Result<Cursor> {
+    match postcard::take_from_bytes::<(i64, Cursor)>(question) {
+        Ok(((_, cursor), _)) => Ok(cursor),
+        Err(_) => Err(io::Error::new(ErrorKind::InvalidData, "not understood")),
+    }
+}
+
 /// Whether a question to `sync` can be from a device. Each change needs 128 bytes in memory, but only 3
 /// here if its id is a low number. The ids of a device are random, so even its shortest changes have 20.7
 /// on average. There is no limit to how many it sends: if somebody renames a whole row of files to the name

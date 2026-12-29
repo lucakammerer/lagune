@@ -235,7 +235,6 @@ fn the_largest_batch_needs_little_more_memory_than_its_bytes() {
 }
 
 #[test]
-#[ignore = "every answer has the whole rest of the journal, see Network in DECISIONS.md"]
 fn answers_that_nobody_reads_do_not_fill_the_memory() {
     let (process, ada, _) = start("unread");
     let batch = (1..=20_000).map(|id| folder(id, format!("{id:0100}")));

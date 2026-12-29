@@ -61,7 +61,7 @@ export interface Trash {
   files: Deleted[];
   /** Each was deleted with all that was in it, the last one first. */
   folders: GoneFolder[];
-  /** So many more are missing, because their path is too long for the list. */
+  /** So many more are missing, because the list would be too long with them. */
   leftOut: number;
   seen: string;
 }

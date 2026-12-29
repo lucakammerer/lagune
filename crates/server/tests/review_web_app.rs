@@ -589,6 +589,54 @@ fn one_search_cannot_take_all_memory() {
     assert!(most < LIMIT, "{most} MB");
 }
 
+/// Each needs memory until its last byte is read, and that can be never.
+#[test]
+fn lists_that_nobody_reads_do_not_take_all_memory() {
+    let place = empty_folder("review-lists");
+    create_account(&place, "ada");
+    let process = Process::start(&place);
+    let browser = Browser::new(&process, "ada");
+    let mut laptop = Laptop::new(&process, "ada");
+    laptop.remote.put(b"bytes").unwrap();
+    // So deep that the paths alone are 160 MB.
+    let (large, small, name) = (15, 100, "n".repeat(200));
+    let above = (1..=large).map(|id| folder(id, id - 1, &"d".repeat(250)));
+    laptop.change(&above.chain([folder(small, 0, "small")]).collect());
+    for part in 1..=8 {
+        let ids = part * 5_000..(part + 1) * 5_000;
+        let files = ids.map(|id| file(id, large, &format!("{id}{name}"), b"bytes"));
+        laptop.change(&files.collect());
+    }
+    println!("before: {:?} MB", memory(&process));
+    let mut open_many = |path: &str| {
+        let head = browser.head(&format!("GET /web/{path}"));
+        let ask = |_| {
+            let mut stream = TcpStream::connect(&process.address).unwrap();
+            write!(stream, "{head}\r\nhost: cloud\r\n\r\n").unwrap();
+            stream
+        };
+        let open: Vec<_> = (0..40).map(ask).collect();
+        thread::sleep(Duration::from_secs(8));
+        println!("40 times {path}: {:?} MB", memory(&process));
+        let start = Instant::now();
+        assert_eq!(browser.get(&format!("folder/{small:032x}")).0, 200);
+        laptop.sync(&Batch::new());
+        let waited = start.elapsed();
+        assert!(waited < Duration::from_secs(8), "{path}: {waited:?}");
+        drop(open);
+        browser.json(path)
+    };
+    let list = open_many(&format!("folder/{large:032x}"));
+    assert_eq!(list["entries"].as_array().unwrap().len(), 40_000);
+    assert_eq!(browser.post("delete", &after(&browser.seen(), 1)), 200);
+    let list = open_many("deleted");
+    let shown = list["files"].as_array().unwrap().len();
+    assert!(shown > 5_000);
+    assert_eq!(list["left_out"], 40_000 - shown);
+    let [_, most] = memory(&process);
+    assert!(most < LIMIT, "{most} MB");
+}
+
 /// `UPLOADS_OF_ONE`: "So that one account cannot keep all".
 #[test]
 fn slow_uploads_of_one_account_do_not_stop_those_of_another() {

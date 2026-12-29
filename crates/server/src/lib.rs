@@ -112,7 +112,12 @@ pub struct Server {
     /// See [`web`].
     uploads: Arc<Semaphore>,
     downloads: Arc<Semaphore>,
+    /// Memory for devices and for browsers, so that none of them waits for the other. See
+    /// [`network::ANSWERS_OF_ONE`].
     answers: Arc<Semaphore>,
+    lists: Arc<Semaphore>,
+    /// One, for making a list of which nobody knows before how long it is. It ends before the list is sent.
+    turn: Arc<Semaphore>,
     /// What each device is sending.
     sent: Mutex<HashMap<i64, Arc<Mutex<Sending>>>>,
     /// What browsers are sending in parts.
@@ -221,6 +226,8 @@ impl Server {
             uploads: Arc::new(Semaphore::new(web::UPLOADS_OF_ONE)),
             downloads: Arc::new(Semaphore::new(web::DOWNLOADS_OF_ONE)),
             answers: places::memory(network::ANSWERS_OF_ONE),
+            lists: places::memory(network::ANSWERS_OF_ONE),
+            turn: Arc::new(Semaphore::new(1)),
             sent: Mutex::default(),
             unfinished: Uploads::default(),
             space,
@@ -401,6 +408,18 @@ impl Server {
             garbage::forget(&journal.database)?;
         }
         result
+    }
+
+    /// About what it takes to tell a device what came after `cursor`, in bytes. Each name is there twice
+    /// for a moment.
+    fn size_after(&self, cursor: Cursor) -> Result<usize, Error> {
+        let size: i64 = lock(&self.details)
+            .prepare_cached(
+                "SELECT 200 * count(*) + 2 * coalesce(sum(octet_length(name)), 0) FROM journal
+                 WHERE entry > ?1",
+            )?
+            .query_row([cursor.seen], |row| row.get(0))?;
+        Ok(usize::try_from(size).unwrap_or(usize::MAX))
     }
 
     /// The journal stays as it is for `read`, but not for anybody else.

@@ -163,7 +163,7 @@ test("what the server cannot give is said, and can be tried again", async (t) =>
   await page.keyboard.press("Escape");
   server.leftOut = 3;
   await page.getByRole("link", { name: "Papierkorb" }).click();
-  await page.getByText("3 weitere Dateien fehlen in der Liste, weil ihr Pfad zu lang ist.").waitFor();
+  await page.getByText("3 weitere Dateien fehlen, weil die Liste sonst zu lang wäre.").waitFor();
 });
 
 test("whoever is faster than a window that closes is not taken back", async (t) => {

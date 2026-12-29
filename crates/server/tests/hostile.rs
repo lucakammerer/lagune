@@ -656,7 +656,30 @@ fn answer(stream: &mut TcpStream) -> Option<(u16, Vec<u8>)> {
     }
     let status = std::str::from_utf8(answer.get(9..12)?).unwrap();
     let end = answer.windows(4).position(|bytes| bytes == b"\r\n\r\n")? + 4;
-    Some((status.parse().unwrap(), answer.split_off(end)))
+    let body = answer.split_off(end);
+    let head = answer.to_ascii_lowercase();
+    let head = String::from_utf8(head).unwrap();
+    let body = match head.contains("\r\ntransfer-encoding: chunked\r\n") {
+        true => joined(&body)?,
+        false => body,
+    };
+    Some((status.parse().unwrap(), body))
+}
+
+/// What is in a body that came in parts. `None` if the end is missing.
+fn joined(mut body: &[u8]) -> Option<Vec<u8>> {
+    let mut parts = Vec::new();
+    loop {
+        let end = body.windows(2).position(|bytes| bytes == b"\r\n")?;
+        let len = std::str::from_utf8(&body[..end]).unwrap();
+        let len = usize::from_str_radix(len, 16).unwrap();
+        if len == 0 {
+            return Some(parts);
+        }
+        body = &body[end + 2..];
+        parts.extend(body.get(..len)?);
+        body = body.get(len + 2..)?;
+    }
 }
 
 fn understood<T: serde::de::DeserializeOwned>(body: &[u8]) -> bool {

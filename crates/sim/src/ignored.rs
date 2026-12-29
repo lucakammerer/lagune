@@ -2657,7 +2657,8 @@ fn a_copy_that_is_made_again_after_it_was_ignored_is_sent() {
 }
 
 /// The `x` stays ignored without a rule. Its user puts it into `.git`, and later that folder in the place of
-/// `a`. For the device that is `a`, made again, so `x` stays ignored in there too.
+/// `a`, which goes to where nobody looks. For the device that is `a`, made again, so `x` stays ignored in there
+/// too.
 #[test]
 fn what_is_back_in_a_folder_that_was_made_again_may_stay_ignored() {
     for seed in 0..32 {
@@ -2671,7 +2672,10 @@ fn what_is_back_in_a_folder_that_was_made_again_may_stay_ignored() {
         add(&mut world, 1, &[".git/"]);
         world.disks[1].relocate("a/x", ".git/x");
         sync(&mut world);
-        world.disks[1].swap("a", ".git");
+        world.disks[1].relocate("a", "old");
+        world.disks[1].relocate(".git", "a");
+        add(&mut world, 1, &[".git/"]);
+        world.disks[1].relocate("old", ".git/old");
         sync(&mut world);
         world.users.contradicted = true;
         assert_eq!(world.settle(), Ok(()), "seed {seed}");

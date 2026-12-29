@@ -165,7 +165,7 @@ A browser is signed out after 30 days without use, and 180 days after signing in
 
 ## Log
 
-`docker logs lagune` says who signed in, with the address and the name of the device, and who tried to sign in with a wrong password. A wrong one when somebody changes the password or signs out others is not in it. If an account has a second factor, `right password, wrong code` means that somebody knows the password, also with `in the settings` at the end. If that was not you, change it. The log also says when a second factor was turned on or off. No password is in it, and no name that is not an account, because some type their password there. Of an IPv6 address it has the /64. After 50 wrong passwords within ten minutes for one account the others for it are not listed, and the same goes for wrong codes. The same goes for all names without an account together.
+`docker logs lagune` says who signed in, with the address and the name of the device, and who tried to sign in with a wrong password. A wrong one when somebody changes the password or signs out others is not in it. If an account has a second factor, `right password, wrong code` or `right password, one code after too many wrong ones` means that somebody knows the password, also with `in the settings` at the end. If that was not you, change it. The log also says when a second factor was turned on or off. No password is in it, and no name that is not an account, because some type their password there. Of an IPv6 address it has the /64. After 50 wrong passwords within ten minutes for one account the others for it are not listed, and the same goes for wrong codes. The same goes for all names without an account together.
 
 ## Variables
 

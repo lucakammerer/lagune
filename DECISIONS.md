@@ -463,7 +463,7 @@ What is above also holds here, except for this. What differs is in `folder/linux
 - **If `lagune` ends, the app says so and starts it again**, after 2 seconds, then 4, up to a minute. It does not if the server has signed this Mac out, because that would change nothing.
 - **To quit, the app closes the input of `lagune` and waits until it is gone.** The system asks the app in the same way when the user logs out or switches the Mac off. As ending it is safe at any time, nothing else has to be finished.
 - **For sleep there is nothing to do.** The process stands still and goes on. If a disk is gone by then, the program notices that, see "The synced folder on macOS". The app only does not wait any longer for the next attempt.
-- **No connection to the server is not shown as something to do**, because it comes back by itself. Only what its user can change gets the exclamation mark.
+- **No connection to the server is not shown as something to do**, because it comes back by itself. Only a crash and what its user can change get the exclamation mark.
 - **Without a certificate the app is signed for this build only** ("ad hoc"), or it would not start on an Apple processor. `build.sh` signs and notarises it as soon as the secrets are there, and the rest of the release does not depend on that.
 - **`mac/test.sh` uses the app with the keyboard and the menu** on every push, from the image to the last process. What it cannot do is switch the Mac off or let it sleep. It stops both programs instead.
 

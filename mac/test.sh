@@ -77,6 +77,7 @@ picture() {
   place=$(ui "get {position, size} of window \"Lagune\"" | tr -d ' ')
   screencapture -x -R "$place" "$shots/$1.png"
 }
+picture_of_mark() { screencapture -x -R 700,0,324,24 "$shots/$1.png"; }
 picture_of_menu() {
   menu
   sleep 1
@@ -103,6 +104,7 @@ done
 grep -q security-framework "$volume/Lagune.app/Contents/Resources/THIRD_PARTY.txt"
 open "$volume/Lagune.app"
 wait_for "it does not start from the image" has_window
+sips -s format png "$volume/Lagune.app/Contents/Resources/Lagune.icns" --out "$shots/icon.png" > /dev/null
 pkill -x Lagune
 wait_for "it does not end" eval '! pgrep -x Lagune'
 cp -R "$volume/Lagune.app" /Applications
@@ -173,10 +175,12 @@ for is_dark in false true; do
   picture "folder-de-$is_dark"
 done
 key 36
+sleep 0.7
+picture_of_mark mark-syncing
 wait_for "it does not sync" is_state synced
 is_same() { diff -r -x .cloud-unfinished -x link ~/Lagune "$work/there"; }
 wait_for "the files do not arrive" is_same
-wait_for "the menu bar does not say so" says "Alles synchronisiert"
+wait_for "the menu bar does not say so" says "Auf dem neuesten Stand"
 menu
 ui "get value of attribute \"AXMenuItemMarkChar\" of menu item \"Bei der Anmeldung am Mac starten\" of menu 1 of $item" | grep -q ✓
 key 53
@@ -197,7 +201,7 @@ say "lagune crashes"
 for _ in 1 2; do
   old=$(syncs)
   kill -9 "$old"
-  wait_for "nobody sees the crash" says "braucht dich"
+  wait_for "nobody sees the crash" says "startet gleich neu"
   picture crashed-de
   wait_for "it does not start again" syncs
   [ "$(syncs)" != "$old" ] || fail "it is the old one"
@@ -218,10 +222,11 @@ say "The folder is away for a while"
 mv ~/Lagune ~/elsewhere
 wait_for "nobody misses the folder" says "braucht dich"
 picture away-de
+picture_of_mark mark-away
 sleep 12
 [ "$(find "$work/there" -name '*.txt' | wc -l)" -eq 303 ] || fail "it deletes what it does not see"
 mv ~/elsewhere ~/Lagune
-wait_for "it does not find the folder again" says "Alles synchronisiert"
+wait_for "it does not find the folder again" says "Auf dem neuesten Stand"
 
 say "All pictures, and no process is left"
 for language in de en; do
@@ -235,7 +240,7 @@ for language in de en; do
   if [ $language = de ]; then
     quit "Lagune beenden"
     start en
-    wait_for "it does not sync after a start" says "Everything is synced"
+    wait_for "it does not sync after a start" says "Up to date"
   fi
 done
 echo last > ~/Lagune/last.txt
@@ -244,10 +249,25 @@ wait_for "it does not sync after a start" is_same
 pkill -9 -x Lagune
 wait_for "lagune outlives the app" no_syncs
 start en
-wait_for "it does not start again" says "Everything is synced"
+wait_for "it does not start again" says "Up to date"
 
 say "Quit as at the end of a session"
 osascript -e 'tell application "Lagune" to quit'
 wait_for "the app does not end" eval '! pgrep -x Lagune'
 no_syncs || fail "lagune outlives the app"
+
+say "Sign out"
+start en
+wait_for "it does not start again" says "Up to date"
+menu
+# This one returns when the question is answered.
+ui "click menu item \"Sign this Mac out…\" of menu 1 of $item" > /dev/null 2>&1 &
+wait_for "it does not ask" ui "get button \"Sign out\" of window 1"
+sleep 1
+screencapture -x "$shots/sign-out-en.png"
+key 36
+wait_for "it does not sign out" is_state signed_out
+wait_for "it does not offer to sign in again" shows "With your account on your own server."
+no_syncs || fail "it syncs without a login"
+is_same || fail "the files are not here any more"
 say "Everything works"

@@ -24,8 +24,8 @@ func sentence(_ why: Why) -> String {
     switch why.code {
     case "crashed":
         return words(
-            "Das Programm dahinter wurde unerwartet beendet. Lagune startet es gleich neu.",
-            "The program behind it has ended unexpectedly. Lagune starts it again in a moment.")
+            "Das Programm dahinter wurde unerwartet beendet.",
+            "The program behind it has ended unexpectedly.")
     case "signed_out":
         return words(
             "Dieser Mac wurde abgemeldet. Deine Dateien sind noch hier.",

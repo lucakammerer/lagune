@@ -286,11 +286,14 @@ extension Sync.Now {
         case .signedOut: return words("Nicht angemeldet", "Not signed in")
         case .noFolder: return words("Kein Ordner gewählt", "No folder chosen")
         case .paused: return words("Pause", "Paused")
-        case .synced: return words("Alles synchronisiert", "Everything is synced")
+        case .synced: return words("Auf dem neuesten Stand", "Up to date")
         case .syncing(nil), .syncing(0?): return words("Der Ordner wird gelesen", "Reading the folder")
         case .syncing(1?): return words("Noch 1 Änderung", "1 change left")
         case .syncing(let left?): return words("Noch \(number(left)) Änderungen", "\(number(left)) changes left")
         case .waiting: return words("Keine Verbindung zum Server", "No connection to the server")
+        // That goes away by itself, if it is not every time.
+        case .needsYou(let why) where why.code == "crashed":
+            return words("Lagune startet gleich neu", "Lagune restarts in a moment")
         case .needsYou: return words("Lagune braucht dich", "Lagune needs you")
         }
     }

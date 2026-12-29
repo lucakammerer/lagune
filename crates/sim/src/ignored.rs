@@ -1964,7 +1964,11 @@ fn what_takes_the_place_of_a_hidden_folder_may_stay_ignored() {
 fn what_takes_a_place_in_a_hidden_folder_may_stay_ignored() {
     for seed in 0..32 {
         let mut world = world(seed);
-        add(&mut world, 0, &[".gitignore=.env", ".cloudignore=old", "web/x=0"]);
+        add(
+            &mut world,
+            0,
+            &[".gitignore=.env", ".cloudignore=old", "web/x=0"],
+        );
         sync(&mut world);
         add(&mut world, 1, &["web/.env=1", "out/.git/"]);
         world.catch_up(1).unwrap();

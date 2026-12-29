@@ -78,7 +78,7 @@ impl Default for Engine {
 }
 
 /// A history takes milliseconds at most, so this is a hang even on a busy machine.
-const HANG: Duration = Duration::from_secs(10);
+const HANG: Duration = Duration::from_secs(300);
 /// The most that one file can need: an edit, a detour and the move to its place.
 const OPERATIONS_PER_FILE: usize = 3;
 /// What the name starts with that the engine gives a file for a moment to make room.

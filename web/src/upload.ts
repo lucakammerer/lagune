@@ -19,6 +19,8 @@ export interface Item {
   upload?: string;
   /** Of the file as far as it was sent in these parts. */
   sum?: Sum;
+  /** All but its end is on the server. The end follows only if the file is still the same. */
+  isChecking?: boolean;
   /** The last byte was sent once, so the file may be there although no answer came. */
   mayBeThere?: boolean;
   /**
@@ -44,6 +46,7 @@ interface Known {
 }
 
 class Unreadable extends Error {}
+class Edited extends Unreadable {}
 
 /** In bytes, at a time. */
 const STEP = 1024 * 1024;
@@ -51,41 +54,82 @@ const STEP = 1024 * 1024;
 /** Of a file from its beginning. Only against accidents: whoever wants two files with the same one can make them. */
 class Sum {
   /** So many bytes are in it. */
-  #length = 0;
+  length = 0;
   #a = 0;
   #b = 0;
+  /** The last ones, if they are less than a word. */
+  #rest = new Uint8Array();
+  #reading = Promise.resolve();
 
-  /** Reads the file until `end`, or a little further, unless it has done that already. */
-  async add(file: File, end: number, signal: AbortSignal): Promise<void> {
-    while (this.#length < end) {
-      signal.throwIfAborted();
-      const bytes = await read(file, this.#length, this.#length + STEP);
-      const words = new Uint8Array(Math.ceil(bytes.byteLength / 4) * 4);
-      words.set(new Uint8Array(bytes));
-      for (const word of new Uint32Array(words.buffer)) {
-        this.#a = Math.imul(this.#a ^ word, 0x9e3779b1);
-        this.#a ^= this.#a >>> 15;
-        this.#b = Math.imul(this.#b + word, 0x85ebca77);
-        this.#b ^= this.#b >>> 13;
-      }
-      this.#length += bytes.byteLength;
+  /** Reads the file until `end`, or a little further, unless it has done that already. One after the other. */
+  read(file: File, end: number, signal: AbortSignal): Promise<void> {
+    const work = async () => {
+      while (this.length < end) this.add(await read(file, signal, this.length, this.length + STEP));
+    };
+    this.#reading = this.#reading.then(work, work);
+    // Whoever does not wait for it hears of it the next time.
+    this.#reading.catch(() => {});
+    return this.#reading;
+  }
+
+  /** The result does not depend on where the pieces end. */
+  add(bytes: Uint8Array): void {
+    const all = new Uint8Array(this.#rest.length + bytes.length);
+    all.set(this.#rest);
+    all.set(bytes, this.#rest.length);
+    const words = Math.floor(all.length / 4);
+    for (const word of new Uint32Array(all.buffer, 0, words)) {
+      this.#a = Math.imul(this.#a ^ word, 0x9e3779b1);
+      this.#a ^= this.#a >>> 15;
+      this.#b = Math.imul(this.#b + word, 0x85ebca77);
+      this.#b ^= this.#b >>> 13;
     }
+    this.#rest = all.slice(4 * words);
+    this.length += bytes.length;
   }
 
   equals(other: Sum): boolean {
-    return this.#length === other.#length && this.#a === other.#a && this.#b === other.#b;
+    const values = (sum: Sum) => [sum.length, sum.#a, sum.#b, ...sum.#rest].join();
+    return values(this) === values(other);
   }
 }
 
-/** Fails for a folder that was dropped here, and in some browsers for a file that has changed since. */
-async function read(file: File, start: number, end: number): Promise<ArrayBuffer> {
+/**
+ * Fails for a folder that was dropped here, and in some browsers for a file that has changed since. In Firefox,
+ * a `slice` ends where the file did when it was chosen, also if it is longer by now. Only without one, its
+ * real end is there.
+ */
+async function read(file: File, signal: AbortSignal, start = 0, end?: number): Promise<Uint8Array<ArrayBuffer>> {
+  const part = end === undefined ? file : file.slice(start, end);
+  const bytes = await unlessStopped(signal, part.arrayBuffer());
+  if (bytes.byteLength !== Math.min(end ?? file.size, file.size) - start) throw new Edited();
+  return new Uint8Array(bytes);
+}
+
+/** Of all that is in the file now, or of a little more than it should have. */
+async function sumOf(file: File, signal: AbortSignal): Promise<Sum> {
+  const sum = new Sum();
+  const reader = file.stream().getReader();
   try {
-    const bytes = await file.slice(start, end).arrayBuffer();
-    if (bytes.byteLength === Math.min(end, file.size) - start) return bytes;
-  } catch {
-    // Browsers do not say more than that either.
+    while (sum.length <= file.size) {
+      const { value } = await unlessStopped(signal, reader.read());
+      if (!value) break;
+      sum.add(value);
+    }
+  } finally {
+    reader.cancel().catch(() => {});
   }
-  throw new Unreadable();
+  return sum;
+}
+
+/** A disk that does not answer keeps nobody from stopping. */
+function unlessStopped<T>(signal: AbortSignal, work: Promise<T>): Promise<T> {
+  return new Promise((resolve, reject) => {
+    const stop = () => reject(signal.reason);
+    work.then(resolve, () => reject(new Unreadable())).finally(() => signal.removeEventListener("abort", stop));
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop);
+  });
 }
 
 /**
@@ -104,6 +148,8 @@ const DEFAULTS = {
   pauses: [1000, 3000, 10_000],
   /** After these, if the server has some of it already. It would have to come again. */
   longer: [30_000, 60_000],
+  /** While a file is read that is almost there. After 15 minutes, the server may give its space to others. */
+  asks: 5 * 60_000,
 };
 
 export class Queue {
@@ -328,6 +374,8 @@ export class Queue {
     let tries = 0;
     /** How often the server had less than before. */
     let losses = 0;
+    /** Before the last pause. */
+    let failure: unknown;
     // Then the server says first where to go on, and sees whether it needs anything more at all.
     let isUnsure = item.upload !== undefined;
     /** Read only once, so whatever is sent again is the same. */
@@ -344,14 +392,18 @@ export class Queue {
         // Never all of it, because the end is checked first.
         const stop = Math.min(start + length, file.size - 1);
         item.sum ??= new Sum();
-        await item.sum.add(file, stop, signal);
+        await item.sum.read(file, stop, signal);
         // Where a changed file cannot be read any more, the request would look as if the connection broke.
-        await read(file, start, start + 1);
+        await read(file, signal, start, start + 1);
         bytes = file.slice(start, stop);
+        // Already for the next part while this one is on its way.
+        void item.sum.read(file, Math.min(stop + 2 * length, file.size), signal);
         // It is to be checked with this part too, also if the server had more of the file before.
         end = undefined;
       } else if (!isUnsure) {
-        if (!end || start < end.start) end = { start, bytes: await this.#readEnd(item, signal) };
+        // Without bytes it is only a question, and shows the server that somebody goes on with the file.
+        const ask = () => send(target, new Blob(), signal, undefined, part);
+        if (!end || start < end.start) end = { start, bytes: await this.#readEnd(item, signal, ask) };
         bytes = end.bytes.slice(start - end.start);
       }
       signal.throwIfAborted();
@@ -371,16 +423,18 @@ export class Queue {
           delete item.mayBeThere;
         }
         if (arrived < start) losses += 1;
-        // One that loses everything again and again would never have all of it.
-        if (arrived > start && losses < 3) tries = 0;
-        else if (arrived <= start && !isUnsure) throw new api.Failed("offline");
+        // One that loses everything again would never have all of it.
+        if (losses > 1) throw failure ?? new api.Failed("server");
+        if (arrived > start) tries = 0;
+        else if (!isUnsure) throw new api.Failed("offline");
         isUnsure = false;
         // A line that gets slower must not need a minute for the next one.
         const time = performance.now() - begin;
         if (time > 30_000) length = SMALL;
         else if (time < 10_000 && bytes.size === length) length = Math.min(2 * length, LARGE);
       } catch (error) {
-        if (!(error instanceof api.Failed) || !mayPass(error)) throw error;
+        if (!(error instanceof api.Failed) || !mayPass(error) || losses > 1) throw error;
+        failure = error;
         if (item.sent >= file.size) item.mayBeThere = true;
         if (await this.#hasArrived(item, signal)) return;
         const pause = (item.arrived > 0 ? [...pauses, ...longer] : pauses)[tries];
@@ -399,16 +453,24 @@ export class Queue {
    * all of it is read once before it is sent and once after that. If both are the same, so is what was sent
    * in between.
    */
-  async #readEnd(item: Item, signal: AbortSignal): Promise<Blob> {
+  async #readEnd(item: Item, signal: AbortSignal, ask: () => Promise<unknown>): Promise<Blob> {
     const { file, arrived } = item;
-    if (file.size <= SMALL) return new Blob([await read(file, 0, file.size)]);
-    item.sum ??= new Sum();
-    await item.sum.add(file, file.size, signal);
-    const bytes = await read(file, arrived, file.size);
-    const now = new Sum();
-    await now.add(file, file.size, signal);
-    if (!now.equals(item.sum)) throw new Unreadable();
-    return new Blob([bytes]);
+    if (file.size <= SMALL) return new Blob([await read(file, signal)]);
+    const asking = setInterval(() => ask().catch(() => {}), this.#server.asks);
+    item.isChecking = true;
+    this.#changed();
+    try {
+      item.sum ??= new Sum();
+      await item.sum.read(file, file.size, signal);
+      const bytes = await read(file, signal, arrived, file.size);
+      const now = await sumOf(file, signal);
+      if (!now.equals(item.sum)) throw new Edited();
+      return new Blob([bytes]);
+    } finally {
+      clearInterval(asking);
+      delete item.isChecking;
+      this.#changed();
+    }
   }
 
   /** A new file has a new id, so if that is there, it is this one. */
@@ -439,7 +501,7 @@ export class Queue {
   /** What would happen to the others too does not have to be tried with each of them. */
   #fail(item: Item, error: unknown): void {
     item.state = "failed";
-    if (error instanceof Unreadable) item.why = item.sum ? "edited" : "unreadable";
+    if (error instanceof Unreadable) item.why = item.sum || error instanceof Edited ? "edited" : "unreadable";
     else item.why = error instanceof api.Failed ? error.why : "server";
     const { why, parent, file } = item;
     // Until its user tries it again, the file can be another one with the same name.

@@ -185,7 +185,7 @@ function showRows(items) {
         rows.delete(item);
     }
     for (const item of items) {
-        const state = [item.state, item.why, item.name].join();
+        const state = [item.state, item.why, item.name, item.isChecking].join();
         const old = rows.get(item);
         if (old?.state === state)
             continue;
@@ -216,7 +216,9 @@ function fill(row, item) {
                 ? words.asking
                 : state === "waiting"
                     ? words.waiting
-                    : words.sending;
+                    : item.isChecking
+                        ? words.checking
+                        : words.sending;
     const act = state === "asking"
         ? button("link", words.decide, () => decide(item))
         : isMoving(item)

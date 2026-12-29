@@ -145,6 +145,7 @@ const de = {
     // Uploading
     uploads: "Uploads",
     sending: "Wird hochgeladen",
+    checking: "Wird geprüft",
     uploadingNow: (number) => number === 1 ? "1 Datei lädt hoch" : `${count(number)} Dateien laden hoch`,
     uploading: (number, all) => `${count(number)} von ${count(all)} hochgeladen`,
     uploaded: (number) => number === 1 ? "1 Datei hochgeladen." : `${count(number)} Dateien hochgeladen.`,
@@ -385,6 +386,7 @@ const en = {
     unknownDate: "Date unknown",
     uploads: "Uploads",
     sending: "Uploading",
+    checking: "Checking",
     uploadingNow: (number) => (number === 1 ? "Uploading 1 file" : `Uploading ${count(number)} files`),
     uploading: (number, all) => `${count(number)} of ${count(all)} uploaded`,
     uploaded: (number) => (number === 1 ? "1 file uploaded." : `${count(number)} files uploaded.`),

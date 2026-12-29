@@ -163,6 +163,7 @@ const de = {
   // Uploading
   uploads: "Uploads",
   sending: "Wird hochgeladen",
+  checking: "Wird geprüft",
   uploadingNow: (number: number) =>
     number === 1 ? "1 Datei lädt hoch" : `${count(number)} Dateien laden hoch`,
   uploading: (number: number, all: number) => `${count(number)} von ${count(all)} hochgeladen`,
@@ -431,6 +432,7 @@ const en: Words = {
 
   uploads: "Uploads",
   sending: "Uploading",
+  checking: "Checking",
   uploadingNow: (number) => (number === 1 ? "Uploading 1 file" : `Uploading ${count(number)} files`),
   uploading: (number, all) => `${count(number)} of ${count(all)} uploaded`,
   uploaded: (number) => (number === 1 ? "1 file uploaded." : `${count(number)} files uploaded.`),

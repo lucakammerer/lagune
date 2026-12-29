@@ -29,7 +29,7 @@ interface Setup {
   rest(): Promise<void>;
 }
 
-async function setUp(t: TestContext, pauses = [1, 1], own = send): Promise<Setup> {
+async function setUp(t: TestContext, pauses = [1, 1], own = send, asks = 60_000): Promise<Setup> {
   const server = await start();
   const real = globalThis.fetch;
   t.after(() => {
@@ -37,7 +37,7 @@ async function setUp(t: TestContext, pauses = [1, 1], own = send): Promise<Setup
     server.close();
   });
   globalThis.fetch = await browse(server.url);
-  const queue = new Queue(() => {}, { send: own, pauses, longer: [] });
+  const queue = new Queue(() => {}, { send: own, pauses, longer: [], asks });
   const rest = async () => {
     const isMoving = ({ state }: Item) => state === "waiting" || state === "sending";
     while (queue.items.some(isMoving)) await new Promise((resolve) => setTimeout(resolve, 2));
@@ -310,6 +310,7 @@ test("a file that changes on the way is never there with a half of each", async 
   // Firefox reads whatever is there now, and Safari too if the time of the file is the same.
   const film = large("film", 12);
   film.slice = (...range) => now.slice(...range);
+  film.stream = () => now.stream();
   await add(film);
   await rest();
   assert.deepEqual(states(queue), ["film: failed, edited"]);
@@ -370,6 +371,84 @@ test("a server that loses the parts again and again does not get them for ever",
   await add(large("film", 12));
   await rest();
   assert.deepEqual(states(queue), ["film: failed, server"]);
+  // Once more after the first time, and then no more.
+  assert.equal(parts, 4);
+});
+
+test("while a file is read once more, the app says so, and the server hears that somebody is there", async (t) => {
+  let questions = 0;
+  const { server, queue, add, rest } = await setUp(
+    t,
+    [],
+    (...args) => {
+      if (args[1].size === 0) questions += 1;
+      return send(...args);
+    },
+    5,
+  );
+  const film = new File([large("", 12), "!"], "film");
+  let release = () => {};
+  const isRead = new Promise<void>((resolve) => (release = resolve));
+  // Not in the pieces of the first time.
+  film.stream = () => {
+    const pieces = new TransformStream();
+    const writer = pieces.writable.getWriter();
+    const write = async () => {
+      await isRead;
+      for (let start = 0; start < film.size; start += 1_000_003) {
+        await writer.write(new Uint8Array(await film.slice(start, start + 1_000_003).arrayBuffer()));
+      }
+      await writer.close();
+    };
+    write().catch(() => {});
+    return pieces.readable;
+  };
+  await add(film);
+  while (questions < 3) await new Promise((resolve) => setTimeout(resolve, 2));
+  assert.equal(queue.items[0]?.isChecking, true);
+  assert.equal(server.ada.tree.size, 0);
+  release();
+  await rest();
+  assert.deepEqual(states(queue), ["film: done"]);
+  assert.equal(queue.items[0]?.isChecking, undefined);
+  assert.ok(await isWhole(server, "film", film));
+});
+
+test("the next part is read while the one before is on its way", async (t) => {
+  let end = 0;
+  const { queue, add, rest } = await setUp(t, [], async (...args) => {
+    while (end <= 5 * MIB) await new Promise((resolve) => setTimeout(resolve, 2));
+    return send(...args);
+  });
+  const film = large("film", 12);
+  const { slice } = film;
+  film.slice = (...range) => {
+    end = Math.max(end, range[1] ?? 0);
+    return slice.apply(film, range);
+  };
+  await add(film);
+  await rest();
+  assert.deepEqual(states(queue), ["film: done"]);
+});
+
+test("a disk that does not answer keeps nobody from stopping", async (t) => {
+  const { queue, add, rest } = await setUp(t);
+  let reads = 0;
+  const never = <T>() => {
+    reads += 1;
+    return new Promise<T>(() => {});
+  };
+  const [small, first, last] = [file("small"), large("first", 6), large("last", 6)];
+  small.arrayBuffer = never;
+  first.slice = () => Object.assign(new Blob(), { arrayBuffer: never });
+  last.stream = () => new ReadableStream({ pull: () => never<void>() });
+  await add(small, first, last, file("a"));
+  for (const [index, item] of queue.items.slice(0, 3).entries()) {
+    while (reads <= index) await new Promise((resolve) => setTimeout(resolve, 2));
+    queue.stop(item);
+  }
+  await rest();
+  assert.deepEqual(states(queue), ["small: stopped", "first: stopped", "last: stopped", "a: done"]);
 });
 
 test("whoever stops a file whose end the server is still checking learns that it may be there", async (t) => {
@@ -442,9 +521,7 @@ test("a folder that was dropped here is no file, and the others still go", async
   const { queue, add, rest } = await setUp(t);
   const folder = file("folder");
   // What browsers do with the bytes of a folder, or of a file that has changed since.
-  folder.slice = () => {
-    throw new DOMException("no", "NotReadableError");
-  };
+  folder.arrayBuffer = () => Promise.reject(new DOMException("no", "NotReadableError"));
   await add(folder, file("a"));
   await rest();
   assert.deepEqual(states(queue), ["folder: failed, unreadable", "a: done"]);

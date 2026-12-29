@@ -3,7 +3,7 @@
 
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { statSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -115,5 +115,34 @@ for (const [name, launch] of Object.entries(browsers)) {
     await said(page, "1 Datei hochgeladen.", 20_000);
     const [there] = [...server.ada.tree.values()];
     assert.ok(there?.bytes?.equals(edited));
+  });
+
+  test(`${name} never cuts a file that grows while it waits or is sent`, async (t) => {
+    const server = await start();
+    t.after(() => server.close());
+    const proxy = await startProxy(server.url, { speed: 8000 });
+    t.after(() => proxy.close());
+    const browser = await launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage();
+    await page.goto(`${proxy.url}/`);
+    await signIn(page);
+    const folder = await newFolder(t);
+    const grown = { "film.bin": 20_000_000, "log.txt": 400, "mail.bin": 8_000_000 };
+    const paths = Object.keys(grown).map((file) => join(folder, file));
+    for (const [file, size] of Object.entries(grown)) await writeFile(join(folder, file), randomBytes(size));
+    const same = randomBytes(5000);
+    await writeFile(join(folder, "same.txt"), same);
+    await send(page, ...paths, join(folder, "same.txt"));
+    while (!server.log.includes("POST /web/part 200")) await page.waitForTimeout(20);
+    for (const path of paths) {
+      appendFileSync(path, randomBytes(3_000_000));
+      // Safari only looks at the time.
+      utimesSync(path, new Date(), new Date(Date.now() + 10_000));
+    }
+    await page.getByText("3 Dateien wurden nicht hochgeladen.").waitFor();
+    const there = [...server.ada.tree.values()];
+    assert.deepEqual(there.map((node) => node.name), ["same.txt"]);
+    assert.ok(there[0]?.bytes?.equals(same));
   });
 }

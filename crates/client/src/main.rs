@@ -64,6 +64,9 @@ usage: lagune login <url> <account> <device>
            input.
 With `--json` at the end, each of these also says for other programs why it has failed.";
 
+const STILL_LISTED: &str =
+    "The server still lists this computer. It can be signed out in the web app";
+
 const PACE: Pace = Pace {
     scan: Duration::from_secs(10),
     verification: Duration::from_secs(24 * 60 * 60),
@@ -192,12 +195,17 @@ fn sync(folder: &Path) -> Result<(), Error> {
     let state = state_folder().map_err(Error::Disk)?;
     let login = Login::read(&state).map_err(Error::Disk)?;
     let server = login.server()?.paused_by(status::pause(&state));
+    if client::running(&state).map_err(Error::Disk)?.is_none() {
+        // There is nothing before the first one, or it is from an earlier version.
+        let _ = status::begin(&state, login.number);
+    }
     let device = Device::open(&login.state(&state), folder, server, login.number);
     let mut device = device.map_err(|error| {
         let message = format!("cannot sync {folder:?}: {error}");
         Error::Disk(io::Error::new(error.kind(), message))
     })?;
     let mut status = Status::new(&state, login.number, folder);
+    thread::spawn(move || client::watch(|| status::go_on(&state)));
     let mut said = String::new();
     let error = device.keep_synced(&PACE, &mut |device, result| {
         status.update(device, result);
@@ -352,7 +360,15 @@ fn devices() -> Result<(), Error> {
 
 fn sign_out() -> Result<(), Error> {
     let state = state_folder().map_err(Error::Disk)?;
-    let login = Login::read(&state).map_err(Error::Disk)?;
+    let login = match Login::read(&state) {
+        // Nobody can do anything else with it.
+        Err(error) if error.kind() == ErrorKind::InvalidData => {
+            say(format!("{error}. {STILL_LISTED}"));
+            fs::remove_file(state.join("login")).map_err(Error::Disk)?;
+            return storage::sync_folder(&state).map_err(Error::Disk);
+        }
+        login => login.map_err(Error::Disk)?,
+    };
     match login
         .server()
         .and_then(|server| server.revoke(login.number))
@@ -360,10 +376,9 @@ fn sign_out() -> Result<(), Error> {
         // Somebody else did it before.
         Ok(()) | Err(Error::Refused(Refusal::Denied)) => {}
         // Nobody can bring back the token, for example on a new Mac with the files of the old one.
-        Err(Error::Keychain(error)) if error.kind() == ErrorKind::NotFound => say(
-            "the token is not in the keychain any more, so the server still lists this computer. \
-             It can be signed out in the web app",
-        ),
+        Err(Error::Keychain(error)) if error.kind() == ErrorKind::NotFound => say(format!(
+            "the token is not in the keychain any more. {STILL_LISTED}"
+        )),
         Err(error) => return Err(error),
     }
     fs::remove_file(state.join("login")).map_err(Error::Disk)?;

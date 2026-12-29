@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Folder, Plan, Remote, Why,
+    pulse::beat,
     state::{Loaded, State},
 };
 
@@ -435,6 +436,7 @@ impl Device {
             if paused.is_err() {
                 report(self, Some(&paused));
                 while self.server.check_pause().is_err() {
+                    beat();
                     thread::sleep(REST);
                 }
             }
@@ -469,6 +471,7 @@ impl Device {
     fn rest(&mut self, interval: Duration, longest: Duration, is_away: bool) -> bool {
         let start = Instant::now();
         loop {
+            beat();
             if self.folder.wait(interval) {
                 return false;
             }

@@ -25,6 +25,30 @@ fn path(state: &Path, number: i64) -> PathBuf {
     state.join(format!("{number}.status"))
 }
 
+/// The file whose date is when `lagune sync` last showed that it goes on.
+fn alive(state: &Path) -> PathBuf {
+    state.join("alive")
+}
+
+/// If this fails, nobody hears of it, which is what the file is for.
+pub fn go_on(state: &Path) {
+    let _ = File::create(alive(state)).and_then(|file| file.set_modified(SystemTime::now()));
+}
+
+/// A new process can have the number of the last one, and then what that said would seem to be from this one.
+/// What it did stays known.
+pub fn begin(state: &Path, number: i64) -> io::Result<()> {
+    go_on(state);
+    let path = path(state, number);
+    let known: Known = serde_json::from_str(&fs::read_to_string(&path)?)?;
+    let date = fs::metadata(&path)?.modified()?;
+    let known = Known {
+        process: 0,
+        ..known
+    };
+    store(&path, &super::json(&known), date)
+}
+
 pub struct Status {
     path: PathBuf,
     folder: String,
@@ -67,6 +91,9 @@ pub struct All {
     folder: Option<String>,
     /// How many seconds ago the sync began that this is about. What changed after that is not in it.
     age: Option<u64>,
+    /// How many seconds ago `lagune sync` last showed that it goes on, if it runs. It does that every ten
+    /// seconds, unless it is stopped or has been waiting for something for two minutes.
+    silent: Option<u64>,
     /// None if nobody knows yet, because the folder is still being read.
     changes_left: Option<usize>,
     reason: Option<Why>,
@@ -115,10 +142,7 @@ impl Status {
         if is_there {
             return File::open(&self.path)?.set_modified(date);
         }
-        let unfinished = self.path.with_extension("unfinished");
-        fs::write(&unfinished, text)?;
-        File::open(&unfinished)?.set_modified(date)?;
-        fs::rename(unfinished, &self.path)
+        store(&self.path, text, date)
     }
 
     fn known(&self, device: &Device, result: Option<&Result<(), Error>>) -> Known {
@@ -155,6 +179,13 @@ impl Status {
     }
 }
 
+fn store(path: &Path, text: &str, date: SystemTime) -> io::Result<()> {
+    let unfinished = path.with_extension("unfinished");
+    fs::write(&unfinished, text)?;
+    File::open(&unfinished)?.set_modified(date)?;
+    fs::rename(unfinished, path)
+}
+
 impl Known {
     fn describe(&self) -> String {
         let mut text = match &self.reason {
@@ -180,8 +211,12 @@ fn stored(state: &Path, number: i64) -> io::Result<Option<(Duration, String)>> {
         file => file?,
     };
     // Nobody knows if the clock was changed.
-    let age = file.metadata()?.modified()?.elapsed().unwrap_or_default();
+    let age = age(&file)?;
     Ok(Some((age, io::read_to_string(file)?)))
+}
+
+fn age(file: &File) -> io::Result<Duration> {
+    Ok(file.metadata()?.modified()?.elapsed().unwrap_or_default())
 }
 
 /// What is known about the device `number`, whether it runs or not.
@@ -212,6 +247,7 @@ pub fn read_all(state: &Path, login: Option<(i64, &str)>) -> io::Result<All> {
         Some((number, _)) => stored(state, number)?,
         None => None,
     };
+    let silent = File::open(alive(state)).and_then(|file| age(&file)).ok();
     let known = stored.and_then(|(age, text)| Some((age, serde_json::from_str(&text).ok()?)));
     let (age, known): (_, Option<Known>) = known.unzip();
     // One that has just started still reads the folder, and what it will find is not in the file.
@@ -235,6 +271,9 @@ pub fn read_all(state: &Path, login: Option<(i64, &str)>) -> io::Result<All> {
         server: login.map(|(_, server)| server.into()),
         folder,
         age: age.map(|age| age.as_secs()),
+        silent: silent
+            .filter(|_| process.is_some())
+            .map(|time| time.as_secs()),
         changes_left: changes_left.filter(|_| is_current),
         reason,
         not_synced,

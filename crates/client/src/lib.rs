@@ -5,6 +5,7 @@ mod device;
 mod folder;
 mod keys;
 mod plan;
+mod pulse;
 mod state;
 mod steps;
 
@@ -12,6 +13,7 @@ use std::{
     fmt::{self, Display, Formatter},
     io::{self, ErrorKind, Read},
     path::PathBuf,
+    time::Duration,
 };
 
 use blake3::Hash;
@@ -27,11 +29,15 @@ use connection::agent;
 pub use device::{Change, Device, Pace, RECENT, Report, What};
 pub use folder::{Folder, Reason};
 pub use plan::Plan;
+pub use pulse::watch;
 pub use state::running;
 
 /// How many bytes of a journal the device takes at once. The rest it asks for afterwards. So it needs memory
 /// for the files that there are, but not for whatever a server sends.
 const PIECE: u64 = 64 * 1024 * 1024;
+
+/// How long somebody waits who has asked for something. A sync waits as long as it takes.
+const PATIENCE: Duration = Duration::from_secs(30);
 
 /// How long the list of the chunks of a file can be. That is enough for 4 TB, or for 1 TB if all of them are
 /// as small as possible.
@@ -113,6 +119,8 @@ impl Error {
             Self::Failed(error) => match error.kind() {
                 ErrorKind::InvalidInput => "not_encrypted",
                 ErrorKind::QuotaExceeded => "too_many_tries",
+                ErrorKind::Unsupported => "no_lagune",
+                _ if has_wrong_certificate(error) => "wrong_certificate",
                 _ => "no_answer",
             },
             Self::Disk(error) => match error.kind() {
@@ -123,6 +131,9 @@ impl Error {
                 ErrorKind::WouldBlock => "runs_already",
                 ErrorKind::AlreadyExists => "name_taken",
                 ErrorKind::ResourceBusy => "changes",
+                ErrorKind::InvalidData => "damaged",
+                // Not from the system, which says that about a name.
+                ErrorKind::InvalidInput if error.raw_os_error().is_none() => "holds_state",
                 _ => "other",
             },
             Self::WrongPassword(_) => "wrong_password",
@@ -165,8 +176,18 @@ impl From<io::Error> for Error {
 
 impl From<ureq::Error> for Error {
     fn from(error: ureq::Error) -> Self {
-        Self::Failed(error.into_io())
+        use ureq::Error::{BadUri, Protocol, Tls};
+        Self::Failed(match error {
+            BadUri(_) | Protocol(_) | Tls(_) => io::Error::new(ErrorKind::Unsupported, error),
+            error => error.into_io(),
+        })
     }
+}
+
+/// It is not for this address, not valid any more, or from nobody whom this computer trusts.
+fn has_wrong_certificate(error: &io::Error) -> bool {
+    let error = error.get_ref().and_then(|error| error.downcast_ref());
+    matches!(error, Some(rustls::Error::InvalidCertificate(_)))
 }
 
 /// Adds the device `device` to the account `name`. The number is what the journal calls it. `url` is
@@ -354,7 +375,9 @@ fn ask<T: DeserializeOwned>(
         _ => u64::MAX,
     };
     let body = answer.body_mut().with_config().limit(limit);
-    decode::<Result<T, _>>(&body.read_to_vec()?)?.map_err(Error::Refused)
+    let answer = decode::<Result<T, _>>(&body.read_to_vec()?);
+    let answer = answer.map_err(|error| io::Error::new(ErrorKind::Unsupported, error))?;
+    answer.map_err(Error::Refused)
 }
 
 fn post(
@@ -364,7 +387,9 @@ fn post(
     authorization: &str,
     question: &impl Serialize,
 ) -> Result<Response<Body>, Error> {
+    let patience = matches!(what, "login" | "revoke" | "sign-out").then_some(PATIENCE);
     let request = agent.post(format!("{url}/{what}"));
+    let request = request.config().timeout_global(patience).build();
     let answer = request
         .header("Authorization", authorization)
         .send(encode(question))?;
@@ -380,7 +405,9 @@ fn post(
         };
         let kind = match answer.status().as_u16() {
             429 => ErrorKind::QuotaExceeded,
-            _ => ErrorKind::InvalidData,
+            // A proxy says that while the server is away.
+            408 | 500.. => ErrorKind::InvalidData,
+            _ => ErrorKind::Unsupported,
         };
         let message = format!("status {}{hint}", answer.status());
         return Err(io::Error::new(kind, message).into());

@@ -20,6 +20,8 @@ use ureq::{
     },
 };
 
+use crate::pulse::beat;
+
 /// How long the other computer may be silent. This is about the system there, not about the server,
 /// which may take as long as it needs for an answer.
 const SILENCE: Duration = Duration::from_secs(30);
@@ -94,12 +96,14 @@ impl Transport for Socket {
         &mut self.buffers
     }
 
-    /// The system ends this if nothing arrives, so it needs no other limit.
+    /// The system ends this if nothing arrives there, so it needs no other limit.
     fn transmit_output(&mut self, amount: usize, _: NextTimeout) -> Result<(), Error> {
-        Ok(self.stream.write_all(&self.buffers.output()[..amount])?)
+        self.stream.write_all(&self.buffers.output()[..amount])?;
+        beat();
+        Ok(())
     }
 
-    /// There is a limit only while both agree on a key.
+    /// There is a limit only while both agree on a key, or if somebody waits for the answer.
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
         // Every read would get another second otherwise, and a server could go on like that for hours.
         if timeout.after.is_zero() {
@@ -113,6 +117,7 @@ impl Transport for Socket {
             _ => error.into(),
         })?;
         self.buffers.input_appended(len);
+        beat();
         Ok(len > 0)
     }
 

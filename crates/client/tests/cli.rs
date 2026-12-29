@@ -214,6 +214,13 @@ impl Computer {
         serde_json::from_slice(&output.stdout).unwrap()
     }
 
+    fn status_file(&self) -> PathBuf {
+        let state = fs::read_dir(self.folder.join("state/lagune")).unwrap();
+        let mut files = state.map(|entry| entry.unwrap().path());
+        let file = files.find(|path| path.extension().is_some_and(|it| it == "status"));
+        file.unwrap()
+    }
+
     fn wait_for_json(&self, problem: &str, is_it: impl Fn(&Value) -> bool) -> Value {
         let mut last = Value::Null;
         wait_until(problem, || {
@@ -539,6 +546,7 @@ fn status_names_what_is_not_synced_and_why() {
     laptop.write("locked/new/within", "1");
     laptop.write("locked/other", "2");
     desktop.wait_for_status(&["Not everything is synced"]);
+    assert_eq!(desktop.json()["reason"]["code"], "some");
     desktop.wait_for_status(&["\"locked/new\"", "Permission denied"]);
     desktop.wait_for_status(&["\"locked/new/within\"", "waits"]);
     desktop.wait_for_status(&["\"locked/other\"", "Permission denied"]);
@@ -564,6 +572,28 @@ fn other_programs_get_codes_and_the_last_changes() {
     assert!(!output.status.success());
     let why: Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(why["code"], "wrong_password");
+    // From a website, too often, and from a proxy while the server is away.
+    let answers = [
+        ("200 OK", "no_lagune"),
+        ("404 Not Found", "no_lagune"),
+        ("429 Too Many Requests", "too_many_tries"),
+        ("502 Bad Gateway", "no_answer"),
+    ];
+    for (answer, code) in answers {
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", other.local_addr().unwrap());
+        let running = thread::spawn(move || {
+            let mut stream = other.accept().unwrap().0;
+            let _ = stream.read(&mut [0; 1000]);
+            write!(stream, "HTTP/1.1 {answer}\r\nContent-Length: 5\r\n\r\nhello").unwrap();
+            // Until it has read that.
+            let _ = stream.read(&mut [0]);
+        });
+        let output = laptop.with_password(&["login", &url, "ada", "laptop", "--json"], PASSWORD);
+        let why: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(why["code"], code, "{answer}: {why}");
+        running.join().unwrap();
+    }
     for computer in [&laptop, &desktop] {
         assert!(computer.login(&url, PASSWORD).status.success());
     }
@@ -599,13 +629,24 @@ fn other_programs_get_codes_and_the_last_changes() {
     assert_eq!(laptop.json()["state"], "stopped");
     assert_eq!(laptop.json()["running"], false);
 
+    // It ends with whoever started it, and the next one still knows what the last one did. After a restart
+    // that can have the number of the last one, as here.
     laptop.write("later", "1");
-    // It ends with whoever started it, and the next one still knows what the last one did.
-    let mut command = laptop.command();
-    command.arg("sync").arg(laptop.path(""));
-    command.arg("--until-closed").stdin(Stdio::piped());
-    let mut running = Process(command.spawn().unwrap());
-    // What the last one wrote is no answer about this one.
+    let command = laptop.command();
+    let envs = command.get_envs();
+    let mut shell = Command::new("sh");
+    shell.envs(envs.filter_map(|(name, value)| Some((name, value?))));
+    shell.args(["-c", "read -r _ && exec \"$@\"", "sh"]);
+    shell.arg(command.get_program());
+    shell.arg("sync").arg(laptop.path(""));
+    shell.arg("--until-closed").stdin(Stdio::piped());
+    let mut running = Process(shell.spawn().unwrap());
+    let file = laptop.status_file();
+    let known = fs::read_to_string(&file).unwrap();
+    let mut known: Value = serde_json::from_str(&known).unwrap();
+    known["process"] = running.0.id().into();
+    fs::write(&file, known.to_string()).unwrap();
+    writeln!(running.0.stdin.as_mut().unwrap()).unwrap();
     let json = laptop.wait_for_json("it is not synced", is("synced"));
     assert!(last("later", "created", true)(&json), "{json}");
     assert_eq!(json["recent"][1]["path"], "b/a", "{json}");
@@ -619,6 +660,7 @@ fn other_programs_get_codes_and_the_last_changes() {
             .map(drop)
     };
     let json = laptop.wait_for_json("they are not sent", |json| is_many(json).is_some());
+    assert!(json["silent"].as_u64().unwrap() < 60, "{json}");
     assert_eq!(json["recent"].as_array().unwrap().len(), 20);
     drop(process);
     let json = laptop.wait_for_json("the server is not missed", is("failed"));
@@ -627,12 +669,17 @@ fn other_programs_get_codes_and_the_last_changes() {
     assert!(running.0.wait().unwrap().success());
 
     // Version 0.1.0 wrote it like this.
-    let state = fs::read_dir(laptop.folder.join("state/lagune")).unwrap();
-    let mut files = state.map(|entry| entry.unwrap().path());
-    let file = files.find(|path| path.extension().is_some_and(|it| it == "status"));
-    fs::write(file.unwrap(), "Everything is synced.\n").unwrap();
+    fs::write(&file, "Everything is synced.\n").unwrap();
     laptop.wait_for_status(&["Everything is synced."]);
     assert_eq!(laptop.json()["state"], "stopped");
+
+    // Nothing else helps then.
+    fs::write(laptop.folder.join("state/lagune/login"), "?").unwrap();
+    let output = laptop.with_password(&["status", "--json"], "");
+    let why: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(why["code"], "damaged");
+    laptop.run("sign-out");
+    assert_eq!(laptop.json()["state"], "signed_out");
 }
 
 /// In the real one of whoever runs the tests, because macOS has none for tests.

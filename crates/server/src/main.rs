@@ -180,11 +180,6 @@ fn wrong(message: String) -> Error {
     io::Error::other(message).into()
 }
 
-fn find(folder: &Path) -> Result<PathBuf, Error> {
-    let none = || wrong(format!("there are no accounts in {}", folder.display()));
-    start::find(folder)?.ok_or_else(none)
-}
-
 fn backup(folder: &Path, copy: &Path) -> Result<(), Error> {
     let accounts = find(folder)?;
     let whole_path = |path: &Path| {

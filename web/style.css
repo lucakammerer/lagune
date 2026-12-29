@@ -413,9 +413,9 @@ dialog.leaving { display: block; z-index: 70; pointer-events: none; }
 .card .wrong { font-size: 14px; }
 .card .btn { width: 100%; height: 44px; margin-top: 20px; font-size: 15px; }
 
-/* Phone: the places are below, where a thumb is */
+/* Phone, also held sideways: the places are below, where a thumb is */
 
-@media (max-width: 820px) {
+@media (max-width: 820px), (max-height: 500px) and (pointer: coarse) {
   .phone:not([hidden]) { display: inline-flex !important; }
   #app, #app.wide { display: flex; flex-direction: column; padding-bottom: 0; }
   #side, #bar .desk, .lb, .fh, .keys { display: none; }
@@ -465,6 +465,7 @@ dialog.leaving { display: block; z-index: 70; pointer-events: none; }
   .ib { min-width: 44px; height: 44px; }
   .btn, .btn.low, #act .btn { height: 44px; }
   .cr a, .cr button { min-height: 44px; display: inline-flex; align-items: center; }
+  .fh button, .seg button { min-width: 44px; text-align: left; }
   .find, .ren, .fh button, .seg button, .pal input, .res .thumb, .hit, .vs button, .vs .thumb { height: 44px; }
   a.brand, .menu button, .places button, .way button, .link, .toast button { min-height: 44px; }
   .field input { height: 44px; }

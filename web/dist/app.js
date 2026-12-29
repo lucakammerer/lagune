@@ -472,7 +472,7 @@ function render(isMoving, near) {
     showScrolled(view.element);
 }
 /** As in style.css. The button for uploads is only an arrow there. */
-const isPhone = matchMedia("(max-width: 820px)");
+const isPhone = matchMedia("(max-width: 820px), (max-height: 500px) and (pointer: coarse)");
 function noneOf({ view }) {
     const [title, text] = {
         folder: [words.empty, isPhone.matches ? words.emptyFolderPhone : words.emptyFolder],

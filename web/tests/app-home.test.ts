@@ -162,7 +162,8 @@ for (const [name, launch] of Object.entries(browsers)) {
     await look(page, "Mitschrift Woche 9.md").getByRole("button", { name: "Schließen" }).tap();
     await dialogs(page).waitFor({ state: "detached" });
     await menuOf(page, "Noten.csv").waitFor();
-    await still(page);
+    // It is where the button to close was, and a second press there in the same moment would not count.
+    await page.waitForTimeout(600);
     await back.tap();
     await heading(page, "Dateien").waitFor();
     await still(page);
@@ -195,13 +196,14 @@ test("Chrome takes the app for one that can be installed", async (t) => {
   assert.deepEqual(installabilityErrors.map(({ errorId }) => errorId).filter((id) => id !== "in-incognito"), []);
 });
 
-const HELD = {
+const SCREENS = {
   upright: { size: { width: 390, height: 844 }, insets: { top: 47, right: 0, bottom: 34, left: 0 } },
   sideways: { size: { width: 844, height: 390 }, insets: { top: 0, right: 47, bottom: 21, left: 47 } },
+  tablet: { size: { width: 1180, height: 820 }, insets: { top: 0, right: 0, bottom: 20, left: 0 } },
 };
 
-for (const [how, { size, insets }] of Object.entries(HELD)) {
-  test(`nothing that can be pressed is behind the camera or the edge of a phone that is held ${how}`, async (t) => {
+for (const [how, { size, insets }] of Object.entries(SCREENS)) {
+  test(`whatever can be pressed is large enough, and not behind the camera or the edge: ${how}`, async (t) => {
     const server = await start();
     t.after(() => server.close());
     const ids = fill(server);

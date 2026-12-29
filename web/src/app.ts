@@ -509,7 +509,7 @@ function render(isMoving: boolean, near?: string): void {
 }
 
 /** As in style.css. The button for uploads is only an arrow there. */
-const isPhone = matchMedia("(max-width: 820px)");
+const isPhone = matchMedia("(max-width: 820px), (max-height: 500px) and (pointer: coarse)");
 
 function noneOf({ view }: Address): HTMLElement {
   const [title, text] = {

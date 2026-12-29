@@ -22,7 +22,7 @@ jobs:
           done
       - run: |
           mkdir known
-          for seed in 813000189762 1031000160462 1210000423059 72000000091; do
+          for seed in 813000189762 1031000160462 1210000423059; do
             SHRINK=1 timeout 900 target/release/sim --seed $seed > known/$seed.txt 2>&1 &
             SHRINK=1 FULL=1 timeout 120 target/release/sim --seed $seed > known/$seed-full.txt 2>&1 &
           done

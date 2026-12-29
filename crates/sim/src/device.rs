@@ -778,17 +778,15 @@ impl Device {
         if !forgotten.is_empty() {
             *synced = before;
             synced.note_local(&self.remote, local, ignored);
-        }
-        let gives_new_id = self.asides.iter().any(Aside::gives_new_id);
-        if !gives_new_id {
-            (self.engine.keep_ignored)(synced, &self.remote, local, &self.by_rules, &self.held);
-        }
-        if !forgotten.is_empty() {
             for id in forgotten {
                 self.give_new_id(id, disk);
             }
             self.scan(disk)?;
             return self.plan(disk);
+        }
+        let gives_new_id = self.asides.iter().any(Aside::gives_new_id);
+        if !gives_new_id {
+            (self.engine.keep_ignored)(synced, &self.remote, local, &self.by_rules, &self.held);
         }
         trace::log(|| {
             let join = |ops: Vec<String>| ops.join("\n            ");

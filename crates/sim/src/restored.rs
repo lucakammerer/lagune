@@ -116,11 +116,23 @@ fn what_the_server_has_forgotten_is_done_again() {
     }
 }
 
-/// A user takes a file out of the sync, puts another one in its place, and then swaps the two. Before that is
-/// sent, the server is restored and has the first file again. The other device sends once more that it was
-/// deleted, which must not take it from its user.
+/// A user takes a file out of the sync, puts another one in its place, and then swaps the two. That gets lost on
+/// its way to the server, which is restored and has the first file again. The other device sends once more that
+/// it was deleted, which must not take it from its user.
 #[test]
 fn what_is_back_in_its_place_is_not_deleted_again_after_a_restore() {
+    swap_with_one_out_of_the_sync_and_restore(false);
+}
+
+/// The same, but it arrived, only the other device does not know that yet. Then nothing tells the first one that
+/// the server ever was without the file.
+#[test]
+#[ignore = "the device does not store enough to know that: a decision, see \"A restored server\" in DECISIONS.md"]
+fn what_was_back_on_the_server_before_that_is_not_deleted_again_either() {
+    swap_with_one_out_of_the_sync_and_restore(true);
+}
+
+fn swap_with_one_out_of_the_sync_and_restore(is_sent: bool) {
     for (first, seed) in with_seeds([0, 1]) {
         let mut world = world(Engine::default(), seed, &["a=1"]);
         add(&mut world, 0, &[".git/"]);
@@ -130,6 +142,12 @@ fn what_is_back_in_its_place_is_not_deleted_again_after_a_restore() {
         assert_eq!(on_server(&world), paths(&["a=2"]));
         world.disks[0].relocate("a", ".git/b");
         world.disks[0].relocate(".git/a", "a");
+        if is_sent {
+            world.catch_up(0).unwrap();
+        } else {
+            world.devices[0].scan(&world.disks[0]).unwrap();
+            stop(&mut world, 0, Some(Fault::RequestLost));
+        }
         world.restore();
         world.catch_up(first).unwrap();
         sync(&mut world);

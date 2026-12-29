@@ -2834,8 +2834,9 @@ fn what_was_out_of_the_sync_follows_the_rules_of_others_after_a_restore() {
     assert_eq!(fs::read(first.path("web/.env")).unwrap(), b"secret");
 }
 
-/// Its user had taken a file out of the sync and puts it back, and the backup is from before both. The other
-/// device sends once more that the file was deleted, but that is about the old one.
+/// Its user had taken a file out of the sync and put it back, but the connection broke when the device sent
+/// that. The backup is from before both. The other device sends once more that the file was deleted, but that is
+/// about the old one.
 #[test]
 fn what_is_back_in_the_sync_stays_when_others_delete_it_again_after_a_restore() {
     let (process, folder) = start("restored-back");
@@ -2855,8 +2856,18 @@ fn what_is_back_in_the_sync_stays_when_others_delete_it_again_after_a_restore() 
     assert_eq!(fs::read(second.path("a")).unwrap(), b"other");
     fs::rename(first.path("a"), first.path(".git/b")).unwrap();
     fs::rename(first.path(".git/a"), first.path("a")).unwrap();
+    let observer = Observer::new(server.process());
+    let len = observer.journal().len();
+    // The first answer only says what others did.
+    first.url = lose_answer(&server.process().address, 2);
+    first.start();
+    let result = first.device.as_mut().unwrap().sync();
+    assert!(matches!(result, Err(Error::Failed(_))), "{result:?}");
+    assert_eq!(observer.journal().len(), len + 2);
 
     server.restore();
+    first.url = server.process().url();
+    first.start();
     for _ in 0..2 {
         first.sync_after_restart().unwrap();
         second.sync_after_restart().unwrap();

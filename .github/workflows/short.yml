@@ -54,12 +54,14 @@ jobs:
         run: |
           git fetch -q --depth=1 origin main
           git checkout -q FETCH_HEAD -- crates/engine/src/merge.rs
-          fails() { if cargo test --release --locked "$@" 2>&1 | tee out; then echo "::error::passes: $*"; return 1; fi; grep -q 'test result: FAILED' out; }
+          fails() { if cargo test --release --locked "$@" 2>&1 | tee out; then echo "::error::passes: $*"; bad=1; return; fi; grep -q 'test result: FAILED' out; }
           fails -p engine --test tree no_more_moves
           fails -p sim --lib what_is_back_in_its_place
           fails -p server --test device what_is_back_in_the_sync
           git checkout -q HEAD -- crates/engine/src/merge.rs
+          fails -p sim --lib what_was_back_on_the_server -- --ignored
           sed -i 's/ && !self.users.is_undone(\*id, now)//; /disputed.extend(made_again)/d' crates/sim/src/lib.rs
           git diff --stat
           fails -p sim --lib one_move_of_a_circle
           fails -p sim --lib a_copy_that_is_made_again
+          test -z "$bad"

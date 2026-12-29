@@ -3160,23 +3160,28 @@ fn a_file_with_an_older_date_is_the_same_file() {
     }
 }
 
+#[cfg(target_os = "macos")]
+const TAGS: &str = "com.apple.metadata:_kMDItemUserTags";
+#[cfg(target_os = "macos")]
+const FORK: &str = "com.apple.ResourceFork";
+
+#[cfg(target_os = "macos")]
+fn attribute(path: &Path, name: &str) -> String {
+    let mut value = [0; 100];
+    let len = getxattr(path, name, &mut value[..]).unwrap();
+    String::from_utf8_lossy(&value[..len]).into_owned()
+}
+
 /// Such as the tags in the Finder. The resource fork can even be all that a file has.
 #[cfg(target_os = "macos")]
 #[test]
 fn a_new_version_keeps_the_extended_attributes() {
-    const TAGS: &str = "com.apple.metadata:_kMDItemUserTags";
-    const FORK: &str = "com.apple.ResourceFork";
     let mut device = Device::new("attributes");
     device.write("a", "old");
     device.write("b", "old");
     let path = device.path.join("a");
     let set = |name: &str, value: &[u8]| {
         setxattr(&path, name, value, XattrFlags::empty()).unwrap();
-    };
-    let get = |name: &str| {
-        let mut value = [0; 100];
-        let len = getxattr(&path, name, &mut value[..]).unwrap();
-        value[..len].to_vec()
     };
     set(TAGS, b"red");
     set(FORK, b"fork");
@@ -3185,7 +3190,8 @@ fn a_new_version_keeps_the_extended_attributes() {
     let op = Op::Edit { id, content };
     assert!(device.folder.apply(&op, &mut &b"new"[..]).unwrap());
     assert_eq!(device.read("a"), "new");
-    assert_eq!([get(TAGS), get(FORK)], [b"red".to_vec(), b"fork".to_vec()]);
+    let attributes = [TAGS, FORK].map(|name| attribute(&path, name));
+    assert_eq!(attributes, ["red", "fork"]);
     device.scan();
     let not_synced: Vec<_> = device.folder.not_synced().collect();
     assert_eq!(not_synced.len(), 1, "{not_synced:?}");
@@ -3223,4 +3229,131 @@ fn what_is_only_in_the_cloud_of_another_program_is_left_out() {
     let left_out = ["a", "d"].map(|name| (name, Reason::Placeholder));
     assert_eq!(device.left_out(), left_out);
     assert!(!device.paths().contains("d/x"));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn an_attribute_that_is_set_during_a_download_stays() {
+    for name in [TAGS, FORK] {
+        for had_one in [false, true] {
+            let mut device = Device::new("attribute-meanwhile");
+            device.write("a", "old");
+            let path = device.path.join("a");
+            let set = |value: &[u8]| setxattr(&path, name, value, XattrFlags::empty()).unwrap();
+            if had_one {
+                set(b"before");
+            }
+            device.sync();
+            let (id, content) = (device.id("a"), content("new"));
+            let op = Op::Edit { id, content };
+            let mut bytes = Meanwhile(b"new", || set(b"during"));
+            assert!(!device.folder.apply(&op, &mut bytes).unwrap());
+            assert_eq!(attribute(&path, name), "during", "{name}, {had_one}");
+        }
+    }
+}
+
+/// The process is killed or the disk is full at any step while a new version takes the place of the old
+/// one.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_file_never_loses_its_attributes() {
+    const NAME: &str = "a_file_never_loses_its_attributes";
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("attributes-and-kills");
+    let (path, ready) = (root.join("synced/a"), root.join("outside/ready"));
+    if env::var_os("LAGUNE_STEP").is_some() {
+        let mut device = Device::new("attributes-and-kills");
+        device.write("a", "old");
+        for (name, value) in [(TAGS, "red"), (FORK, "fork")] {
+            setxattr(&path, name, value.as_bytes(), XattrFlags::empty()).unwrap();
+        }
+        fs::write(ready, "").unwrap();
+        if device.try_scan().is_ok() {
+            let (id, content) = (device.id("a"), content("new"));
+            let op = Op::Edit { id, content };
+            let _ = device.folder.apply(&op, &mut &b"new"[..]);
+        }
+        return;
+    }
+    for fault in ["kill", "full"] {
+        let mut versions = BTreeSet::new();
+        for step in 1..40 {
+            let _ = fs::remove_dir_all(&root);
+            let mut command = Command::new(env::current_exe().unwrap());
+            command.args(["--exact", NAME]);
+            command.env("LAGUNE_STEP", format!("{fault} {step}"));
+            command.output().unwrap();
+            if ready.exists() {
+                let attributes = [TAGS, FORK].map(|name| attribute(&path, name));
+                assert_eq!(attributes, ["red", "fork"], "{fault} {step}");
+                versions.insert(fs::read_to_string(&path).unwrap());
+            }
+        }
+        assert!(versions.iter().eq(["new", "old"]), "{fault}: {versions:?}");
+    }
+}
+
+/// Whatever its user forbids, the scan and all others go on.
+#[cfg(target_os = "macos")]
+#[test]
+fn no_protection_of_a_file_stops_the_others() {
+    let lists = [
+        "delete",
+        "delete,writesecurity",
+        "delete,writeattr,writeextattr,writesecurity,chown",
+        "writeextattr",
+        "readextattr",
+        "writeattr",
+        "writesecurity",
+        "write,append",
+    ];
+    let flags = ["uchg", "uappnd"].map(|flag| (None, Some(flag)));
+    let lists = lists.map(|list| (Some(list), None));
+    let both = [(Some("delete,writesecurity"), Some("uchg"))];
+    for case in lists.into_iter().chain(flags).chain(both) {
+        let mut device = Device::new("protections");
+        device.write("a", "old");
+        let path = device.path.join("a");
+        setxattr(&path, TAGS, b"red", XattrFlags::empty()).unwrap();
+        device.sync();
+        if let Some(list) = case.0 {
+            protect(&path, &["+a", &format!("everyone deny {list}")]);
+        }
+        let set_flags = |flags: &str| {
+            let status = Command::new("chflags").arg(flags).arg(&path).status();
+            assert!(status.unwrap().success(), "{flags}");
+        };
+        if let Some(flag) = case.1 {
+            set_flags(flag);
+        }
+        let (id, content) = (device.id("a"), content("new"));
+        let op = Op::Edit { id, content };
+        for _ in 0..2 {
+            let _ = device.folder.apply(&op, &mut &b"new"[..]);
+            device.write("b", "b");
+            let scanned = device.try_scan();
+            assert!(scanned.is_ok(), "{case:?}: {scanned:?}");
+        }
+        // Otherwise nobody can delete the folder.
+        set_flags("nouchg,nouappnd");
+        protect(&path, &["-N"]);
+    }
+}
+
+/// The others have deleted the folder, and at the last scan it had nothing but files of the Finder.
+#[cfg(target_os = "macos")]
+#[test]
+fn a_deleted_folder_keeps_what_was_just_written() {
+    for name in ["mine", ".a", ".DS_Store/x"] {
+        let mut device = Device::new("just-written");
+        fs::create_dir(device.path.join("d")).unwrap();
+        device.write("d/Icon\r", "finder");
+        device.sync();
+        let path = device.path.join("d").join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "mine").unwrap();
+        let id = device.id("d");
+        let _ = device.folder.apply(&Op::Delete { id }, &mut io::empty());
+        assert_eq!(fs::read_to_string(path).unwrap(), "mine");
+    }
 }

@@ -2905,6 +2905,10 @@ fn what_was_out_of_the_sync_is_not_deleted_again_after_a_restore() {
         first.sync();
 
         server.restore();
+        if is_deleted_by_other {
+            // Otherwise the other one sends just what this one has seen before.
+            first.sync_after_restart().unwrap();
+        }
         for _ in 0..2 {
             second.sync_after_restart().unwrap();
             first.sync_after_restart().unwrap();

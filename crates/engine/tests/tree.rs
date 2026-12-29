@@ -1110,7 +1110,7 @@ fn what_was_out_of_the_sync_on_a_detour_gets_its_name_back() {
     let detour = format!(".cloud-{:032x}", old_id.0);
     let remote = tree(&[file(old_id, "a")]);
     let mut synced = synced_with(&remote);
-    merge(&mut synced, &remote, &tree(&[file(old_id, &detour)])).unwrap();
+    synced.apply(&move_into(old_id.0, 0, &detour));
     let merged = merge(&mut synced, &remote, &tree(&[]));
     assert_eq!(merged, Ok(tree(&[])));
     synced.separate(old_id, new_id);

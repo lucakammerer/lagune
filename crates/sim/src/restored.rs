@@ -170,7 +170,9 @@ fn what_was_out_of_the_sync_is_not_deleted_again_after_a_restore() {
         WithoutAnswer,
     }
     use Deletion::{ByTheOther, ByThisDevice, WithoutAnswer};
-    for (deletion, seed) in with_seeds([ByThisDevice, ByTheOther, WithoutAnswer]) {
+    let deletions = [ByThisDevice, ByTheOther, WithoutAnswer];
+    let cases: [_; 6] = std::array::from_fn(|case| (deletions[case % 3], case / 3));
+    for ((deletion, first), seed) in with_seeds(cases) {
         let mut world = world(Engine::default(), seed, &["a=1"]);
         add(&mut world, 1, &[".git/"]);
         world.disks[1].relocate("a", ".git/a");
@@ -190,7 +192,7 @@ fn what_was_out_of_the_sync_is_not_deleted_again_after_a_restore() {
             world.catch_up(1).unwrap();
         }
         world.restore();
-        world.catch_up(0).unwrap();
+        world.catch_up(first).unwrap();
         sync(&mut world);
         assert_eq!(on_server(&world), paths(&["a=1"]));
     }

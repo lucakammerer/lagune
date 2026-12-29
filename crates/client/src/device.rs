@@ -469,11 +469,6 @@ impl Device {
     }
 
     fn make_plans(&mut self) -> Result<(), Error> {
-        let (local, ignored) = (self.folder.local(), self.folder.ignored());
-        for id in self.synced.deleted(&self.remote, local, ignored) {
-            self.is_outdated |= self.folder.local().get(id).is_some();
-            self.give_new_id(id);
-        }
         if self.is_outdated || !self.ignored_on_server().is_empty() {
             // It was sent before there was a rule, but the answer came after the scan. Or others
             // brought back what its user had moved to where it is ignored.
@@ -485,6 +480,7 @@ impl Device {
         }
         self.left_out = false;
         self.waiting.clear();
+        let before = self.synced.clone();
         let (local, ignored) = self.folder.without_closed(&self.remote);
         let (local, ignored) = (&*local, &*ignored);
         match engine::merge(&mut self.synced, &self.remote, local, ignored, &self.held) {
@@ -494,6 +490,13 @@ impl Device {
                 self.uploads = engine::plan(&self.remote, &merged).into();
             }
             Err(asides) => self.asides = asides.into(),
+        }
+        let mut forgotten = self.synced.forgotten_since(&before, local, ignored);
+        forgotten.retain(|&id| self.folder.knows(id));
+        if !forgotten.is_empty() {
+            forgotten.into_iter().for_each(|id| self.give_new_id(id));
+            self.scan()?;
+            return self.make_plans();
         }
         // Whatever has the id of something new is in an ignored folder.
         let ops = self.asides.iter().map(|aside| &aside.op);
@@ -625,8 +628,8 @@ impl Device {
     }
 
     /// What this device asked the server to do before the answer that has just come. What that deletes is
-    /// something new if its user brings it back, see [`Synced::deleted`]. Also if the server has not done it:
-    /// others may have heard of it before a restore.
+    /// something new if its user brings it back, see [`Synced::forgotten_since`]. Also if the server has not
+    /// done it: others may have heard of it before a restore.
     fn take_pending(&mut self) -> Vec<Op> {
         let pending = mem::take(&mut self.pending);
         if !pending.is_empty() {

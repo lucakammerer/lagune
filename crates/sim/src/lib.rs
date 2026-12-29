@@ -58,6 +58,8 @@ pub struct Engine {
     pub is_another: IsAnother,
     pub rewind: Rewind,
     pub plan: Plan,
+    /// Whether the device gives a new id to what is deleted while its user has it out of the sync.
+    pub gives_new_ids: bool,
 }
 
 impl Default for Engine {
@@ -74,6 +76,7 @@ impl Default for Engine {
                 synced.rewind(remote, local, ignored, common, journal);
             },
             plan: engine::plan,
+            gives_new_ids: true,
         }
     }
 }
@@ -1064,21 +1067,23 @@ mod tests {
     }
 
     /// The answer to an upload got lost, so the device does not know that the folder is synced, and its user
-    /// makes a rule for it. What they move in there counts as deleted, which contradicts an edit.
+    /// makes a rule for it. What they had moved in there counts as deleted, which contradicts an edit.
     #[test]
-    fn what_goes_to_a_folder_that_was_sent_without_an_answer_may_count_as_deleted() {
+    fn what_is_in_a_folder_that_was_sent_without_an_answer_may_count_as_deleted() {
         let mut world = World::new(Engine::default(), 2, Rand64::new(0));
         (world.users.have_rules, world.users.may_contradict) = (true, true);
         change(&mut world, |disk, rng| disk.write("a".into(), rng));
         world.settle().unwrap();
-        change(&mut world, |disk, rng| disk.create("d".into(), None, rng));
+        change(&mut world, |disk, rng| {
+            disk.create("d".into(), None, rng);
+            disk.relocate("a", "d/a");
+        });
         world.devices[0].scan(&world.disks[0]).unwrap();
         world.step(0, Some(Fault::AnswerLost)).unwrap();
         change_on(&mut world, 1, |disk, rng| disk.write("a".into(), rng));
         assert!(!world.users.contradicted);
         let mut changed = world.disks[0].clone();
         changed.write_rule("d", &mut world.rng);
-        changed.relocate("a", "d/a");
         world.change_to(0, changed).unwrap();
         assert!(world.users.contradicted);
     }

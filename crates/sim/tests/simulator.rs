@@ -288,6 +288,18 @@ fn catches_an_engine_that_does_not_notice_a_restore() {
     assert!(failures.any(|failure| failure.contains("lost")));
 }
 
+/// A user took a file out of the sync and put it back. After a restore, another device sends once more that
+/// it is deleted. Rare, so this seed is known to have it.
+#[test]
+fn catches_an_engine_that_repeats_the_deletion_of_what_is_back() {
+    let engine = Engine {
+        gives_new_ids: false,
+        ..Engine::default()
+    };
+    let failure = check(40000150562, engine).expect_err("the simulator catches this engine");
+    assert!(failure.contains("lost"), "{failure}");
+}
+
 /// It takes what is only on its way for a deletion by the user, and sends what is ignored.
 #[test]
 fn catches_an_engine_that_takes_a_backup_for_what_it_had() {
@@ -598,7 +610,7 @@ fn catches_an_engine_whose_new_rules_delete_synced_files() {
 
 /// A user moved a synced file to where it is ignored, so the others deleted it, but one of them brings
 /// it back. This engine takes the ignored one for it because of the id, and does not give it another one
-/// when that arrives, which would be enough. Rare, so these seeds are known to have it.
+/// when that arrives or when it is deleted, which would be enough. Rare, so these seeds are known to have it.
 #[test]
 fn catches_an_engine_that_knows_ignored_files_only_by_their_id() {
     let engine = Engine {
@@ -607,6 +619,7 @@ fn catches_an_engine_that_knows_ignored_files_only_by_their_id() {
             !is_known && scan.is_ignored(rules, id, parent, name, is_folder)
         },
         is_another: |_, _, _, _, _| false,
+        gives_new_ids: false,
         ..Engine::default()
     };
     for seed in [52195, 100371, 126215] {

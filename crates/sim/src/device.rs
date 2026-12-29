@@ -598,8 +598,6 @@ impl Device {
                 .collect()
         };
         let mut others = mem::take(&mut self.others);
-        let (local, ignored) = (&self.local, &self.ignored);
-        others.extend(self.synced.deleted(&self.remote, local, ignored));
         if !others.is_empty() {
             let on_disk: BTreeSet<_> = disk.iter().map(|(_, entry)| entry.id).collect();
             others.retain(|id| on_disk.contains(id));
@@ -626,6 +624,7 @@ impl Device {
         self.waiting.clear();
         self.note_returning();
         let mut lost_rules = Vec::new();
+        let before = self.synced.clone();
         let (synced, local, ignored) = (&mut self.synced, &self.local, &self.ignored);
         match (self.engine.merge)(synced, &self.remote, local, ignored, &self.held) {
             Ok(merged) => {
@@ -634,6 +633,16 @@ impl Device {
                 self.uploads = (self.engine.plan)(&self.remote, &merged).into();
             }
             Err(asides) => self.asides = asides.into(),
+        }
+        let mut forgotten = synced.forgotten_since(&before, local, ignored);
+        let on_disk: BTreeSet<_> = disk.iter().map(|(_, entry)| entry.id).collect();
+        forgotten.retain(|id| self.engine.gives_new_ids && on_disk.contains(id));
+        if !forgotten.is_empty() {
+            for id in forgotten {
+                self.give_new_id(id, disk);
+            }
+            self.scan(disk)?;
+            return self.plan(disk);
         }
         trace::log(|| {
             let join = |ops: Vec<String>| ops.join("\n            ");
@@ -863,7 +872,9 @@ impl Device {
         kept: &mut BTreeSet<Vec<u8>>,
         fault: Option<Fault>,
     ) -> Result<(), String> {
-        let deleted = batch.iter().filter(|(op, _)| matches!(op, Op::Delete { .. }));
+        let deleted = batch
+            .iter()
+            .filter(|(op, _)| matches!(op, Op::Delete { .. }));
         self.unanswered.extend(deleted.map(|(op, _)| op.id()));
         let answer = self.ask(self.cursor(), batch, server, kept, fault)?;
         answer.map_or(Ok(()), |answer| self.receive(&answer))
@@ -1002,7 +1013,10 @@ impl Device {
             self.is_restored = true;
             return Ok(());
         };
-        self.others.extend(mem::take(&mut self.unanswered));
+        let unanswered = mem::take(&mut self.unanswered);
+        if self.engine.gives_new_ids {
+            self.others.extend(unanswered);
+        }
         let mut created = Vec::new();
         for entry in entries {
             trace::log(|| format!("    {} receives {entry:?}", self.id));

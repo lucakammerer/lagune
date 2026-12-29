@@ -410,20 +410,19 @@ impl Synced {
         !self.is_shared(id) && !is_same
     }
 
-    /// What was synced until now and is on neither side any more. If its user has only taken it out of the
-    /// sync, it needs a new id before [`merge`] forgets it, see [`Synced::separate`]. When it comes back, it is
-    /// something new: another device may only know that the old one was deleted, and after a restore of the
-    /// server it says so again.
-    pub fn deleted(
+    /// What [`merge`] has forgotten since `old` and is not to be seen here. If its user has only taken it out of
+    /// the sync, it needs a new id, see [`Synced::separate`]. When it comes back, it is something new: another
+    /// device may only know that the old one was deleted, and after a restore of the server it says so again.
+    pub fn forgotten_since(
         &self,
-        remote: &Tree,
+        old: &Self,
         local: &Tree,
         ignored: &BTreeSet<FileId>,
     ) -> Vec<FileId> {
-        let mut ids = self.nodes.differences(&remote.nodes);
+        let mut ids = old.nodes.differences(&self.nodes);
         ids.retain(|id| {
             let is_here = local.get(*id).is_some() && !ignored.contains(id);
-            self.get(*id).is_some() && remote.get(*id).is_none() && !is_here
+            self.get(*id).is_none() && !is_here
         });
         ids
     }
@@ -614,7 +613,9 @@ impl Synced {
                 }
             }
             Op::Move { id, name, .. } if is_detour(id, &name) => {
-                if self.nodes.contains_key(&id) {
+                // Its name too, because it can get out of the sync before the next `merge`.
+                if let Some(node) = self.nodes.get(&id) {
+                    self.names.insert(id, node.name.clone());
                     self.left.insert(id);
                 }
             }
@@ -632,7 +633,7 @@ impl Synced {
     /// Records what both sides have alike, however it got there.
     fn agree(&mut self, id: FileId, remote: Option<&Node>, local: Option<&Node>) {
         match (remote, local) {
-            (None, None) => self.forget(id),
+            (None, None) if self.nodes.contains_key(&id) => self.forget(id),
             (Some(remote), Some(local)) => {
                 // Without an old version, the remote place counts as the new one. Of two contents
                 // none may pass for the old one, so there is none, as in a folder.

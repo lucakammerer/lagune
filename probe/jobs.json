@@ -1,0 +1,10 @@
+{"mac": [
+  {"probe": "one"}, {"probe": "stuck"}, {"probe": "late"}, {"probe": "hangmac"},
+  {"probe": "signin"}, {"probe": "pause"}, {"probe": "kills"}, {"probe": "broken"}, {"probe": "away"}, {"probe": "transfer"}, {"probe": "keychain"}, {"probe": "double"},
+  {"probe": "tests", "name": "intel", "runner": "macos-15-intel"}, {"probe": "tests", "name": "new", "runner": "macos-26"}, {"probe": "tests", "name": "old", "runner": "macos-14"},
+  {"probe": "tests", "name": "c-quit-now", "change": "quit-now"}, {"probe": "tests", "name": "c-offline", "change": "offline-is-synced"},
+  {"probe": "tests", "name": "c-folder", "change": "folder-stays"}, {"probe": "tests", "name": "c-two", "change": "two-apps"},
+  {"probe": "tests", "name": "c-http", "change": "always-http"}, {"probe": "tests", "name": "c-note", "change": "no-signed-out-note"},
+  {"probe": "tests", "name": "c-close", "change": "no-close"}, {"probe": "tests", "name": "c-stuck", "change": "never-stuck"},
+  {"probe": "tests", "name": "c-blind", "change": "blind-hidden"}, {"probe": "tests", "name": "c-reopen", "change": "reopen-ignored"}, {"probe": "tests", "name": "c-backoff", "change": "no-backoff"}
+], "linux": ["logins", "pulse", "large", "clock", "codes"], "rust": ["1", "2", "3", "mac"]}

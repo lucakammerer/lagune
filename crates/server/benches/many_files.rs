@@ -14,7 +14,7 @@ mod many_files;
 
 use std::{
     env, fs,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     mem,
     os::unix::fs::MetadataExt,
     path::Path,
@@ -69,6 +69,16 @@ impl Running {
         running
     }
 
+    /// Fails with what it said last if it has ended. Otherwise this would wait for it for ever.
+    fn check_runs(&mut self) {
+        if let Some(status) = self.0.try_wait().unwrap() {
+            let mut said = String::new();
+            let stderr = self.0.stderr.as_mut().unwrap();
+            stderr.read_to_string(&mut said).unwrap();
+            panic!("`lagune sync` ended with {status}: {said}");
+        }
+    }
+
     fn signal(&self, signal: Signal) {
         kill_process(Pid::from_child(&self.0), signal).unwrap();
     }
@@ -89,10 +99,12 @@ impl Drop for Running {
     }
 }
 
-/// How long the first sync takes that begins after `since`. It must find nothing to do. `lagune sync` gives
-/// the file for `lagune status` the time when it began as its date, and does so when it ends.
-fn next_sync(status: &Path, since: SystemTime) -> Duration {
+/// How long the first sync of `device` takes that begins after `since`. It must find nothing to do.
+/// `lagune sync` gives the file for `lagune status` the time when it began as its date, and does so when it
+/// ends.
+fn next_sync(device: &mut Running, status: &Path, since: SystemTime) -> Duration {
     loop {
+        device.check_runs();
         let file = fs::metadata(status).unwrap();
         let began = file.modified().unwrap();
         if began > since {
@@ -145,17 +157,17 @@ fn measure(synced: &Path, lagune: &str, files: usize) -> bool {
     }
 
     let start = Instant::now();
-    let device = Running::start(lagune(), synced);
+    let mut device = Running::start(lagune(), synced);
     println!("start, which reads every file: {:.2?}", start.elapsed());
     let mut is_fine = check_memory(&device);
-    let took = next_sync(&status, SystemTime::now());
+    let took = next_sync(&mut device, &status, SystemTime::now());
     is_fine &= check_time("scan with no changes", took, LONGEST_SCAN);
     // It rests now. If it took events meanwhile, the system would not drop any.
     device.signal(Signal::STOP);
     drop_events(synced);
     let since = SystemTime::now();
     device.signal(Signal::CONT);
-    let took = next_sync(&status, since);
+    let took = next_sync(&mut device, &status, since);
     is_fine &= check_time("the same if events were dropped", took, LONGEST_SCAN);
     is_fine &= check_memory(&device);
 
@@ -170,6 +182,7 @@ fn measure(synced: &Path, lagune: &str, files: usize) -> bool {
             if let Some(entry) = entries.unwrap().pop() {
                 break entry;
             }
+            device.check_runs();
             thread::sleep(Duration::from_millis(5));
         };
         let took = start.elapsed();

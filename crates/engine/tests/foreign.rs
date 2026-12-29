@@ -1,6 +1,9 @@
 //! What the server has although no device of ours ever sends it.
 
-use std::{collections::BTreeSet, slice};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    slice,
+};
 
 use engine::{
     Content, FileId, Held, IgnoreFiles, Kind, Op, Repositories, Rules, Scan, Synced, Tree,
@@ -172,7 +175,8 @@ fn others_make_no_folder_a_repository() {
                 Op::Delete { id: FileId(4) },
                 Op::Delete { id: FileId(1) },
             ];
-            for op in changes {
+            let is_possible = |op: &Op| local.get(op.id()).is_some() || op.id() == FileId(9);
+            for op in changes.into_iter().filter(is_possible) {
                 let found = repositories.changed_by(&op, &remote, &local);
                 assert_eq!(found, is_here.then_some(FileId(1)), "{names:?}, {op:?}");
             }
@@ -189,5 +193,98 @@ fn others_make_no_folder_a_repository() {
                 assert_eq!(repositories.changed_by(&op, &remote, &local), None);
             }
         }
+    }
+}
+
+/// Nobody here has asked for it, and the rest of it would only be in the way. One name stands for all of it.
+#[test]
+fn a_repository_that_is_not_here_stays_out_as_a_whole() {
+    let start = [
+        create(1, 0, "folder", Kind::Folder),
+        create(2, 1, "moved", file(2)),
+    ];
+    let start = changed(&Tree::default(), &start);
+    let new = [
+        create(3, 1, "new.git", Kind::Folder),
+        create(4, 3, "config", file(4)),
+        create(5, 3, "HEAD", file(5)),
+        create(6, 3, "refs", Kind::Folder),
+        create(7, 3, "objects", Kind::Folder),
+        create(8, 7, "1", file(8)),
+        create(9, 3, "inner", Kind::Folder),
+        create(10, 9, "HEAD", file(5)),
+        create(11, 9, "commondir", file(11)),
+    ];
+    let remote = changed(&start, &new);
+    let repositories = Repositories::new(&remote, &start);
+    let move_in = Op::Move {
+        id: FileId(2),
+        parent: FileId(3),
+        name: "moved".into(),
+    };
+    for op in new.iter().chain([&move_in]) {
+        let found = repositories.changed_by(op, &remote, &start);
+        assert_eq!(found, Some(FileId(3)), "{op:?}");
+    }
+
+    // The folder was here before the rest of it.
+    let local = changed(&start, &new[..1]);
+    let repositories = Repositories::new(&remote, &local);
+    let found = new[1..].iter().map(|op| {
+        let repository = repositories.changed_by(op, &remote, &local);
+        repository.map_or(0, |id| id.0)
+    });
+    assert_eq!(found.collect::<Vec<_>>(), [0, 3, 3, 3, 3, 9, 9, 9]);
+}
+
+/// What others change about the rules and the places in a repository does not get here. So nothing waits for
+/// that, and its user can allow there what was ignored.
+#[test]
+fn in_a_repository_only_the_rules_that_are_here_count() {
+    let start = [
+        create(1, 0, "own.git", Kind::Folder),
+        create(2, 1, "HEAD", file(2)),
+        create(3, 1, "refs", Kind::Folder),
+        create(4, 1, "objects", Kind::Folder),
+        create(5, 1, ".gitignore", file(5)),
+    ];
+    let mut old = Synced::default();
+    start.iter().for_each(|op| old.apply(op));
+    let start = changed(&Tree::default(), &start);
+    let new = create(6, 4, "new", file(6));
+    let env = create(7, 4, ".env", file(7));
+    let local = changed(&start, &[new.clone(), env.clone()]);
+    let ignored = BTreeSet::from([env.id()]);
+    let by_rules = BTreeMap::from([(env.id(), None)]);
+    let rename = |id, parent, name: &str| Op::Move {
+        id: FileId(id),
+        parent: FileId(parent),
+        name: name.into(),
+    };
+    let edit = Op::Edit {
+        id: FileId(5),
+        content: Content([9; 32]),
+    };
+    let cases = [
+        (create(8, 4, ".gitignore", file(8)), false),
+        (edit, false),
+        (Op::Delete { id: FileId(5) }, false),
+        (rename(4, 1, "old"), false),
+        (create(8, 0, ".gitignore", file(8)), true),
+        (rename(1, 0, "other.git"), true),
+    ];
+    for (change, counts) in cases {
+        let remote = changed(&start, slice::from_ref(&change));
+        let mut held = Held::default();
+        held.repositories = Repositories::new(&remote, &local);
+        let mut synced = old.clone();
+        merge(&mut synced, &remote, &local, &ignored, &held).unwrap();
+        let waits = synced.waits_for_rules(&new, &remote, &local, &held);
+        assert_eq!(waits, counts, "{change:?}");
+        synced.keep_ignored(&remote, &local, &by_rules, &held);
+        let rules = Rules::new(IgnoreFiles::default());
+        let scan = Scan::new(&synced, &remote);
+        let is_ignored = scan.is_ignored(&rules, env.id(), FileId(4), ".env", false);
+        assert_eq!(is_ignored, counts, "{change:?}");
     }
 }

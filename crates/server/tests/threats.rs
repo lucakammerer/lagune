@@ -6,6 +6,7 @@ mod common;
 mod cursor;
 
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     process::Command,
@@ -56,6 +57,18 @@ fn create(
 
 /// Syncs the folder of the other device. The result may say what it left out.
 fn sync(process: &Process, folder: &Path) -> Result<(), client::Error> {
+    on_laptop(process, folder, Device::sync)
+}
+
+/// The same, with the path and the reason of everything that it left out.
+fn problems(process: &Process, folder: &Path) -> BTreeMap<String, String> {
+    on_laptop(process, folder, |laptop| {
+        laptop.sync().unwrap_err();
+        laptop.problems().clone()
+    })
+}
+
+fn on_laptop<T: Send + 'static>(process: &Process, folder: &Path, act: fn(&mut Device) -> T) -> T {
     let (url, folder) = (process.url(), folder.to_owned());
     let (done, is_done) = mpsc::channel();
     // If it never ends, it does so together with this process.
@@ -64,7 +77,7 @@ fn sync(process: &Process, folder: &Path) -> Result<(), client::Error> {
         let [state, synced] = ["state", "synced"].map(|name| folder.join(name));
         let server = Remote::new(&url, &token);
         let mut laptop = Device::open(&state, &synced, server, number).unwrap();
-        done.send(laptop.sync()).unwrap();
+        done.send(act(&mut laptop)).unwrap();
     });
     let result = is_done.recv_timeout(Duration::from_secs(60));
     result.expect("the sync ends")
@@ -277,6 +290,74 @@ fn another_device_changes_nothing_in_a_repository_without_git_folder() {
     }
     let (tree, _) = look(&stolen, 3);
     assert!(tree.at(parent, "description").is_some());
+    // Its user has to know that this may be the only copy.
+    let problems = problems(&process, &folder);
+    assert_eq!(problems.keys().collect::<Vec<_>>(), ["own.git"]);
+    let reason = &problems["own.git"];
+    assert!(reason.contains("others have deleted"), "{reason}");
+}
+
+/// The rules of others and the new names that they give do not get into it, so nothing waits for them.
+#[test]
+fn what_its_user_adds_to_a_repository_waits_for_nobody() {
+    let (process, stolen, folder) = start("adds-to-repository");
+    let own = folder.join("synced/own.git");
+    for path in ["objects", "refs"] {
+        fs::create_dir_all(own.join(path)).unwrap();
+    }
+    fs::write(own.join("HEAD"), "own").unwrap();
+    sync(&process, &folder).unwrap();
+
+    let (tree, cursor) = look(&stolen, 1);
+    let parent = tree.at(FileId::ROOT, "own.git").unwrap();
+    let objects = tree.at(parent, "objects").unwrap();
+    let rename = Op::Move {
+        id: objects,
+        parent,
+        name: "renamed".into(),
+    };
+    let batch = vec![
+        create(&stolen, 1, parent, ".gitignore", Some("*")),
+        (rename, Vec::new()),
+    ];
+    stolen.sync(2, cursor, &batch).unwrap();
+    for path in ["new", "objects/new"] {
+        fs::write(own.join(path), "own").unwrap();
+    }
+    sync(&process, &folder).unwrap_err();
+    assert!(own.join("objects").exists() && !own.join(".gitignore").exists());
+    let (tree, _) = look(&stolen, 3);
+    for folder in [parent, objects] {
+        assert!(tree.at(folder, "new").is_some());
+    }
+}
+
+/// Without a part of it, the rest would look like a strange folder. Whoever deletes that would do so for
+/// everybody.
+#[test]
+fn a_repository_of_another_device_does_not_come_in_pieces() {
+    let (process, stolen, folder) = start("whole-repository");
+    let mut batch = vec![
+        create(&stolen, 1, FileId::ROOT, "new.git", None),
+        create(&stolen, 2, FileId(1), "config", Some("new")),
+        create(&stolen, 3, FileId(1), "HEAD", Some("new")),
+        create(&stolen, 4, FileId(1), "refs", None),
+        create(&stolen, 5, FileId(1), "objects", None),
+        create(&stolen, 6, FileId::ROOT, "note", Some("note")),
+    ];
+    for id in 7..10 {
+        let name = id.to_string();
+        batch.push(create(&stolen, id, FileId(5), &name, Some("new")));
+    }
+    stolen.sync(1, Cursor::START, &batch).unwrap();
+    let (before, _) = look(&stolen, 2);
+    for _ in 0..2 {
+        let problems = problems(&process, &folder);
+        assert_eq!(problems.keys().collect::<Vec<_>>(), ["new.git"]);
+        assert!(!folder.join("synced/new.git").exists());
+        assert_eq!(read(&folder, "note").as_deref(), Some("note"));
+    }
+    assert_eq!(look(&stolen, 3).0, before);
 }
 
 /// The program of a thief can look for new devices all the time. It does not know the password, so

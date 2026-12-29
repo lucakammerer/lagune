@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     Content, FileId, Kind, Map, Node, Op, RULE_FILES, Said, Tree,
-    foreign::without_foreign,
+    foreign::{Repositories, without_foreign},
     plan::{detour_id, is_detour},
     scan::Scan,
 };
@@ -224,7 +224,8 @@ impl Synced {
     /// it is on this device, if its user has moved one of them. Then it must not be sent before,
     /// because they may forbid it, and nobody can take it back. After that, a new scan is needed.
     ///
-    /// If other rules have that place here and are `held`, only those count until they make room.
+    /// If other rules have that place here and are `held`, only those count until they make room. The same
+    /// goes for the rules and the places in a repository that is here, see [`Repositories`].
     pub fn waits_for_rules(&self, op: &Op, remote: &Tree, local: &Tree, held: &Held) -> bool {
         let Op::Create {
             id, parent, name, ..
@@ -238,7 +239,8 @@ impl Synced {
             if own.is_some_and(|id| !local.get(id).is_some_and(is_folder)) {
                 return false;
             }
-            let rules = remote.at(folder, name);
+            let is_kept_out = |id: &FileId| held.repositories.keep_out(*id, remote, local);
+            let rules = remote.at(folder, name).filter(|id| !is_kept_out(id));
             let rules = rules.and_then(|id| Some((id, remote.get(id)?)));
             rules.is_some_and(|(id, node)| {
                 // If it is neither here nor on a detour, this device is about to take it away there too.
@@ -253,7 +255,8 @@ impl Synced {
             let has_moved =
                 places.is_some_and(|(new, old)| (new.parent, &new.name) != (old.parent, &old.name));
             let node = local.get(folder);
-            has_moved || node.is_some_and(|node| is_detour(folder, &node.name))
+            has_moved && !held.repositories.keep_out(folder, remote, local)
+                || node.is_some_and(|node| is_detour(folder, &node.name))
         };
         let above = |&id: &FileId| Some(remote.get(id).or(local.get(id))?.parent);
         let folders = iter::successors(Some(*parent), above);
@@ -811,7 +814,9 @@ impl Synced {
     ) -> Option<Vec<RuleFile>> {
         let is_on_its_way = |id| {
             let new = remote.get(id);
-            new != self.get(id) && new != local.get(id)
+            new != self.get(id)
+                && new != local.get(id)
+                && !held.repositories.keep_out(id, remote, local)
         };
         let mut changed = Vec::new();
         loop {
@@ -1007,6 +1012,8 @@ pub struct Held {
     copies: BTreeSet<FileId>,
     /// What still has the name that something else should have.
     names: BTreeSet<FileId>,
+    /// What others change in these does not get here either.
+    pub repositories: Repositories,
 }
 
 impl Held {

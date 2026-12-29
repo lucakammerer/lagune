@@ -71,8 +71,6 @@ pub struct Device {
     asides: VecDeque<Aside>,
     /// What could not get out of the way. The plan does without that.
     held: Held,
-    /// Where these plans may not change everything.
-    repositories: Repositories,
     /// What is left of the plans for both sides.
     downloads: VecDeque<Op>,
     uploads: VecDeque<Op>,
@@ -131,7 +129,6 @@ impl Device {
             moved: BTreeSet::new(),
             asides: VecDeque::new(),
             held: Held::default(),
-            repositories: Repositories::default(),
             downloads: VecDeque::new(),
             uploads: VecDeque::new(),
             is_upload_next: true,
@@ -499,15 +496,15 @@ impl Device {
             Err(asides) => self.asides = asides.into(),
         }
         let (local, by_rules) = (self.folder.local(), self.folder.by_rules());
-        if !self.asides.iter().any(Aside::gives_new_id) {
-            self.synced
-                .keep_ignored(&self.remote, local, by_rules, &self.held);
-        }
-        self.repositories = if self.downloads.is_empty() && self.asides.is_empty() {
+        self.held.repositories = if self.downloads.is_empty() && self.asides.is_empty() {
             Repositories::default()
         } else {
             Repositories::new(&self.remote, local)
         };
+        if !self.asides.iter().any(Aside::gives_new_id) {
+            self.synced
+                .keep_ignored(&self.remote, local, by_rules, &self.held);
+        }
         // Whatever has the id of something new is in an ignored folder.
         let ops = self.asides.iter().map(|aside| &aside.op);
         let created = ops.chain(&self.downloads).filter_map(|op| match op {
@@ -737,17 +734,27 @@ impl Device {
     /// The repository that `op` would change or make in the folder, see [`Repositories`].
     fn repository(&self, op: &Op) -> Option<FileId> {
         let (remote, local) = (&self.remote, self.folder.local());
-        self.repositories.changed_by(op, remote, local)
+        self.held.repositories.changed_by(op, remote, local)
     }
 
-    /// Always false.
+    /// Always false. One reason for each of them is enough, and a deletion matters most: what did not change
+    /// here is never sent again.
     fn leave_repository(&mut self, repository: FileId, op: &Op) -> bool {
         let id = match repository {
             FileId::ROOT => op.id(),
             _ => repository,
         };
-        let reason = "it is a repository for Git, or would be with what others put there, and Git runs \
-                      what a repository says. So that does not come here";
+        let is_deletion = matches!(op, Op::Delete { .. });
+        if !is_deletion && self.problems.contains_key(&self.path(id)) {
+            return false;
+        }
+        let reason = if is_deletion {
+            "it is a repository for Git, and others have deleted it or something in it. It stays \
+             here as it is, and what they deleted may be nowhere else any more"
+        } else {
+            "it is a repository for Git, or would be with what others put there, and Git runs \
+             what a repository says. So that does not come here"
+        };
         let error = io::Error::new(ErrorKind::PermissionDenied, reason);
         self.leave_out(id, Error::Disk(error))
     }

@@ -38,7 +38,8 @@ pub(crate) fn without_foreign(remote: &Tree, ids: &mut BTreeSet<FileId>) -> Tree
 }
 
 /// The folders that Git takes for a repository although they are not called `.git`. It runs the commands
-/// that the `config` in there names, so others neither make a folder one nor change one.
+/// that the `config` in there names, so others neither make a folder one nor change one. One that is not
+/// here yet does not get here at all.
 #[derive(Debug, Default)]
 pub struct Repositories {
     /// Those on the disk.
@@ -76,28 +77,46 @@ impl Repositories {
         }
     }
 
-    /// The one that `op` would change in `local`, or delete, or that a folder would become by it if the
-    /// rest came too.
+    /// The one that `op` would change in `local`, bring there or delete, or that a folder would become by
+    /// it if the rest came too. If it is within several, the outer one.
     pub fn changed_by(&self, op: &Op, remote: &Tree, local: &Tree) -> Option<FileId> {
-        if let Op::Create { parent, name, .. } | Op::Move { parent, name, .. } = op
-            && self.all.contains(parent)
-            && part(name).is_some()
-        {
-            return Some(*parent);
-        }
         let above = |id: FileId| Some(local.get(id).or(remote.get(id))?.parent);
         let from = match op {
-            Op::Delete { id } => Some(*id),
+            Op::Create { id, .. } | Op::Delete { id } => Some(*id),
             _ => above(op.id()),
         };
         let to = match op {
-            Op::Create { parent, .. } | Op::Move { parent, .. } => Some(*parent),
+            Op::Create { parent, name, .. } | Op::Move { parent, name, .. } => {
+                Some((*parent, name))
+            }
             _ => None,
         };
-        let mut folders = [from, to].into_iter().flatten();
-        folders.find_map(|folder| {
-            let mut ways = iter::successors(Some(folder), |id| above(*id));
-            ways.find(|id| self.here.contains(id))
-        })
+        let is_part =
+            |parent: FileId, name: &str| self.all.contains(&parent) && part(name).is_some();
+        let repository = |id: FileId| {
+            let new = remote.get(id).filter(|_| local.get(id).is_none());
+            if self.here.contains(&id) || new.is_some() && self.all.contains(&id) {
+                return Some(id);
+            }
+            new.filter(|node| is_part(node.parent, &node.name))
+                .map(|node| node.parent)
+        };
+        let folders = [from, to.map(|(parent, _)| parent)];
+        let found = folders.into_iter().flatten().find_map(|folder| {
+            let ways = iter::successors(Some(folder), |id| above(*id));
+            ways.filter_map(repository).last()
+        });
+        let new_part = to.filter(|(parent, name)| is_part(*parent, name));
+        found.or(new_part.map(|(parent, _)| parent))
+    }
+
+    /// Whether what others did with `id` never gets here because of one of these. Then only what is here
+    /// counts, as nothing would end a wait for that.
+    pub(crate) fn keep_out(&self, id: FileId, remote: &Tree, local: &Tree) -> bool {
+        let op = match remote.get(id).cloned() {
+            Some(Node { parent, name, .. }) => Op::Move { id, parent, name },
+            None => Op::Delete { id },
+        };
+        self.changed_by(&op, remote, local).is_some()
     }
 }

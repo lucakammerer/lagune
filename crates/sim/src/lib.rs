@@ -8,6 +8,7 @@ mod real;
 #[cfg(test)]
 mod restored;
 mod server;
+pub mod trace;
 mod users;
 
 use std::{
@@ -157,7 +158,18 @@ fn usual_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(),
     // And for users who do what the device has just planned, in a quarter with rules.
     let is_hasty = seed >= 1 << 32 && seed / 2 % 8 == 3;
     let mut plans = Rand64::new(!(u128::from(seed) << 64));
-    for _ in 0..events {
+    for step in 0..events as usize {
+        let generators = &mut [
+            &mut world.rng,
+            &mut faults,
+            &mut restores,
+            &mut snapshots,
+            &mut plans,
+        ];
+        if trace::skips(step, generators) {
+            continue;
+        }
+        trace::log(|| format!("--- step {step}"));
         if may_restore {
             match restores.rand_range(0..20) {
                 0 | 1 => world.backup = world.server.back_up(),
@@ -205,7 +217,10 @@ fn usual_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(),
             }
             _ => world.change(device)?,
         }
+        world.show();
     }
+    trace::skips(events as usize, &mut [&mut world.rng]);
+    trace::log(|| "--- the end".into());
     world.settle()
 }
 
@@ -225,7 +240,11 @@ fn wide_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(), 
     world.users.may_contradict = world.rng.rand_range(0..4) != 0;
     let may_fail = seed % 2 == 1;
     let mut is_offline = vec![false; devices];
-    for _ in 0..events {
+    for step in 0..events as usize {
+        if trace::skips(step, &mut [&mut world.rng]) {
+            continue;
+        }
+        trace::log(|| format!("--- step {step}"));
         if world.rng.rand_range(0..pause) == 0 {
             world.settle()?;
         }
@@ -264,7 +283,10 @@ fn wide_history(seed: u64, engine: Engine, folder: Option<&Path>) -> Result<(), 
             }
             _ => world.change(device)?,
         }
+        world.show();
     }
+    trace::skips(events as usize, &mut [&mut world.rng]);
+    trace::log(|| "--- the end".into());
     world.settle()
 }
 
@@ -330,6 +352,28 @@ impl World {
         }
     }
 
+    fn show(&self) {
+        for (id, disk) in self.disks.iter().enumerate() {
+            trace::state(format!("disk {id}"), || disk.show());
+            trace::state(format!("synced {id}"), || self.devices[id].show());
+        }
+        trace::state("server".into(), || self.server.show());
+        trace::state("latest".into(), || {
+            let latest = self.users.latest.iter();
+            let latest: Vec<_> = latest.map(|it| String::from_utf8_lossy(it)).collect();
+            format!("{latest:?}")
+        });
+        trace::state("disputed".into(), || format!("{:?}", self.users.disputed));
+        trace::state("wanted".into(), || {
+            let wanted = self.users.wanted.iter();
+            let wanted = wanted.map(|(id, item)| {
+                let bytes = item.bytes.as_deref().map(String::from_utf8_lossy);
+                format!("{id:?} {:?} {bytes:?}", item.place)
+            });
+            wanted.collect::<Vec<_>>().join(", ")
+        });
+    }
+
     /// Every device also has a real folder in `folder`.
     fn use_folders(&mut self, folder: Option<&Path>) -> Result<(), String> {
         let Some(folder) = folder else {
@@ -369,6 +413,7 @@ impl World {
     }
 
     fn take_snapshot(&mut self, device: usize) {
+        trace::log(|| format!("snapshot of {device}"));
         let (this, disk) = (&self.devices[device], &self.disks[device]);
         let known = self.users.known_by(device);
         self.snapshots[device] = (this.stored(this.id), disk.clone(), known);
@@ -378,6 +423,7 @@ impl World {
     /// its first sync if there is none. Then its user logs in again. So what the device sent since the
     /// snapshot counts as sent by another one.
     fn go_back(&mut self, device: usize) -> Result<(), String> {
+        trace::log(|| format!("{device} goes back"));
         let old = self.devices[device].id;
         self.server.retire(old);
         let (stored, disk, known) = &self.snapshots[device];
@@ -405,6 +451,7 @@ impl World {
     /// The server loses everything since the last backup. What the users did before that and after it
     /// can contradict each other.
     fn restore(&mut self) {
+        trace::log(|| "the server is restored".into());
         self.note_sent();
         self.server.restore(self.backup.clone());
         self.noted = self.server.since(0).len();
@@ -419,6 +466,7 @@ impl World {
     /// The user gives files the names that the device has planned for them, before it does that. Often they
     /// also make a rule for these names, before or after that, and the device may be killed.
     fn forestall(&mut self, device: usize, rng: &mut Rand64) -> Result<(), String> {
+        trace::log(|| format!("the user of {device} may be hasty"));
         self.devices[device].prepare(&mut self.disks[device])?;
         self.change_ids(device)?;
         let renames = self.devices[device].planned_names();
@@ -502,6 +550,7 @@ impl World {
                 let result = real.change(disk, &changed);
                 result.map_err(|error| format!("the user cannot do that: {error}"))?;
             }
+            trace::log(|| format!("the user of {device} makes it: {}", changed.show()));
             *disk = changed;
         }
         Ok(())
@@ -517,6 +566,7 @@ impl World {
     }
 
     fn step(&mut self, device: usize, fault: Option<Fault>) -> Result<bool, String> {
+        trace::log(|| format!("{device} does a step, {fault:?}"));
         if self.users.have_rules {
             // Its user may have deleted the other one by now, but the server does not know that yet.
             let in_the_way = self.devices[device].in_the_way(&self.disks[device]);
@@ -541,6 +591,7 @@ impl World {
             self.had.insert(bytes);
         }
         self.change_ids(device)?;
+        self.show();
         if fault == Some(Fault::Killed) {
             self.kill(device)?;
         }
@@ -548,6 +599,7 @@ impl World {
     }
 
     fn kill(&mut self, device: usize) -> Result<(), String> {
+        trace::log(|| format!("{device} is killed"));
         let created = self.devices[device].not_recorded.take();
         let items = self.disks[device].items();
         let created = created.and_then(|id| Some((id, items.get(&id)?)));
@@ -607,6 +659,7 @@ impl World {
 
     /// One device syncs until it has nothing left to do. Returns how many operations it did.
     fn catch_up(&mut self, device: usize) -> Result<usize, String> {
+        trace::log(|| format!("{device} catches up"));
         self.devices[device].is_full = false;
         let operations = self.sync_all(device, None)?;
         self.note_sent();
@@ -652,6 +705,7 @@ impl World {
     /// exactly what the users want, and the server still every byte it ever accepted. If the users
     /// contradicted each other, all must have the same, with the latest version of every user.
     fn settle(&mut self) -> Result<(), String> {
+        trace::log(|| "a pause".into());
         // In the first round everything gets to the server, in the second one to all devices. Then
         // something may no longer be ignored, and that can have rules again.
         let most_rounds = if self.users.have_rules { 6 } else { 2 };

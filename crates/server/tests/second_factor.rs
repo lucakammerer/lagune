@@ -427,7 +427,8 @@ fn wrong_passwords_hide_no_wrong_code() {
     }
     let expected = r#"right password, wrong code: "ada" with "browser""#;
     assert_eq!(lines.next(), Some(expected), "{said}");
-    assert!(lines.next().unwrap().ends_with("for some minutes"), "{said}");
+    let last = lines.next().unwrap();
+    assert!(last.ends_with("for some minutes"), "{said}");
 }
 
 /// Also those with a wrong code, or whoever knows the password could try them all.

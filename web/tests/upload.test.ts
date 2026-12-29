@@ -29,7 +29,7 @@ interface Setup {
   rest(): Promise<void>;
 }
 
-async function setUp(t: TestContext, pauses = [1, 1], own = send, asks = 60_000): Promise<Setup> {
+async function setUp(t: TestContext, pauses = [1, 1], own = send, asks = 60_000, look = api.folder): Promise<Setup> {
   const server = await start();
   const real = globalThis.fetch;
   t.after(() => {
@@ -37,7 +37,7 @@ async function setUp(t: TestContext, pauses = [1, 1], own = send, asks = 60_000)
     server.close();
   });
   globalThis.fetch = await browse(server.url);
-  const queue = new Queue(() => {}, { send: own, pauses, longer: [], asks });
+  const queue = new Queue(() => {}, { send: own, pauses, longer: [], asks, look });
   const rest = async () => {
     const isMoving = ({ state }: Item) => state === "waiting" || state === "sending";
     while (queue.items.some(isMoving)) await new Promise((resolve) => setTimeout(resolve, 2));
@@ -45,6 +45,13 @@ async function setUp(t: TestContext, pauses = [1, 1], own = send, asks = 60_000)
   const add = async (...files: File[]) => queue.add(files, ROOT, await api.folder(ROOT));
   return { server, queue, add, rest };
 }
+
+/** Lets time pass for whoever asks for the date, but not for timers. */
+const passing = (t: TestContext) => {
+  let passed = 0;
+  t.mock.method(Date, "now", () => performance.timeOrigin + performance.now() + passed);
+  return (time: number) => void (passed += time);
+};
 
 const file = (name: string, text = name) => new File([text], name);
 
@@ -212,14 +219,66 @@ test("a request that hangs since the app was in the background is sent again", a
   });
   await add(file("photo"));
   while (tries === 0) await new Promise((resolve) => setTimeout(resolve, 2));
+  const pass = passing(t);
+  // A proxy may take that long for its answer.
+  pass(60_000);
   queue.see(false);
   queue.see(true);
   await new Promise((resolve) => setTimeout(resolve, 20));
-  assert.equal(tries, 1, "it was only a moment");
-  t.mock.method(Date, "now", () => performance.timeOrigin + performance.now() + 60_000);
+  assert.equal(tries, 1, "somebody only had a short look at another tab");
+  queue.see(false);
+  pass(60_000);
   queue.see(true);
   await rest();
   assert.deepEqual(there(server), ["photo: photo"]);
+});
+
+test("a question that hangs since the app was in the background holds nothing up either", async (t) => {
+  let tries = 0;
+  let looks = 0;
+  const own: typeof send = async (...args) => {
+    tries += 1;
+    if (tries === 1) throw new api.Failed("offline");
+    return send(...args);
+  };
+  const look: typeof api.folder = (parent, signal) => {
+    looks += 1;
+    if (looks > 1) return api.folder(parent, signal);
+    return new Promise((_, reject) => signal?.addEventListener("abort", () => reject(signal.reason)));
+  };
+  // Whoever comes back does not wait for this pause.
+  const { server, queue, add, rest } = await setUp(t, [600_000], own, 60_000, look);
+  await add(file("photo"), file("other"));
+  while (looks === 0) await new Promise((resolve) => setTimeout(resolve, 2));
+  const pass = passing(t);
+  queue.see(false);
+  pass(60_000);
+  queue.see(true);
+  await rest();
+  assert.deepEqual(there(server), ["other: other", "photo: photo"]);
+});
+
+test("whoever comes back again and again hears that the server is gone, unless something arrives in between", async (t) => {
+  let isGone = false;
+  let tries = 0;
+  const { server, queue, add, rest } = await setUp(t, [], async (...args) => {
+    tries += 1;
+    // Every second part breaks, but not the question after it. The end is only an accident for a test that hangs.
+    if (tries > 200) queue.end();
+    if (args[1].size === 0 || (!isGone && tries % 3 !== 0)) return send(...args);
+    queue.see(false);
+    queue.see(true);
+    throw new api.Failed("offline");
+  });
+  const film = large("film", 50);
+  await add(film);
+  await rest();
+  assert.deepEqual(states(queue), ["film: done"]);
+  assert.ok(await isWhole(server, "film", film));
+  isGone = true;
+  await add(file("photo"));
+  await rest();
+  assert.deepEqual(states(queue), ["film: done", "photo: failed, offline"]);
 });
 
 test("trying again sends the same file, also if it has arrived long ago", async (t) => {

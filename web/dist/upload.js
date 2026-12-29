@@ -136,7 +136,7 @@ const DEFAULTS = {
     longer: [30_000, 60_000],
     /** While a file is read that is almost there. After 15 minutes, the server may give its space to others. */
     asks: 5 * 60_000,
-    /** So long without a byte, and a connection from before the app was in the background is not worth waiting for. */
+    /** So long in the background without a byte, and a request from before that is not worth waiting for. */
     still: 30_000,
 };
 export class Queue {
@@ -151,9 +151,11 @@ export class Queue {
     /** How often its user came back to the app. */
     #returns = 0;
     #return = Promise.withResolvers();
-    /** Ends only the request that is on its way. */
-    #request = new AbortController();
-    /** When the last bytes of it went. */
+    /** When its user left it for the last time. */
+    #left = 0;
+    /** Ends the requests that are on their way, and nothing else. */
+    #requests = new AbortController();
+    /** When the last of them began, or its last bytes went. */
     #moved = 0;
     /** `changed` is called after every change of an item, so also many times in a second. */
     constructor(changed, server = {}) {
@@ -251,13 +253,17 @@ export class Queue {
      */
     see(isSeen) {
         this.#isSeen = isSeen;
-        if (!isSeen)
+        if (!isSeen) {
+            this.#left = Date.now();
             return;
+        }
         this.#returns += 1;
         this.#return.resolve();
         this.#return = Promise.withResolvers();
-        if (Date.now() - this.#moved > this.#server.still)
-            this.#request.abort(new api.Failed("offline"));
+        if (Date.now() - Math.max(this.#left, this.#moved) <= this.#server.still)
+            return;
+        this.#requests.abort(new api.Failed("offline"));
+        this.#requests = new AbortController();
     }
     /** Whether closing the page would lose something. */
     get isBusy() {
@@ -295,7 +301,9 @@ export class Queue {
         return known;
     }
     async #look(parent, signal) {
-        return this.#remember(parent, await this.#server.look(parent, signal));
+        this.#moved = Date.now();
+        const either = AbortSignal.any([signal, this.#requests.signal]);
+        return this.#remember(parent, await this.#server.look(parent, either));
     }
     async #run() {
         if (this.#isRunning)
@@ -333,8 +341,10 @@ export class Queue {
         delete item.sum;
         this.#folders.get(item.parent)?.entries.set(key(item.name), undefined);
     }
-    /** As `#deliver`, but begins again if the app was in the background meanwhile. */
+    /** As `#deliver`, but begins again if the app was in the background meanwhile, unless that never helps. */
     async #deliverSeen(item, signal) {
+        let failures = 0;
+        let { arrived } = item;
         while (true) {
             const returns = this.#returns;
             try {
@@ -343,10 +353,12 @@ export class Queue {
             catch (error) {
                 if (!(error instanceof api.Failed) || !mayPass(error))
                     throw error;
-                if (this.#isSeen && returns === this.#returns)
+                failures = item.arrived > arrived ? 1 : failures + 1;
+                arrived = item.arrived;
+                if (this.#isSeen && (returns === this.#returns || failures >= 5))
                     throw error;
                 if (!this.#isSeen)
-                    await wait(undefined, this.#return.promise, signal);
+                    await wait(undefined, signal, this.#return.promise);
             }
         }
     }
@@ -450,7 +462,8 @@ export class Queue {
             }
             signal.throwIfAborted();
             const begin = performance.now();
-            this.#request = new AbortController();
+            // Whoever comes back from now on does not wait for the pause after it.
+            const back = this.#return.promise;
             this.#moved = Date.now();
             try {
                 const progress = (sent) => {
@@ -460,7 +473,7 @@ export class Queue {
                     item.sent = sent === 0 ? start : Math.max(item.sent, start + Math.min(sent, bytes.size));
                     this.#changed();
                 };
-                const sendWith = (signal) => send(target, bytes, AbortSignal.any([signal, this.#request.signal]), progress, part);
+                const sendWith = (signal) => send(target, bytes, AbortSignal.any([signal, this.#requests.signal]), progress, part);
                 const arrived = await (isInMemory ? sendWith(signal) : whileReadable(file, start, signal, sendWith));
                 if (arrived >= file.size)
                     return;
@@ -495,7 +508,7 @@ export class Queue {
                 const pause = (item.arrived > 0 ? [...pauses, ...longer] : pauses)[tries];
                 if (pause === undefined)
                     throw error;
-                await wait(pause, this.#return.promise, signal);
+                await wait(pause, signal, back);
                 tries += 1;
                 length = SMALL;
                 isUnsure = part !== undefined;
@@ -600,11 +613,11 @@ function ask(item, there, seen) {
     item.seen = seen;
 }
 /** So long, or only until `end`. Without a number, there is only that. */
-function wait(milliseconds, end, signal) {
+function wait(milliseconds, signal, end) {
     return new Promise((resolve, reject) => {
         signal.throwIfAborted();
         const timer = milliseconds === undefined ? undefined : setTimeout(resolve, milliseconds);
-        void end.then(() => {
+        void end?.then(() => {
             clearTimeout(timer);
             resolve();
         });

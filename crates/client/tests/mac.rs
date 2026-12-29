@@ -11,9 +11,7 @@ use std::{
         net::UnixListener,
     },
     path::{Path, PathBuf},
-    process::{Command, Output},
-    thread,
-    time::Duration,
+    process::Command,
 };
 
 use client::{Folder, Reason};
@@ -50,22 +48,6 @@ fn hdiutil(arguments: &[&str], path: &Path) {
     assert!(output.status.success(), "{arguments:?}: {output:?}");
 }
 
-/// Tries again as long as the system still uses the disk.
-fn detach(path: &Path) -> Output {
-    let mut tries = 0;
-    loop {
-        let mut command = Command::new("hdiutil");
-        let output = command.args(["detach", "-force"]).arg(path).output();
-        let output = output.unwrap();
-        tries += 1;
-        let is_busy = String::from_utf8_lossy(&output.stderr).contains("busy");
-        if !is_busy || tries == 20 {
-            return output;
-        }
-        thread::sleep(Duration::from_millis(500));
-    }
-}
-
 /// A disk of its own.
 struct Volume {
     image: PathBuf,
@@ -93,8 +75,12 @@ impl Volume {
     }
 
     fn detach(&self) {
-        let output = detach(&self.path);
-        assert!(output.status.success(), "{output:?}");
+        let mut command = Command::new("hdiutil");
+        let output = command.args(["detach", "-force"]).arg(&self.path).output();
+        // It can say for minutes that it is busy with a disk that is already out of its folder.
+        let place = self.path.as_path();
+        let [here, above] = [place, place.parent().unwrap()].map(|it| fs::metadata(it).unwrap());
+        assert_eq!(here.dev(), above.dev(), "{output:?}");
     }
 
     fn synced(&self) -> PathBuf {
@@ -104,8 +90,7 @@ impl Volume {
 
 impl Drop for Volume {
     fn drop(&mut self) {
-        // It fails if the test has done that already.
-        detach(&self.path);
+        self.detach();
         let _ = fs::remove_dir_all(self.path.parent().unwrap());
     }
 }

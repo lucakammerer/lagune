@@ -555,25 +555,22 @@ fn mount(what: &Path, place: &Path) {
 
 fn unmount(place: &Path) {
     if cfg!(target_os = "macos") {
-        // Otherwise the disk with all the tests would be taken out.
+        let mut command = Command::new("hdiutil");
+        let output = command.args(["detach", "-force"]).arg(place).output();
+        // It can say for minutes that it is busy with a disk that is already out of its folder.
         let [here, above] = [place, place.parent().unwrap()].map(|it| fs::metadata(it).unwrap());
-        assert_ne!(here.dev(), above.dev(), "nothing is mounted at {place:?}");
-        let output = Command::new("df").arg(place).output().unwrap();
-        let told = String::from_utf8(output.stdout).unwrap();
-        let disk = told.split_whitespace().find(|it| it.starts_with("/dev/"));
-        hdiutil(&["detach", "-force"], Path::new(disk.unwrap()));
+        assert_eq!(here.dev(), above.dev(), "{output:?}");
     } else {
         run("umount", &[place.to_str().unwrap()]);
     }
 }
 
-/// Tries again as long as the system still uses the disk. The first try can already have taken it out of its
-/// folder, so `path` is the disk itself then, and that is gone as soon as nothing is left to do.
+/// Tries again as long as the system still uses the disk.
 fn hdiutil(args: &[&str], path: &Path) {
     for _ in 0..20 {
         let mut command = Command::new("hdiutil");
         let output = command.args(args).arg(path).output().unwrap();
-        if output.status.success() || args[0] == "detach" && !path.exists() {
+        if output.status.success() {
             return;
         }
         let told = String::from_utf8_lossy(&output.stderr);
@@ -3974,8 +3971,8 @@ fn a_disk_that_went_back_sends_nothing_that_is_ignored() {
     first.sync();
     first.device = None;
     unmount(&synced);
-    fs::copy(&backup, &image).unwrap();
-    mount(&image, &synced);
+    // The system can still use the other image.
+    mount(&backup, &synced);
     first.start();
     for number in 0..30 {
         fs::create_dir_all(first.path(&number.to_string())).unwrap();

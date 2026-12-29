@@ -16,6 +16,8 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+#[cfg(debug_assertions)]
+use std::{env, sync::LazyLock};
 
 use engine::{FileId, UNFINISHED};
 use exacl::AclEntry;
@@ -173,8 +175,19 @@ pub(super) fn explain(error: Errno) -> io::Error {
 
 /// Whether the content is elsewhere, and reading it would bring it back.
 pub(super) fn is_placeholder(stat: &Stat) -> bool {
+    #[cfg(debug_assertions)]
+    if stat.st_flags & *TEST_FLAG != 0 {
+        return true;
+    }
     stat.st_flags & DATALESS != 0
 }
+
+/// In a test, `LAGUNE_DATALESS` is one more flag for that, because nobody else can set the real one.
+#[cfg(debug_assertions)]
+static TEST_FLAG: LazyLock<u32> = LazyLock::new(|| {
+    let flag = env::var("LAGUNE_DATALESS").ok();
+    flag.and_then(|flag| flag.parse().ok()).unwrap_or(0)
+});
 
 /// Fails for `name` in `folder` if [`is_placeholder`].
 pub(super) fn check_before_opening(folder: &OwnedFd, name: &OsStr) -> io::Result<()> {
@@ -261,7 +274,7 @@ impl Events {
             }
             let heard = stream.wait(Duration::ZERO);
             #[cfg(debug_assertions)]
-            let heard = without_silent(heard);
+            let heard = as_in_a_test(heard);
             self.note(&heard, found);
             if is_lost {
                 self.lose();
@@ -321,14 +334,20 @@ impl Events {
     }
 }
 
-/// In a test, there is no event about the names that start with `LAGUNE_SILENT`.
+/// In a test, there is no event about the names that start with `LAGUNE_SILENT`. Of those that start with
+/// `LAGUNE_DROPPED`, the system says only that it has dropped some.
 #[cfg(debug_assertions)]
-fn without_silent(mut heard: Vec<fsevents::Event>) -> Vec<fsevents::Event> {
-    if let Some(start) = std::env::var_os("LAGUNE_SILENT") {
-        heard.retain(|event| {
-            let name = event.path.file_name().unwrap_or_default();
-            !name.as_bytes().starts_with(start.as_bytes())
-        });
+fn as_in_a_test(mut heard: Vec<fsevents::Event>) -> Vec<fsevents::Event> {
+    let is_about = |event: &fsevents::Event, variable| {
+        let name = event.path.file_name().unwrap_or_default();
+        let start = env::var_os(variable);
+        start.is_some_and(|start| name.as_bytes().starts_with(start.as_bytes()))
+    };
+    heard.retain(|event| !is_about(event, "LAGUNE_SILENT"));
+    for event in &mut heard {
+        if is_about(event, "LAGUNE_DROPPED") {
+            event.kind = fsevents::Kind::Rescan;
+        }
     }
     heard
 }

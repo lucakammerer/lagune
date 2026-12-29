@@ -263,6 +263,23 @@ fn runs_with_faults(name: &str, filter: &[&str], fault: &str) -> bool {
     true
 }
 
+/// Runs the test `name` again in a process with `value` in the environment as `variable`. False in that
+/// process.
+#[cfg(target_os = "macos")]
+fn runs_with(name: &str, variable: &str, value: &str) -> bool {
+    if env::var_os(variable).is_some() {
+        return false;
+    }
+    let output = Command::new(env::current_exe().unwrap())
+        .args(["--exact", name])
+        .env(variable, value)
+        .output()
+        .unwrap();
+    let told = String::from_utf8_lossy(&output.stdout);
+    assert!(told.contains("1 passed; 0 failed"), "{told}");
+    true
+}
+
 /// `ext4` gives a new file the inode of the one that was deleted last, often within the same tick
 /// of the clock. If it passed for the old file, a new `.env` would be sent although a rule matches
 /// it.
@@ -1827,12 +1844,7 @@ fn a_file_that_moves_during_a_scan_never_looks_deleted() {
 #[test]
 fn a_file_that_moves_during_a_scan_without_an_event_never_looks_deleted() {
     const NAME: &str = "a_file_that_moves_during_a_scan_without_an_event_never_looks_deleted";
-    if env::var_os("LAGUNE_SILENT").is_none() {
-        let mut command = Command::new(env::current_exe().unwrap());
-        command.args(["--exact", NAME]).env("LAGUNE_SILENT", "x");
-        let output = command.output().unwrap();
-        let told = String::from_utf8(output.stdout).unwrap();
-        assert!(told.contains("1 passed; 0 failed"), "{told}");
+    if runs_with(NAME, "LAGUNE_SILENT", "x") {
         return;
     }
     let mut device = Device::with_three_folders("moves-without-event");
@@ -1843,6 +1855,23 @@ fn a_file_that_moves_during_a_scan_without_an_event_never_looks_deleted() {
     device.scan_during(&change).unwrap();
     for id in synced {
         assert!(device.folder.local().get(id).is_some(), "{id:?} is gone");
+    }
+}
+
+/// What it dropped can have been about any file.
+#[cfg(target_os = "macos")]
+#[test]
+fn everything_is_scanned_if_macos_dropped_events() {
+    const NAME: &str = "everything_is_scanned_if_macos_dropped_events";
+    if runs_with(NAME, "LAGUNE_DROPPED", "x") {
+        return;
+    }
+    let mut device = Device::with_three_folders("dropped");
+    for number in 0..3 {
+        let new = format!("new {number}");
+        device.write("d/x", &new);
+        device.scan();
+        assert_eq!(device.files()["d/x"], Kind::File(content(&new)));
     }
 }
 
@@ -2841,4 +2870,36 @@ fn a_file_that_moves_after_many_folders_left_does_not_look_deleted() {
     fs::rename(device.path.join("a/x"), device.path.join("b/x")).unwrap();
     device.scan();
     assert!(device.paths().contains("b/x"), "{:?}", device.paths());
+}
+
+/// To read it would download it. Only the system can set the flag for that, so here another one has its
+/// meaning, `UF_NODUMP`.
+#[cfg(target_os = "macos")]
+#[test]
+fn what_is_only_in_the_cloud_of_another_program_is_left_out() {
+    const NAME: &str = "what_is_only_in_the_cloud_of_another_program_is_left_out";
+    if runs_with(NAME, "LAGUNE_DATALESS", "1") {
+        return;
+    }
+    let mut device = Device::new("cloud");
+    device.write("synced", "1");
+    device.sync();
+    let send_away = |path: &str| {
+        let mut command = Command::new("chflags");
+        let status = command.arg("nodump").arg(device.path.join(path)).status();
+        assert!(status.unwrap().success());
+    };
+    fs::create_dir(device.path.join("d")).unwrap();
+    device.write("d/x", "x");
+    device.write("a", "a");
+    ["a", "d"].into_iter().for_each(send_away);
+    send_away("synced");
+    let error = device.try_scan().unwrap_err();
+    assert!(error.to_string().contains("synced"), "{error}");
+    assert!(device.paths().contains("synced"));
+    fs::remove_file(device.path.join("synced")).unwrap();
+    device.scan();
+    let left_out = ["a", "d"].map(|name| (name, Reason::Placeholder));
+    assert_eq!(device.left_out(), left_out);
+    assert!(!device.paths().contains("d/x"));
 }

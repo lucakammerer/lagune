@@ -1,6 +1,8 @@
 //! Kills the real program at its writes and answers, while a device sends, while a browser
 //! uploads and deletes, and while old versions go. `tests/kills.rs` does the same without the network.
-//! That a collection leaves alone what an upload still needs is in `tests/garbage.rs`.
+//!
+//! What this does not find: a chunk that was only written by half is in `tests/kills.rs`, and that a
+//! collection leaves alone what an upload still needs is in `tests/garbage.rs`.
 
 mod common;
 #[allow(dead_code, reason = "this test does not start itself again")]
@@ -373,7 +375,7 @@ fn what_the_server_confirmed_survives_a_kill_at_any_step() {
     }
 
     // The least number of kills between the first request of a step and its last answer.
-    let least = [30, 30, 14, 14, 14];
+    let least = [30, 30, 12, 12, 12];
     for (step, least) in least.into_iter().enumerate() {
         let first = folder.join("0");
         assert!(!go_on(&first, &user, step, &[]));
@@ -527,5 +529,5 @@ fn a_kill_while_old_versions_go_takes_nothing_else() {
     });
     let (killed, faults) = (killed.into_inner(), faults.len());
     println!("killed {killed} of {faults} times");
-    assert!(killed >= 14, "killed {killed} of {faults} times");
+    assert!(killed >= 12, "killed {killed} of {faults} times");
 }

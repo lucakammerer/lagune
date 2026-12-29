@@ -379,6 +379,11 @@ impl Device {
         node.is_some_and(|node| (node.parent, &node.name) == (place.0, &place.1))
     }
 
+    /// Whether `id` was synced last, in whatever place.
+    pub fn is_synced(&self, id: FileId) -> bool {
+        self.synced.get(id).is_some()
+    }
+
     /// Where the server has `id`, as far as it knows.
     pub fn last_seen(&self, id: FileId) -> Option<Place> {
         self.remote.get(id).map(place)

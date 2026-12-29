@@ -507,12 +507,14 @@ impl World {
             let is_back = |id: &FileId| server.has_returned(*id) || self.users.is_overruled(*id);
             let returned: Ids = folders.filter(is_back).collect();
             self.users.returned.extend(returned);
-            // All had it after the last pause, but this device does not know that. So its computer went back,
-            // and it has made this conflict copy again. For the engine that is another version.
+            // All had it after the last pause, but this device does not know that, or has not compared the two
+            // yet. So its computer went back, and it has made this conflict copy again. For the engine that is
+            // another version.
             let changed_here = old.iter().filter(|&(id, item)| new.get(id) != Some(item));
             let made_again = changed_here.map(|(id, _)| *id);
             let settled = &self.users.settled;
-            let made_again = made_again.filter(|id| settled.contains_key(id) && !this.knows(*id));
+            let is_new = |id| !this.knows(id) || (self.has_gone_back && !this.is_synced(id));
+            let made_again = made_again.filter(|id| settled.contains_key(id) && is_new(*id));
             self.users.disputed.extend(made_again);
             let names = now.iter().filter_map(|id| Some(&new.get(id)?.place.1));
             let on_detour = names.filter(|name| name.starts_with(DETOUR));
@@ -575,11 +577,15 @@ impl World {
                 fault,
             )?;
         for (id, bytes) in std::mem::take(&mut self.devices[device].had) {
-            // Another user may have deleted the conflict copy of just that. The server can have forgotten the
-            // copy since, and then nobody sends that deletion.
+            // Another user may have replaced or deleted the conflict copy of just that. The server can have
+            // forgotten the copy since, and then nobody sends that. The file itself may still have to follow.
             let copy = first_copy(id, &bytes);
+            let has_other = |disk: &Disk| {
+                let mut items = disk.items().into_iter();
+                items.any(|(other, item)| other != id && item.bytes.as_ref() == Some(&bytes))
+            };
             let others = self.disks.iter().enumerate();
-            let mut others = others.filter(|(other, disk)| *other != device && !disk.has(&bytes));
+            let mut others = others.filter(|(other, disk)| *other != device && !has_other(disk));
             if others.any(|(other, _)| self.replaced.contains(&(other, copy, bytes.clone()))) {
                 continue;
             }
@@ -1171,9 +1177,16 @@ mod tests {
     }
 
     /// The computer goes back to just before it made a conflict copy that the server has by now. It makes the
-    /// copy again, and its user edits that before the device hears of the other one. So both versions stay.
+    /// copy again, and its user edits that before the device hears of the other one, or before it has compared
+    /// them. So both versions stay.
     #[test]
     fn a_copy_that_is_made_again_can_be_edited_before_it_is_synced() {
+        for has_heard in [false, true] {
+            edit_a_copy_that_is_made_again(has_heard);
+        }
+    }
+
+    fn edit_a_copy_that_is_made_again(has_heard: bool) {
         let mut world = World::new(Engine::default(), 2, Rand64::new(0));
         world.users.may_contradict = true;
         let put = |disk: &mut Disk, path: &str, bytes: &str| {
@@ -1195,6 +1208,9 @@ mod tests {
 
         world.go_back(1).unwrap();
         world.sync_one(1).unwrap();
+        if has_heard {
+            world.pull(1, None).unwrap();
+        }
         let mut changed = world.disks[1].clone();
         put(&mut changed, "a (conflict)", "third");
         world.change_to(1, changed).unwrap();

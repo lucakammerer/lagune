@@ -342,11 +342,13 @@ fn what_a_user_had_replaced_before_a_restore_may_be_gone() {
 }
 
 /// Device 1 replaces version 1, and the server forgets the file. So device 2 makes a conflict copy of version 1,
-/// and its user deletes that. Device 0 still has version 1 and knows of the copy, but its disk is full, and
-/// then the server forgets the copy too. Nobody has version 1 any more. That is right, but only if a user did it.
+/// and its user deletes that, or replaces it while the file itself still is version 1 there. Device 0 has
+/// version 1 too and knows of the copy, but its disk is full, and then the server forgets the copy as well.
+/// Nobody has version 1 any more. That is right, but only if a user did it.
 #[test]
-fn a_copy_that_a_user_had_deleted_before_a_restore_may_be_gone() {
-    for (by_user, seed) in with_seeds([true, false]) {
+fn a_copy_that_a_user_had_changed_before_a_restore_may_be_gone() {
+    let cases = [(true, false), (true, true), (false, false), (false, true)];
+    for ((by_user, is_replaced), seed) in with_seeds(cases) {
         let mut world = World::new(Engine::default(), 3, Rand64::new(seed));
         add(&mut world, 0, &["x=0"]);
         sync(&mut world);
@@ -357,18 +359,35 @@ fn a_copy_that_a_user_had_deleted_before_a_restore_may_be_gone() {
         world.restore();
         world.catch_up(1).unwrap();
         backup(&mut world);
-        world.catch_up(2).unwrap();
+        let expected = if is_replaced {
+            // It makes the copy and sends that, but has no space for version 2.
+            world.pull(2, None).unwrap();
+            world.step(2, None).unwrap();
+            world.step(2, Some(Fault::DiskFull)).unwrap();
+            paths(&["a=1", "a (conflict)=3", "x=0"])
+        } else {
+            world.catch_up(2).unwrap();
+            paths(&["a=2", "x=0"])
+        };
+        assert!(on_server(&world).contains("a (conflict)=1"));
         let mut changed = world.disks[2].clone();
-        changed.remove("a (conflict)").unwrap();
+        let id = changed.remove("a (conflict)").unwrap().id;
+        if is_replaced {
+            let bytes = Some("3".into());
+            changed.put("a (conflict)".into(), Entry { id, bytes });
+        }
         if by_user {
             world.change_to(2, changed).unwrap();
         } else {
             // Like a mistake of the engine.
             world.disks[2] = changed;
         }
-        assert_eq!(on_disk(&world, 2), paths(&["a=2", "x=0"]));
+        assert_eq!(on_disk(&world, 2), expected);
         world.pull(0, None).unwrap();
         world.step(0, Some(Fault::DiskFull)).unwrap();
+        while on_disk(&world, 2).contains("a=1") {
+            assert_eq!(world.step(2, None), Ok(true));
+        }
         world.restore();
         while on_disk(&world, 0).contains("a=1") {
             assert_eq!(world.step(0, None), Ok(true));

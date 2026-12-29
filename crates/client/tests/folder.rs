@@ -3080,16 +3080,21 @@ fn a_deleted_name_of_a_hard_link_is_deleted() {
 fn what_is_below_a_mounted_disk_is_not_deleted() {
     let mut device = Device::with_three_folders("mounted");
     let image = device.path.join("../outside/image.dmg");
+    let place = device.path.join("e");
+    let disk_of = |path: &Path| fs::metadata(path).unwrap().dev();
+    let disk = disk_of(&place);
     let hdiutil = |args: &[&str], path: &Path| {
         let mut told = String::new();
         // The system may still be busy with the disk.
         for _ in 0..20 {
             let mut command = Command::new("hdiutil");
             let output = command.args(args).arg(path).output().unwrap();
-            if output.status.success() {
+            // It can also say that it failed and have taken out the disk, and then it finds none any more.
+            let is_out = args[0] == "detach" && disk_of(&place) == disk;
+            if output.status.success() || is_out {
                 return;
             }
-            told = String::from_utf8_lossy(&output.stderr).into_owned();
+            told += &String::from_utf8_lossy(&output.stderr);
             thread::sleep(Duration::from_millis(500));
         }
         panic!("{args:?}: {told}");
@@ -3101,7 +3106,6 @@ fn what_is_below_a_mounted_disk_is_not_deleted() {
         let local = device.folder.local();
         ids.iter().all(|id| local.get(*id).is_some())
     };
-    let place = device.path.join("e");
     let mount = [
         "attach",
         "-nobrowse",

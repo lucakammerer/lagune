@@ -10,6 +10,8 @@ import { language, words } from "./words.ts";
 
 /** More rows at once are too slow for the browser. The next ones come when their user gets there. */
 const ROWS = 150;
+/** So many get another shape at once without holding anybody up. */
+const PART = 750;
 
 export type Mode = "list" | "tiles";
 
@@ -86,6 +88,7 @@ export class List {
   #stop = (_isLeft: boolean) => {};
   /** The name that was typed is on its way. */
   #sending: Promise<void> | undefined;
+  #settling: ReturnType<typeof setTimeout> | undefined;
 
   constructor(label: string, heads: { by: By; text: string }[], handlers: Handlers, sort?: (by: By) => void) {
     this.#handlers = handlers;
@@ -216,14 +219,19 @@ export class List {
 
   /** The pictures and the names go from where they are to where they are in the other view. */
   setMode(mode: Mode, isMoving: boolean): void {
-    const parts = () =>
-      new Map(
-        [...places(this.elements)].map(([element]) => {
+    const parts = () => {
+      const seen = [...places(this.elements).keys()];
+      for (const element of seen) element.classList.remove("far");
+      return new Map(
+        seen.map((element) => {
           const [thumb, name] = [element.querySelector(".th"), element.querySelector(".go .cut")];
           return [element, { thumb, name, from: thumb?.getBoundingClientRect(), text: name?.getBoundingClientRect() }];
         }),
       );
+    };
     const before = isMoving ? parts() : undefined;
+    const far = this.elements.filter((element) => before && !before.has(element) && !element.contains(document.activeElement));
+    if (far.length > PART) for (const element of far) element.classList.add("far");
     const isTiles = mode === "tiles";
     this.#rows.classList.toggle("g", isTiles);
     this.#ghosts.classList.toggle("g", isTiles);
@@ -246,6 +254,23 @@ export class List {
         enter(other, { opacity: 0 }, { time: 300, easing: "ease-out", delay: 140 });
       }
     }
+    this.#settle();
+  }
+
+  /** Thousands of rows in another shape would hold the browser up, so those that nobody saw get it part by part. */
+  #settle(): void {
+    clearTimeout(this.#settling);
+    this.#settling = setTimeout(() => {
+      const far = [...this.#rows.querySelectorAll(".far")];
+      if (far.length === 0) return;
+      const seen = [...places(this.elements).keys()];
+      const top = () => seen[0]?.getBoundingClientRect().top ?? 0;
+      const before = top();
+      for (const element of [...seen, ...far.slice(0, PART)]) element.classList.remove("far");
+      // It stays where it is, however high those above it are.
+      this.element.closest(".view")?.scrollBy(0, top() - before);
+      this.#settle();
+    }, 16);
   }
 
   /** Its user goes somewhere else, which means the same for a name as doing that in the list. */

@@ -22,8 +22,8 @@ use exacl::AclEntry;
 use fsevents::Stream;
 use rustix::{
     fs::{
-        AtFlags, Dir, Stat, fcntl_fullfsync, fstat, fstatfs, fsync, getpath, getxattr, stat, statat,
-        unlinkat,
+        AtFlags, Dir, Stat, fcntl_fullfsync, fstat, fstatfs, fsync, getpath, getxattr, stat,
+        statat, unlinkat,
     },
     io::Errno,
     time::{ClockId, clock_gettime},

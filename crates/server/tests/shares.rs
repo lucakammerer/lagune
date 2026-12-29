@@ -847,7 +847,8 @@ fn a_second_factor_is_only_for_the_account() {
     let open = ada.share(1);
     // Even if somebody has chosen the same password for a link.
     let locked = ada.share_with(json!({ "id": id(2), "days": 7, "password": PASSWORD }));
-    let sql = "INSERT INTO second_factors SELECT id, x'00', 0 FROM accounts WHERE name = 'ada'";
+    let sql = "INSERT INTO second_factors
+               SELECT id, randomblob(20), 0 FROM accounts WHERE name = 'ada'";
     assert_eq!(database(&folder).execute(sql, ()).unwrap(), 1);
     let body = json!({ "name": "ada", "password": PASSWORD, "device": "x" }).to_string();
     let sign_in = ask(&process, "POST /web/login", &[APP, JSON], body.as_bytes());

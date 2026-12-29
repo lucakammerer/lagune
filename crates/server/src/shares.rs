@@ -657,14 +657,14 @@ async fn list(State(accounts): Shared, Session(who): Session) -> Result<Json<Lin
     let work = move |_, server: &Server| {
         let (tree, end) = server.look()?;
         let links = same.links(&who.token)?.into_iter();
-        let links = links.map(|(link, item, since, password, ends)| {
-            let path = || web::whole_or_cut(history::path(&tree, item, web::LONGEST_PATH));
-            let is_gone = is_gone(server, &tree, end.seen, item, since)?;
+        let links = links.map(|it| {
+            let path = || web::whole_or_cut(history::path(&tree, it.item, web::LONGEST_PATH));
+            let is_gone = is_gone(server, &tree, end.seen, it.item, it.seen)?;
             Ok(Link {
-                id: write_link(link),
+                id: write_link(it.link),
                 path: (!is_gone).then(path),
-                password,
-                ends,
+                password: it.has_password,
+                ends: it.ends,
             })
         });
         let links = links.collect::<Result<_, Error>>()?;
@@ -699,6 +699,15 @@ fn note(what: &str, account: &str, link: i64) {
     let link = write_link(link);
     // As in `sign_ins`.
     let _ = writeln!(io::stderr(), "link {what}: {account:?} {link}");
+}
+
+/// What the database has about a link, for its owner.
+struct Kept {
+    link: i64,
+    item: FileId,
+    seen: i64,
+    has_password: bool,
+    ends: i64,
 }
 
 impl Accounts {
@@ -746,9 +755,8 @@ impl Accounts {
         Ok(Some((link, token)))
     }
 
-    /// Each with what it is for, what the journal had then, whether it has a password and when it ends, which
-    /// is also the order.
-    fn links(&self, by: &Token) -> Result<Vec<(i64, FileId, i64, bool, i64)>, Error> {
+    /// The one that ends first before the others.
+    fn links(&self, by: &Token) -> Result<Vec<Kept>, Error> {
         let database = lock(&self.database);
         let (_, account) = accounts::find(&database, by)?;
         let mut links = database.prepare_cached(
@@ -756,8 +764,13 @@ impl Accounts {
              WHERE account = ?1 AND ends > ?2 ORDER BY ends, share",
         )?;
         let links = links.query_map((account, seconds()), |row| {
-            let item = FileId(u128::from_be_bytes(row.get(1)?));
-            Ok((row.get(0)?, item, row.get(2)?, row.get(3)?, row.get(4)?))
+            Ok(Kept {
+                link: row.get(0)?,
+                item: FileId(u128::from_be_bytes(row.get(1)?)),
+                seen: row.get(2)?,
+                has_password: row.get(3)?,
+                ends: row.get(4)?,
+            })
         })?;
         Ok(links.collect::<Result<_, _>>()?)
     }
